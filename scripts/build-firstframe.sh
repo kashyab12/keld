@@ -23,12 +23,13 @@ clang "${flags[@]}" "${objc[@]}" -c "$p/NSObject.m" -o "$out/NSObject.o"
 clang "${flags[@]}" "${objc[@]}" -c "$p/Foundation.m" -o "$out/Foundation.o"
 "$linker" "${link[@]}" -dylib "${version[@]}" -install_name /System/Library/Frameworks/Foundation.framework/Foundation "$out/Foundation.o" "$out/libobjc.dylib" "$out/libSystem.dylib" -o "$out/Foundation.dylib"
 clang "${flags[@]}" -c "$p/UIKit-services.s" -o "$out/UIKit-services.o"
+clang "${flags[@]}" -c "$p/UIKit-fill.s" -o "$out/UIKit-fill.o"
 clang "${flags[@]}" "${objc[@]}" -c "$p/UIKit.m" -o "$out/UIKit.o"
-"$linker" "${link[@]}" -dylib "${version[@]}" -install_name /System/Library/Frameworks/UIKit.framework/UIKit "$out/UIKit.o" "$out/UIKit-services.o" "$out/Foundation.dylib" "$out/libobjc.dylib" "$out/libSystem.dylib" -o "$out/UIKit.dylib"
+"$linker" "${link[@]}" -dylib "${version[@]}" -install_name /System/Library/Frameworks/UIKit.framework/UIKit "$out/UIKit.o" "$out/UIKit-services.o" "$out/UIKit-fill.o" "$out/Foundation.dylib" "$out/libobjc.dylib" "$out/libSystem.dylib" -o "$out/UIKit.dylib"
 for variant in forged:-DSABLE_FORGED_FRAMEBUFFER missing:-DSABLE_MISSING_EXPORT; do
   name="${variant%%:*}"
   clang "${flags[@]}" "${objc[@]}" "${variant#*:}" -c "$p/UIKit.m" -o "$out/UIKit-$name.o"
-  "$linker" "${link[@]}" -dylib "${version[@]}" -install_name /System/Library/Frameworks/UIKit.framework/UIKit "$out/UIKit-$name.o" "$out/UIKit-services.o" "$out/Foundation.dylib" "$out/libobjc.dylib" "$out/libSystem.dylib" -o "$out/UIKit-$name.dylib"
+  "$linker" "${link[@]}" -dylib "${version[@]}" -install_name /System/Library/Frameworks/UIKit.framework/UIKit "$out/UIKit-$name.o" "$out/UIKit-services.o" "$out/UIKit-fill.o" "$out/Foundation.dylib" "$out/libobjc.dylib" "$out/libSystem.dylib" -o "$out/UIKit-$name.dylib"
 done
 if [[ "$(uname -s)" == Darwin && "${SABLE_FIRSTFRAME_SDK:-1}" == 1 ]]; then
   export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"

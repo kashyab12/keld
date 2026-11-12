@@ -14,13 +14,19 @@ use std::{collections::VecDeque, time::Instant};
 struct Scripted {
     events: VecDeque<Event>,
     frames: Vec<[u8; 32]>,
+    /// Timing runs skip SHA-256 so ms/frame measures the engine, not the host.
+    hash: bool,
 }
 impl Host for Scripted {
     fn scene_delegate(&mut self) -> sable::Result<String> {
         Ok("SceneDelegate".into())
     }
     fn present(&mut self, pixels: &[u8]) -> sable::Result<()> {
-        self.frames.push(sha256(pixels));
+        self.frames.push(if self.hash {
+            sha256(pixels)
+        } else {
+            [pixels[pixels.len() / 2]; 32]
+        });
         Ok(())
     }
     fn wait_event(&mut self) -> sable::Result<Event> {
@@ -41,10 +47,11 @@ fn script(taps: usize) -> VecDeque<Event> {
     events
 }
 
-fn run(prepared: &Prepared<'_>, taps: usize) -> (Outcome, Vec<[u8; 32]>, f64) {
+fn run(prepared: &Prepared<'_>, taps: usize, hash: bool) -> (Outcome, Vec<[u8; 32]>, f64) {
     let mut host = Scripted {
         events: script(taps),
         frames: Vec::new(),
+        hash,
     };
     let started = Instant::now();
     let outcome = prepared.run_ui(1_000_000_000, &mut host).unwrap();
@@ -71,8 +78,13 @@ fn main() {
         Image::link_main(&main, &libs.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
     let interp = Prepared::new(&image, false).unwrap();
     let budget = 1_000_000_000;
-    let (startup, _, startup_seconds) = run(&interp, 0);
-    let (outcome, frames, seconds) = run(&interp, taps);
+    // Profiling aid: SABLE_BENCH_REPEAT=N reruns the timed interpreter loop.
+    for _ in 0..std::env::var("SABLE_BENCH_REPEAT").map_or(0, |n| n.parse().unwrap()) {
+        run(&interp, taps, false);
+    }
+    let (startup, _, startup_seconds) = run(&interp, 0, false);
+    let (_, _, seconds) = run(&interp, taps, false);
+    let (outcome, frames, _) = run(&interp, taps, true);
     // Red, then alternating blue/green taps: every presented frame changes.
     assert!(frames.windows(2).all(|pair| pair[0] != pair[1]));
     let used = |o: &Outcome| budget - o.cpu.remaining;
@@ -86,8 +98,9 @@ fn main() {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     for native in [false, true] {
         let jit = Prepared::new_with_dispatch(&image, native).unwrap();
-        let (jit_startup, _, jit_startup_seconds) = run(&jit, 0);
-        let (jit_outcome, jit_frames, jit_seconds) = run(&jit, taps);
+        let (jit_startup, _, jit_startup_seconds) = run(&jit, 0, false);
+        let (_, _, jit_seconds) = run(&jit, taps, false);
+        let (jit_outcome, jit_frames, _) = run(&jit, taps, true);
         assert_eq!(
             jit_outcome, outcome,
             "JIT outcome differs (dispatch {native})"

@@ -785,15 +785,16 @@ pub fn execute(cpu: &mut Cpu, op: FpOp, memory: Option<&mut Memory>, pc: u64) ->
             let adjusted = original.wrapping_add_signed(offset);
             let address = if post { original } else { adjusted };
             let width = 1usize << size;
+            let mut data = [0u8; 32];
             if load {
-                let data = memory.read(address, width * 2)?.to_vec();
+                data[..width * 2].copy_from_slice(memory.read(address, width * 2)?);
                 load_v(cpu, first, &data[..width]);
-                load_v(cpu, second, &data[width..]);
+                load_v(cpu, second, &data[width..width * 2]);
             } else {
-                let mut data = Vec::with_capacity(width * 2);
-                data.extend_from_slice(&cpu.v[first as usize].to_le_bytes()[..width]);
-                data.extend_from_slice(&cpu.v[second as usize].to_le_bytes()[..width]);
-                memory.write(address, &data)?;
+                data[..width].copy_from_slice(&cpu.v[first as usize].to_le_bytes()[..width]);
+                data[width..width * 2]
+                    .copy_from_slice(&cpu.v[second as usize].to_le_bytes()[..width]);
+                memory.write(address, &data[..width * 2])?;
             }
             if writeback {
                 cpu.set_sp_or_x(base, adjusted);
@@ -801,8 +802,10 @@ pub fn execute(cpu: &mut Cpu, op: FpOp, memory: Option<&mut Memory>, pc: u64) ->
         }
         FpOp::Literal { rt, address, size } => {
             let memory = memory.ok_or("literal load requires per-run memory")?;
-            let data = memory.read(address, 1 << size)?.to_vec();
-            load_v(cpu, rt, &data);
+            let data = memory.read(address, 1 << size)?;
+            let mut value = [0u8; 16];
+            value[..data.len()].copy_from_slice(data);
+            cpu.v[rt as usize] = u128::from_le_bytes(value);
         }
         FpOp::Unary {
             kind,
@@ -1013,8 +1016,10 @@ fn access(
 ) -> Result<()> {
     let width = 1usize << size;
     if load {
-        let data = memory.read(address, width)?.to_vec();
-        load_v(cpu, rt, &data);
+        let data = memory.read(address, width)?;
+        let mut value = [0u8; 16];
+        value[..width].copy_from_slice(data);
+        cpu.v[rt as usize] = u128::from_le_bytes(value);
     } else {
         memory.write(address, &cpu.v[rt as usize].to_le_bytes()[..width])?;
     }

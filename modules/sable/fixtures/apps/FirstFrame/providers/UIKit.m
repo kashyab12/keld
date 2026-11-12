@@ -130,6 +130,8 @@ static inline CGRect rect(CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
 @end
 
 static UIWindow *keyWindow;
+// Set by any change that alters what the compositor would draw.
+static BOOL needsDisplay = YES;
 
 @implementation UIResponder
 - (id)nextResponder { return nil; }
@@ -160,18 +162,23 @@ static UIWindow *keyWindow;
     return self;
 }
 - (CGRect)frame { return frame; }
-- (void)setFrame:(CGRect)value { frame = value; }
+- (void)setFrame:(CGRect)value {
+    frame = value;
+    needsDisplay = YES;
+}
 - (CGRect)bounds { return rect(0, 0, frame.size.width, frame.size.height); }
 - (UIColor *)backgroundColor { return backgroundColor; }
 - (void)setBackgroundColor:(UIColor *)color {
     objc_retain(color);
     objc_release(backgroundColor);
     backgroundColor = color;
+    needsDisplay = YES;
 }
 - (void)addSubview:(UIView *)child {
     if (!child || child->superview == self || subviewCount == 8) return;
     subviews[subviewCount++] = objc_retain(child);
     child->superview = self;
+    needsDisplay = YES;
 }
 - (UIView *)superview { return superview; }
 - (id)nextResponder { return viewController ? viewController : superview; }
@@ -239,6 +246,7 @@ static UIWindow *keyWindow;
     objc_retain(self);
     objc_release(keyWindow);
     keyWindow = self;
+    needsDisplay = YES;
 }
 - (id)nextResponder { return nil; }
 @end
@@ -292,17 +300,30 @@ static long clamp(CGFloat v, long limit) {
     return n < 0 ? 0 : n > limit ? limit : n;
 }
 
+extern void sable_fill_span(unsigned *dst, Word count, unsigned bgra);
+
 static void fill(CGRect r, unsigned bgra) {
     long x0 = clamp(r.origin.x, WIDTH), x1 = clamp(r.origin.x + r.size.width, WIDTH);
     long y0 = clamp(r.origin.y, HEIGHT), y1 = clamp(r.origin.y + r.size.height, HEIGHT);
-    unsigned long pair = (unsigned long)bgra << 32 | bgra;
-    for (long y = y0; y < y1; y++) {
-        unsigned *row = framebuffer + y * WIDTH;
-        long x = x0;
-        if (x < x1 && (x & 1)) row[x++] = bgra;
-        for (; x + 1 < x1; x += 2) *(unsigned long *)(row + x) = pair;
-        if (x < x1) row[x] = bgra;
+    if (x0 >= x1 || y0 >= y1) return;
+    // Full-width rects are one contiguous span; others fill row by row.
+    if (x0 == 0 && x1 == WIDTH) {
+        sable_fill_span(framebuffer + y0 * WIDTH, (Word)((y1 - y0) * WIDTH), bgra);
+        return;
     }
+    for (long y = y0; y < y1; y++) sable_fill_span(framebuffer + y * WIDTH + x0, (Word)(x1 - x0), bgra);
+}
+
+// True when v or a descendant paints an opaque color over the whole window.
+static BOOL covers(UIView *v, CGFloat ox, CGFloat oy) {
+    CGFloat x = ox + v->frame.origin.x, y = oy + v->frame.origin.y;
+    UIColor *c = v->backgroundColor;
+    if (c && c->alpha >= 1 && x <= 0 && y <= 0 && x + v->frame.size.width >= WIDTH &&
+        y + v->frame.size.height >= HEIGHT)
+        return YES;
+    for (Word i = 0; i < v->subviewCount; i++)
+        if (covers(v->subviews[i], x, y)) return YES;
+    return NO;
 }
 
 static void render(UIView *v, CGFloat ox, CGFloat oy) {
@@ -357,10 +378,13 @@ int UIApplicationMain(int argc, char **argv, NSString *principal, NSString *dele
     struct SableEvent input;
     for (;;) {
         pool = objc_autoreleasePoolPush();
-        fill(rect(0, 0, WIDTH, HEIGHT), 0xff000000u);
-        if (keyWindow) {
-            layout(keyWindow);
-            render(keyWindow, 0, 0);
+        if (keyWindow) layout(keyWindow);
+        // Redraw only when something changed; skip the black clear when an
+        // opaque view already covers every pixel.
+        if (needsDisplay) {
+            needsDisplay = NO;
+            if (!keyWindow || !covers(keyWindow, 0, 0)) fill(rect(0, 0, WIDTH, HEIGHT), 0xff000000u);
+            if (keyWindow) render(keyWindow, 0, 0);
         }
         sable_ui_present(PRESENTED, WIDTH, HEIGHT, WIDTH * 4);
         unsigned kind = sable_ui_wait_event(&input);

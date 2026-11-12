@@ -124,11 +124,54 @@ pub fn step(cpu: &mut Cpu, image: &Image) -> Result<bool> {
 pub fn step_memory(cpu: &mut Cpu, image: &Image, memory: &mut Memory) -> Result<bool> {
     transition(cpu, image, Some(memory))
 }
-fn transition(cpu: &mut Cpu, image: &Image, mut memory: Option<&mut Memory>) -> Result<bool> {
+/// Every instruction of an image decoded once, indexed by PC. Lookups return the
+/// same `Op` or error the decoder would produce, so cached stepping is exact.
+pub(crate) struct Decoded {
+    ranges: Vec<(u64, Vec<Result<Op>>)>,
+}
+impl Decoded {
+    pub(crate) fn new(image: &Image) -> Self {
+        Self {
+            ranges: image
+                .code_ranges()
+                .map(|(start, len)| {
+                    let ops = (start..start + len)
+                        .step_by(4)
+                        .map(|pc| decode(image.instruction(pc)?, pc))
+                        .collect();
+                    (start, ops)
+                })
+                .collect(),
+        }
+    }
+    fn get(&self, pc: u64) -> Option<&Result<Op>> {
+        if !pc.is_multiple_of(4) {
+            return None;
+        }
+        self.ranges.iter().find_map(|(start, ops)| {
+            pc.checked_sub(*start)
+                .and_then(|offset| ops.get((offset / 4) as usize))
+        })
+    }
+}
+
+fn transition(cpu: &mut Cpu, image: &Image, memory: Option<&mut Memory>) -> Result<bool> {
+    transition_with(cpu, image, memory, None)
+}
+fn transition_with(
+    cpu: &mut Cpu,
+    image: &Image,
+    mut memory: Option<&mut Memory>,
+    decoded: Option<&Decoded>,
+) -> Result<bool> {
     if cpu.remaining == 0 {
         return Err("instruction budget exhausted".into());
     }
-    let op = decode(image.instruction(cpu.pc)?, cpu.pc)?;
+    let op = match decoded.and_then(|d| d.get(cpu.pc)) {
+        Some(Ok(op)) => *op,
+        Some(Err(e)) => return Err(e.clone()),
+        None => decode(image.instruction(cpu.pc)?, cpu.pc)?,
+    };
     let mut next = cpu.pc + 4;
     let mut trapped = false;
     match op {
@@ -775,6 +818,7 @@ impl Process {
 
 pub struct Prepared<'a> {
     image: &'a Image,
+    decoded: Decoded,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     compiled: Option<crate::jit::Compiled>,
 }
@@ -793,6 +837,7 @@ impl<'a> Prepared<'a> {
         }
         Ok(Self {
             image,
+            decoded: Decoded::new(image),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             compiled,
         })
@@ -802,6 +847,7 @@ impl<'a> Prepared<'a> {
         validate_startup(image)?;
         Ok(Self {
             image,
+            decoded: Decoded::new(image),
             compiled: Some(crate::jit::Compiled::new_with_dispatch(
                 image,
                 native_indirect,
@@ -917,10 +963,10 @@ impl<'a> Prepared<'a> {
             let trapped = if let Some(code) = &compiled {
                 code.execute_until(cpu, self.image, memory, active_return)?
             } else {
-                step_memory(cpu, self.image, memory)?
+                transition_with(cpu, self.image, Some(memory), Some(&self.decoded))?
             };
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-            let trapped = step_memory(cpu, self.image, memory)?;
+            let trapped = transition_with(cpu, self.image, Some(memory), Some(&self.decoded))?;
             if trapped {
                 let trap = cpu.pc.checked_sub(4).ok_or("invalid trap PC")?;
                 if self.image.instruction(trap)? == crate::tls::SVC {
