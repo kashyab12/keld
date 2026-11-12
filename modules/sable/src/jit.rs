@@ -25,6 +25,8 @@ const REMAINING: u32 = 264;
 const NZCV: u32 = 272;
 /// Exit reason: the instruction at PC is FP/SIMD and runs in the interpreter.
 const FP_DECLINED: u32 = 6;
+/// Offset of `Cpu::v` (V0-V31, 16 bytes each).
+const V: u32 = 304;
 
 #[derive(Default)]
 struct Assembler {
@@ -319,6 +321,131 @@ impl Assembler {
                     4 => self.emit(&[0x89, 0x10]),
                     8 => self.emit(&[0x48, 0x89, 0x10]),
                     _ => unreachable!(),
+                }
+            }
+            if writeback {
+                self.load(base, true, false);
+                self.imm64(offset as u64, true);
+                self.emit(&[0x48, 0x01, 0xd0]);
+                self.store(base, true, true);
+            }
+            self.emit(&[0x49, 0x83, 0xee, 1]);
+            completed.push(self.local_jump(None));
+            let next = self.bytes.len();
+            self.patch(low, next)?;
+            self.patch(high, next)?;
+        }
+        let fault = self.bytes.len();
+        self.exit(5);
+        if let Some(at) = alignment {
+            self.patch(at, fault)?;
+        }
+        let end = self.bytes.len();
+        for at in completed {
+            self.patch(at, end)?;
+        }
+        Ok(())
+    }
+    /// Native FP/SIMD LDR/STR (immediate, pre/post) and LDP/STP: the same bounds
+    /// and permission checks as integer accesses, then byte copies between the
+    /// guest pointer and `Cpu::v`. Loads zero the rest of the 128-bit register.
+    fn fp_memory(&mut self, op: crate::fp::FpOp) -> Result<()> {
+        use crate::fp::FpOp;
+        let (regs, base, offset, size, load, writeback, post) = match op {
+            FpOp::Memory {
+                rt,
+                base,
+                offset,
+                size,
+                load,
+                writeback,
+                post,
+            } => (vec![rt], base, offset, size, load, writeback, post),
+            FpOp::Pair {
+                first,
+                second,
+                base,
+                offset,
+                size,
+                load,
+                writeback,
+                post,
+            } => (
+                vec![first, second],
+                base,
+                offset,
+                size,
+                load,
+                writeback,
+                post,
+            ),
+            _ => unreachable!(),
+        };
+        let width = 1u32 << size;
+        let total = width as usize * regs.len();
+        self.load(base, true, false);
+        let alignment = if base == 31 {
+            self.emit(&[0xa8, 15]);
+            Some(self.local_jump(Some(0x85)))
+        } else {
+            None
+        };
+        if !post && offset != 0 {
+            self.imm64(offset as u64, true);
+            self.emit(&[0x48, 0x01, 0xd0]);
+        }
+        let mut completed = Vec::new();
+        for (index, (address, length, permission)) in self.layout.clone().into_iter().enumerate() {
+            if permission & if load { 1 } else { 2 } == 0 || length < total {
+                continue;
+            }
+            self.imm64(address, true);
+            self.emit(&[0x48, 0x39, 0xd0]);
+            let low = self.local_jump(Some(0x82));
+            self.imm64(address + (length - total) as u64, true);
+            self.emit(&[0x48, 0x39, 0xd0]);
+            let high = self.local_jump(Some(0x87));
+            self.emit(&[0x48, 0x8b, 0x96]);
+            self.emit(&((index * 8) as u32).to_le_bytes());
+            self.emit(&[0x49, 0xbb]);
+            self.emit(&address.to_le_bytes());
+            self.emit(&[0x4c, 0x29, 0xd8, 0x48, 0x01, 0xd0]);
+            for (k, &reg) in regs.iter().enumerate() {
+                let guest = k as u32 * width;
+                let vreg = V + 16 * u32::from(reg);
+                if load {
+                    match width {
+                        1 => self.emit(&[0x0f, 0xb6, 0x90]),
+                        2 => self.emit(&[0x0f, 0xb7, 0x90]),
+                        4 => self.emit(&[0x8b, 0x90]),
+                        _ => self.emit(&[0x48, 0x8b, 0x90]),
+                    }
+                    self.emit(&guest.to_le_bytes());
+                    self.emit(&[0x48, 0x89, 0x97]);
+                    self.emit(&vreg.to_le_bytes());
+                    if width == 16 {
+                        self.emit(&[0x48, 0x8b, 0x90]);
+                        self.emit(&(guest + 8).to_le_bytes());
+                        self.emit(&[0x48, 0x89, 0x97]);
+                        self.emit(&(vreg + 8).to_le_bytes());
+                    } else {
+                        self.emit(&[0x48, 0xc7, 0x87]);
+                        self.emit(&(vreg + 8).to_le_bytes());
+                        self.emit(&0u32.to_le_bytes());
+                    }
+                } else {
+                    for chunk in 0..width.div_ceil(8) {
+                        let (load_op, store_op): (&[u8], &[u8]) = match width {
+                            1 => (&[0x0f, 0xb6, 0x97], &[0x88, 0x90]),
+                            2 => (&[0x0f, 0xb7, 0x97], &[0x66, 0x89, 0x90]),
+                            4 => (&[0x8b, 0x97], &[0x89, 0x90]),
+                            _ => (&[0x48, 0x8b, 0x97], &[0x48, 0x89, 0x90]),
+                        };
+                        self.emit(load_op);
+                        self.emit(&(vreg + chunk * 8).to_le_bytes());
+                        self.emit(store_op);
+                        self.emit(&(guest + chunk * 8).to_le_bytes());
+                    }
                 }
             }
             if writeback {
@@ -742,6 +869,9 @@ impl Compiled {
         };
         let mut bodies = HashMap::new();
         let mut declined = Vec::new();
+        // Diagnostic only: SABLE_JIT_DECLINE_FP=1 declines FP loads/stores too,
+        // to measure the native translation against the interpreter fallback.
+        let translate_fp_memory = std::env::var_os("SABLE_JIT_DECLINE_FP").is_none();
         let mut previous = None;
         for (pc, op) in &decoded {
             if let Some(end) = previous
@@ -774,9 +904,18 @@ impl Compiled {
                     bodies.insert(*pc, a.bytes.len());
                     a.exit(4);
                 }
+                Ok(Op::Fp(
+                    fp @ (crate::fp::FpOp::Memory { .. } | crate::fp::FpOp::Pair { .. }),
+                )) if translate_fp_memory => {
+                    // FP/SIMD loads and stores are translated natively.
+                    a.guard(*pc);
+                    bodies.insert(*pc, a.bytes.len());
+                    a.fp_memory(*fp)?;
+                }
                 Ok(Op::Fp(_)) => {
-                    // FP/SIMD is never translated: each such instruction is its own
-                    // block whose body is an explicit decline to the interpreter.
+                    // Other FP/SIMD (arithmetic, conversions, compares, moves) is not
+                    // translated: each is its own block whose body is an explicit
+                    // decline to the interpreter.
                     a.guard(*pc);
                     bodies.insert(*pc, a.bytes.len());
                     a.exit(FP_DECLINED);
@@ -1002,7 +1141,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Cpu, pc), PC as usize);
         assert_eq!(std::mem::offset_of!(Cpu, remaining), REMAINING as usize);
         assert_eq!(std::mem::offset_of!(Cpu, nzcv), NZCV as usize);
-        assert_eq!(std::mem::offset_of!(Cpu, v), 304);
+        assert_eq!(std::mem::offset_of!(Cpu, v), V as usize);
         assert_eq!(std::mem::size_of::<Cpu>(), 816);
     }
 }

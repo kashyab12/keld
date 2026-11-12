@@ -366,7 +366,7 @@ fn invalid_classes_sizes_ownership_isa_and_stale_message_identities_reject() {
     }
 }
 #[test]
-fn saturation_returns_nil_without_reusing_retired_slots_or_resizing_memory() {
+fn saturation_reuses_the_oldest_retired_slot_then_returns_nil_without_resizing() {
     let (raw, image) = linked();
     let (child, _, _, _) = identities(&image, &raw);
     let create = service(&image, CREATE);
@@ -384,11 +384,16 @@ fn saturation_returns_nil_without_reusing_retired_slots_or_resizing_memory() {
     let probe = synthetic(image, w);
     let first = compare(&probe, 20000).unwrap();
     assert_eq!(first.cpu.x[9], 0);
-    assert_eq!(first.cpu.x[10], 0);
+    // The disposed first slot is reused, zeroed, with a fresh isa.
+    assert_eq!(first.cpu.x[10], BASE);
+    assert_eq!(
+        u64::from_le_bytes(first.memory.read(BASE, 8).unwrap().try_into().unwrap()),
+        child
+    );
     assert!(
         first
             .memory
-            .read(BASE, SLOT)
+            .read(BASE + 8, SLOT - 8)
             .unwrap()
             .iter()
             .all(|&b| b == 0)

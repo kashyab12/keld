@@ -78,12 +78,18 @@ pub(crate) struct Allocation {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Allocations {
+    /// Indexed by slot; slots are first handed out in address order.
     pub rows: Vec<Allocation>,
+    /// Disposed slots in retirement order. Once every slot has been used, the
+    /// oldest retired slot is reused, so identities stay quarantined as long as
+    /// the arena allows. Capacity is reserved up front and never grows.
+    pub retired: std::collections::VecDeque<usize>,
 }
 impl Default for Allocations {
     fn default() -> Self {
         Self {
             rows: Vec::with_capacity(SLOTS),
+            retired: std::collections::VecDeque::with_capacity(SLOTS),
         }
     }
 }
@@ -116,27 +122,34 @@ impl Memory {
         if extra > MAX_EXTRA {
             return Err("instance extra bytes exceed supported cap".into());
         }
-        let count = self
-            .objects
-            .as_ref()
-            .ok_or("instance arena absent")?
-            .rows
-            .len();
-        if count == SLOTS {
-            return Ok(0);
-        }
+        let objects = self.objects.as_ref().ok_or("instance arena absent")?;
+        let count = objects.rows.len();
         let extent = size
             .checked_add(extra as usize)
             .filter(|&span| span <= SLOT_SIZE)
             .ok_or("instance size overflow or slot cap")?;
-        let address = BASE + (count * SLOT_SIZE) as u64;
+        let slot = if count < SLOTS {
+            count
+        } else if let Some(&oldest) = objects.retired.front() {
+            oldest
+        } else {
+            return Ok(0);
+        };
+        let address = BASE + (slot * SLOT_SIZE) as u64;
         self.write(address, &[0; SLOT_SIZE])?;
         self.write(address, &class.to_le_bytes())?;
-        self.objects.as_mut().unwrap().rows.push(Allocation {
+        let row = Allocation {
             class,
             extent,
             lifetime: Lifetime::Live(1),
-        });
+        };
+        let objects = self.objects.as_mut().unwrap();
+        if slot == count {
+            objects.rows.push(row);
+        } else {
+            objects.retired.pop_front();
+            objects.rows[slot] = row;
+        }
         Ok(address)
     }
     pub(crate) fn dispose_instance(&mut self, address: u64) -> Result<u64> {
@@ -144,8 +157,10 @@ impl Memory {
             .ok_or("disposal requires an owned instance")?;
         self.check_final_disposal(address)?;
         self.write(address, &[0; SLOT_SIZE])?;
-        self.objects.as_mut().unwrap().rows[(address - BASE) as usize / SLOT_SIZE].lifetime =
-            Lifetime::Retired;
+        let slot = (address - BASE) as usize / SLOT_SIZE;
+        let objects = self.objects.as_mut().unwrap();
+        objects.rows[slot].lifetime = Lifetime::Retired;
+        objects.retired.push_back(slot);
         Ok(0)
     }
 }
@@ -265,6 +280,9 @@ mod tests {
                     .all(|&v| v == 0)
             );
         }
+        // Every slot is used once; the oldest retired slot (a) is reused next.
+        assert_eq!(m.create_instance(class, 8, 0).unwrap(), a);
+        assert_eq!(m.instance_class(a).unwrap(), Some(class));
         let before = m.read(BASE, LENGTH).unwrap().to_vec();
         assert_eq!(m.create_instance(class, 8, 0).unwrap(), 0);
         for extra in [65, u64::MAX] {
