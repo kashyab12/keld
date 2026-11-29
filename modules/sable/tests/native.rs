@@ -5,10 +5,10 @@
 //! ledgers (live-object state). Only the instruction budget counter differs:
 //! native mode does not count instructions (see `native` module docs).
 //!
-//! FirstFrame is SDK-compiled (or SDK-free LLVM-built) and never committed; set
-//! SABLE_FIRSTFRAME_DIR to a directory produced by scripts/build-firstframe.sh
-//! (and optionally scripts/fleet/build-firstframe-llvm.sh). With
-//! SABLE_REQUIRE_FIRSTFRAME=1 a missing directory fails instead of skipping.
+//! FirstFrame always runs from the committed SDK-free LLVM build in
+//! fixtures/bin/firstframe. SABLE_FIRSTFRAME_DIR adds a directory produced by
+//! scripts/build-firstframe.sh (SDK builds stay local and are never committed);
+//! with SABLE_REQUIRE_FIRSTFRAME=1 a missing variable fails instead of skipping.
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use sable::{
     engine::{Engine, Outcome, Prepared},
@@ -287,15 +287,24 @@ impl Host for Scripted {
 }
 
 #[test]
-fn firstframe_frames_and_final_state_match_the_interpreter() {
+fn committed_firstframe_frames_and_final_state_match_the_interpreter() {
+    firstframe(&Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/bin/firstframe"));
+}
+
+#[test]
+fn local_firstframe_builds_match_the_interpreter() {
     let Some(dir) = std::env::var_os("SABLE_FIRSTFRAME_DIR").map(PathBuf::from) else {
         assert!(
             std::env::var("SABLE_REQUIRE_FIRSTFRAME").is_err(),
             "SABLE_FIRSTFRAME_DIR unset"
         );
-        eprintln!("skipping FirstFrame parity: SABLE_FIRSTFRAME_DIR unset");
+        eprintln!("skipping local FirstFrame builds: SABLE_FIRSTFRAME_DIR unset");
         return;
     };
+    firstframe(&dir);
+}
+
+fn firstframe(dir: &Path) {
     let libs = [
         "UIKit.dylib",
         "Foundation.dylib",
