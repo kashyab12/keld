@@ -84,7 +84,9 @@ impl Memory {
                 .as_ref()
                 .filter(|p| p.ownership_enabled())
                 .map(|_| Default::default()),
-            objects: (object_length != 0).then(Default::default),
+            objects: (object_length != 0).then(|| {
+                crate::objc::instances::Allocations::new(image.objc.as_ref().unwrap().arena())
+            }),
         })
     }
 
@@ -133,6 +135,11 @@ impl Memory {
         Err(format!(
             "guest memory fault at {address:#x}, length {length}, permission {permission}"
         ))
+    }
+
+    /// Live or finalizing guest instances (0 without an instance arena).
+    pub fn live_instances(&self) -> usize {
+        self.objects.as_ref().map_or(0, |o| o.live())
     }
 
     pub fn read(&self, address: u64, length: usize) -> Result<&[u8]> {
