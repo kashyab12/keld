@@ -184,6 +184,9 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
         "SIMULATOR_MAINSCREEN_HEIGHT=2622".into(),
         "SIMULATOR_MAINSCREEN_SCALE=3.000000".into(),
         "XPC_FLAGS=0x0".into(),
+        // libxpc in a simulator process finds its launchd_sim by this name on the
+        // bootstrap port; Sable's bootstrap port answers for both.
+        "XPC_SIMULATOR_LAUNCHD_NAME=com.apple.CoreSimulator.SimDevice.00000000-0000-0000-0000-000000005AB1".into(),
         // No cfprefsd runs under Sable: CoreFoundation reads preference plists
         // directly (its own daemon-less mode) from CFFIXED_USER_HOME.
         "__CFPREFERENCES_AVOID_DAEMON=1".into(),

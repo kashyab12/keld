@@ -37,6 +37,43 @@ const WQ_MAX_THREADS: usize = 64;
 
 static TIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
+/// thread_get_state for another thread: interrupt it with SIGUSR2 and record
+/// where its guest code is (or the call it is blocked in).
+static SAMPLES: Mutex<Option<std::collections::HashMap<i32, (u64, u64, u64, u64)>>> = Mutex::new(None);
+static SAMPLE_CV: Condvar = Condvar::new();
+
+pub fn record_sample(tid: i32, regs: (u64, u64, u64, u64)) {
+    let mut g = SAMPLES.lock().unwrap();
+    g.get_or_insert_with(Default::default).insert(tid, regs);
+    SAMPLE_CV.notify_all();
+}
+
+pub fn sample_pc(tid: i32) -> Option<(u64, u64, u64, u64)> {
+    let me = unsafe { sys::gettid() };
+    if tid == me {
+        return super::CUR.with(|t| t.try_borrow().ok().map(|t| (t.call_pc, 0, t.call_fp, 0)));
+    }
+    if let Some(m) = SAMPLES.lock().unwrap().as_mut() {
+        m.remove(&tid);
+    }
+    let pid = unsafe { sys::getpid() };
+    if unsafe { sys::raw(sys::nr::TGKILL, [pid as u64, tid as u64, sys::SIGUSR2 as u64, 0, 0, 0]) } != 0 {
+        return None;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    let mut g = SAMPLES.lock().unwrap();
+    loop {
+        if let Some(r) = g.as_mut().and_then(|m| m.remove(&tid)) {
+            return Some(r);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        g = SAMPLE_CV.wait_timeout(g, deadline - now).unwrap().0;
+    }
+}
+
 pub fn guest_tids() -> Vec<i32> {
     TIDS.lock().unwrap().clone()
 }

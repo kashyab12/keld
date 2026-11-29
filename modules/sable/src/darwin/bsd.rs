@@ -469,6 +469,7 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         97 | 98 | 104 | 105 | 106 | 30 | 31 | 32 | 133 | 29 | 118 | 134 | 135 | 27 | 28 | 409 | 413 | 403 | 404 | 401
         | 402 => super::socket::call(n, a),
         286 => Ret::Err(3), // gettid: no per-thread credentials assumed (ESRCH), as on a stock kernel
+        186 => Ret::Err(45), // thread_selfcounts: no per-thread PMC counters
         _ => {
             super::unimplemented("bsd", n as i64, super::names::bsd(n), frame);
             return Ret::Err(78);

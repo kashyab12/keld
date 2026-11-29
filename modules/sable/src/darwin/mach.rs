@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 pub const TASK: u32 = 0x103;
 pub const HOST: u32 = 0x203;
+pub const BOOTSTRAP: u32 = 0x303_0000 | 0x3;
 pub const KERN_SUCCESS: u32 = 0;
 pub const KERN_INVALID_ADDRESS: u32 = 1;
 pub const KERN_NO_SPACE: u32 = 3;
@@ -40,6 +41,10 @@ pub enum Kind {
     Timer,
     Voucher,
     Clock,
+    /// The task's bootstrap port, served by Sable's launchd (launchd.rs).
+    Bootstrap,
+    /// A system service Sable provides in-process (services.rs).
+    Service(String),
     DeadName,
 }
 
@@ -66,6 +71,7 @@ pub fn with<R>(f: impl FnOnce(&mut Space) -> R) -> R {
         let mut ports = HashMap::new();
         ports.insert(TASK, Port::new(Kind::Task));
         ports.insert(HOST, Port::new(Kind::Host));
+        ports.insert(BOOTSTRAP, Port::new(Kind::Bootstrap));
         Space { ports, next: 3 }
     });
     f(s)
@@ -267,7 +273,7 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             // mach_port_type(task, name, *type)
             let t = with(|s| s.ports.get(&(a[1] as u32)).map(|p| p.kind.clone()));
             let ty = match t {
-                Some(Kind::Receive) => 0x0003_0000u32, // RECEIVE | SEND
+                Some(Kind::Receive) | Some(Kind::Timer) => 0x0003_0000u32, // RECEIVE | SEND
                 Some(Kind::PortSet(_)) => 0x0008_0000,
                 Some(Kind::DeadName) => 0x0010_0000,
                 Some(_) => 0x0001_0000,
@@ -591,6 +597,27 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
             0
         }
         Kind::PortSet(_) | Kind::DeadName => MACH_SEND_INVALID_DEST,
+        Kind::Bootstrap => {
+            if let Some(r) = super::launchd::handle(&m) {
+                if local != 0 {
+                    let mut r = r;
+                    let complex = u32::from_le_bytes(r[0..4].try_into().unwrap()) & 0x8000_0000;
+                    r[0..4].copy_from_slice(&(18u32 | complex).to_le_bytes());
+                    let len = r.len() as u32;
+                    r[4..8].copy_from_slice(&len.to_le_bytes());
+                    r[8..12].copy_from_slice(&0u32.to_le_bytes());
+                    r[12..16].copy_from_slice(&local.to_le_bytes());
+                    with(|s| {
+                        if let Some(p) = s.ports.get_mut(&local) {
+                            p.queue.push_back(r);
+                        }
+                    });
+                    MSG_CV.notify_all();
+                    super::kq::poke();
+                }
+            }
+            0
+        }
         _ => {
             // a kernel object: run the MIG routine and queue the reply
             let reply = mig(&kind, &m, id, remote);
@@ -784,6 +811,21 @@ fn u64_at(m: &[u8], o: usize) -> u64 {
 }
 
 fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
+    if let Kind::Service(name) = _kind {
+        super::note("service-mig", id as i64, true);
+        return match super::services::mig(name, id, m) {
+            Some(body) => {
+                let mut r = vec![0u8; 24];
+                r.extend(body);
+                Some(r)
+            }
+            None => {
+                super::log(&format!("service {name}: unimplemented MIG routine {id}"));
+                super::note("service-mig", id as i64, false);
+                Some(reply_simple(MIG_BAD_ID as u32))
+            }
+        };
+    }
     super::note("mig", id as i64, true);
     crate::trace!("mig {id} ({})", mig_name(id));
     // body after header (24) + NDR (8) for simple requests
@@ -802,8 +844,11 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             reply_simple(0)
         }
         3409 => {
-            // task_get_special_port(task, which) -> port; bootstrap etc. are absent
-            reply_port(0, 17)
+            // task_get_special_port(task, which): TASK_BOOTSTRAP_PORT (4) is Sable's launchd
+            match u32_at(m, b) {
+                4 => reply_port(BOOTSTRAP, 17),
+                _ => reply_port(0, 17),
+            }
         }
         3410 | 3413 | 3420 | 3440 | 3613 | 3617 | 8000 | 8001 | 3213 | 3218 | 3229 | 3214 | 3206 | 3208 | 3444 | 3445
         | 3447 | 3448 | 3611 | 3626 | 3205 | 3216 | 3210 => {
@@ -907,6 +952,52 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             reply_with(0, &body)
         }
         202 => reply_with(0, &0x4000u64.to_le_bytes()),
+        205 => {
+            // host_get_io_main: an IOKit main port whose requests fail (no IOKit registry)
+            reply_port(new_port(Kind::Service("IOKit".into())), 17)
+        }
+        4813 => vm_remap(m),
+        3402 => {
+            // task_threads -> OOL array of thread ports (every guest thread)
+            let ports: Vec<u32> = with(|s| {
+                let mut v: Vec<u32> = s.ports.iter().filter_map(|(n, p)| matches!(p.kind, Kind::Thread(t) if t != 0).then_some(*n)).collect();
+                v.sort();
+                v
+            });
+            let bytes: Vec<u8> = ports.iter().flat_map(|p| p.to_le_bytes()).collect();
+            let addr = mem::map_anon(None, bytes.len().max(4) as u64, 3, mem::PAGE, 0).unwrap_or(0);
+            wr_bytes(addr, &bytes);
+            let mut r = vec![0u8; 24];
+            r[0..4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+            r.extend(1u32.to_le_bytes());
+            r.extend(addr.to_le_bytes());
+            r.extend([0u8, 0, 17, 2]); // deallocate, copy, disposition PORT_SEND, MACH_MSG_OOL_PORTS_DESCRIPTOR
+            r.extend((ports.len() as u32).to_le_bytes());
+            r.extend(NDR);
+            r.extend((ports.len() as u32).to_le_bytes());
+            r
+        }
+        3603 => {
+            // thread_get_state(thread, flavor, count) -> state (ARM_THREAD_STATE64 only)
+            let (flavor, cnt) = (u32_at(m, b), u32_at(m, b + 4) as usize);
+            let tid = with(|s| match s.ports.get(&_dest).map(|p| &p.kind) {
+                Some(Kind::Thread(t)) => Some(*t),
+                _ => None,
+            });
+            match (flavor, tid.and_then(super::thread::sample_pc)) {
+                (6, Some((pc, sp, fp, lr))) if cnt >= 68 => {
+                    let mut st = vec![0u8; 68 * 4];
+                    st[232..240].copy_from_slice(&fp.to_le_bytes());
+                    st[240..248].copy_from_slice(&lr.to_le_bytes());
+                    st[248..256].copy_from_slice(&sp.to_le_bytes());
+                    st[256..264].copy_from_slice(&pc.to_le_bytes());
+                    let mut body = 68u32.to_le_bytes().to_vec();
+                    body.extend(st);
+                    reply_with(0, &body)
+                }
+                _ => reply_with(KERN_FAILURE, &0u32.to_le_bytes()),
+            }
+        }
         412 => {
             // host_get_special_port(host, node, which): HOST_PORT is the host port;
             // privileged ports are not available (KERN_INVALID_ARGUMENT, as for an unprivileged task)
@@ -967,6 +1058,8 @@ fn kind_name(k: &Kind) -> &'static str {
         Kind::Semaphore(_) => "semaphore",
         Kind::Voucher => "voucher",
         Kind::Clock => "clock",
+        Kind::Bootstrap => "bootstrap",
+        Kind::Service(_) => "service",
         _ => "port",
     }
 }
@@ -975,6 +1068,41 @@ impl std::fmt::Debug for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(kind_name(self))
     }
+}
+
+/// mach_vm_remap(target, *address, size, mask, flags, src_task, src_address, copy, inheritance)
+/// -> address, cur_protection, max_protection. Sable gives the target a private
+/// copy of the source pages with the same protections (libobjc's block
+/// trampolines remap their code+data page pair and then write the new data
+/// page only).
+fn vm_remap(m: &[u8]) -> Vec<u8> {
+    let o = 24 + 4 + 12 + 8;
+    let (want, size, mask, flags) = (u64_at(m, o), u64_at(m, o + 8), u64_at(m, o + 16), u32_at(m, o + 24));
+    let src = u64_at(m, o + 28);
+    let size = mem::round_up(size, mem::PAGE);
+    let anywhere = flags & 1 != 0;
+    let align = if mask > 0 { (mask + 1).max(mem::PAGE) } else { mem::PAGE };
+    let dst = match mem::map_anon(if anywhere { None } else { Some(want) }, size, 3, align, 0) {
+        Ok(a) => a,
+        Err(_) => return reply_with(KERN_NO_SPACE, &[0u8; 16]),
+    };
+    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, size as usize) };
+    // same protections, page by page
+    let mut cur = 7u32;
+    let mut a = 0;
+    while a < size {
+        let prot = mem::SPACE.lock().unwrap().find(src + a).map_or(3, |(_, r)| r.prot);
+        cur &= prot as u32;
+        let _ = mem::protect(dst + a, mem::PAGE, prot);
+        if prot & 4 != 0 {
+            sys::flush_icache(dst + a, mem::PAGE);
+        }
+        a += mem::PAGE;
+    }
+    let mut body = dst.to_le_bytes().to_vec();
+    body.extend(cur.to_le_bytes());
+    body.extend(7u32.to_le_bytes());
+    reply_with(0, &body)
 }
 
 fn vm_region(id: u32, m: &[u8]) -> Vec<u8> {

@@ -18,10 +18,12 @@ pub mod bsd;
 pub mod commpage;
 pub mod helpers;
 pub mod kq;
+pub mod launchd;
 pub mod loader;
 pub mod mach;
 pub mod mem;
 pub mod names;
+pub mod services;
 pub mod socket;
 pub mod sys;
 pub mod thread;
@@ -206,6 +208,9 @@ pub fn write_inventory() {
         };
         out.push_str(&format!("{kind}\t{n}\t{name}\t{count}\t{}\n", if *ok { "implemented" } else { "MISSING" }));
     }
+    for (name, count) in launchd::LOOKUPS.lock().unwrap().iter() {
+        out.push_str(&format!("service\t0\t{name}\t{count}\tnot provided\n"));
+    }
     let _ = std::fs::write(path, out);
 }
 
@@ -217,6 +222,17 @@ pub fn exit(code: i32) -> ! {
 /// Called from the signal trampoline with host TLS restored. Returns the
 /// thread pointer to restore for the guest.
 pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64) -> u64 {
+    if sig == sys::SIGUSR2 {
+        // thread_get_state sample: guest registers, or the call this thread is blocked in
+        let tid = unsafe { sys::gettid() };
+        let blocked = CUR.with(|t| t.try_borrow().map(|t| t.in_call.then_some((t.call_pc, t.call_fp))).unwrap_or(None));
+        let regs = match blocked {
+            Some((pc, fp)) => (pc, 0, fp, 0),
+            None => (frame.pc(), frame.sp(), frame.x(29), frame.x(30)),
+        };
+        thread::record_sample(tid, regs);
+        return guest_tp;
+    }
     if sig == sys::SIGUSR1 {
         // watchdog dump: guest state if interrupted in guest code, else the call it is blocked in
         let (in_call, call, cfp, cpc) = CUR.with(|t| t.try_borrow().map(|t| (t.in_call, t.call, t.call_fp, t.call_pc)).unwrap_or((true, 0, 0, 0)));

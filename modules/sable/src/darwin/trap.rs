@@ -149,11 +149,11 @@ pub fn install_altstack() {
 }
 
 pub fn install_handlers() {
-    for sig in [sys::SIGSYS, sys::SIGSEGV, sys::SIGBUS, sys::SIGILL, sys::SIGTRAP, sys::SIGFPE, sys::SIGUSR1] {
+    for sig in [sys::SIGSYS, sys::SIGSEGV, sys::SIGBUS, sys::SIGILL, sys::SIGTRAP, sys::SIGFPE, sys::SIGUSR1, sys::SIGUSR2] {
         let act = SigAction {
             handler: sable_darwin_signal as *const () as usize,
             mask: [0; 16],
-            flags: (sys::SA_SIGINFO | sys::SA_ONSTACK) as i32,
+            flags: (sys::SA_SIGINFO | sys::SA_ONSTACK | if sig == sys::SIGUSR1 || sig == sys::SIGUSR2 { sys::SA_RESTART } else { 0 }) as i32,
             restorer: 0,
         };
         unsafe { sys::sigaction(sig, &act as *const SigAction as *const u8, std::ptr::null_mut()) };
