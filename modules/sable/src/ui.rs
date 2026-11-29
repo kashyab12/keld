@@ -378,7 +378,7 @@ impl FrameRing {
             .write_all_at(&(n as u64).to_le_bytes(), 64 + 8 * slot as u64)
             .map_err(err)?;
         let mut line = format!("{n} {slot}");
-        if self.sha_every != 0 && n % self.sha_every == 0 {
+        if self.sha_every != 0 && n.is_multiple_of(self.sha_every) {
             line = format!("{line} {}", hex(&sha256(pixels)));
         }
         line.push('\n');
