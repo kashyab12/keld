@@ -245,7 +245,7 @@ fn cpu_time_limit_preempts_a_guest_loop() {
     let image = words(A, &[0x9100_0400, 0x17ff_ffff]); // add x0,x0,#1; b .-4
     let native = Prepared::with_engine(&image, Engine::Native).unwrap();
     let started = std::time::Instant::now();
-    let err = native.run(60_000_000).unwrap_err();
+    let err = native.run(6_000_000).unwrap_err(); // 60 ms of CPU time
     assert!(err.contains("budget exhausted"), "{err}");
     assert!(started.elapsed().as_millis() < 2000);
 }

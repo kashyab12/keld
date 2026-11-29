@@ -13,7 +13,9 @@
 //! code through a resume stub that restores x30 and branches to the guest PC.
 //!
 //! The instruction budget is replaced by a thread CPU-time limit enforced with
-//! a POSIX CPU-time timer (`budget` nanoseconds, at least `MIN_LIMIT_NS`).
+//! a POSIX CPU-time timer: `NS_PER_INSTRUCTION` of thread CPU time per budgeted
+//! instruction (at least `MIN_LIMIT_NS`). Unlike the interpreter's count, this
+//! includes time spent in Sable's Rust services (but not blocking waits).
 //! Guest faults and returns to Sable's sentinel addresses arrive as signals and
 //! are turned into ordinary exits with the precise register state.
 mod asm;
@@ -29,8 +31,11 @@ use std::{
     sync::{Mutex, MutexGuard, Once},
 };
 
-/// Native budgets are CPU time: one nanosecond per budgeted instruction, with
-/// a floor so that tiny interpreter budgets still cover mapping-free startup.
+/// Native budgets are thread CPU time. 10 ns per budgeted instruction is below
+/// the interpreter's own cost (~15 ns per FirstFrame instruction), so a native
+/// run never gets more CPU time than the interpreter would need for that budget.
+pub const NS_PER_INSTRUCTION: u64 = 10;
+/// Floor so that tiny interpreter budgets still cover per-run setup.
 pub const MIN_LIMIT_NS: u64 = 50_000_000;
 
 const PAGE: u64 = 4096;
@@ -427,7 +432,7 @@ impl Native {
         // on this thread while a session is active.
         unsafe { CURRENT = &mut *ctx };
         drop(ctx);
-        let limit = budget.max(MIN_LIMIT_NS);
+        let limit = budget.saturating_mul(NS_PER_INSTRUCTION).max(MIN_LIMIT_NS);
         let timer = arm_timer(limit, self.ctx.borrow().tid as i32)?;
         Ok(Session {
             native: self,
