@@ -163,7 +163,7 @@ touch /tmp/sable-ready
 
 def payload_files():
     tracked = command(['git', '-C', str(ROOT), 'ls-files', 'Cargo.toml', 'Cargo.lock', 'modules/sable/Cargo.toml', 'modules/sable/src',
-                       'modules/sable/examples', 'modules/sable/fixtures/apps/FirstFrame', 'modules/sable/fixtures/dynamic-system.s',
+                       'modules/sable/examples', 'modules/sable/fixtures/apps/FirstFrame', 'modules/sable/fixtures/*.s',
                        'scripts/build-firstframe.sh', 'scripts/firstframe-driver.py']).decode().split()
     fleet = sorted(str(p.relative_to(ROOT)) for p in (ROOT / 'scripts/fleet').rglob('*') if p.is_file() and '__pycache__' not in p.parts)
     files = tracked + fleet
