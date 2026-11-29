@@ -373,6 +373,14 @@ pub fn main(args: &[String]) -> i32 {
     if let Ok(v) = std::env::var("SABLE_BT_CALLS") {
         let _ = BT_CALLS.set(v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
     }
+    if let Some(secs) = std::env::var("SABLE_EXIT_AFTER").ok().and_then(|v| v.parse::<u64>().ok()) {
+        // for apps that never exit: stop after N seconds (inventory written), status 124
+        thread::spawn_host("exit-after", move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            log(&format!("SABLE_EXIT_AFTER: stopping after {secs}s"));
+            exit(124)
+        });
+    }
     if let Some(secs) = std::env::var("SABLE_WATCHDOG").ok().and_then(|v| v.parse::<u64>().ok()) {
         thread::spawn_host("watchdog", move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
