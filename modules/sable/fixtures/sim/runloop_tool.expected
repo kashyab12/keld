@@ -1,0 +1,7 @@
+thread: sum=500500 name=sable.worker main=1
+cftimer: fires=5
+nstimer: fires=3 after=1
+perform: received=100
+socketpair: rc=0 wrote=20 read=20 text=ping over socketpair
+tcp: bind=0 listen=0 connect=0 accept=1 portset=1 peer=127.0.0.1 text=hello over tcp loopback.
+getaddrinfo: rc=0 host=127.0.0.1 port=8080

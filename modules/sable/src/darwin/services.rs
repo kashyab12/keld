@@ -1,0 +1,59 @@
+//! Simulator system services that Sable provides in-process, looked up through
+//! its launchd (launchd.rs). Each is a Mach port whose messages Sable answers.
+//! Today: backboardd's display services (main screen geometry), so UIKit's
+//! BKSDisplayServicesStart succeeds without backboardd.
+
+use super::mach::{self, Kind};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+static PORTS: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+
+const PROVIDED: &[&str] = &["com.apple.backboard.display.services"];
+
+pub fn lookup(name: &str) -> Option<u32> {
+    if !PROVIDED.contains(&name) {
+        return None;
+    }
+    let mut g = PORTS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    Some(
+        *m.entry(name.to_string())
+            .or_insert_with(|| mach::new_port(Kind::Service(name.to_string()))),
+    )
+}
+
+fn env_f32(k: &str, d: f32) -> f32 {
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
+}
+
+/// MIG request to a Sable service port. Returns the reply body after the
+/// header (NDR, RetCode, outs) or None if the routine is unknown.
+pub fn mig(service: &str, id: u32, _m: &[u8]) -> Option<Vec<u8>> {
+    match (service, id) {
+        ("com.apple.backboard.display.services", 6001013) => {
+            // _BKSDisplayGetMainScreenInfo -> width, height, scale, scale, bool, bool (pixels)
+            let w = env_f32("SABLE_SCREEN_WIDTH", 1206.0);
+            let h = env_f32("SABLE_SCREEN_HEIGHT", 2622.0);
+            let s = env_f32("SABLE_SCREEN_SCALE", 3.0);
+            let mut b = vec![0u8, 0, 0, 0, 1, 0, 0, 0]; // NDR
+            b.extend(0u32.to_le_bytes());
+            for f in [w, h, s, s] {
+                b.extend(f.to_le_bytes());
+            }
+            b.extend(0u32.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            Some(b)
+        }
+        ("IOKit", _) => {
+            // No IOKit registry: every request fails with kIOReturnUnsupported.
+            let mut b = vec![0u8, 0, 0, 0, 1, 0, 0, 0];
+            b.extend(0xe00002c7u32.to_le_bytes());
+            Some(b)
+        }
+        _ => None,
+    }
+}

@@ -16,6 +16,13 @@ fn main() {
 }
 
 fn execute() -> Result<u8> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let all: Vec<String> = std::env::args().collect();
+        if all.get(1).map(String::as_str) == Some("sim") {
+            std::process::exit(sable::darwin::main(&all[2..]));
+        }
+    }
     let mut args: Vec<String> = Vec::new();
     let mut libraries = Vec::new();
     let mut main_entry = false;

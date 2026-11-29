@@ -7,6 +7,13 @@ reference interpreter, and ARM64-to-x86-64 translator with a small Darwin call
 dispatcher. The implementation lives here; it does not shell out to QEMU, a Mac,
 or an existing emulator.
 
+**Real runtime:** `sable sim` runs unmodified iOS Simulator binaries with Apple's
+own simulator runtime (dyld_sim, libSystem, libdispatch, libobjc, Foundation,
+UIKit) natively on Linux arm64, with Sable acting as the Darwin kernel and host
+dyld. Foundation command-line tools match the real Simulator's output byte for
+byte; UIKit and SwiftUI apps reach `UIApplicationMain`'s run loop. See
+[docs/real-runtime.md](docs/real-runtime.md).
+
 **Current stage:** original freestanding iOS Simulator-targeted assembly and
 compiled C executables, including writable arrays, stack frames, nested calls and
 explicitly supplied original dynamic libraries. A restricted eager linker handles
