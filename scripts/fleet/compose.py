@@ -65,6 +65,13 @@ def main():
     n = summary['n']
     assert n == 100, 'the grid is 10x10'
     cells = [load(o.results / f'thumbs-{i:03d}.bin') for i in range(n)]
+    # thumbs.bin stamps are absolute monotonic ns; timeline arrivals are relative to
+    # tap start (t0). Recover t0 from a frame present in both, so captions, phases
+    # and CPU samples line up with the frames.
+    rel = {fn: t for t, fn in timeline['arrivals']['0']}
+    offset = next(t - rel[fn] for t, fn, _ in cells[0] if fn in rel)
+    assert all(t - offset == rel[fn] for t, fn, _ in cells[0] if fn in rel), 'inconsistent thumb timestamps'
+    cells = [[(t - offset, fn, px) for t, fn, px in c] for c in cells]
     times = [[f[0] for f in c] for c in cells]
     t_start = min(c[0][0] for c in cells)  # first frame 1 (relative to tap start; negative)
     t_start = max(t_start, -int(0.5e9))
