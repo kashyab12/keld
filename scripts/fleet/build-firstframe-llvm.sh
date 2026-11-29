@@ -21,4 +21,6 @@ for opt in O0 Os; do
     -o "$out/FirstFrame-$opt-llvm"
 done
 rmdir "$empty"
+# The lifecycle tests drive this SDK-free build on every host.
+cp "$out/FirstFrame-Os-llvm" modules/sable/fixtures/bin/firstframe/
 "$cc" --version | head -1

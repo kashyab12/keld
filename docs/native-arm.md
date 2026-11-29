@@ -30,7 +30,7 @@ those the interpreter decodes, minus the following:
 | `svc` (Darwin `svc #0x80` with the number in x16, and Sable's provider service immediates) | Linux would treat them as Linux syscalls. The trap runs the same `syscall`/ObjC/ownership/UI/TLS service code as `interp`. The origin checks still apply because the interpreter executes the original word at its original PC. |
 | MRS/MSR FPCR, FPSR | The reference models FPCR = 0 only (writes are checked). |
 | Any instruction naming x18 | x18 holds the native context pointer while guest code runs. Darwin reserves x18 as the platform register, so compiled code never uses it; the fixture runtimes that save it get the interpreter's shadow value. |
-| Anything outside the reference subset | Examples: MRS TPIDRRO_EL0 (Darwin TLS; Linux would read TPIDR_EL0), MRS/MSR TPIDR_EL0, other system registers, DC/IC, hints other than NOP (PAC, BTI), exclusives, BRK/HVC/UDF. The interpreter rejects them with its own error. FirstFrame has 37 `brk #1` compiler traps. |
+| Anything outside the reference subset | Examples: MRS TPIDRRO_EL0 (Darwin TLS; Linux would read TPIDR_EL0), MRS/MSR TPIDR_EL0, other system registers, DC/IC, hints other than NOP (PAC, BTI), exclusives, BRK/HVC/UDF. The interpreter rejects them with its own error. All of FirstFrame's are `brk #1` compiler traps. |
 
 Words that a guest literal load reads are data and are never rewritten.
 
@@ -42,7 +42,7 @@ interpreter and re-enters through a resume stub (`ldr x30, [x18]; b target`).
 The stubs sit in RX pages within branch range of the code. Resume stubs for new
 targets are created lazily with an RW→RX flip.
 
-FirstFrame has 83 `svc` sites and 37 `brk` sites. A whole FirstFrame run steps
+FirstFrame has 83 `svc` sites and 37 `brk #1` sites (124 with the lifecycle providers merged later; all still `brk #1`). A whole FirstFrame run steps
 about 150 instructions in the interpreter; everything else runs natively.
 
 ## Faults, sentinels, budget

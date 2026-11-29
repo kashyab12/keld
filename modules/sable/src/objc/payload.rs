@@ -67,11 +67,11 @@ pub(super) fn ivar_type(ty: &str) -> Result<(u32, u32)> {
             return Ok((size, 8));
         }
     }
-    // Fixed arrays of a supported element: [N<type>], N in 1..=64.
+    // Fixed arrays of a supported element: [N<type>], N in 1..=8192.
     if let Some(body) = ty.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
         let digits = body.bytes().take_while(u8::is_ascii_digit).count();
         if let Ok(n) = body[..digits].parse::<u32>()
-            && (1..=64).contains(&n)
+            && (1..=8192).contains(&n)
             && !body[..digits].starts_with('0')
             && !body[digits..].starts_with('[')
         {
@@ -239,7 +239,7 @@ mod tests {
             let plan = image.objc.as_ref().unwrap();
             let runtime = plan.runtime.instances.unwrap();
             let mut memory = Memory::new(&image).unwrap();
-            for (n, (parent, size)) in [(true, rs), (false, cs)].into_iter().enumerate() {
+            for (parent, size) in [(true, rs), (false, cs)] {
                 let class = plan
                     .classes
                     .iter()
@@ -257,7 +257,9 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(
-                    memory.objects.as_ref().unwrap().rows[n].extent,
+                    memory.objects.as_ref().unwrap().rows
+                        [memory.instance_slot(address).unwrap().unwrap()]
+                    .extent,
                     size as usize + 64
                 );
                 assert_eq!(memory.read(address + size as u64, 64).unwrap(), [0; 64]);

@@ -31,6 +31,19 @@ for variant in forged:-DSABLE_FORGED_FRAMEBUFFER missing:-DSABLE_MISSING_EXPORT;
   clang "${flags[@]}" "${objc[@]}" "${variant#*:}" -c "$p/UIKit.m" -o "$out/UIKit-$name.o"
   "$linker" "${link[@]}" -dylib "${version[@]}" -install_name /System/Library/Frameworks/UIKit.framework/UIKit "$out/UIKit-$name.o" "$out/UIKit-services.o" "$out/UIKit-fill.o" "$out/Foundation.dylib" "$out/libobjc.dylib" "$out/libSystem.dylib" -o "$out/UIKit-$name.dylib"
 done
+# Lifecycle clients: allocator churn, nested deallocs and an ARC .cxx_destruct graph.
+t="$src/tests"
+for count in 100000 1000000; do
+  clang "${flags[@]}" "${objc[@]}" -DCHURN_COUNT="$count" -c "$t/churn.m" -o "$out/churn-$count.o"
+  "$linker" "${link[@]}" -e _main "$out/churn-$count.o" "$out/libobjc.dylib" "$out/libSystem.dylib" -o "$out/churn-$count.macho"
+done
+clang "${flags[@]}" "${objc[@]}" -c "$t/lifecycle.m" -o "$out/lifecycle.o"
+clang "${flags[@]}" -fobjc-arc -fno-objc-exceptions -fobjc-runtime=ios-12.0 -c "$t/graph.m" -o "$out/graph.o"
+"$linker" "${link[@]}" -e _main "$out/lifecycle.o" "$out/graph.o" "$out/UIKit.dylib" "$out/Foundation.dylib" "$out/libobjc.dylib" "$out/libSystem.dylib" -o "$out/lifecycle.macho"
+# The lifecycle tests run these original binaries on every host (no SDK code).
+fixtures=modules/sable/fixtures/bin/firstframe
+mkdir -p "$fixtures"
+cp "$out"/{UIKit,Foundation,libobjc,libSystem}.dylib "$out/lifecycle.macho" "$out/churn-1000000.macho" "$fixtures/"
 if [[ "$(uname -s)" == Darwin && "${SABLE_FIRSTFRAME_SDK:-1}" == 1 ]]; then
   export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
   sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
