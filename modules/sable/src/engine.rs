@@ -798,7 +798,13 @@ impl Process {
     /// A guest `exit` ends the process like Darwin does: live objects and open
     /// pools are discarded, but no dealloc callback or pool drain may be mid-flight.
     /// Returning from main still requires complete ownership.
-    fn finish(self, exit: u8, exited: bool) -> Result<Outcome> {
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "aarch64")),
+        allow(unused_mut)
+    )]
+    fn finish(mut self, exit: u8, exited: bool) -> Result<Outcome> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        crate::native::leave(&mut self.memory);
         if exited {
             self.memory.ownership_quiescent()?;
         } else {
@@ -816,13 +822,55 @@ impl Process {
     }
 }
 
+/// Execution backend. `Native` runs guest code directly on ARM64 Linux hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Interp,
+    Jit,
+    Native,
+}
+impl std::str::FromStr for Engine {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "interp" => Ok(Self::Interp),
+            "jit" => Ok(Self::Jit),
+            "native" => Ok(Self::Native),
+            _ => Err("engine must be interp, jit or native".into()),
+        }
+    }
+}
+
 pub struct Prepared<'a> {
     image: &'a Image,
     decoded: Decoded,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     compiled: Option<crate::jit::Compiled>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    native: Option<crate::native::Native>,
 }
 impl<'a> Prepared<'a> {
+    pub fn with_engine(image: &'a Image, engine: Engine) -> Result<Self> {
+        if engine != Engine::Native {
+            return Self::new(image, engine == Engine::Jit);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            validate_startup(image)?;
+            Ok(Self {
+                image,
+                decoded: Decoded::new(image),
+                native: Some(crate::native::Native::new(image)?),
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Err("native execution requires an ARM64 Linux host".into())
+    }
+    /// The native backend, when this was prepared with `Engine::Native`.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn native(&self) -> Option<&crate::native::Native> {
+        self.native.as_ref()
+    }
     pub fn new(image: &'a Image, jit: bool) -> Result<Self> {
         validate_startup(image)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -840,6 +888,8 @@ impl<'a> Prepared<'a> {
             decoded: Decoded::new(image),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             compiled,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            native: None,
         })
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -870,6 +920,11 @@ impl<'a> Prepared<'a> {
             out: [Vec::new(), Vec::new()],
             syscalls: 0,
             started: Instant::now(),
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let _session = match &self.native {
+            Some(native) => Some(native.begin(&mut process.memory, budget)?),
+            None => None,
         };
         if let Some(startup) = &self.image.startup {
             let args = process.arguments(startup.header)?;
@@ -965,7 +1020,16 @@ impl<'a> Prepared<'a> {
             } else {
                 transition_with(cpu, self.image, Some(memory), Some(&self.decoded))?
             };
-            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let trapped = if let Some(native) = &self.native {
+                native.execute_until(cpu, self.image, memory, active_return)?
+            } else {
+                transition_with(cpu, self.image, Some(memory), Some(&self.decoded))?
+            };
+            #[cfg(not(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )))]
             let trapped = transition_with(cpu, self.image, Some(memory), Some(&self.decoded))?;
             if trapped {
                 let trap = cpu.pc.checked_sub(4).ok_or("invalid trap PC")?;
@@ -1091,6 +1155,9 @@ fn ui_service(
 
 pub fn run(image: &Image, budget: u64, jit: bool) -> Result<Outcome> {
     Prepared::new(image, jit)?.run(budget)
+}
+pub fn run_engine(image: &Image, budget: u64, engine: Engine) -> Result<Outcome> {
+    Prepared::with_engine(image, engine)?.run(budget)
 }
 
 #[cfg(test)]

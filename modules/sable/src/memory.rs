@@ -14,6 +14,9 @@ pub struct Memory {
     tls_ready: Vec<bool>,
     pub(crate) ownership: Option<crate::objc::ownership::State>,
     pub(crate) objects: Option<crate::objc::instances::Allocations>,
+    /// Set while `crate::native` keeps writable regions identity-mapped at their
+    /// guest addresses; reads and writes then go to those host pages.
+    pub(crate) native_view: bool,
 }
 
 impl Memory {
@@ -85,6 +88,7 @@ impl Memory {
                 .filter(|p| p.ownership_enabled())
                 .map(|_| Default::default()),
             objects: (object_length != 0).then(Default::default),
+            native_view: false,
         })
     }
 
@@ -137,11 +141,25 @@ impl Memory {
 
     pub fn read(&self, address: u64, length: usize) -> Result<&[u8]> {
         let (index, offset) = self.locate(address, length, 1)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.native_view && self.regions[index].protection & 2 != 0 {
+            // SAFETY: while native_view is set, crate::native maps every writable
+            // region at its guest address; locate() bounds-checked the range.
+            return Ok(unsafe { std::slice::from_raw_parts(address as *const u8, length) });
+        }
         Ok(&self.regions[index].bytes[offset..offset + length])
     }
 
     pub fn write(&mut self, address: u64, bytes: &[u8]) -> Result<()> {
         let (index, offset) = self.locate(address, bytes.len(), 2)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.native_view {
+            // SAFETY: as in read(); permission 2 means the region is writable.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len())
+            };
+            return Ok(());
+        }
         let target = std::sync::Arc::get_mut(&mut self.regions[index].bytes)
             .ok_or("writable guest region unexpectedly aliased")?;
         target[offset..offset + bytes.len()].copy_from_slice(bytes);

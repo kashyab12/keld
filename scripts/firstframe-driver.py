@@ -132,7 +132,7 @@ def main():
     p.add_argument('--dir', type=Path, default=ROOT / 'artifacts/firstframe')
     p.add_argument('--app', default='FirstFrame-Os')
     p.add_argument('--plist', type=Path, default=ROOT / 'modules/sable/fixtures/apps/FirstFrame/Info.bplist')
-    p.add_argument('--engine', choices=['interp', 'jit'], default='interp')
+    p.add_argument('--engine', choices=['interp', 'jit', 'native'], default='interp')
     p.add_argument('--seed', type=int, default=None)
     p.add_argument('--runs', type=int, default=3)
     o = p.parse_args()

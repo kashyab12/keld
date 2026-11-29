@@ -7,6 +7,8 @@ pub mod jit;
 pub mod linker;
 pub mod macho;
 pub mod memory;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub mod native;
 pub mod objc;
 pub mod tls;
 pub mod ui;
