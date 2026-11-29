@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sable</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 24px; background: #111; color: #ddd; }
+  h1 { font-size: 18px; margin: 0 0 16px; }
+  .devices { display: flex; flex-wrap: wrap; gap: 24px; }
+  .device { background: #1b1b1b; border-radius: 12px; padding: 12px; }
+  .device img { display: block; border-radius: 8px; cursor: crosshair; background: #000; }
+  .meta { margin-top: 8px; color: #999; font-size: 12px; }
+  .empty { color: #999; }
+  code { background: #222; padding: 1px 4px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>Sable devices</h1>
+<div class="devices" id="devices"></div>
+<script>
+const token = new URLSearchParams(location.search).get('token');
+const auth = token ? { Authorization: 'Bearer ' + token } : {};
+const q = token ? '?token=' + encodeURIComponent(token) : '';
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: { 'Content-Type': 'application/json', ...auth }, body: body && JSON.stringify(body) });
+  return r.json();
+}
+async function render() {
+  const devices = await api('GET', '/v1/devices');
+  const root = document.getElementById('devices');
+  root.textContent = '';
+  const live = devices.filter(d => d.app && d.app.running && d.capabilities.stream.supported);
+  if (!live.length) {
+    root.innerHTML = '<p class="empty">No running app with a screen. Try <code>sable run FirstFrame.app</code>.</p>';
+    return;
+  }
+  for (const d of live) {
+    const box = document.createElement('div');
+    box.className = 'device';
+    const img = document.createElement('img');
+    img.width = d.screen.width; img.height = d.screen.height;
+    img.src = `/v1/devices/${d.id}/stream${q}`;
+    img.title = 'Click to tap (coordinates in points)';
+    img.onclick = e => {
+      const r = img.getBoundingClientRect();
+      const x = (e.clientX - r.left) * d.screen.width / r.width;
+      const y = (e.clientY - r.top) * d.screen.height / r.height;
+      api('POST', `/v1/devices/${d.id}/tap`, { x, y });
+    };
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = `${d.name} · ${d.app.bundle_id} · ${d.backend} · ${d.engine}`;
+    box.append(img, meta);
+    root.append(box);
+  }
+}
+render();
+</script>
+</body>
+</html>

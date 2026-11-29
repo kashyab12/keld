@@ -1,0 +1,1049 @@
+//! The `sable` command line for devices and apps. It talks to `sabled` over
+//! HTTP and starts it in the background when it is not running.
+use crate::error::ApiError;
+use crate::http;
+use crate::json::Json;
+use crate::runtime;
+use crate::store::{self, Paths};
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub const USAGE: &str = "\
+sable: run iOS simulator apps on this host
+
+Quick start:
+  sable run FirstFrame.app            create/boot a device, install, launch
+  sable screenshot shot.png           the screen, in points
+  sable tap 100 400                   touch at (x, y) in points
+  sable logs -f                       the app's output
+
+Devices and apps:
+  sable device ls | create [NAME] [--runtime ID] [--engine E] | boot D | shutdown D | rm D
+  sable app install PATH | ls | launch BUNDLE_ID | terminate [BUNDLE_ID] | uninstall BUNDLE_ID
+  sable tap X Y | long-press X Y [MS] | swipe X1 Y1 X2 Y2 | type TEXT | key KEY | button NAME
+  sable screenshot [FILE|-] [--format png|jpeg]
+  sable stream [--output FILE|-] [--frames N]   MJPEG; without --output, prints the URLs
+  sable logs [-f] [--tail N]
+
+Runtimes (Apple's runtime is never shipped by Sable; you import your own):
+  sable runtime ls
+  sable runtime import PATH [--reference] [--host-libs DIR] [--with-apps] --accept-apple-license
+  sable runtime rm ID
+
+Daemon and agents:
+  sable daemon [--listen ADDR] [--token T]    run sabled in the foreground (same as `sabled`)
+  sable daemon stop | status
+  sable mcp                                   MCP server on stdio (for agent clients)
+  sable info                                  host, engines, backends, capabilities
+
+Options: -d/--device NAME_OR_ID (or SABLE_DEVICE), --json, SABLE_ADDR (default 127.0.0.1:7480),
+SABLE_HOME (default ~/.sable), SABLE_TOKEN.
+Engine commands (inspect, run FILE ENGINE, bench, sim) are unchanged: see the Sable README.
+Exit status: 0 ok, 1 error, 2 usage, 3 not supported by this runtime yet.";
+
+const PRODUCT: &[&str] = &[
+    "runtime",
+    "runtimes",
+    "device",
+    "devices",
+    "app",
+    "apps",
+    "tap",
+    "long-press",
+    "swipe",
+    "type",
+    "key",
+    "button",
+    "screenshot",
+    "stream",
+    "logs",
+    "daemon",
+    "mcp",
+    "info",
+    "status",
+    "doctor",
+    "help",
+    "--help",
+    "-h",
+    "version",
+    "--version",
+];
+
+/// Is this a product-layer invocation (vs. an engine command)?
+pub fn is_product(args: &[String]) -> bool {
+    let Some(cmd) = args.get(1) else { return true };
+    if PRODUCT.contains(&cmd.as_str()) {
+        return true;
+    }
+    if cmd == "run" {
+        // `sable run FILE ENGINE ...` stays the engine; `sable run My.app` is ours.
+        return match args.get(2) {
+            None => true,
+            Some(p) => {
+                let p = Path::new(p);
+                p.is_dir()
+                    || p.extension()
+                        .is_some_and(|e| e == "app" || e == "zip" || e == "ipa")
+            }
+        };
+    }
+    false
+}
+
+struct Opts {
+    pos: Vec<String>,
+    device: Option<String>,
+    json: bool,
+    flags: std::collections::BTreeMap<String, String>,
+    switches: Vec<String>,
+}
+
+const VALUE_FLAGS: &[&str] = &[
+    "--runtime",
+    "--engine",
+    "--listen",
+    "--token",
+    "--format",
+    "--output",
+    "-o",
+    "--frames",
+    "--tail",
+    "--host-libs",
+    "--quality",
+    "--name",
+    "--duration",
+];
+
+fn parse(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts {
+        pos: Vec::new(),
+        device: std::env::var("SABLE_DEVICE").ok().filter(|s| !s.is_empty()),
+        json: false,
+        flags: Default::default(),
+        switches: Vec::new(),
+    };
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-d" | "--device" => {
+                o.device = Some(it.next().ok_or("--device needs a value")?.clone())
+            }
+            "--json" => o.json = true,
+            f if VALUE_FLAGS.contains(&f) => {
+                let v = it.next().ok_or(format!("{f} needs a value"))?;
+                o.flags
+                    .insert(f.trim_start_matches('-').to_string(), v.clone());
+            }
+            f if f.starts_with('-') && f.len() > 1 && f.parse::<f64>().is_err() => {
+                o.switches.push(f.trim_start_matches('-').to_string())
+            }
+            _ => o.pos.push(a.clone()),
+        }
+    }
+    Ok(o)
+}
+
+enum Fail {
+    Usage(String),
+    Api(ApiError),
+}
+impl From<ApiError> for Fail {
+    fn from(e: ApiError) -> Self {
+        Fail::Api(e)
+    }
+}
+impl From<String> for Fail {
+    fn from(e: String) -> Self {
+        Fail::Api(ApiError::internal(e))
+    }
+}
+
+pub struct Client {
+    pub addr: String,
+    token: Option<String>,
+}
+
+fn is_loopback(addr: &str) -> bool {
+    addr.starts_with("127.") || addr.starts_with("localhost:") || addr.starts_with("[::1]")
+}
+
+impl Client {
+    pub fn connect(paths: &Paths, autostart: bool) -> Result<Client, ApiError> {
+        let addr = store::default_addr();
+        let token = std::env::var("SABLE_TOKEN")
+            .ok()
+            .or_else(|| std::fs::read_to_string(paths.token_file()).ok())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let c = Client { addr, token };
+        if c.healthy() {
+            return Ok(c);
+        }
+        if !autostart || !is_loopback(&c.addr) {
+            return Err(ApiError::new(
+                503,
+                "daemon_unavailable",
+                format!("sabled is not answering on {}", c.addr),
+            ));
+        }
+        paths.ensure().map_err(ApiError::internal)?;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(paths.log_file())
+            .map_err(ApiError::internal)?;
+        let exe = std::env::current_exe().map_err(ApiError::internal)?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("daemon")
+            .arg("--listen")
+            .arg(&c.addr)
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().map_err(ApiError::internal)?)
+            .stderr(log);
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        cmd.spawn()
+            .map_err(|e| ApiError::internal(format!("starting sabled: {e}")))?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if c.healthy() {
+                return Ok(c);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(ApiError::new(
+            503,
+            "daemon_unavailable",
+            format!(
+                "sabled did not start on {} (see {})",
+                c.addr,
+                paths.log_file().display()
+            ),
+        ))
+    }
+
+    fn healthy(&self) -> bool {
+        http::request(
+            &self.addr,
+            "GET",
+            "/v1/health",
+            "",
+            &[],
+            None,
+            Some(Duration::from_secs(2)),
+        )
+        .map(|r| r.status == 200)
+        .unwrap_or(false)
+    }
+
+    pub fn raw(
+        &self,
+        method: &str,
+        path: &str,
+        ct: &str,
+        body: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<http::ClientResponse, ApiError> {
+        http::request(
+            &self.addr,
+            method,
+            path,
+            ct,
+            body,
+            self.token.as_deref(),
+            timeout,
+        )
+        .map_err(|e| ApiError::new(503, "daemon_unavailable", e))
+    }
+
+    pub fn call(&self, method: &str, path: &str, body: Option<Json>) -> Result<Json, ApiError> {
+        let b = body.map(|b| b.to_string()).unwrap_or_default();
+        let resp = self.raw(method, path, "application/json", b.as_bytes(), None)?;
+        let status = resp.status;
+        let bytes = resp.body().map_err(ApiError::internal)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let v = Json::parse(&text).map_err(|e| {
+            ApiError::internal(format!("bad reply from sabled ({status}): {e}: {text}"))
+        })?;
+        if status >= 400 {
+            let e = v.get("error").cloned().unwrap_or_else(Json::obj);
+            let code = match e.str("code").unwrap_or("error") {
+                "not_supported" => "not_supported",
+                "not_found" => "not_found",
+                "invalid_argument" => "invalid_argument",
+                "conflict" => "conflict",
+                "app_failed" => "app_failed",
+                "unauthorized" => "unauthorized",
+                "no_app" => "no_app",
+                "runtime_not_ready" => "runtime_not_ready",
+                "license_not_accepted" => "license_not_accepted",
+                _ => "error",
+            };
+            return Err(ApiError::new(
+                status,
+                code,
+                e.str("message").unwrap_or(&text).to_string(),
+            ));
+        }
+        Ok(v)
+    }
+}
+
+fn dev_path(o: &Opts) -> String {
+    format!(
+        "/v1/devices/{}",
+        http::percent_encode(o.device.as_deref().unwrap_or("_"))
+    )
+}
+
+/// Resolve the device selector on the daemon (same rules as the API).
+fn device_id(c: &Client, o: &Opts) -> Result<String, ApiError> {
+    if let Some(d) = &o.device {
+        return Ok(d.clone());
+    }
+    let devices = c.call("GET", "/v1/devices", None)?;
+    let all = devices.as_array();
+    let booted: Vec<&Json> = all
+        .iter()
+        .filter(|d| d.str("state") == Some("booted"))
+        .collect();
+    let pick: Vec<&Json> = if booted.len() == 1 {
+        booted
+    } else {
+        all.iter().collect()
+    };
+    match pick.as_slice() {
+        [one] => Ok(one.str("id").unwrap_or("").to_string()),
+        [] => Err(ApiError::not_found(
+            "no devices yet: `sable run My.app` or `sable device create`",
+        )),
+        _ => Err(ApiError::invalid(
+            "several devices exist: pass --device NAME",
+        )),
+    }
+}
+
+fn out(o: &Opts, v: &Json, human: impl FnOnce(&Json) -> String) {
+    if o.json {
+        println!("{}", v.pretty());
+    } else {
+        println!("{}", human(v));
+    }
+}
+
+fn device_line(d: &Json) -> String {
+    let app = d
+        .get("app")
+        .map(|a| {
+            format!(
+                "{} ({}, {} frames)",
+                a.str("bundle_id").unwrap_or("?"),
+                if a.bool("running") == Some(true) {
+                    "running".to_string()
+                } else {
+                    a.str("exit").unwrap_or("exited").to_string()
+                },
+                a.num("frames").unwrap_or(0.0)
+            )
+        })
+        .unwrap_or_else(|| "-".into());
+    format!(
+        "{:<10} {:<14} {:<9} {:<16} {:<7} {}",
+        d.str("id").unwrap_or(""),
+        d.str("name").unwrap_or(""),
+        d.str("state").unwrap_or(""),
+        d.str("runtime").unwrap_or(""),
+        d.str("engine").unwrap_or(""),
+        app
+    )
+}
+
+pub fn dispatch(args: &[String]) -> i32 {
+    let o = match parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("sable: {e}\n\n{USAGE}");
+            return 2;
+        }
+    };
+    match run(&o) {
+        Ok(()) => 0,
+        Err(Fail::Usage(m)) => {
+            eprintln!("sable: {m}\n(run `sable help` for usage)");
+            2
+        }
+        Err(Fail::Api(e)) => {
+            if o.json {
+                println!("{}", e.json().pretty());
+            } else {
+                eprintln!("sable: {}: {}", e.code, e.message);
+            }
+            if e.code == "not_supported" { 3 } else { 1 }
+        }
+    }
+}
+
+fn arg<'a>(o: &'a Opts, i: usize, what: &str) -> Result<&'a str, Fail> {
+    o.pos
+        .get(i)
+        .map(String::as_str)
+        .ok_or_else(|| Fail::Usage(format!("missing {what}")))
+}
+fn number(o: &Opts, i: usize, what: &str) -> Result<f64, Fail> {
+    arg(o, i, what)?
+        .parse()
+        .map_err(|_| Fail::Usage(format!("{what} must be a number (points)")))
+}
+fn abs(p: &str) -> String {
+    std::path::absolute(p)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| p.to_string())
+}
+
+fn run(o: &Opts) -> Result<(), Fail> {
+    let paths = Paths::from_env();
+    let cmd = o.pos.first().map(String::as_str).unwrap_or("help");
+    let sub = o.pos.get(1).map(String::as_str);
+    let client = || Client::connect(&paths, true);
+    match cmd {
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        "version" | "--version" => {
+            println!("sable {}", store::VERSION);
+            Ok(())
+        }
+        "daemon" => match sub {
+            Some("stop") => {
+                let c = Client::connect(&paths, false)?;
+                c.call("POST", "/v1/shutdown", None)?;
+                println!("sabled on {} stopped", c.addr);
+                Ok(())
+            }
+            Some("status") => {
+                let c = Client::connect(&paths, false)?;
+                let info = c.call("GET", "/v1/info", None)?;
+                out(o, &info, |i| {
+                    format!(
+                        "sabled {} on {} (home {})",
+                        i.str("version").unwrap_or(""),
+                        i.str("addr").unwrap_or(""),
+                        i.str("home").unwrap_or("")
+                    )
+                });
+                Ok(())
+            }
+            Some(other) => Err(Fail::Usage(format!("unknown daemon command {other}"))),
+            None => {
+                let listen = o
+                    .flags
+                    .get("listen")
+                    .cloned()
+                    .unwrap_or_else(store::default_addr);
+                crate::daemon::serve(
+                    paths,
+                    crate::daemon::ServeOptions {
+                        listen,
+                        token: o.flags.get("token").cloned(),
+                    },
+                )?;
+                Ok(())
+            }
+        },
+        "mcp" => {
+            let c = client()?;
+            mcp_stdio(&c)?;
+            Ok(())
+        }
+        "info" | "status" | "doctor" => {
+            let c = client()?;
+            let info = c.call("GET", "/v1/info", None)?;
+            let rts = c.call("GET", "/v1/runtimes", None)?;
+            let v = info.set("runtimes", rts);
+            out(o, &v, |v| {
+                let host = v.get("host").cloned().unwrap_or_else(Json::obj);
+                let mut s = format!(
+                    "sabled {} on {}\nhost: {}/{}; engines: {}; default {}\nprofile providers: {}\nreal iOS runtime backend: {}\nruntimes:",
+                    v.str("version").unwrap_or(""),
+                    v.str("addr").unwrap_or(""),
+                    host.str("os").unwrap_or(""),
+                    host.str("arch").unwrap_or(""),
+                    host.get("engines")
+                        .map(|e| e
+                            .as_array()
+                            .iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "))
+                        .unwrap_or_default(),
+                    host.str("default_engine").unwrap_or(""),
+                    v.str("profile_providers")
+                        .unwrap_or("NOT FOUND (set SABLE_PROFILE_DIR)"),
+                    if v.bool("sim_backend") == Some(true) {
+                        "available (launch + logs; no frames yet)"
+                    } else {
+                        "Linux arm64 only"
+                    },
+                );
+                for r in v
+                    .get("runtimes")
+                    .map(|r| r.as_array().to_vec())
+                    .unwrap_or_default()
+                {
+                    s.push_str(&format!(
+                        "\n  {:<28} {:<14} {}",
+                        r.str("id").unwrap_or(""),
+                        r.str("kind").unwrap_or(""),
+                        if r.bool("ready") == Some(true) {
+                            "ready".to_string()
+                        } else {
+                            format!("not ready: {}", r.str("problem").unwrap_or(""))
+                        }
+                    ));
+                }
+                s
+            });
+            Ok(())
+        }
+        "runtime" | "runtimes" => match sub.unwrap_or("ls") {
+            "ls" | "list" => {
+                let v = Json::Arr(runtime::list(&paths));
+                out(o, &v, |v| {
+                    v.as_array()
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "{:<28} {:<14} {:<6} {}",
+                                r.str("id").unwrap_or(""),
+                                r.str("kind").unwrap_or(""),
+                                if r.bool("ready") == Some(true) {
+                                    "ready"
+                                } else {
+                                    "-"
+                                },
+                                r.str("root").or(r.str("providers")).unwrap_or("")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                Ok(())
+            }
+            "import" => {
+                let path = arg(
+                    o,
+                    2,
+                    "runtime path (.simruntime, RuntimeRoot, Xcode.app or .xip)",
+                )?;
+                let opts = runtime::ImportOptions {
+                    path: PathBuf::from(path),
+                    reference: o.switches.iter().any(|s| s == "reference"),
+                    host_libs: o.flags.get("host-libs").map(PathBuf::from),
+                    accept_license: o.switches.iter().any(|s| s == "accept-apple-license"),
+                    with_apps: o.switches.iter().any(|s| s == "with-apps"),
+                };
+                if !opts.accept_license
+                    && std::env::var("SABLE_ACCEPT_APPLE_LICENSE").as_deref() != Ok("1")
+                {
+                    eprintln!("{}\n", runtime::LICENSE_NOTICE);
+                    return Err(Fail::Api(ApiError::new(
+                        412,
+                        "license_not_accepted",
+                        "re-run with --accept-apple-license",
+                    )));
+                }
+                eprintln!("{}\n", runtime::LICENSE_NOTICE);
+                if !opts.reference {
+                    eprintln!(
+                        "copying the runtime into {} (this can take minutes; --reference records its path instead)",
+                        paths.runtimes().display()
+                    );
+                }
+                let v = runtime::import(&paths, &opts)?;
+                out(o, &v, |v| {
+                    let mut s = format!(
+                        "imported {} ({} {}, {} mode)",
+                        v.str("id").unwrap_or(""),
+                        v.str("version").unwrap_or(""),
+                        v.str("build").unwrap_or(""),
+                        v.str("mode").unwrap_or("")
+                    );
+                    if let Some(p) = v.str("problem") {
+                        s.push_str(&format!("\nnot ready: {p}"));
+                    }
+                    s
+                });
+                Ok(())
+            }
+            "rm" | "remove" => {
+                let id = arg(o, 2, "runtime id")?;
+                let v = runtime::remove(&paths, id)?;
+                out(o, &v, |_| format!("removed {id}"));
+                Ok(())
+            }
+            other => Err(Fail::Usage(format!("unknown runtime command {other}"))),
+        },
+        "device" | "devices" => {
+            let c = client()?;
+            match sub.unwrap_or("ls") {
+                "ls" | "list" => {
+                    let v = c.call("GET", "/v1/devices", None)?;
+                    out(o, &v, |v| {
+                        let mut lines = vec![format!(
+                            "{:<10} {:<14} {:<9} {:<16} {:<7} {}",
+                            "ID", "NAME", "STATE", "RUNTIME", "ENGINE", "APP"
+                        )];
+                        lines.extend(v.as_array().iter().map(device_line));
+                        lines.join("\n")
+                    });
+                }
+                "create" => {
+                    let body = Json::obj()
+                        .set(
+                            "name",
+                            o.pos.get(2).cloned().or(o.flags.get("name").cloned()),
+                        )
+                        .set("runtime", o.flags.get("runtime").cloned())
+                        .set("engine", o.flags.get("engine").cloned());
+                    let v = c.call("POST", "/v1/devices", Some(body))?;
+                    out(o, &v, |d| {
+                        format!(
+                            "created {} ({}) on {}",
+                            d.str("name").unwrap_or(""),
+                            d.str("id").unwrap_or(""),
+                            d.str("runtime").unwrap_or("")
+                        )
+                    });
+                }
+                verb @ ("boot" | "shutdown" | "rm" | "delete") => {
+                    let d = o
+                        .pos
+                        .get(2)
+                        .cloned()
+                        .or(o.device.clone())
+                        .ok_or_else(|| Fail::Usage("which device?".into()))?;
+                    let path = format!("/v1/devices/{}", http::percent_encode(&d));
+                    let v = match verb {
+                        "boot" => c.call("POST", &format!("{path}/boot"), None)?,
+                        "shutdown" => c.call("POST", &format!("{path}/shutdown"), None)?,
+                        _ => c.call("DELETE", &path, None)?,
+                    };
+                    out(o, &v, |v| {
+                        if verb == "boot" || verb == "shutdown" {
+                            device_line(v)
+                        } else {
+                            format!("deleted {d}")
+                        }
+                    });
+                }
+                other => return Err(Fail::Usage(format!("unknown device command {other}"))),
+            }
+            Ok(())
+        }
+        "app" | "apps" => {
+            let c = client()?;
+            let mut o2 = Opts {
+                pos: vec![],
+                device: o.device.clone(),
+                json: o.json,
+                flags: o.flags.clone(),
+                switches: vec![],
+            };
+            o2.device = Some(device_id(&c, o)?);
+            let base = dev_path(&o2);
+            match sub.unwrap_or("ls") {
+                "ls" | "list" => {
+                    let v = c.call("GET", &format!("{base}/apps"), None)?;
+                    out(o, &v, |v| {
+                        v.as_array()
+                            .iter()
+                            .map(|a| {
+                                format!(
+                                    "{:<36} {:<20} {}",
+                                    a.str("bundle_id").unwrap_or(""),
+                                    a.str("name").unwrap_or(""),
+                                    if a.bool("running") == Some(true) {
+                                        "running"
+                                    } else {
+                                        ""
+                                    }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                }
+                "install" => {
+                    let p = abs(arg(o, 2, "app path")?);
+                    let v = c.call(
+                        "POST",
+                        &format!("{base}/apps"),
+                        Some(Json::obj().set("path", p)),
+                    )?;
+                    out(o, &v, |v| {
+                        format!("installed {}", v.str("bundle_id").unwrap_or(""))
+                    });
+                }
+                "launch" => {
+                    let b = arg(o, 2, "bundle id")?;
+                    let v = c.call(
+                        "POST",
+                        &format!("{base}/apps/{}/launch", http::percent_encode(b)),
+                        None,
+                    )?;
+                    out(o, &v, |v| {
+                        format!(
+                            "launched {} (pid {}, {} frame(s))",
+                            v.str("bundle_id").unwrap_or(""),
+                            v.num("pid").unwrap_or(0.0),
+                            v.num("frames").unwrap_or(0.0)
+                        )
+                    });
+                }
+                "terminate" | "stop" => {
+                    let v = match o.pos.get(2) {
+                        Some(b) => c.call(
+                            "POST",
+                            &format!("{base}/apps/{}/terminate", http::percent_encode(b)),
+                            None,
+                        )?,
+                        None => c.call("POST", &format!("{base}/terminate"), None)?,
+                    };
+                    out(o, &v, |v| {
+                        format!(
+                            "terminated {} ({})",
+                            v.str("terminated").unwrap_or(""),
+                            v.str("exit").unwrap_or("")
+                        )
+                    });
+                }
+                "uninstall" | "rm" => {
+                    let b = arg(o, 2, "bundle id")?;
+                    let v = c.call(
+                        "DELETE",
+                        &format!("{base}/apps/{}", http::percent_encode(b)),
+                        None,
+                    )?;
+                    out(o, &v, |_| format!("uninstalled {b}"));
+                }
+                other => return Err(Fail::Usage(format!("unknown app command {other}"))),
+            }
+            Ok(())
+        }
+        "run" => {
+            let path = arg(o, 1, "app path (.app, .zip or .ipa)")?;
+            let c = client()?;
+            let body = Json::obj()
+                .set("path", abs(path))
+                .set("device", o.device.clone())
+                .set("engine", o.flags.get("engine").cloned());
+            let v = c.call("POST", "/v1/run", Some(body))?;
+            out(o, &v, |v| {
+                let d = v.get("device").cloned().unwrap_or_else(Json::obj);
+                let l = v.get("launch").cloned().unwrap_or_else(Json::obj);
+                let id = d.str("id").unwrap_or("");
+                let mut s = format!(
+                    "{} is running on {} ({}, {} engine, {} backend): pid {}, {} frame(s)\n",
+                    l.str("bundle_id").unwrap_or(""),
+                    d.str("name").unwrap_or(""),
+                    id,
+                    d.str("engine").unwrap_or(""),
+                    d.str("backend").unwrap_or(""),
+                    l.num("pid").unwrap_or(0.0),
+                    l.num("frames").unwrap_or(0.0)
+                );
+                if let Some(n) = l.str("note") {
+                    s.push_str(&format!("note: {n}\n"));
+                }
+                s.push_str(&format!(
+                    "  sable screenshot shot.png      the screen ({}x{} points)\n  sable tap X Y                  touch\n  sable logs -f                  output\n  http://{}/                     live view (click to tap)",
+                    d.get("screen").and_then(|s| s.num("width")).unwrap_or(0.0),
+                    d.get("screen").and_then(|s| s.num("height")).unwrap_or(0.0),
+                    c.addr
+                ));
+                s
+            });
+            Ok(())
+        }
+        "tap" | "long-press" => {
+            let (x, y) = (number(o, 1, "x")?, number(o, 2, "y")?);
+            let c = client()?;
+            let mut o2 = Opts {
+                pos: vec![],
+                device: Some(device_id(&c, o)?),
+                json: o.json,
+                flags: Default::default(),
+                switches: vec![],
+            };
+            o2.json = o.json;
+            let mut body = Json::obj().set("x", x).set("y", y);
+            let route = if cmd == "tap" { "tap" } else { "long_press" };
+            if cmd == "long-press" {
+                body = body.set(
+                    "duration_ms",
+                    o.pos
+                        .get(3)
+                        .and_then(|m| m.parse::<f64>().ok())
+                        .unwrap_or(800.0),
+                );
+            }
+            let shot_file = o.flags.get("output").cloned();
+            if shot_file.is_some() {
+                body = body.set("screenshot", true);
+            }
+            let v = c.call("POST", &format!("{}/{route}", dev_path(&o2)), Some(body))?;
+            if let (Some(file), Some(s)) = (&shot_file, v.get("screenshot")) {
+                let bytes = crate::codec::base64_decode(s.str("data").unwrap_or(""))
+                    .map_err(ApiError::internal)?;
+                std::fs::write(file, bytes).map_err(ApiError::internal)?;
+            }
+            let v = match v {
+                Json::Obj(mut m) => {
+                    if let Some(Json::Obj(s)) = m.get_mut("screenshot") {
+                        s.remove("data");
+                    }
+                    Json::Obj(m)
+                }
+                v => v,
+            };
+            out(o, &v, |v| {
+                format!(
+                    "{cmd} ({x}, {y}): frame {}, {} new frame(s){}",
+                    v.num("frame").unwrap_or(0.0),
+                    v.num("frames_presented").unwrap_or(0.0),
+                    if v.bool("settled") == Some(true) {
+                        ""
+                    } else {
+                        " (app had not caught up after 10 s)"
+                    }
+                )
+            });
+            Ok(())
+        }
+        "swipe" | "type" | "key" | "button" => {
+            let c = client()?;
+            let o2 = Opts {
+                pos: vec![],
+                device: Some(device_id(&c, o)?),
+                json: o.json,
+                flags: Default::default(),
+                switches: vec![],
+            };
+            let body = match cmd {
+                "swipe" => Json::obj()
+                    .set("start_x", number(o, 1, "x1")?)
+                    .set("start_y", number(o, 2, "y1")?)
+                    .set("end_x", number(o, 3, "x2")?)
+                    .set("end_y", number(o, 4, "y2")?),
+                "type" => Json::obj().set("text", arg(o, 1, "text")?),
+                "key" => Json::obj().set("key", arg(o, 1, "key")?),
+                _ => Json::obj().set("button", arg(o, 1, "button name")?),
+            };
+            let v = c.call("POST", &format!("{}/{cmd}", dev_path(&o2)), Some(body))?;
+            out(o, &v, |v| v.pretty());
+            Ok(())
+        }
+        "screenshot" => {
+            let c = client()?;
+            let o2 = Opts {
+                pos: vec![],
+                device: Some(device_id(&c, o)?),
+                json: o.json,
+                flags: Default::default(),
+                switches: vec![],
+            };
+            let file = o
+                .pos
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "screenshot.png".into());
+            let format = o.flags.get("format").cloned().unwrap_or_else(|| {
+                if file.ends_with(".jpg") || file.ends_with(".jpeg") {
+                    "jpeg".into()
+                } else {
+                    "png".into()
+                }
+            });
+            let resp = c.raw(
+                "GET",
+                &format!("{}/screenshot?format={format}", dev_path(&o2)),
+                "",
+                &[],
+                None,
+            )?;
+            let status = resp.status;
+            let frame = resp
+                .headers
+                .get("x-sable-frame")
+                .cloned()
+                .unwrap_or_default();
+            let (w, h) = (
+                resp.headers
+                    .get("x-sable-width")
+                    .cloned()
+                    .unwrap_or_default(),
+                resp.headers
+                    .get("x-sable-height")
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            let bytes = resp.body().map_err(ApiError::internal)?;
+            if status >= 400 {
+                let v =
+                    Json::parse(&String::from_utf8_lossy(&bytes)).unwrap_or_else(|_| Json::obj());
+                let e = v.get("error").cloned().unwrap_or_else(Json::obj);
+                let code = if e.str("code") == Some("not_supported") {
+                    "not_supported"
+                } else {
+                    "error"
+                };
+                return Err(Fail::Api(ApiError::new(
+                    status,
+                    code,
+                    e.str("message").unwrap_or("screenshot failed").to_string(),
+                )));
+            }
+            if file == "-" {
+                std::io::stdout()
+                    .write_all(&bytes)
+                    .map_err(ApiError::internal)?;
+            } else {
+                std::fs::write(&file, &bytes).map_err(ApiError::internal)?;
+                let v = Json::obj()
+                    .set("file", file.as_str())
+                    .set("frame", frame.as_str())
+                    .set("width", w.as_str())
+                    .set("height", h.as_str())
+                    .set("bytes", bytes.len());
+                out(o, &v, |_| {
+                    format!(
+                        "{file}: {w}x{h} points, frame {frame}, {} bytes",
+                        bytes.len()
+                    )
+                });
+            }
+            Ok(())
+        }
+        "stream" => {
+            let c = client()?;
+            let o2 = Opts {
+                pos: vec![],
+                device: Some(device_id(&c, o)?),
+                json: o.json,
+                flags: Default::default(),
+                switches: vec![],
+            };
+            let base = dev_path(&o2);
+            match o.flags.get("output").or(o.flags.get("o")) {
+                None => {
+                    let v = Json::obj()
+                        .set("mjpeg", format!("http://{}{base}/stream", c.addr))
+                        .set("websocket", format!("ws://{}{base}/ws", c.addr))
+                        .set("viewer", format!("http://{}/", c.addr));
+                    out(o, &v, |v| {
+                        format!(
+                            "MJPEG:     {}\nWebSocket: {} (binary JPEG frames; send {{\"type\":\"tap\",\"x\":..,\"y\":..}})\nViewer:    {}\n(--output FILE|- writes the MJPEG stream)",
+                            v.str("mjpeg").unwrap_or(""),
+                            v.str("websocket").unwrap_or(""),
+                            v.str("viewer").unwrap_or("")
+                        )
+                    });
+                }
+                Some(file) => {
+                    let frames = o.flags.get("frames").cloned().unwrap_or_else(|| "0".into());
+                    let q = if frames == "0" {
+                        String::new()
+                    } else {
+                        format!("?frames={frames}")
+                    };
+                    let resp = c.raw("GET", &format!("{base}/stream{q}"), "", &[], None)?;
+                    if resp.status >= 400 {
+                        let text =
+                            String::from_utf8_lossy(&resp.body().unwrap_or_default()).into_owned();
+                        let v = Json::parse(&text).unwrap_or_else(|_| Json::obj());
+                        let e = v.get("error").cloned().unwrap_or_else(Json::obj);
+                        let code = if e.str("code") == Some("not_supported") {
+                            "not_supported"
+                        } else {
+                            "error"
+                        };
+                        return Err(Fail::Api(ApiError::new(
+                            400,
+                            code,
+                            e.str("message").unwrap_or(&text).to_string(),
+                        )));
+                    }
+                    let mut reader = resp.reader;
+                    let mut sink: Box<dyn Write> = if file == "-" {
+                        Box::new(std::io::stdout())
+                    } else {
+                        Box::new(std::fs::File::create(file).map_err(ApiError::internal)?)
+                    };
+                    std::io::copy(&mut reader, &mut sink).map_err(ApiError::internal)?;
+                }
+            }
+            Ok(())
+        }
+        "logs" => {
+            let c = client()?;
+            let o2 = Opts {
+                pos: vec![],
+                device: Some(device_id(&c, o)?),
+                json: false,
+                flags: Default::default(),
+                switches: vec![],
+            };
+            let tail = o.flags.get("tail").cloned().unwrap_or_else(|| "200".into());
+            let follow = o.switches.iter().any(|s| s == "f" || s == "follow");
+            let resp = c.raw(
+                "GET",
+                &format!(
+                    "{}/logs?tail={tail}{}",
+                    dev_path(&o2),
+                    if follow { "&follow=1" } else { "" }
+                ),
+                "",
+                &[],
+                None,
+            )?;
+            let mut reader = resp.reader;
+            let mut buf = Vec::new();
+            if follow {
+                std::io::copy(&mut reader, &mut std::io::stdout()).map_err(ApiError::internal)?;
+            } else {
+                reader.read_to_end(&mut buf).map_err(ApiError::internal)?;
+                std::io::stdout()
+                    .write_all(&buf)
+                    .map_err(ApiError::internal)?;
+            }
+            Ok(())
+        }
+        other => Err(Fail::Usage(format!("unknown command {other}"))),
+    }
+}
+
+/// Newline-delimited JSON-RPC on stdio, forwarded to the daemon's /mcp.
+fn mcp_stdio(c: &Client) -> Result<(), ApiError> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line.map_err(ApiError::internal)?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = c.raw("POST", "/mcp", "application/json", line.as_bytes(), None)?;
+        if resp.status == 202 {
+            continue;
+        }
+        let body = resp.body().map_err(ApiError::internal)?;
+        let text = String::from_utf8_lossy(&body);
+        let text = text.trim();
+        if !text.is_empty() {
+            writeln!(stdout, "{text}").map_err(ApiError::internal)?;
+            stdout.flush().map_err(ApiError::internal)?;
+        }
+    }
+    Ok(())
+}

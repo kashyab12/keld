@@ -7,3 +7,4 @@ description = "Experimental ARM64 Mach-O execution and Darwin compatibility rese
 repository = "https://github.com/kashyab12/keld"
 
 [dependencies]
+sabled = { path = "../sabled" }

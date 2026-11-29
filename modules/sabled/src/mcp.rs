@@ -1,0 +1,243 @@
+//! MCP server (JSON-RPC 2.0). Served by the daemon at `POST /mcp`; `sable mcp`
+//! bridges stdio to it. Tool names and conventions follow what phone-sandbox
+//! agents expect: coordinates and screenshots are in points, and every action
+//! returns a fresh screenshot unless `screenshot: false`.
+use crate::codec;
+use crate::daemon::{self, Daemon};
+use crate::error::ApiError;
+use crate::json::Json;
+use crate::runtime;
+use std::path::Path;
+use std::sync::Arc;
+
+const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+
+const PHONE: &str = r#""phone": {"type": "string", "description": "Device id or name. Optional when only one phone exists or is booted."}"#;
+const SHOT: &str = r#""screenshot": {"type": "boolean", "description": "Return a fresh screenshot after the action (default true)."}, "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Screenshot format (default png)."}"#;
+
+fn tools() -> Json {
+    let text = format!(
+        r#"[
+ {{"name": "list_devices", "description": "What you can start: the runtimes on this host (the built-in sable-profile and any imported iOS runtime), their screen size in points, whether they are ready, and which actions each supports.", "inputSchema": {{"type": "object", "properties": {{}}}}}},
+ {{"name": "list_phones", "description": "Phones (device instances) on this host: id, name, state, runtime, screen in points, the running app and its frame count, and per-action capabilities.", "inputSchema": {{"type": "object", "properties": {{}}}}}},
+ {{"name": "start_phone", "description": "Turn a phone on and wait until it is ready, creating it if needed. Without arguments: the only phone, or a new one on the built-in sable-profile runtime.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "runtime": {{"type": "string", "description": "Runtime id from list_devices (default sable-profile)."}}, "engine": {{"type": "string", "enum": ["interp", "jit", "native"], "description": "CPU engine (default: the fastest this host supports)."}}}}}}}},
+ {{"name": "stop_phone", "description": "Turn a phone off (its running app is terminated).", "inputSchema": {{"type": "object", "properties": {{{PHONE}}}}}}},
+ {{"name": "delete_phone", "description": "Delete a phone and everything installed on it.", "inputSchema": {{"type": "object", "properties": {{{PHONE}}}, "required": ["phone"]}}}},
+ {{"name": "install_app", "description": "Install a simulator build: a path on the Sable host to an .app directory, or a .zip/.ipa containing one. Returns its bundle_id.", "inputSchema": {{"type": "object", "properties": {{"path": {{"type": "string"}}, {PHONE}}}, "required": ["path"]}}}},
+ {{"name": "list_apps", "description": "Apps installed on a phone.", "inputSchema": {{"type": "object", "properties": {{{PHONE}}}}}}},
+ {{"name": "launch_app", "description": "Launch an installed app (replacing the running one) and wait for its first frame.", "inputSchema": {{"type": "object", "properties": {{"bundle_id": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["bundle_id"]}}}},
+ {{"name": "terminate_app", "description": "Quit the running app.", "inputSchema": {{"type": "object", "properties": {{"bundle_id": {{"type": "string"}}, {PHONE}}}}}}},
+ {{"name": "uninstall_app", "description": "Remove an installed app.", "inputSchema": {{"type": "object", "properties": {{"bundle_id": {{"type": "string"}}, {PHONE}}}, "required": ["bundle_id"]}}}},
+ {{"name": "screenshot", "description": "The screen as an image, in iOS points: the coordinates the touch tools take. Origin top-left.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "format": {{"type": "string", "enum": ["png", "jpeg"]}}}}}}}},
+ {{"name": "tap", "description": "Tap at (x, y) in points. Returns a fresh screenshot unless screenshot is false.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y"]}}}},
+ {{"name": "long_press", "description": "Touch down at (x, y) in points, hold for duration_ms (default 800), release.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y"]}}}},
+ {{"name": "swipe", "description": "Swipe from (start_x, start_y) to (end_x, end_y) in points.", "inputSchema": {{"type": "object", "properties": {{"start_x": {{"type": "number"}}, "start_y": {{"type": "number"}}, "end_x": {{"type": "number"}}, "end_y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["start_x", "start_y", "end_x", "end_y"]}}}},
+ {{"name": "type_text", "description": "Type text into the focused field.", "inputSchema": {{"type": "object", "properties": {{"text": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["text"]}}}},
+ {{"name": "press_key", "description": "Press a key (return, delete, escape, tab, arrows...).", "inputSchema": {{"type": "object", "properties": {{"key": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["key"]}}}},
+ {{"name": "press_button", "description": "Press a hardware button: home, lock, volume_up, volume_down.", "inputSchema": {{"type": "object", "properties": {{"button": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["button"]}}}},
+ {{"name": "open_url", "description": "Open a URL on the phone.", "inputSchema": {{"type": "object", "properties": {{"url": {{"type": "string"}}, {PHONE}}}, "required": ["url"]}}}},
+ {{"name": "get_logs", "description": "The running app's stdout/stderr and Sable's launch and exit lines, newest last.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "tail": {{"type": "number", "description": "Lines (default 100)."}}}}}}}}
+]"#
+    );
+    Json::parse(&text).expect("tool table is valid JSON")
+}
+
+fn rpc_error(id: &Json, code: i32, message: &str) -> Json {
+    Json::obj().set("jsonrpc", "2.0").set("id", id.clone()).set(
+        "error",
+        Json::obj().set("code", code).set("message", message),
+    )
+}
+
+/// Handle one JSON-RPC message (or batch). None for notifications.
+pub fn handle_message(d: &Arc<Daemon>, text: &str) -> Option<String> {
+    let msg = match Json::parse(text) {
+        Ok(m) => m,
+        Err(e) => return Some(rpc_error(&Json::Null, -32700, &e).to_string()),
+    };
+    if let Json::Arr(batch) = &msg {
+        let replies: Vec<Json> = batch.iter().filter_map(|m| handle_one(d, m)).collect();
+        return (!replies.is_empty()).then(|| Json::Arr(replies).to_string());
+    }
+    handle_one(d, &msg).map(|j| j.to_string())
+}
+
+fn handle_one(d: &Arc<Daemon>, msg: &Json) -> Option<Json> {
+    let id = msg.get("id").cloned();
+    let method = msg.str("method").unwrap_or("");
+    let id = id?; // no id: a notification
+    let params = msg.get("params").cloned().unwrap_or_else(Json::obj);
+    let result = match method {
+        "initialize" => {
+            let asked = params.str("protocolVersion").unwrap_or(PROTOCOLS[0]);
+            let version = if PROTOCOLS.contains(&asked) {
+                asked
+            } else {
+                PROTOCOLS[0]
+            };
+            Json::obj()
+                .set("protocolVersion", version)
+                .set("capabilities", Json::obj().set("tools", Json::obj().set("listChanged", false)))
+                .set(
+                    "serverInfo",
+                    Json::obj().set("name", "sable").set("version", crate::store::VERSION),
+                )
+                .set(
+                    "instructions",
+                    "Sable runs iOS simulator apps on this host. start_phone, install_app (a path to an .app, .zip or .ipa on the Sable host), launch_app, then screenshot and tap. Coordinates and screenshots are in points, origin top-left. Actions return a fresh screenshot. An action the phone's runtime cannot do yet returns an error starting with not_supported: do not retry it.",
+                )
+        }
+        "ping" => Json::obj(),
+        "tools/list" => Json::obj().set("tools", tools()),
+        "resources/list" => Json::obj().set("resources", Json::Arr(vec![])),
+        "prompts/list" => Json::obj().set("prompts", Json::Arr(vec![])),
+        "tools/call" => {
+            let name = params.str("name").unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(Json::obj);
+            match call(d, name, &args) {
+                Ok(content) => Json::obj()
+                    .set("content", Json::Arr(content))
+                    .set("isError", false),
+                Err(e) => Json::obj()
+                    .set(
+                        "content",
+                        Json::Arr(vec![text_item(&format!("{}: {}", e.code, e.message))]),
+                    )
+                    .set("isError", true),
+            }
+        }
+        _ => {
+            return Some(rpc_error(
+                &id,
+                -32601,
+                &format!("method {method} not found"),
+            ));
+        }
+    };
+    Some(
+        Json::obj()
+            .set("jsonrpc", "2.0")
+            .set("id", id)
+            .set("result", result),
+    )
+}
+
+fn text_item(text: &str) -> Json {
+    Json::obj().set("type", "text").set("text", text)
+}
+
+fn shot(d: &Daemon, id: &str, args: &Json) -> Result<Vec<Json>, ApiError> {
+    let frame = d.screenshot(id)?;
+    let format = args.str("format").unwrap_or("png");
+    let (bytes, mime) = daemon::encode(&frame, format, 80)?;
+    Ok(vec![
+        text_item(&daemon::frame_meta(&frame).to_string()),
+        Json::obj()
+            .set("type", "image")
+            .set("data", codec::base64(&bytes))
+            .set("mimeType", mime),
+    ])
+}
+
+fn with_shot(d: &Daemon, id: &str, args: &Json, out: Json) -> Result<Vec<Json>, ApiError> {
+    let mut content = vec![text_item(&out.to_string())];
+    if args.bool("screenshot").unwrap_or(true) {
+        content.extend(shot(d, id, args)?.into_iter().skip(1));
+    }
+    Ok(content)
+}
+
+fn num(args: &Json, key: &str) -> Result<f64, ApiError> {
+    args.num(key)
+        .ok_or_else(|| ApiError::invalid(format!("{key} (number, points) is required")))
+}
+fn string<'a>(args: &'a Json, key: &str) -> Result<&'a str, ApiError> {
+    args.str(key)
+        .ok_or_else(|| ApiError::invalid(format!("{key} is required")))
+}
+
+fn call(d: &Arc<Daemon>, name: &str, args: &Json) -> Result<Vec<Json>, ApiError> {
+    let phone = args.str("phone");
+    let text = |j: Json| Ok(vec![text_item(&j.pretty())]);
+    match name {
+        "list_devices" => {
+            let rts: Vec<Json> = runtime::list(&d.paths)
+                .into_iter()
+                .map(|r| {
+                    let kind = r.str("kind").unwrap_or("profile").to_string();
+                    r.set("capabilities", daemon::capabilities(&kind))
+                })
+                .collect();
+            text(
+                Json::obj()
+                    .set("runtimes", rts)
+                    .set("host", crate::store::host_json()),
+            )
+        }
+        "list_phones" => text(d.list_devices()),
+        "start_phone" => {
+            let id = match d.resolve(phone) {
+                Ok(id) => id,
+                Err(e) if e.code == "not_found" => d
+                    .create_device(phone, args.str("runtime"), args.str("engine"))?
+                    .str("id")
+                    .unwrap_or("")
+                    .to_string(),
+                Err(e) => return Err(e),
+            };
+            text(d.boot(&id)?)
+        }
+        "stop_phone" => text(d.shutdown(&d.resolve(phone)?)?),
+        "delete_phone" => text(d.delete_device(&d.resolve(Some(string(args, "phone")?))?)?),
+        "install_app" => {
+            let id = d.resolve(phone)?;
+            text(d.install(&id, Path::new(string(args, "path")?))?)
+        }
+        "list_apps" => text(d.list_apps(&d.resolve(phone)?)?),
+        "launch_app" => {
+            let id = d.resolve(phone)?;
+            let out = d.launch(&id, string(args, "bundle_id")?)?;
+            let kind_ok = d
+                .get_device(&id)?
+                .get("capabilities")
+                .and_then(|c| c.get("screenshot"))
+                .and_then(|s| s.bool("supported"))
+                == Some(true);
+            if kind_ok {
+                with_shot(d, &id, args, out)
+            } else {
+                text(out)
+            }
+        }
+        "terminate_app" => {
+            let id = d.resolve(phone)?;
+            text(d.terminate(&id, args.str("bundle_id"))?)
+        }
+        "uninstall_app" => {
+            let id = d.resolve(phone)?;
+            text(d.uninstall(&id, string(args, "bundle_id")?)?)
+        }
+        "screenshot" => shot(d, &d.resolve(phone)?, args),
+        "tap" => {
+            let id = d.resolve(phone)?;
+            let out = d.tap(&id, num(args, "x")?, num(args, "y")?)?;
+            with_shot(d, &id, args, out)
+        }
+        "long_press" => {
+            let id = d.resolve(phone)?;
+            let ms = args.num("duration_ms").unwrap_or(800.0).max(0.0) as u64;
+            let out = d.long_press(&id, num(args, "x")?, num(args, "y")?, ms)?;
+            with_shot(d, &id, args, out)
+        }
+        "swipe" | "type_text" | "press_key" | "press_button" | "open_url" => {
+            let id = d.resolve(phone)?;
+            text(d.unsupported(&id, name)?)
+        }
+        "get_logs" => {
+            let id = d.resolve(phone)?;
+            let tail = args.num("tail").unwrap_or(100.0).max(1.0) as usize;
+            Ok(vec![text_item(&d.logs(&id, tail)?)])
+        }
+        _ => Err(ApiError::not_found(format!("no tool {name}"))),
+    }
+}
