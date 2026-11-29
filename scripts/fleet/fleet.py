@@ -2,7 +2,7 @@
 """Fleet driver: N concurrent Sable processes, each running the FirstFrame app
 with its own input FIFO and frames directory, driven by continuous taps.
 
-Each instance is a separate `sable run ... jit` process. The driver talks to it
+Each instance is a separate `sable run ... ENGINE` process (interp, jit or native). The driver talks to it
 only through its FIFO (JSON-lines touch events) and the files Sable writes
 (NNNN.rgba, then NNNN.sha256 renamed into place). Linux only (inotify).
 
@@ -483,7 +483,7 @@ def main():
     p.add_argument('--duration', type=float, default=20)
     p.add_argument('--warmup', type=float, default=3)
     p.add_argument('--rate', type=float, default=30, help='taps per second per instance; 0 = tap as soon as each frame lands')
-    p.add_argument('--engine', choices=['interp', 'jit'], default='jit')
+    p.add_argument('--engine', choices=['interp', 'jit', 'native'], default='jit')
     p.add_argument('--sable', type=Path, default=ROOT / 'target/release/sable')
     p.add_argument('--dir', type=Path, default=ROOT / 'artifacts/firstframe')
     p.add_argument('--app', default='FirstFrame-Os-llvm')

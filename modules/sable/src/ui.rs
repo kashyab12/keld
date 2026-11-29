@@ -390,13 +390,18 @@ impl Host for FileHost {
         Ok(self.scene.clone())
     }
     fn present(&mut self, pixels: &[u8]) -> Result<()> {
+        if let Some(ring) = &mut self.ring {
+            // The ring has no file names, so no 4-digit cap; u32 frame numbers.
+            self.presented = self
+                .presented
+                .checked_add(1)
+                .ok_or("frame count overflow")?;
+            return ring.present(self.presented, pixels);
+        }
         if self.presented >= 9999 {
             return Err("frame count cap reached".into());
         }
         self.presented += 1;
-        if let Some(ring) = &mut self.ring {
-            return ring.present(self.presented, pixels);
-        }
         let stem = self.frames.join(format!("{:04}", self.presented));
         let digest = hex(&sha256(pixels));
         std::fs::write(stem.with_extension("rgba"), pixels).map_err(|e| e.to_string())?;
