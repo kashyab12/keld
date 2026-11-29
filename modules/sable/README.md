@@ -7,7 +7,7 @@ draws blue or green, checked by a separate driver process.
 [Native ARM64 execution](../../docs/native-arm.md): on Linux arm64 hosts
 (Graviton, arm64 Docker) guest code runs directly on the CPU; only `svc`, x18
 users, FPCR/FPSR access and words outside the reference subset trap to the
-interpreter. FirstFrame runs about 28x faster than `interp` on Graviton4
+interpreter. FirstFrame runs about 29x faster than `interp` on Graviton4
 ([evidence](../../evidence/native-arm/RESULTS.md)).
 
 [FP/SIMD state and the HFA calling convention](../../docs/fp-simd.md): V registers,

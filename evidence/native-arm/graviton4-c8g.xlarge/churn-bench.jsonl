@@ -1,0 +1,6 @@
+{"program":"churn-1000000","rep":1,"engine":"interp","ms":4087,"stderr":"instructions=95000683 syscalls=1 exit=0 x9=4295000840"}
+{"program":"churn-1000000","rep":1,"engine":"native","ms":4191,"stderr":"instructions=9000065 syscalls=1 exit=0 x9=4295000840"}
+{"program":"churn-1000000","rep":2,"engine":"interp","ms":4340,"stderr":"instructions=95000683 syscalls=1 exit=0 x9=4295000840"}
+{"program":"churn-1000000","rep":2,"engine":"native","ms":4192,"stderr":"instructions=9000065 syscalls=1 exit=0 x9=4295000840"}
+{"program":"churn-1000000","rep":3,"engine":"interp","ms":4114,"stderr":"instructions=95000683 syscalls=1 exit=0 x9=4295000840"}
+{"program":"churn-1000000","rep":3,"engine":"native","ms":4205,"stderr":"instructions=9000065 syscalls=1 exit=0 x9=4295000840"}

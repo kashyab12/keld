@@ -13,7 +13,7 @@ the 1 MiB stack, TLS and the object arena) is mapped at its guest address with
 `MAP_FIXED_NOREPLACE`, so the mapping never replaces a host mapping. W^X is kept:
 code is RX, constants R, data RW, and W+X segments are refused. Regions that would
 share a 4 KiB host page are refused (Mach-O segments are 16 KiB aligned, so this
-holds on 4 KiB and 16 KiB hosts). Immutable bytes are copied once per
+holds on 4 KiB hosts). Immutable bytes are copied once per
 `Prepared`; writable bytes are copied in at the start of each run and copied
 back into `Memory` when it finishes, so `Outcome` compares byte-for-byte with
 the interpreter's. While a run is active, `Memory::read`/`write` use the
@@ -42,28 +42,33 @@ interpreter and re-enters through a resume stub (`ldr x30, [x18]; b target`).
 The stubs sit in RX pages within branch range of the code. Resume stubs for new
 targets are created lazily with an RW→RX flip.
 
-FirstFrame has 83 `svc` sites and 37 `brk #1` sites (124 with the lifecycle providers merged later; all still `brk #1`). A whole FirstFrame run steps
+FirstFrame (SDK build, lifecycle providers) has 83 `svc` sites and 124 `brk #1` sites; the LLVM build has one `brk`. A whole FirstFrame run steps
 about 150 instructions in the interpreter; everything else runs natively.
 
 ## Faults, sentinels, budget
 
 Signals that guest code raises (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP) are
 turned into exits with the precise register state. Faults outside guest code are
-passed to the previous handler. Returns to Sable's sentinel addresses
-(`CALL_RETURN`, the dealloc continuation's `RETURN`) arrive as instruction-fetch
-faults at that PC and continue exactly as in `interp`.
+passed to the previous handler. A return to `CALL_RETURN` (non-canonical, once
+per initializer and main) arrives as an instruction-fetch fault at that PC.
+The dealloc continuation's `ownership::RETURN` is a canonical address that the
+image is refused from covering. Native maps a trap stub there, so each dealloc
+`ret` is an ordinary 85 ns exit instead of a ~2.5 µs signal. The PC then
+matches the continuation stack's `active_return` in `drive` exactly as it does
+in `interp`, including nested deallocs.
 
-Native mode does not count instructions. The budget is a thread CPU-time timer
-(`timer_create(CLOCK_THREAD_CPUTIME_ID)`): 10 ns per budgeted instruction,
-with a 50 ms floor. 10 ns is below the interpreter's own cost (about 15 ns per
-FirstFrame instruction), so native never gets more CPU time than the
-interpreter would. Unlike the instruction count, this time also covers Sable's
-Rust services (but not blocking waits for input). When the timer fires inside
-guest code, the guest is redirected to an exit. A tick that lands in host code
-marks the run, and the next entry stops it. The error is `instruction budget
-exhausted (native: thread CPU-time limit)`, and `Cpu::remaining` only counts
-the interpreter-stepped instructions. Parity tests therefore compare everything
-except `remaining`.
+Native mode does not count instructions. The budget is 10 ns of guest time per
+budgeted instruction, with a 50 ms floor, measured with the EL0 counter
+(`CNTVCT_EL0`) on every entry and exit. A thread CPU-time timer
+(`timer_create(CLOCK_THREAD_CPUTIME_ID)`) is the backstop for guest loops that
+never trap. When it fires, the run fails only if the measured guest time is
+over the limit; otherwise the timer is re-armed for the remainder. Sable's Rust
+service time is therefore not billed, matching the interpreter, which counts
+only guest instructions. When the limit is reached inside guest code, the guest
+is redirected to an exit; a tick that lands in host code marks the run, and the
+next entry checks it. The error is `instruction budget exhausted (native: thread
+CPU-time limit)`, and `Cpu::remaining` only counts the interpreter-stepped
+instructions. Parity tests therefore compare everything except `remaining`.
 
 ## Isolation
 
@@ -96,8 +101,11 @@ cargo run --release --example native_bench -- artifacts/fp/hfa-O0.macho --main -
 
 ## Limits
 
-- Linux arm64 only, with 4 KiB or 16 KiB pages (64 KiB-page kernels are refused
-  by the page-sharing check).
+- Linux arm64 with 4 KiB pages only (the mapper uses 4 KiB granularity; 16 KiB
+  and 64 KiB-page kernels fail at mapping time).
+- Service-bound programs gain little: each Sable service is a trap (~85 ns
+  round trip) plus the same Rust service code the interpreter runs. Lifecycle
+  churn (1M allocations, 9M services) runs at interpreter speed.
 - Not a security boundary for hostile guests. Native code can branch to any
   executable host address and read any readable host page. The process
   boundary and seccomp bound the damage; the interpreter's per-access checks do
