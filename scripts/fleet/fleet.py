@@ -6,10 +6,18 @@ Each instance is a separate `sable run ... jit` process. The driver talks to it
 only through its FIFO (JSON-lines touch events) and the files Sable writes
 (NNNN.rgba, then NNNN.sha256 renamed into place). Linux only (inotify).
 
-Every presented frame is checked: its .sha256 must match the bytes, and every
-one of its 390x844 pixels must equal the color the previous tap's x implies
-(frame 1 red; x < 195 blue; otherwise green). A frame nobody requested is a
-failure. Delivered fps counts only verified frames that answer a tap.
+Every presented frame is checked: every one of its 390x844 pixels must equal
+the color the previous tap's x implies (frame 1 red; x < 195 blue; otherwise
+green), and a frame nobody requested is a failure. Delivered fps counts only
+verified frames that answer a tap.
+
+Two present paths:
+  --present files  Sable writes NNNN.rgba and NNNN.sha256 (its SHA-256 on every
+                   frame); the driver watches with inotify and checks every hash.
+  --present ring   Sable copies each frame into a shared-memory ring (/dev/shm)
+                   and writes "n slot [sha]" to a notify FIFO; the driver reads
+                   the pixels from its own mapping of the ring. Sable hashes only
+                   every --sha-every'th frame, and the driver checks those hashes.
 
   python3 fleet.py run --n 100 --duration 20 --rate 30 --out results/n100
   python3 fleet.py run --n 100 --duration 10 --rate 30 --thumbs --out results/video
@@ -19,6 +27,7 @@ import ctypes
 import hashlib
 import json
 import math
+import mmap
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -39,6 +48,8 @@ RED, BLUE, GREEN = bytes([0, 0, 255, 255]), bytes([255, 0, 0, 255]), bytes([0, 2
 NAMES = {RED: 'red', BLUE: 'blue', GREEN: 'green'}
 REF = {c: c * (W * H) for c in NAMES}
 THUMB_STEP = 5
+FRAME = W * H * 4
+RING_HEADER = 4096
 IN_MOVED_TO = 0x80
 ROOT = Path(__file__).resolve().parent.parent.parent
 libc = ctypes.CDLL(None, use_errno=True)
@@ -96,6 +107,16 @@ class Instance:
         for lib in ['UIKit', 'Foundation', 'libobjc', 'libSystem']:
             cmd += ['--lib', str(d / f'{lib}.dylib')]
         cmd += ['--info-plist', str(o.plist), '--input', str(self.fifo), '--frames', str(self.frames)]
+        self.ring = self.mm = self.notify = None
+        if o.present == 'ring':
+            self.ring = self.dir / 'ring'
+            notify = self.dir / 'notify'
+            os.mkfifo(notify)
+            # Open the read end first so Sable's blocking open for write succeeds at once.
+            self.notify = os.open(notify, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            self.buf = b''
+            cmd += ['--frame-ring', str(self.ring), '--frame-notify', str(notify),
+                    '--frame-slots', str(o.slots), '--frame-sha-every', str(o.sha_every)]
         self.stderr = open(self.dir / 'stderr.txt', 'wb')
         self.launched = ns()
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=self.stderr)
@@ -109,10 +130,12 @@ class Instance:
         self.arrivals = []       # (ns, frame) of verified tap answers
         self.latencies = []      # (sent_ns, latency_ns)
         self.verified = 0
+        self.sha_checked = 0
         self.failures = []
         self.color_counts = {'red': 0, 'blue': 0, 'green': 0}
         self.thumbs = open(self.dir / 'thumbs.bin', 'wb') if o.thumbs else None
         self.keep = o.keep_frames
+        self.o_slots = o.slots
 
     def open_input(self):
         if self.fd is None:
@@ -126,20 +149,64 @@ class Instance:
         if len(self.failures) < 20:
             self.failures.append(why)
 
-    def on_frame(self, name, now):
+    def on_file(self, name, now):
         if not name.endswith('.sha256'):
             return
         n = int(name.split('.')[0])
-        if n != self.next_frame:
-            self.fail(f'unexpected frame {n}, wanted {self.next_frame}')
-            return
-        if n > 1 and self.pending is None:
-            self.fail(f'frame {n} was not requested')
+        if not self.expect(n):
             return
         stem = self.frames / name[:-len('.sha256')]
         pixels = (stem.with_suffix('.rgba')).read_bytes()
         digest = (stem.with_suffix('.sha256')).read_text().strip()
-        if len(pixels) != W * H * 4 or hashlib.sha256(pixels).hexdigest() != digest:
+        if not (self.keep and n <= 2):
+            os.unlink(stem.with_suffix('.rgba'))
+        self.check(n, pixels, digest, now)
+
+    def on_notify(self, now):
+        """Read the notify FIFO; check each announced frame from the shared-memory ring."""
+        try:
+            data = os.read(self.notify, 1 << 12)
+        except BlockingIOError:
+            return True
+        if not data:
+            return False  # Sable closed its end
+        self.buf += data
+        *lines, self.buf = self.buf.split(b'\n')
+        for line in lines:
+            parts = line.decode().split()
+            n, slot = int(parts[0]), int(parts[1])
+            digest = parts[2] if len(parts) > 2 else None
+            if not self.expect(n):
+                continue
+            if self.mm is None:
+                with open(self.ring, 'rb') as f:
+                    self.mm = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
+                if self.mm[:8] != b'SABLRING' or struct.unpack_from('<5I', self.mm, 8) != (1, W, H, W * 4, self.o_slots):
+                    self.fail('bad ring header')
+                    return
+            at, tag = RING_HEADER + slot * FRAME, 64 + 8 * slot
+            before = struct.unpack_from('<Q', self.mm, tag)[0]
+            pixels = self.mm[at:at + FRAME]
+            after = struct.unpack_from('<Q', self.mm, tag)[0]
+            if before != n or after != n:
+                self.fail(f'frame {n}: ring slot {slot} holds {before}/{after}')
+                continue
+            self.check(n, pixels, digest, now)
+        return True
+
+    def expect(self, n):
+        if n != self.next_frame:
+            self.fail(f'unexpected frame {n}, wanted {self.next_frame}')
+            return False
+        if n > 1 and self.pending is None:
+            self.fail(f'frame {n} was not requested')
+            return False
+        return True
+
+    def check(self, n, pixels, digest, now):
+        if digest is not None:
+            self.sha_checked += 1
+        if len(pixels) != FRAME or (digest is not None and hashlib.sha256(pixels).hexdigest() != digest):
             self.fail(f'frame {n} hash/size mismatch')
         elif pixels != REF[self.expected]:
             got = {NAMES.get(pixels[i:i + 4], 'other') for i in range(0, len(pixels), 4 * 997)}
@@ -152,8 +219,6 @@ class Instance:
             data = np.frombuffer(pixels, np.uint8).reshape(H, W, 4)[::THUMB_STEP, ::THUMB_STEP].tobytes()
             blob = zlib.compress(data, 1)
             self.thumbs.write(struct.pack('<qII', now, n, len(blob)) + blob)
-        if not (self.keep and n <= 2):
-            os.unlink(stem.with_suffix('.rgba'))
         if n == 1:
             self.first_frame_ns = now
         if self.pending is not None:
@@ -181,24 +246,41 @@ class Instance:
 
 def worker(o, indices, seed, conn):
     rng = random.Random(seed)
-    ino = Inotify()
-    insts = {}
+    ep = select.epoll()
+    ino = Inotify() if o.present == 'files' else None
+    if ino:
+        ep.register(ino.fd, select.EPOLLIN)
+    insts, by_fd = {}, {}
     for i in indices:
         inst = Instance(i, o, random.Random(rng.getrandbits(64)))
-        ino.watch(inst.frames, i)
+        if ino:
+            ino.watch(inst.frames, i)
+        else:
+            ep.register(inst.notify, select.EPOLLIN)
+            by_fd[inst.notify] = inst
         insts[i] = inst
+
+    def pump(timeout):
+        """Wait up to timeout seconds; check every frame that landed meanwhile."""
+        # select() on the epoll fd keeps microsecond timeouts (epoll.poll rounds up to ms).
+        ready = ep.poll(0) if select.select([ep.fileno()], [], [], timeout)[0] else []
+        if ino and ready:
+            for key, name in ino.events():
+                insts[key].on_file(name, ns())
+        for fd, _ in ([] if ino else ready):
+            if not by_fd[fd].on_notify(ns()):
+                ep.unregister(fd)
     pending_open = set(insts)
     deadline = ns() + int(120e9)
     # Startup: open FIFOs and wait for every frame 1.
     while ns() < deadline:
         pending_open = {i for i in pending_open if not insts[i].open_input()}
-        for key, name in ino.events():
-            insts[key].on_frame(name, ns())
+        pump(0)
         if not pending_open and all(x.next_frame > 1 for x in insts.values()):
             break
         if any(x.proc.poll() is not None for x in insts.values()):
             break
-        select.select([ino.fd], [], [], 0.02)
+        pump(0.02)
     startup = {i: (x.first_frame_ns - x.launched) / 1e9 if x.first_frame_ns else None for i, x in insts.items()}
     conn.send({'ready': all(x.first_frame_ns for x in insts.values()), 'pids': {i: x.proc.pid for i, x in insts.items()}})
     t0, w0, w1 = conn.recv()  # tapping starts at t0, measurement window [w0, w1)
@@ -225,19 +307,12 @@ def worker(o, indices, seed, conn):
                 else:
                     wake = min(wake, x.next_tap)
         timeout = max(0, (wake - ns()) / 1e9)
-        r, _, _ = select.select([ino.fd], [], [], timeout)
-        if r:
-            for key, name in ino.events():
-                t = ns()
-                x = insts[key]
-                x.on_frame(name, t)
+        pump(timeout)
     ru1 = resource.getrusage(resource.RUSAGE_SELF)
     # Drain taps still in flight, then quit.
     drain = ns() + int(5e9)
     while ns() < drain and any(x.pending for x in insts.values()):
-        r, _, _ = select.select([ino.fd], [], [], 0.05)
-        for key, name in ino.events():
-            insts[key].on_frame(name, ns())
+        pump(0.05)
     for x in insts.values():
         x.quit()
     out = {}
@@ -256,6 +331,7 @@ def worker(o, indices, seed, conn):
         lat = [l for s, l in x.latencies if w0 <= s < w1]
         out[i] = {'startup_s': startup[i], 'frames_in_window': len(in_window), 'fps': len(in_window) / ((w1 - w0) / 1e9),
                   'lat_ms': [l / 1e6 for l in lat], 'verified_total': x.verified, 'frames_total': x.next_frame - 1,
+                  'sha_checked': x.sha_checked,
                   'colors': x.color_counts, 'failures': x.failures, 'exit': code,
                   'arrivals': [(a - t0, n) for a, n in x.arrivals] if o.thumbs else None}
     cpu = (ru1.ru_utime + ru1.ru_stime) - (ru0.ru_utime + ru0.ru_stime) if ru0 else None
@@ -361,14 +437,16 @@ def run(o):
     failures = {i: v['failures'] for i, v in inst.items() if v['failures']}
     frames_checked = sum(v['frames_total'] for v in inst.values())
     verified = sum(v['verified_total'] for v in inst.values())
+    sha_checked = sum(v['sha_checked'] for v in inst.values())
     summary = {
-        'n': o.n, 'engine': o.engine, 'app': o.app, 'rate_hz': o.rate, 'window_s': dur, 'warmup_s': o.warmup, 'seed': seed,
+        'n': o.n, 'engine': o.engine, 'present': o.present, 'sha_every': o.sha_every if o.present == 'ring' else 1, 'app': o.app, 'rate_hz': o.rate, 'window_s': dur, 'warmup_s': o.warmup, 'seed': seed,
         'startup_all_ready_s': (t_ready - t_launch) / 1e9,
         'startup_first_frame_s_max': max((v['startup_s'] or 0) for v in inst.values()),
         'fps_per_instance': {'min': min(fps), 'p50': pct(fps, 0.5), 'mean': sum(fps) / len(fps), 'max': max(fps)},
         'aggregate_fps': sum(fps),
         'latency_ms': {'p50': pct(lat, 0.5), 'p99': pct(lat, 0.99), 'max': max(lat) if lat else None, 'worst_instance_p99': worst_p99, 'samples': len(lat)},
-        'frames_checked': frames_checked, 'frames_verified_pixels_and_hash': verified, 'failures': failures,
+        'frames_checked': frames_checked, 'frames_verified_pixels_and_hash': verified, 'frames_sha_checked': sha_checked,
+        'failures': failures,
         'colors': {c: sum(v['colors'][c] for v in inst.values()) for c in ['red', 'blue', 'green']},
         'host_cpu_pct_all_vcpus': 100 * (c1[0] - c0[0]) / max(1, c1[1] - c0[1]),
         'sable_cpu_pct_of_host': 100 * sable_cpu_s / dur / ncpu,
@@ -392,7 +470,7 @@ def run(o):
         shutil.rmtree(o.work, ignore_errors=True)
     brief = {k: summary[k] for k in ['n', 'fps_per_instance', 'latency_ms', 'host_cpu_pct_all_vcpus', 'sable_cpu_pct_of_host',
                                      'driver_cpu_pct_of_host', 'sable_cpu_ms_per_frame', 'rss_mib_per_instance', 'mem_available_mib',
-                                     'frames_checked', 'frames_verified_pixels_and_hash', 'sustains_30fps']}
+                                     'frames_checked', 'frames_verified_pixels_and_hash', 'frames_sha_checked', 'sustains_30fps']}
     brief['failures'] = len(failures)
     print(json.dumps(brief), flush=True)
     return summary
@@ -411,6 +489,9 @@ def main():
     p.add_argument('--app', default='FirstFrame-Os-llvm')
     p.add_argument('--plist', type=Path, default=ROOT / 'modules/sable/fixtures/apps/FirstFrame/Info.bplist')
     p.add_argument('--budget', type=int, default=10 ** 15)
+    p.add_argument('--present', choices=['files', 'ring'], default='files')
+    p.add_argument('--slots', type=int, default=4, help='ring slots per instance')
+    p.add_argument('--sha-every', type=int, default=30, help='ring: Sable hashes every Kth frame, the driver checks it (0: never)')
     p.add_argument('--per-worker', type=int, default=8)
     p.add_argument('--workdir', default='/dev/shm')
     p.add_argument('--out', type=Path, required=True)

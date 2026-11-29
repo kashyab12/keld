@@ -322,6 +322,68 @@ pub struct FileHost {
     pub input: Box<dyn BufRead>,
     pub presented: u32,
     pub events: Vec<String>,
+    /// When set, frames go to a shared-memory ring instead of files.
+    pub ring: Option<FrameRing>,
+}
+
+/// Shared-memory frame ring for drivers that map the frames directly.
+///
+/// File layout (little endian): a 4096-byte header, then `slots` frames of
+/// HEIGHT * STRIDE bytes. Header: b"SABLRING", u32 version (1), width, height,
+/// stride, slots; at offset 64 + 8 * k, u64 number of the frame now in slot k.
+/// Frame n goes to slot (n - 1) % slots: pixels first, then the slot's frame
+/// number, then one line "n slot [sha256]\n" on the notify pipe. A reader that
+/// sees the slot number unchanged before and after copying has a whole frame.
+/// The SHA-256 is computed only for every `sha_every`-th frame (0: never).
+pub struct FrameRing {
+    pub file: std::fs::File,
+    pub notify: std::fs::File,
+    pub slots: u32,
+    pub sha_every: u32,
+}
+pub const RING_HEADER: u64 = 4096;
+impl FrameRing {
+    pub fn create(path: &str, notify: std::fs::File, slots: u32, sha_every: u32) -> Result<Self> {
+        if !(1..=64).contains(&slots) {
+            return Err("frame ring slots must be 1..64".into());
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        file.set_len(RING_HEADER + slots as u64 * STRIDE * HEIGHT)
+            .map_err(|e| e.to_string())?;
+        let mut header = b"SABLRING".to_vec();
+        for v in [1, WIDTH as u32, HEIGHT as u32, STRIDE as u32, slots] {
+            header.extend_from_slice(&v.to_le_bytes());
+        }
+        std::os::unix::fs::FileExt::write_all_at(&file, &header, 0).map_err(|e| e.to_string())?;
+        Ok(Self {
+            file,
+            notify,
+            slots,
+            sha_every,
+        })
+    }
+    fn present(&mut self, n: u32, pixels: &[u8]) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let slot = (n - 1) % self.slots;
+        let at = RING_HEADER + slot as u64 * STRIDE * HEIGHT;
+        let err = |e: std::io::Error| e.to_string();
+        self.file.write_all_at(pixels, at).map_err(err)?;
+        self.file
+            .write_all_at(&(n as u64).to_le_bytes(), 64 + 8 * slot as u64)
+            .map_err(err)?;
+        let mut line = format!("{n} {slot}");
+        if self.sha_every != 0 && n % self.sha_every == 0 {
+            line = format!("{line} {}", hex(&sha256(pixels)));
+        }
+        line.push('\n');
+        self.notify.write_all(line.as_bytes()).map_err(err)
+    }
 }
 impl Host for FileHost {
     fn scene_delegate(&mut self) -> Result<String> {
@@ -332,6 +394,9 @@ impl Host for FileHost {
             return Err("frame count cap reached".into());
         }
         self.presented += 1;
+        if let Some(ring) = &mut self.ring {
+            return ring.present(self.presented, pixels);
+        }
         let stem = self.frames.join(format!("{:04}", self.presented));
         let digest = hex(&sha256(pixels));
         std::fs::write(stem.with_extension("rgba"), pixels).map_err(|e| e.to_string())?;
@@ -380,6 +445,30 @@ mod tests {
             hex(&sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+    #[test]
+    fn frame_ring_layout_and_hash_on_request() {
+        let dir = std::env::temp_dir().join(format!("sable-ring-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ring, notify) = (dir.join("ring"), dir.join("notify"));
+        let file = std::fs::File::create(&notify).unwrap();
+        let mut r = FrameRing::create(ring.to_str().unwrap(), file, 2, 2).unwrap();
+        let frame = |b: u8| vec![b; (STRIDE * HEIGHT) as usize];
+        for (n, b) in [(1, 7u8), (2, 8), (3, 9)] {
+            r.present(n, &frame(b)).unwrap();
+        }
+        let data = std::fs::read(&ring).unwrap();
+        assert_eq!(&data[..8], b"SABLRING");
+        assert_eq!(data.len() as u64, RING_HEADER + 2 * STRIDE * HEIGHT);
+        let slot = |k: usize| u64::from_le_bytes(data[64 + 8 * k..72 + 8 * k].try_into().unwrap());
+        assert_eq!((slot(0), slot(1)), (3, 2));
+        let at = |k: u64| (RING_HEADER + k * STRIDE * HEIGHT) as usize;
+        assert!(data[at(0)..at(1)].iter().all(|&b| b == 9));
+        assert!(data[at(1)..].iter().all(|&b| b == 8));
+        let lines = std::fs::read_to_string(&notify).unwrap();
+        let want = format!("1 0\n2 1 {}\n3 0\n", hex(&sha256(&frame(8))));
+        assert_eq!(lines, want);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn events_are_strict() {
