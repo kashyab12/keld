@@ -1,0 +1,5 @@
+instructions=464804 syscalls=91 exit=0 x9=7
+instructions=131454 syscalls=91 exit=0 x9=8191039078664930140
+instructions=91 syscalls=91 exit=0 x9=7
+instructions=91 syscalls=91 exit=0 x9=8191039078664930140
+HFA fixture byte-exact: interp native x O0/Os.

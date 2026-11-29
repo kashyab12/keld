@@ -48,14 +48,28 @@ fn main() {
     };
     let (interp, interp_s) = median(Engine::Interp);
     let (mut native, native_s) = median(Engine::Native);
+    let mut sites = std::collections::BTreeMap::new();
+    for (_, why) in Prepared::with_engine(&image, Engine::Native)
+        .unwrap()
+        .native()
+        .unwrap()
+        .sites()
+    {
+        *sites.entry(format!("{why:?}")).or_insert(0) += 1;
+    }
     let instructions = budget - interp.cpu.remaining;
     native.cpu.remaining = interp.cpu.remaining;
     assert_eq!(native, interp, "native outcome differs from interp");
     println!(
-        "{{\"program\":{path:?},\"samples\":{samples},\"interp_instructions\":{instructions},\"equal_outcome\":true,\"interp_ms\":{:.4},\"native_ms\":{:.4},\"speedup\":{:.1}}}",
+        "{{\"program\":{path:?},\"samples\":{samples},\"interp_instructions\":{instructions},\"equal_outcome\":true,\"interp_ms\":{:.4},\"native_ms\":{:.4},\"speedup\":{:.1},\"trap_sites\":{{{}}}}}",
         interp_s * 1e3,
         native_s * 1e3,
-        interp_s / native_s
+        interp_s / native_s,
+        sites
+            .iter()
+            .map(|(k, v)| format!("\"{k}\":{v}"))
+            .collect::<Vec<_>>()
+            .join(",")
     );
 }
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]

@@ -1,0 +1,2 @@
+{"program":"artifacts/fp/hfa-O0.macho","samples":51,"interp_instructions":464804,"equal_outcome":true,"interp_ms":4.4941,"native_ms":0.1413,"speedup":31.8}
+{"program":"artifacts/fp/hfa-Os.macho","samples":51,"interp_instructions":131454,"equal_outcome":true,"interp_ms":1.1670,"native_ms":0.1041,"speedup":11.2}

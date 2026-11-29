@@ -1,0 +1,4 @@
+Linux 7.0.14-orbstack-00380-ga7e0a2dc9535 aarch64
+14
+4096
+rustc 1.100.0 (0ef1bc386 2026-11-09)

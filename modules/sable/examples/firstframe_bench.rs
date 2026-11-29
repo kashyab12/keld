@@ -119,6 +119,10 @@ fn main() {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let native = Prepared::with_engine(&image, sable::engine::Engine::Native).unwrap();
+        let mut sites = std::collections::BTreeMap::new();
+        for (_, why) in native.native().unwrap().sites() {
+            *sites.entry(format!("{why:?}")).or_insert(0) += 1;
+        }
         let (native_startup, _, native_startup_seconds) = run(&native, 0, false);
         let (_, _, native_seconds) = run(&native, taps, false);
         let (mut native_outcome, native_frames, _) = run(&native, taps, true);
@@ -129,9 +133,14 @@ fn main() {
         let interp_ms = (seconds - startup_seconds) * 1e3 / taps as f64;
         let native_ms = (native_seconds - native_startup_seconds) * 1e3 / taps as f64;
         println!(
-            "{{\"engine\":\"native\",\"taps\":{taps},\"equal_outcome_and_frames\":true,\"startup_ms\":{:.2},\"ms_per_frame\":{native_ms:.4},\"speedup_vs_interp\":{:.1}}}",
+            "{{\"engine\":\"native\",\"taps\":{taps},\"equal_outcome_and_frames\":true,\"startup_ms\":{:.2},\"ms_per_frame\":{native_ms:.4},\"speedup_vs_interp\":{:.1},\"trap_sites\":{{{}}}}}",
             native_startup_seconds * 1e3,
-            interp_ms / native_ms
+            interp_ms / native_ms,
+            sites
+                .iter()
+                .map(|(k, v)| format!("\"{k}\":{v}"))
+                .collect::<Vec<_>>()
+                .join(",")
         );
     }
 }
