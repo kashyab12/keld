@@ -7,7 +7,3 @@ description = "Sable's product layer: device daemon, HTTP/JSON API, MCP server a
 repository = "https://github.com/kashyab12/keld"
 
 [dependencies]
-
-[[bin]]
-name = "sabled"
-path = "src/main.rs"

@@ -1,0 +1,82 @@
+# Deploying Sable
+
+The [Dockerfile](../Dockerfile) builds a small image (Debian slim with two
+binaries, Sable's own UI-profile providers and the FirstFrame example) for
+linux/arm64 and linux/amd64. It contains no Apple files.
+
+```sh
+docker buildx build --platform linux/arm64,linux/amd64 -t sable .
+docker run -d -p 127.0.0.1:7480:7480 -e SABLE_TOKEN=change-me -v sable-data:/data sable
+```
+
+## What it needs from the host
+
+- **No privileges.** It runs as uid 10001, works with `--cap-drop ALL` and
+  `--security-opt no-new-privileges`, and needs no devices, KVM or GPU. Guest
+  confinement is the engine's own seccomp filter, which an unprivileged process
+  installs for itself. The container runtime's default seccomp profile has to
+  allow `seccomp(2)`, as Docker's and containerd's defaults do.
+- **CPU architecture decides the engine.** Native on arm64, jit on x86_64. The
+  real iOS runtime backend needs arm64.
+- **`/dev/shm`** for the frame rings: 4 slots of 1.3 MB per running app.
+  Docker's default 64 MB holds about 12 apps. Raise it with `--shm-size` for
+  more.
+- **State** lives in `SABLE_HOME` (`/data` in the image): devices, installed
+  apps, logs, imported runtimes.
+- **Network.** One TCP port (7480). Off loopback the daemon requires a bearer
+  token.
+
+## Apple's runtime: mount or import at first start, never bake
+
+Sable cannot ship Apple's iOS Simulator runtime, and you must not put one in an
+image you distribute. You can make it available in two ways:
+
+```sh
+# Mount read-only, register by reference (nothing is copied):
+docker run -d -v "/path/to/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot":/sim/root:ro \
+  -v /path/to/hostlib:/sim/hostlib:ro -e SABLE_TOKEN=... sable
+docker exec <ctr> sable runtime import /sim/root --reference --host-libs /sim/hostlib --accept-apple-license
+
+# Or copy into the /data volume once:
+docker exec <ctr> sable runtime import /mnt/iOS.simruntime --host-libs /mnt/hostlib --accept-apple-license
+```
+
+`hostlib` holds `libsystem_kernel.dylib`, `libsystem_platform.dylib` and
+`libsystem_pthread.dylib` from a Mac's `/usr/lib/system`. A simulator process
+loads them from the host. Copy mode skips the runtime's built-in apps
+(`Applications/`, about 1 GB) unless you pass `--with-apps`.
+
+## Sandbox platforms
+
+Sable is one unprivileged process tree per host. It needs no nested
+virtualisation, which makes it a good fit for sandbox platforms. What follows
+is how each platform maps on. None of these platforms has been run end to end
+yet.
+
+- **Firecracker microVMs.** Boot a minimal Linux guest and run `sabled` (or the
+  container) in it. A VM can hold several devices. The repository's density
+  work ([sandbox-design.md](sandbox-design.md),
+  [evidence/density](../evidence/density/RESULTS.md)) used 150 concurrent CPU
+  microVMs. Pass the runtime in as a read-only virtio block device and use
+  `--reference`.
+- **E2B.** Build a custom template from this Dockerfile and start `sabled` in
+  the template's start command. Agents inside the sandbox use `sable mcp` or
+  `http://127.0.0.1:7480`. Expose 7480 with a token for agents outside it.
+- **Modal.** Use the image as a Modal image with `sabled` in a `@modal.web_server`
+  on port 7480. Put the runtime in a Modal Volume and import it with `--reference`.
+- **Fly Machines.** Deploy the image with `internal_port = 7480` and set
+  `SABLE_TOKEN` as a secret. Use arm64 machines for the native engine.
+- **Kubernetes.** A Deployment, or a StatefulSet with a PVC at `/data`, using
+  `securityContext: {runAsNonRoot: true, runAsUser: 10001,
+  allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}`. Back
+  `/dev/shm` with an `emptyDir: {medium: Memory}` sized for the app count.
+  Health check: `GET /v1/health`. Mount the runtime from a read-only volume and
+  register it from an init container or a postStart hook.
+
+## Many devices on one host
+
+One daemon manages any number of devices, each with its own engine process,
+FIFOs and ring. Create them with `sable device create NAME` or `start_phone`.
+The engine's fleet measurements ([native-arm.md](native-arm.md),
+`scripts/fleet`) apply, because the daemon reads the same ring the fleet
+driver reads.

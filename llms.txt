@@ -1,0 +1,24 @@
+# Sable
+
+> Open-source (MIT) runtime for iOS simulator apps on Linux (arm64, x86_64) and macOS, with a daemon, HTTP/JSON API, MCP server and CLI for developers and agents. Screenshots and coordinates are in iOS points. Actions return fresh screenshots. Operations a runtime cannot do yet return `not_supported` and are never faked.
+
+Today the built-in `sable-profile` runtime runs apps written against Sable's own UIKit subset (the FirstFrame example), with screenshot, tap, long press, MJPEG/WebSocket streaming and logs. Apple's real iOS runtime is imported by the user. On Linux arm64 it launches unmodified apps to their run loop, but frames and input are not available yet.
+
+## Use
+
+- [Quick start](docs/quickstart.md): `sable run FirstFrame.app`, `sable screenshot`, `sable tap X Y`, connecting an MCP client
+- [AGENTS.md](AGENTS.md): the agent loop, conventions and error meanings
+- [API](docs/api.md): HTTP routes, MCP tools, errors, how the daemon drives the engine
+- [Support matrix](docs/support-matrix.md): what works per runtime and host
+
+## Deploy
+
+- [Deploying](docs/deploy.md): unprivileged container, Apple runtime mounted or imported at first start, Firecracker/E2B/Modal/Fly/Kubernetes notes
+- [Dockerfile](Dockerfile)
+
+## Engine
+
+- [Real iOS runtime](docs/real-runtime.md): Apple's simulator runtime on Linux arm64, status and milestones
+- [FirstFrame](docs/firstframe.md): the UI profile, frame ring and input FIFO
+- [Native ARM64](docs/native-arm.md): direct execution on arm64 hosts
+- [README](README.md)

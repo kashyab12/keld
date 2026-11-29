@@ -22,7 +22,9 @@ type ModeT = u16;
 type ModeT = u32;
 unsafe extern "C" {
     fn mkfifo(path: *const std::ffi::c_char, mode: ModeT) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
 }
+const SIGTERM: i32 = 15;
 
 pub fn make_fifo(path: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(path);
@@ -213,6 +215,14 @@ impl Instance {
         std::fs::create_dir_all(s.home).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(s.cache).map_err(|e| e.to_string())?;
         let (out, err) = log_files(s.log)?;
+        if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(s.log) {
+            let _ = writeln!(
+                log,
+                "[sabled] launch {bundle_id}: {} (real iOS runtime at {})",
+                s.executable.display(),
+                s.root.display()
+            );
+        }
         let mut cmd = Command::new(s.engine_bin);
         cmd.arg("sim")
             .arg("--root")
@@ -351,11 +361,15 @@ impl Instance {
         Ok(())
     }
 
-    /// Ask the app to quit (profile: quit event), then kill after `grace`.
+    /// Ask the app to quit (profile: the quit event; otherwise SIGTERM), then
+    /// SIGKILL after `grace`.
     pub fn terminate(&self, grace: Duration) {
         if self.exited().is_none() {
             if let Some(input) = &self.input {
                 let _ = input.lock().unwrap().write_all(b"{\"type\":\"quit\"}\n");
+            } else {
+                // SAFETY: plain syscall on our own child's pid.
+                unsafe { kill(self.pid as i32, SIGTERM) };
             }
             let deadline = Instant::now() + grace;
             let mut p = self.progress.lock().unwrap();
