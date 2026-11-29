@@ -73,6 +73,7 @@ fn spawn_guest(regs: GuestRegs, port: u32, workq: bool, stack: (u64, u64), servi
                 t.stack = stack;
                 t.pthread = regs.x[0];
                 t.servicing = servicing;
+                t.manager = regs.x[4] & 0x0010_0000 != 0;
             });
             if let Some(Some(mach::Port { kind: mach::Kind::Thread(tid), .. })) =
                 mach::SPACE.lock().unwrap().as_mut().map(|s| s.ports.get_mut(&port))
@@ -196,6 +197,9 @@ pub fn wq_deliver_workloop(id: i64, events: Vec<super::kq::Kev>) {
 /// WQOPS_THREAD_RETURN: park until there is work, then re-enter _pthread_wqthread.
 fn wq_park(frame: &mut Frame) -> Ret {
     super::kq::release_owner(unsafe { sys::gettid() });
+    if super::cur(|t| std::mem::take(&mut t.manager)) {
+        super::kq::manager_done();
+    }
     let mut item = {
         let mut wq = WQ.lock().unwrap();
         wq.idle += 1;
@@ -207,7 +211,10 @@ fn wq_park(frame: &mut Frame) -> Ret {
         }
     };
     item.flags |= 0x0002_0000; // REUSE
-    super::cur(|t| t.servicing = item.kqid);
+    super::cur(|t| {
+        t.servicing = item.kqid;
+        t.manager = item.flags & 0x0010_0000 != 0;
+    });
     let (port, stack_lo) = super::cur(|t| (t.port, t.stack.0));
     let r = wq_regs(stack_lo, port, &item);
     for i in 0..6 {
@@ -237,7 +244,7 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                     wr32(d + 44, 0x100); // mutex_default_policy: use ulock
                 }
             }
-            crate::trace!("bsdthread_register start={:#x} wq={:#x} pthsize={:#x} tsd_off={:#x}", a[0], a[1], a[2], TSD_OFFSET.load(Ordering::Relaxed));
+            crate::trace!("bsdthread_register start={:#x} wq={:#x} pthsize={:#x} tsd_off={:#x} data={:02x?}", a[0], a[1], a[2], TSD_OFFSET.load(Ordering::Relaxed), super::rd_bytes(a[3], a[4] as usize));
             Ret::Ok(0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x80 | 0x4000_0000)
         }
         360 => {
@@ -298,6 +305,28 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                 }
             }
         }
+        301 => psynch_mutexwait(a[0]),
+        302 => {
+            psynch_wake(a[0], 1);
+            Ret::Ok(0)
+        }
+        303 => {
+            // cvbroad(cv, cvlsgen, cvudgen = U<<32 | diffgen, flags, mutex, mugen, tid)
+            let n = ((a[2] & 0xffff_ffff) as u32 >> 8).max(1);
+            psynch_wake(a[0], n);
+            Ret::Ok(0)
+        }
+        304 => {
+            psynch_wake(a[0], 1);
+            Ret::Ok(0)
+        }
+        305 => psynch_cvwait(a),
+        312 => {
+            if let Some(m) = PSYNCH.lock().unwrap().as_mut() {
+                m.remove(&a[0]);
+            }
+            Ret::Ok(0)
+        }
         515 | 544 => ulock_wait(n, a),
         516 => ulock_wake(a),
         478 => Ret::Ok(0), // bsdthread_ctl: QoS overrides are advisory here
@@ -306,6 +335,67 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             Ret::Err(78)
         }
     }
+}
+
+/// psynch (pthread mutexes that are not ulock-based, and condition
+/// variables): per-address wakeup tokens. libpthread re-checks its own
+/// sequence words after every return, so a wakeup is a hint; tokens make a
+/// wake that races ahead of its waiter (a prepost) not get lost.
+static PSYNCH: Mutex<Option<std::collections::HashMap<u64, u32>>> = Mutex::new(None);
+static PSYNCH_CV: Condvar = Condvar::new();
+const PTHRW_INC: u64 = 0x100;
+
+fn psynch_wake(addr: u64, n: u32) {
+    let mut g = PSYNCH.lock().unwrap();
+    *g.get_or_insert_with(Default::default).entry(addr).or_insert(0) += n;
+    PSYNCH_CV.notify_all();
+}
+
+/// Wait for a token; `None` timeout waits forever. Returns false on timeout.
+fn psynch_take(addr: u64, timeout_ns: Option<u64>) -> bool {
+    let deadline = timeout_ns.map(|t| std::time::Instant::now() + std::time::Duration::from_nanos(t));
+    let mut g = PSYNCH.lock().unwrap();
+    loop {
+        let m = g.get_or_insert_with(Default::default);
+        if let Some(c) = m.get_mut(&addr) {
+            if *c > 0 {
+                *c -= 1;
+                if *c == 0 {
+                    m.remove(&addr);
+                }
+                return true;
+            }
+        }
+        let wait = match deadline {
+            Some(d) => {
+                let now = std::time::Instant::now();
+                if now >= d {
+                    return false;
+                }
+                d - now
+            }
+            None => std::time::Duration::from_millis(100),
+        };
+        g = PSYNCH_CV.wait_timeout(g, wait).unwrap().0;
+    }
+}
+
+fn psynch_mutexwait(addr: u64) -> Ret {
+    // spurious returns are fine (the caller retries); bound the wait so a
+    // wakeup the kernel would have given via its own queue cannot be missed
+    psynch_take(addr, Some(20_000_000));
+    Ret::Ok(0)
+}
+
+/// cvwait(cv, cvlsgen, cvugen, mutex, mugen, flags, sec, nsec)
+fn psynch_cvwait(a: &[u64; 8]) -> Ret {
+    let (cv, mutex, sec, nsec) = (a[0], a[3], a[6] as i64, a[7] as u32 & 0x3fff_ffff);
+    if mutex != 0 {
+        // _PTHREAD_MTX_OPT_NOTIFY: the kernel wakes the mutex's next waiter
+        psynch_wake(mutex, 1);
+    }
+    let timeout = if sec == 0 && nsec == 0 { None } else { Some(sec.max(0) as u64 * 1_000_000_000 + nsec as u64) };
+    if psynch_take(cv, timeout) { Ret::Ok(PTHRW_INC) } else { Ret::Err(60) }
 }
 
 const FUTEX_WAIT_PRIVATE: u64 = 128;

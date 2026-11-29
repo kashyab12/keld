@@ -12,7 +12,8 @@ unsafe extern "C" {
     pub fn madvise(addr: *mut c_void, len: size_t, advice: c_int) -> c_int;
     pub fn syscall(n: c_long, ...) -> c_long;
     pub fn __errno_location() -> *mut c_int;
-    pub fn sigaction(sig: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
+    // same signature as native/: one declaration per symbol in the crate
+    pub fn sigaction(sig: c_int, act: *const u8, old: *mut u8) -> c_int;
     pub fn sigaltstack(ss: *const StackT, old: *mut StackT) -> c_int;
     pub fn pthread_sigmask(how: c_int, set: *const u64, old: *mut u64) -> c_int;
     pub fn _exit(code: c_int) -> !;

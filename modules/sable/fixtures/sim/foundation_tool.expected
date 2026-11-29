@@ -1,0 +1,15 @@
+string: sable-42-3.142 len=14 upper=SABLE-42-3.142
+split: 3 last=gamma has-beta=1
+unicode: naïve café 日本 chars=13 utf8=19
+array: 1 3 5 7 9 sum=25 max=9
+filtered: 5,9,7
+dict: alpha=1 beta=2 mu=12 zeta=26 count=4
+date: 2023-11-14T22:13:20.250 Tuesday November
+later: 2023-12-24T22:13:20.250 Sunday December interval=3456000
+iso: 2023-11-14T22:13:20Z
+json: {"name":"sable","nested":{"ok":true,"pi":3.5},"tags":["ios","linux"],"version":1}
+json-back: name=sable tags=2 ok=1 err=(null)
+opqueue: 8 first=500500 last=32004000
+dispatch: total=299995
+group: hits=10
+autorelease: 7890

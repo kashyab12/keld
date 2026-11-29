@@ -467,11 +467,8 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         93 | 407 | 394 | 395 => select(a),
         230 | 417 => lx(nr::PPOLL, [a[0], a[1], if (a[2] as i32) < 0 { 0 } else { ms_ts(a[2]) }, 0, 8, 0]),
         97 | 98 | 104 | 105 | 106 | 30 | 31 | 32 | 133 | 29 | 118 | 134 | 135 | 27 | 28 | 409 | 413 | 403 | 404 | 401
-        | 402 => {
-            super::note("bsd", n as i64, false);
-            super::log(&format!("socket call {n} ({}) unsupported", super::names::bsd(n)));
-            return Ret::Err(47);
-        }
+        | 402 => super::socket::call(n, a),
+        286 => Ret::Err(3), // gettid: no per-thread credentials assumed (ESRCH), as on a stock kernel
         _ => {
             super::unimplemented("bsd", n as i64, super::names::bsd(n), frame);
             return Ret::Err(78);
@@ -744,6 +741,14 @@ fn proc_info(a: &[u64; 8]) -> Ret {
             put(&d)
         }
         (2, 4) => put(&vec![0u8; 96]), // PROC_PIDTASKINFO
+        (5, 2) => {
+            // PROC_INFO_CALL_SETCONTROL / PROC_SELFSET_THREADNAME: name the host thread too
+            let name = super::read_cstr(buf);
+            let mut n: Vec<u8> = name.bytes().take(15).collect();
+            n.push(0);
+            unsafe { sys::prctl(15, n.as_ptr() as u64, 0u64, 0u64, 0u64) };
+            Ret::Ok(0)
+        }
         _ => {
             super::note("proc_info", ((call << 16) | flavor) as i64, false);
             super::log(&format!("proc_info: unsupported call {call} flavor {flavor}"));

@@ -156,10 +156,10 @@ pub fn install_handlers() {
             flags: (sys::SA_SIGINFO | sys::SA_ONSTACK) as i32,
             restorer: 0,
         };
-        unsafe { sys::sigaction(sig, &act, std::ptr::null_mut()) };
+        unsafe { sys::sigaction(sig, &act as *const SigAction as *const u8, std::ptr::null_mut()) };
     }
     let ign = SigAction { handler: 1, mask: [0; 16], flags: 0, restorer: 0 };
-    unsafe { sys::sigaction(sys::SIGPIPE, &ign, std::ptr::null_mut()) };
+    unsafe { sys::sigaction(sys::SIGPIPE, &ign as *const SigAction as *const u8, std::ptr::null_mut()) };
 }
 
 pub fn unblock_all() {

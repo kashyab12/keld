@@ -22,6 +22,7 @@ pub mod loader;
 pub mod mach;
 pub mod mem;
 pub mod names;
+pub mod socket;
 pub mod sys;
 pub mod thread;
 pub mod trap;
@@ -68,13 +69,14 @@ pub struct Thread {
     pub special_reply: u32,
     pub servicing: i64,
     pub in_call: bool,
+    pub manager: bool,
     pub call: u64,
     pub call_fp: u64,
     pub call_pc: u64,
 }
 
 thread_local! {
-    pub static CUR: RefCell<Thread> = const { RefCell::new(Thread { port: 0, tsd: 0, pthread: 0, linux_tid: 0, workq: false, stack: (0, 0), special_reply: 0, servicing: 0, in_call: false, call: 0, call_fp: 0, call_pc: 0 }) };
+    pub static CUR: RefCell<Thread> = const { RefCell::new(Thread { port: 0, tsd: 0, pthread: 0, linux_tid: 0, workq: false, stack: (0, 0), special_reply: 0, servicing: 0, in_call: false, manager: false, call: 0, call_fp: 0, call_pc: 0 }) };
 }
 
 pub fn cur<R>(f: impl FnOnce(&mut Thread) -> R) -> R {

@@ -165,6 +165,8 @@ const NOTE_WL_SYNC_IPC: u32 = 0x8000_0000;
 struct State {
     kqs: HashMap<i64, Kq>,
     service: bool,
+    /// XNU runs at most one event-manager thread at a time.
+    manager_active: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -172,7 +174,7 @@ static CV: Condvar = Condvar::new();
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap();
-    let s = g.get_or_insert_with(|| State { kqs: HashMap::new(), service: false });
+    let s = g.get_or_insert_with(|| State { kqs: HashMap::new(), service: false, manager_active: false });
     f(s)
 }
 
@@ -440,11 +442,15 @@ fn service() {
     loop {
         let s = g.as_mut().unwrap();
         let mut wait = std::time::Duration::from_millis(500);
+        let manager_busy = s.manager_active;
         if let Some(kq) = s.kqs.get_mut(&WORKQ_KQ) {
             // the event manager gets EVFILT_USER manager knotes; everything else goes to kevent threads
-            let mgr = collect(kq, 16, 0, |n| n.kev.qos & MANAGER_FLAG != 0);
+            let mgr = if manager_busy { vec![] } else { collect(kq, 16, 0, |n| n.kev.qos & MANAGER_FLAG != 0) };
             let rest = collect(kq, 16, -1, |n| n.kev.qos & MANAGER_FLAG == 0);
             if !mgr.is_empty() || !rest.is_empty() {
+                if !mgr.is_empty() {
+                    s.manager_active = true;
+                }
                 drop(g);
                 crate::trace!("kq: deliver manager={mgr:?} kevent={rest:?}");
                 if !mgr.is_empty() {
@@ -573,6 +579,12 @@ fn ensure_service() {
     if start {
         super::thread::spawn_host("kqueue", service);
     }
+}
+
+/// The event manager thread parked.
+pub fn manager_done() {
+    with(|s| s.manager_active = false);
+    poke();
 }
 
 /// A workqueue thread finished with the events it was given.
