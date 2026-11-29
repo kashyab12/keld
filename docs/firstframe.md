@@ -54,6 +54,17 @@ The host services are SVC stubs exported by the UIKit provider; each origin is c
   a fixed 32-byte record (kind, sequence, x, y, reserved). Accepted events are
   touch began/ended with finite in-bounds x and y, and quit. Anything else rejects.
 
+For many concurrent instances, `--frame-ring FILE --frame-notify FIFO` replaces
+the frame files with a shared-memory ring (put FILE on /dev/shm). Each present
+copies the guest's bytes unchanged into slot `(n - 1) % slots` (`--frame-slots`,
+default 4), then records n in the slot header and writes `n slot` to the FIFO.
+SHA-256 is computed only when asked: `--frame-sha-every K` appends it to every
+Kth line (default never). The layout is documented on `ui::FrameRing`. Profiling
+100 instances on c7i.16xlarge showed the always-on SHA-256 at 72% of host CPU;
+with the ring, Sable's CPU per frame fell from 5.3 ms to about 0.5 ms.
+`scripts/fleet/fleet.py --present ring` reads frames from the ring and checks
+every pixel of every frame.
+
 ```sh
 bash scripts/build-firstframe.sh
 cargo build --release

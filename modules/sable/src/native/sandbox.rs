@@ -17,6 +17,7 @@ pub const ALLOWED: &[(u32, &str)] = &[
     (276, "renameat2"),
     (63, "read"),
     (64, "write"),
+    (68, "pwrite64"), // FileHost frame ring (--frame-ring)
     (65, "readv"),
     (66, "writev"),
     (62, "lseek"),

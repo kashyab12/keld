@@ -20,9 +20,22 @@ fn execute() -> Result<u8> {
     let mut libraries = Vec::new();
     let mut main_entry = false;
     let (mut plist, mut input, mut frames) = (None, None, None);
+    let (mut ring, mut notify, mut slots, mut sha_every) = (None, None, 4u32, 0u32);
     let mut raw = std::env::args();
     while let Some(arg) = raw.next() {
-        if matches!(arg.as_str(), "--info-plist" | "--input" | "--frames") {
+        if matches!(
+            arg.as_str(),
+            "--frame-ring" | "--frame-notify" | "--frame-slots" | "--frame-sha-every"
+        ) {
+            let value = raw.next().ok_or(format!("{arg} requires a value"))?;
+            let number = || value.parse::<u32>().map_err(|e| format!("{arg}: {e}"));
+            match arg.as_str() {
+                "--frame-ring" => ring = Some(value.clone()),
+                "--frame-notify" => notify = Some(value.clone()),
+                "--frame-slots" => slots = number()?,
+                _ => sha_every = number()?,
+            }
+        } else if matches!(arg.as_str(), "--info-plist" | "--input" | "--frames") {
             let value = raw.next().ok_or(format!("{arg} requires a path"))?;
             match arg.as_str() {
                 "--info-plist" => plist = Some(value),
@@ -39,7 +52,7 @@ fn execute() -> Result<u8> {
         }
     }
     if args.len() < 3 {
-        return Err("usage: sable inspect FILE | sable run FILE [interp|jit|native] [BUDGET] [--main] [--info-plist P --input FIFO --frames DIR] | sable bench FILE [PAIRS]".into());
+        return Err("usage: sable inspect FILE | sable run FILE [interp|jit|native] [BUDGET] [--main] [--info-plist P --input FIFO --frames DIR [--frame-ring FILE --frame-notify FIFO [--frame-slots N] [--frame-sha-every K]]] | sable bench FILE [PAIRS]".into());
     }
     let main = std::fs::read(&args[2]).map_err(|e| e.to_string())?;
     let link = if main_entry {
@@ -81,12 +94,26 @@ fn execute() -> Result<u8> {
                     let data = std::fs::read(plist).map_err(|e| e.to_string())?;
                     let input = std::fs::File::open(input).map_err(|e| e.to_string())?;
                     std::fs::create_dir_all(&frames).map_err(|e| e.to_string())?;
+                    let ring = match (ring, notify) {
+                        (None, None) => None,
+                        (Some(path), Some(notify)) => {
+                            let notify = std::fs::OpenOptions::new()
+                                .write(true)
+                                .open(notify)
+                                .map_err(|e| e.to_string())?;
+                            Some(sable::ui::FrameRing::create(
+                                &path, notify, slots, sha_every,
+                            )?)
+                        }
+                        _ => return Err("--frame-ring and --frame-notify go together".into()),
+                    };
                     let mut host = sable::ui::FileHost {
                         scene: sable::ui::scene_delegate_from_bplist(&data)?,
                         frames: frames.into(),
                         input: Box::new(std::io::BufReader::new(input)),
                         presented: 0,
                         events: Vec::new(),
+                        ring,
                     };
                     sandbox(engine)?;
                     prepared.run_ui(budget, &mut host)?

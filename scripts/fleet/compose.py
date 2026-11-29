@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compose a 10x10 grid MP4 from the frames a fleet run's instances actually wrote.
+"""Compose a square grid MP4 (10x10 for 100, 20x20 for 400, ...) from the frames a fleet run's instances actually wrote.
 
 Input is `fleet.py run --thumbs` output: per instance, every presented frame as a
 strided 1/5 sample of Sable's own BGRA bytes (no re-rendering), with the time the
@@ -12,6 +12,8 @@ the run's measured per-second fps and host CPU.
 import argparse
 import bisect
 import json
+import math
+import platform
 from pathlib import Path
 import struct
 import subprocess
@@ -37,10 +39,14 @@ def load(path):
     while i < len(data):
         t, n, size = struct.unpack_from('<qII', data, i)
         i += 16
-        px = np.frombuffer(zlib.decompress(data[i:i + size]), np.uint8).reshape(TH, TW, 4)
+        frames.append((t, n, data[i:i + size]))  # kept compressed; decoded when shown
         i += size
-        frames.append((t, n, px[:, :, [2, 1, 0]].copy()))  # BGRA -> RGB
     return frames
+
+
+def decode(blob):
+    px = np.frombuffer(zlib.decompress(blob), np.uint8).reshape(TH, TW, 4)
+    return px[:, :, [2, 1, 0]].copy()  # BGRA -> RGB
 
 
 def fit(text, path, width, start):
@@ -63,7 +69,8 @@ def main():
     summary = json.loads((o.results / 'summary.json').read_text())
     timeline = json.loads((o.results / 'timeline.json').read_text())
     n = summary['n']
-    assert n == 100, 'the grid is 10x10'
+    cols = math.isqrt(n)
+    assert cols * cols == n, 'N must be a perfect square for the grid'
     cells = [load(o.results / f'thumbs-{i:03d}.bin') for i in range(n)]
     # thumbs.bin stamps are absolute monotonic ns; timeline arrivals are relative to
     # tap start (t0). Recover t0 from a frame present in both, so captions, phases
@@ -78,24 +85,25 @@ def main():
     end = max(c[-1][0] for c in cells)
     if o.seconds:
         end = min(end, t_start + int(o.seconds * 1e9))
-    size = o.instance_type.split('.', 1)[1]
-    header = f'100 Sable instances of the FirstFrame UIKit test app, one c7i.{size}, no GPU, frames produced by guest code'
-    assert o.instance_type.startswith('c7i.')
-    sub = 'One tiny test app, not general iOS app support. These are not iPhones. Each cell: one sable process, JIT, x86-64 Linux.'
+    header = f'{n} Sable instances of the FirstFrame UIKit test app, one {o.instance_type}, no GPU, frames produced by guest code'
+    engine = {'jit': 'JIT', 'interp': 'interpreter', 'native': 'native ARM64'}[summary['engine']]
+    present = 'shared-memory frame ring' if summary.get('present') == 'ring' else 'frame files'
+    sub = (f'One tiny test app, not general iOS app support. These are not iPhones. '
+           f'Each cell: one sable process, {engine}, {platform.machine()} Linux, {present}.')
     f_head = fit(header, FONT_BOLD, CANVAS_W - 24, 24)
     f_sub = fit(sub, FONT, CANVAS_W - 24, 18)
-    f_cell = ImageFont.truetype(MONO, 11)
+    f_cell = ImageFont.truetype(MONO, 11 if cols <= 10 else 8)
     f_cap = ImageFont.truetype(MONO, 20)
-    grid_w = 10 * TW * 1 + 11 * GAP
-    scale = 1
     # Fit the grid (78x169 cells) into the space below the header.
     header_h, footer_h = 96, 110
     avail_h = CANVAS_H - header_h - footer_h
     cell_w, cell_h = TW, TH
-    while 10 * int(cell_h * (scale + 0.25)) + 11 * GAP <= avail_h and 10 * int(cell_w * (scale + 0.25)) + 11 * GAP <= CANVAS_W:
-        scale += 0.25
+    gap = GAP if cols <= 10 else 2
+    scale = min((avail_h - (cols + 1) * gap) / (cols * cell_h), (CANVAS_W - (cols + 1) * gap) / (cols * cell_w))
+    if scale >= 1:
+        scale = math.floor(scale * 4) / 4
     cw, ch = int(cell_w * scale), int(cell_h * scale)
-    grid_w, grid_h = 10 * cw + 11 * GAP, 10 * ch + 11 * GAP
+    grid_w, grid_h = cols * cw + (cols + 1) * gap, cols * ch + (cols + 1) * gap
     gx, gy = (CANVAS_W - grid_w) // 2, header_h + (avail_h - grid_h) // 2
     samples = timeline['samples']
     warm = timeline['warmup_s']
@@ -115,8 +123,8 @@ def main():
         draw = ImageDraw.Draw(img)
         for i in range(n):
             j = bisect.bisect_right(times[i], t) - 1
-            x0 = gx + GAP + (i % 10) * (cw + GAP)
-            y0 = gy + GAP + (i // 10) * (ch + GAP)
+            x0 = gx + gap + (i % cols) * (cw + gap)
+            y0 = gy + gap + (i // cols) * (ch + gap)
             if j < 0:
                 draw.rectangle([x0, y0, x0 + cw - 1, y0 + ch - 1], fill=(40, 40, 40))
                 label = f'{i:02d} starting'
@@ -125,12 +133,13 @@ def main():
                 key = (i, j)
                 im = resized.pop(i, None)
                 if im is None or im[0] != key:
-                    im = (key, Image.fromarray(px).resize((cw, ch), Image.NEAREST))
+                    im = (key, Image.fromarray(decode(px)).resize((cw, ch), Image.NEAREST))
                 resized[i] = im
                 img.paste(im[1], (x0, y0))
                 label = f'{i:02d} f{fn}'
-            draw.rectangle([x0, y0 + ch - 14, x0 + cw - 1, y0 + ch - 1], fill=(0, 0, 0))
-            draw.text((x0 + 2, y0 + ch - 13), label, font=f_cell, fill=(255, 255, 255))
+            lh = 14 if cols <= 10 else 10
+            draw.rectangle([x0, y0 + ch - lh, x0 + cw - 1, y0 + ch - 1], fill=(0, 0, 0))
+            draw.text((x0 + 1, y0 + ch - lh + 1), label if cols <= 10 else f'{i}', font=f_cell, fill=(255, 255, 255))
         ts = t / 1e9
         recent = bisect.bisect_right(arrivals_all, t) - bisect.bisect_right(arrivals_all, t - int(1e9))
         cpu = next((s for s in samples if s['t_s'] >= ts), None)
