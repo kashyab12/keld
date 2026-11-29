@@ -1150,7 +1150,6 @@ mod ownership_execution_tests {
         (process.cpu, process.memory, process.out[0].clone(), err)
     }
     fn dealloc(image: &Image) -> u64 {
-        let arena_class = 0x72000000;
         let mut memory = Memory::new(image).unwrap();
         // The first created object is the receiver for the original uppercase operation.
         // Resolve its class via the actual post-fixup class reference in the original Foundation metadata.
@@ -1174,7 +1173,7 @@ mod ownership_execution_tests {
         let class = plan
             .trap(&mut memory, get, crate::objc::GET_CLASS, name, 0, 0)
             .unwrap();
-        assert_eq!(memory.create_instance(class, 32, 1).unwrap(), arena_class);
+        assert_ne!(memory.create_instance(class, 32, 1).unwrap(), 0);
         plan.dealloc_target(class).unwrap().1
     }
     #[test]

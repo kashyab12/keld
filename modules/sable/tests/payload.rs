@@ -1,6 +1,7 @@
 use sable::{
     engine::{Outcome, Prepared},
     macho::{Image, Segment},
+    objc::instances::Arena,
 };
 const CREATE: u32 = 0xd4000001 | (0x5ab8 << 5);
 const LOOKUP: u32 = 0xd4000001 | (0x5ab3 << 5);
@@ -127,6 +128,10 @@ fn synthetic(mut image: Image, words: Vec<u32>) -> Image {
         bytes: vec![0; 1024].into(),
         protection: 3,
     });
+    // These probes pin exact slot addresses: one 512-byte class at BASE.
+    let mut arena = Arena::with_counts([0, 0, 0, 0, 256, 0, 0], 64);
+    arena.quarantine = [0; 7];
+    image.objc.as_mut().unwrap().set_arena(arena).unwrap();
     image
 }
 fn service(i: &Image, word: u32) -> u64 {

@@ -1,4 +1,5 @@
-//! Fixed-layout guest instances with quarantined identities and stable backing.
+//! Fixed-layout guest instances: size-classed slots with FIFO free lists, scrubbing on
+//! free and reuse, a per-class quarantine, generation tags and stable host backing.
 use crate::{
     Result,
     macho::Image,
@@ -8,8 +9,9 @@ pub const BASE: u64 = 0x7200_0000;
 pub const MAX_EXTRA: u64 = 64;
 /// Slot size classes; the last one is the bounded large-object path.
 pub const CLASS_SIZES: [usize; 7] = [32, 64, 128, 256, 512, 1024, 64 * 1024];
+const CLASSES: usize = CLASS_SIZES.len();
 /// Largest supported instance extent (class size plus extra bytes).
-pub const SLOT_SIZE: usize = CLASS_SIZES[CLASS_SIZES.len() - 1];
+pub const SLOT_SIZE: usize = CLASS_SIZES[CLASSES - 1];
 
 /// Arena length with the default configuration.
 pub const LENGTH: usize = Arena::DEFAULT.length();
@@ -19,7 +21,11 @@ pub const LENGTH: usize = Arena::DEFAULT.length();
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Arena {
     /// Slots per size class (same order as `CLASS_SIZES`).
-    pub counts: [usize; CLASS_SIZES.len()],
+    pub counts: [usize; CLASSES],
+    /// Per class, how many freed slots must be waiting behind a retired slot
+    /// before it is handed out again. While a slot waits, every use of its old
+    /// identity (message, retain, release, dispose) is rejected.
+    pub quarantine: [usize; CLASSES],
     /// Deepest stack of guest dealloc continuations (nested deallocs).
     pub dealloc_depth: usize,
 }
@@ -29,14 +35,25 @@ impl Default for Arena {
     }
 }
 impl Arena {
-    pub const DEFAULT: Self = Self {
-        counts: [2048, 2048, 1024, 512, 512, 128, 16],
-        dealloc_depth: 64,
-    };
+    pub const DEFAULT: Self = Self::with_counts([2048, 2048, 1024, 512, 512, 128, 16], 64);
+    /// Counts with the default quarantine of a quarter of each class.
+    pub const fn with_counts(counts: [usize; CLASSES], dealloc_depth: usize) -> Self {
+        let mut quarantine = [0; CLASSES];
+        let mut i = 0;
+        while i < CLASSES {
+            quarantine[i] = counts[i] / 4;
+            i += 1;
+        }
+        Self {
+            counts,
+            quarantine,
+            dealloc_depth,
+        }
+    }
     pub const fn length(&self) -> usize {
         let mut total = 0;
         let mut i = 0;
-        while i < CLASS_SIZES.len() {
+        while i < CLASSES {
             total += self.counts[i] * CLASS_SIZES[i];
             i += 1;
         }
@@ -45,52 +62,59 @@ impl Arena {
     pub fn slots(&self) -> usize {
         self.counts.iter().sum()
     }
-    pub fn validate(&self) -> crate::Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.slots() == 0
             || self.slots() > 1 << 20
             || self.length() > 48 * 1024 * 1024
+            || self
+                .counts
+                .iter()
+                .zip(self.quarantine)
+                .any(|(&n, q)| n != 0 && q >= n)
             || !(1..=4096).contains(&self.dealloc_depth)
         {
             return Err("unsupported instance arena configuration".into());
         }
         Ok(())
     }
-    /// (class, first global slot, first address) of every size class.
-    fn classes(&self) -> impl Iterator<Item = (usize, usize, u64)> + '_ {
-        let mut slot = 0;
-        let mut address = BASE;
-        (0..CLASS_SIZES.len()).map(move |c| {
-            let entry = (c, slot, address);
-            slot += self.counts[c];
-            address += (self.counts[c] * CLASS_SIZES[c]) as u64;
-            entry
-        })
+}
+/// Precomputed class bounds of an arena (hot path for every instance check).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bounds {
+    /// First guest address of each class, plus the arena end.
+    starts: [u64; CLASSES + 1],
+    /// First global slot of each class.
+    firsts: [usize; CLASSES],
+}
+impl Bounds {
+    fn new(arena: &Arena) -> Self {
+        let mut starts = [BASE; CLASSES + 1];
+        let mut firsts = [0; CLASSES];
+        for c in 0..CLASSES {
+            starts[c + 1] = starts[c] + (arena.counts[c] * CLASS_SIZES[c]) as u64;
+            firsts[c] = if c == 0 {
+                0
+            } else {
+                firsts[c - 1] + arena.counts[c - 1]
+            };
+        }
+        Self { starts, firsts }
     }
-    /// Global slot and size class of an exact slot address, `Ok(None)` outside
-    /// the arena, and an error for interior pointers.
-    pub(crate) fn slot(&self, address: u64) -> crate::Result<Option<(usize, usize)>> {
-        if !(BASE..BASE + self.length() as u64).contains(&address) {
+    /// Global slot and class of an exact slot address, `Ok(None)` outside the
+    /// arena, and an error for interior pointers.
+    fn slot(&self, address: u64) -> Result<Option<(usize, usize)>> {
+        if !(BASE..self.starts[CLASSES]).contains(&address) {
             return Ok(None);
         }
-        for (c, first, start) in self.classes() {
-            let end = start + (self.counts[c] * CLASS_SIZES[c]) as u64;
-            if (start..end).contains(&address) {
-                let offset = (address - start) as usize;
-                if !offset.is_multiple_of(CLASS_SIZES[c]) {
-                    return Err("interior owned instance identity".into());
-                }
-                return Ok(Some((first + offset / CLASS_SIZES[c], c)));
-            }
+        let c = self.starts[1..].partition_point(|&end| end <= address);
+        let offset = (address - self.starts[c]) as usize;
+        if !offset.is_multiple_of(CLASS_SIZES[c]) {
+            return Err("interior owned instance identity".into());
         }
-        unreachable!()
+        Ok(Some((self.firsts[c] + offset / CLASS_SIZES[c], c)))
     }
-    fn address(&self, slot: usize) -> (u64, usize) {
-        for (c, first, start) in self.classes() {
-            if slot < first + self.counts[c] {
-                return (start + ((slot - first) * CLASS_SIZES[c]) as u64, c);
-            }
-        }
-        unreachable!()
+    fn address(&self, c: usize, slot: usize) -> u64 {
+        self.starts[c] + ((slot - self.firsts[c]) * CLASS_SIZES[c]) as u64
     }
 }
 pub(crate) const CREATE: u32 = 0xd4000001 | (0x5ab8 << 5);
@@ -164,21 +188,38 @@ pub(crate) struct Allocation {
     pub class: u64,
     pub extent: usize,
     pub lifetime: Lifetime,
-    /// Incremented every time the slot is handed out again.
+    /// Incremented every time the slot is handed out; names the identity in errors.
     pub generation: u32,
+}
+/// Allocator counters, for steady-state checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Live or finalizing instances now.
+    pub live: usize,
+    /// Most live or finalizing instances at any point.
+    pub peak: usize,
+    /// Distinct slots ever handed out (the arena's touched high-water mark).
+    pub touched: usize,
+    /// Slots handed out again from a free list.
+    pub reused: u64,
+    /// Allocations that fell through to a larger class.
+    pub spilled: u64,
+    /// Allocations refused (nil) because no class could take them.
+    pub exhausted: u64,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Allocations {
     pub arena: Arena,
+    bounds: Bounds,
     /// One row per slot (global slot index), reserved up front.
     pub rows: Vec<Allocation>,
     /// Never-used slots handed out so far, per class.
-    fresh: Vec<usize>,
-    /// Retired slots per class in retirement order. A class's fresh slots are
-    /// used first and then the oldest retired slot, which keeps every freed
-    /// identity quarantined (use-after-free and double free reject) for as long
-    /// as the class allows. Capacity is reserved and never grows.
+    fresh: [usize; CLASSES],
+    /// Retired slots per class in retirement order. Fresh slots go first, then
+    /// the oldest retired slot once `quarantine[c]` newer ones wait behind it.
+    /// Capacity is reserved up front and never grows.
     free: Vec<std::collections::VecDeque<usize>>,
+    stats: Stats,
 }
 impl Allocations {
     pub(crate) fn new(arena: Arena) -> Self {
@@ -192,20 +233,39 @@ impl Allocations {
             .collect();
         Self {
             arena,
+            bounds: Bounds::new(&arena),
             rows,
-            fresh: vec![0; CLASS_SIZES.len()],
+            fresh: [0; CLASSES],
             free: arena
                 .counts
                 .iter()
                 .map(|&n| std::collections::VecDeque::with_capacity(n))
                 .collect(),
+            stats: Stats::default(),
         }
     }
     pub(crate) fn live(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| matches!(r.lifetime, Lifetime::Live(_) | Lifetime::Finalizing))
-            .count()
+        self.stats.live
+    }
+    pub(crate) fn stats(&self) -> Stats {
+        self.stats
+    }
+    /// Global slot and class of an exact slot address (see `Bounds::slot`).
+    pub(crate) fn slot(&self, address: u64) -> Result<Option<(usize, usize)>> {
+        self.bounds.slot(address)
+    }
+    /// Slot chosen for an extent: (class, slot, fresh), or `None` when full.
+    fn choose(&self, extent: usize) -> Option<(usize, usize, bool)> {
+        let smallest = CLASS_SIZES.iter().position(|&n| n >= extent)?;
+        (smallest..CLASSES).find_map(|c| {
+            if self.fresh[c] < self.arena.counts[c] {
+                Some((c, self.bounds.firsts[c] + self.fresh[c], true))
+            } else if self.free[c].len() > self.arena.quarantine[c] {
+                Some((c, *self.free[c].front().unwrap(), false))
+            } else {
+                None
+            }
+        })
     }
 }
 impl Memory {
@@ -214,12 +274,19 @@ impl Memory {
         let Some(objects) = &self.objects else {
             return Ok(None);
         };
-        let Some((slot, _)) = objects.arena.slot(address)? else {
+        let Some((slot, _)) = objects.slot(address)? else {
             return Ok(None);
         };
         let record = &objects.rows[slot];
-        if matches!(record.lifetime, Lifetime::Unused | Lifetime::Retired) {
-            return Err("unallocated or disposed instance identity".into());
+        match record.lifetime {
+            Lifetime::Unused => return Err("unallocated instance identity".into()),
+            Lifetime::Retired => {
+                return Err(format!(
+                    "disposed instance identity (generation {} is quarantined)",
+                    record.generation
+                ));
+            }
+            _ => {}
         }
         if u64::from_le_bytes(self.read(address, 8)?.try_into().unwrap()) != record.class {
             return Err("mutated owned instance isa".into());
@@ -231,6 +298,10 @@ impl Memory {
             .instance_slot(address)?
             .map(|slot| self.objects.as_ref().unwrap().rows[slot].class))
     }
+    /// Allocator counters (`None` without an instance arena).
+    pub fn instance_stats(&self) -> Option<Stats> {
+        self.objects.as_ref().map(Allocations::stats)
+    }
     pub(crate) fn create_instance(&mut self, class: u64, size: usize, extra: u64) -> Result<u64> {
         if !(8..=SLOT_SIZE).contains(&size) {
             return Err("unsupported instance class size".into());
@@ -238,36 +309,34 @@ impl Memory {
         if extra > MAX_EXTRA {
             return Err("instance extra bytes exceed supported cap".into());
         }
-        let objects = self.objects.as_ref().ok_or("instance arena absent")?;
+        let objects = self.objects.as_mut().ok_or("instance arena absent")?;
         let extent = size
             .checked_add(extra as usize)
             .filter(|&span| span <= SLOT_SIZE)
             .ok_or("instance size overflow or slot cap")?;
         // Smallest fitting class first; a full class spills to the next larger one.
-        let mut chosen = None;
-        for c in CLASS_SIZES.iter().position(|&n| n >= extent).unwrap()..CLASS_SIZES.len() {
-            if objects.fresh[c] < objects.arena.counts[c] {
-                let first: usize = objects.arena.counts[..c].iter().sum();
-                chosen = Some((c, first + objects.fresh[c], true));
-                break;
-            }
-            if let Some(&slot) = objects.free[c].front() {
-                chosen = Some((c, slot, false));
-                break;
-            }
-        }
-        let Some((c, slot, fresh)) = chosen else {
+        let Some((c, slot, fresh)) = objects.choose(extent) else {
+            objects.stats.exhausted += 1;
             return Ok(0);
         };
-        let (address, _) = objects.arena.address(slot);
+        let address = objects.bounds.address(c, slot);
+        // Freed slots were scrubbed on dispose; scrub again so stray writes through
+        // a stale pointer never reach the new identity.
         self.scrub(address, CLASS_SIZES[c])?;
         self.write(address, &class.to_le_bytes())?;
         let objects = self.objects.as_mut().unwrap();
         if fresh {
             objects.fresh[c] += 1;
+            objects.stats.touched += 1;
         } else {
             objects.free[c].pop_front();
+            objects.stats.reused += 1;
         }
+        if CLASS_SIZES[c] > CLASS_SIZES[CLASS_SIZES.iter().position(|&n| n >= extent).unwrap()] {
+            objects.stats.spilled += 1;
+        }
+        objects.stats.live += 1;
+        objects.stats.peak = objects.stats.peak.max(objects.stats.live);
         let row = &mut objects.rows[slot];
         row.class = class;
         row.extent = extent;
@@ -276,7 +345,7 @@ impl Memory {
         Ok(address)
     }
     fn scrub(&mut self, address: u64, length: usize) -> Result<()> {
-        const ZERO: [u8; 1024] = [0; 1024];
+        const ZERO: [u8; 4096] = [0; 4096];
         for at in (0..length).step_by(ZERO.len()) {
             self.write(address + at as u64, &ZERO[..(length - at).min(ZERO.len())])?;
         }
@@ -287,11 +356,12 @@ impl Memory {
             .instance_slot(address)?
             .ok_or("disposal requires an owned instance")?;
         self.check_final_disposal(address)?;
-        let (_, c) = self.objects.as_ref().unwrap().arena.address(slot);
+        let (_, c) = self.objects.as_ref().unwrap().slot(address)?.unwrap();
         self.scrub(address, CLASS_SIZES[c])?;
         let objects = self.objects.as_mut().unwrap();
         objects.rows[slot].lifetime = Lifetime::Retired;
         objects.free[c].push_back(slot);
+        objects.stats.live -= 1;
         Ok(0)
     }
 }
@@ -358,8 +428,12 @@ mod tests {
         }
     }
     #[test]
-    fn lifetime_capacity_zeroing_and_backing_addresses_are_private_and_stable() {
-        let image = image();
+    fn size_classes_quarantine_scrubbing_and_backing_addresses_are_private_and_stable() {
+        let mut image = image();
+        let mut arena = Arena::with_counts([4, 2, 2, 1, 1, 1, 1], 64);
+        arena.quarantine = [1, 0, 0, 0, 0, 0, 0];
+        image.objc.as_mut().unwrap().set_arena(arena).unwrap();
+        let length = arena.length();
         let class = image
             .objc
             .as_ref()
@@ -371,6 +445,7 @@ mod tests {
             .address;
         let mut m = Memory::new(&image).unwrap();
         let initial_layout = m.layout();
+        assert!(initial_layout.iter().any(|r| r.0 == BASE && r.1 == length));
         let host = m
             .regions
             .iter()
@@ -379,48 +454,68 @@ mod tests {
             .bytes
             .as_ptr();
         let ledger = m.objects.as_ref().unwrap().rows.as_ptr();
-        m.write(BASE, &[0xa5; SLOT_SIZE]).unwrap();
-        let a = m.create_instance(class, 8, 64).unwrap();
+        let zero = |m: &Memory, a: u64, n: usize| m.read(a, n).unwrap().iter().all(|&v| v == 0);
+        // Class 0 (32 bytes) starts the arena; a dirty slot is scrubbed on allocation.
+        m.write(BASE, &[0xa5; 32]).unwrap();
+        let a = m.create_instance(class, 8, 0).unwrap();
         assert_eq!(a, BASE);
         assert_eq!(m.instance_class(a).unwrap(), Some(class));
-        assert!(
-            m.read(a + 8, SLOT_SIZE - 8)
-                .unwrap()
-                .iter()
-                .all(|&v| v == 0)
-        );
-        m.write(a + 8, &[0x5a; 64]).unwrap();
+        assert!(zero(&m, a + 8, 24));
+        m.write(a + 8, &[0x5a; 24]).unwrap();
         assert!(m.instance_class(a + 8).is_err());
-        let forged = BASE + SLOT_SIZE as u64;
+        let forged = BASE + 32;
         m.write(forged, &class.to_le_bytes()).unwrap();
         assert!(m.instance_class(forged).is_err());
+        m.write(forged, &[0; 8]).unwrap();
+        // An extent of 72 bytes goes to the 128-byte class.
+        let class2 = BASE + 4 * 32 + 2 * 64;
+        let big = m.create_instance(class, 8, 64).unwrap();
+        assert_eq!(big, class2);
+        assert!(zero(&m, big + 8, 120));
+        // Dispose scrubs the whole slot; use-after-free and double free reject.
         assert_eq!(m.dispose_instance(a).unwrap(), 0);
-        assert!(m.read(a, SLOT_SIZE).unwrap().iter().all(|&v| v == 0));
+        assert!(zero(&m, a, 32));
         m.write(a, &class.to_le_bytes()).unwrap();
-        assert!(m.instance_class(a).is_err());
+        assert!(m.instance_class(a).unwrap_err().contains("quarantined"));
         assert!(m.dispose_instance(a).is_err());
         assert!(m.dispose_instance(class).is_err());
-        for n in 1..SLOTS {
-            let p = m.create_instance(class, 8, (n % 65) as u64).unwrap();
-            assert_eq!(p, BASE + (n * SLOT_SIZE) as u64);
-            assert!(p.is_multiple_of(16));
-            assert!(
-                m.read(p + 8, SLOT_SIZE - 8)
-                    .unwrap()
-                    .iter()
-                    .all(|&v| v == 0)
-            );
-        }
-        // Every slot is used once; the oldest retired slot (a) is reused next.
-        assert_eq!(m.create_instance(class, 8, 0).unwrap(), a);
-        assert_eq!(m.instance_class(a).unwrap(), Some(class));
-        let before = m.read(BASE, LENGTH).unwrap().to_vec();
+        // Fresh slots go first.
+        let fresh: Vec<u64> = (0..3)
+            .map(|_| m.create_instance(class, 8, 0).unwrap())
+            .collect();
+        assert_eq!(fresh, [BASE + 32, BASE + 64, BASE + 96]);
+        // The class is out of fresh slots and `a` waits alone in quarantine, so the
+        // next allocation spills to the 64-byte class instead of reusing `a`.
+        let spilled = m.create_instance(class, 8, 0).unwrap();
+        assert_eq!(spilled, BASE + 4 * 32);
+        assert!(m.instance_class(a).is_err());
+        // A second free satisfies the quarantine: the oldest slot (`a`) is reused,
+        // scrubbed, with a new generation; the newer stale identity still rejects.
+        m.dispose_instance(fresh[0]).unwrap();
+        let again = m.create_instance(class, 8, 0).unwrap();
+        assert_eq!(again, a);
+        assert!(zero(&m, a + 8, 24));
+        let slot = m.instance_slot(a).unwrap().unwrap();
+        assert_eq!(m.objects.as_ref().unwrap().rows[slot].generation, 2);
+        assert!(m.instance_class(fresh[0]).is_err());
+        assert!(m.dispose_instance(fresh[0]).is_err());
+        let stats = m.instance_stats().unwrap();
+        assert_eq!(
+            (stats.live, stats.touched, stats.reused, stats.spilled),
+            (5, 6, 1, 1)
+        );
+        // Fill everything left; a full arena returns nil without changing memory.
+        while m.create_instance(class, 8, 0).unwrap() != 0 {}
+        let before = m.read(BASE, length).unwrap().to_vec();
         assert_eq!(m.create_instance(class, 8, 0).unwrap(), 0);
+        assert_eq!(m.create_instance(class, SLOT_SIZE, 0).unwrap(), 0);
         for extra in [65, u64::MAX] {
             assert!(m.create_instance(class, 8, extra).is_err());
         }
-        assert_eq!(m.read(BASE, LENGTH).unwrap(), before);
-        assert_eq!(m.objects.as_ref().unwrap().rows.len(), SLOTS);
+        assert!(m.create_instance(class, SLOT_SIZE, 1).is_err());
+        assert!(m.create_instance(class, SLOT_SIZE + 1, 0).is_err());
+        assert_eq!(m.read(BASE, length).unwrap(), before);
+        assert_eq!(m.objects.as_ref().unwrap().rows.len(), arena.slots());
         assert_eq!(m.objects.as_ref().unwrap().rows.as_ptr(), ledger);
         assert_eq!(
             m.regions
@@ -432,13 +527,16 @@ mod tests {
             host
         );
         assert_eq!(m.layout(), initial_layout);
-        let last = BASE + ((SLOTS - 1) * SLOT_SIZE) as u64;
+        let last = BASE + (length - SLOT_SIZE) as u64;
+        assert!(m.instance_class(last).unwrap().is_some());
         m.write(last, &0u64.to_le_bytes()).unwrap();
         assert!(m.instance_class(last).is_err());
         assert!(m.dispose_instance(last).is_err());
+        assert!(m.instance_class(last + 8).is_err());
+        assert_eq!(m.instance_class(BASE + length as u64).unwrap(), None);
         let mut fresh = Memory::new(&image).unwrap();
-        assert_eq!(fresh.create_instance(class, 8, 64).unwrap(), BASE);
-        assert!(fresh.read(BASE + 8, 64).unwrap().iter().all(|&v| v == 0));
+        assert_eq!(fresh.create_instance(class, 8, 64).unwrap(), class2);
+        assert!(zero(&fresh, class2 + 8, 64));
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             assert_eq!(Memory::prepared_layout(&image).unwrap(), fresh.layout());
@@ -447,6 +545,35 @@ mod tests {
             fresh.dispose_instance(b).unwrap();
             assert_eq!(before, fresh.pointers().unwrap());
         }
+    }
+    #[test]
+    fn arena_configuration_is_validated() {
+        let mut image = image();
+        let plan = image.objc.as_mut().unwrap();
+        assert_eq!(plan.arena(), Arena::DEFAULT);
+        assert!(Arena::DEFAULT.slots() >= 4096);
+        for bad in [
+            Arena::with_counts([0; 7], 64),
+            Arena::with_counts([1 << 20, 1, 0, 0, 0, 0, 0], 64),
+            Arena::with_counts([0, 0, 0, 0, 0, 0, 1024], 64),
+            Arena::with_counts([1; 7], 0),
+            Arena::with_counts([1; 7], 4097),
+            Arena {
+                quarantine: [1; 7],
+                ..Arena::with_counts([1; 7], 64)
+            },
+        ] {
+            assert!(plan.set_arena(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(plan.arena(), Arena::DEFAULT);
+        let big = Arena::with_counts([16384, 16384, 8192, 4096, 2048, 512, 64], 256);
+        plan.set_arena(big).unwrap();
+        let m = Memory::new(&image).unwrap();
+        assert!(
+            m.layout()
+                .iter()
+                .any(|r| r.0 == BASE && r.1 == big.length())
+        );
     }
     #[test]
     fn arena_layout_checks_images_reserved_ranges_and_total_cap() {

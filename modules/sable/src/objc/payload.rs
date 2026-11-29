@@ -239,7 +239,7 @@ mod tests {
             let plan = image.objc.as_ref().unwrap();
             let runtime = plan.runtime.instances.unwrap();
             let mut memory = Memory::new(&image).unwrap();
-            for (n, (parent, size)) in [(true, rs), (false, cs)].into_iter().enumerate() {
+            for (parent, size) in [(true, rs), (false, cs)] {
                 let class = plan
                     .classes
                     .iter()
@@ -257,7 +257,9 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(
-                    memory.objects.as_ref().unwrap().rows[n].extent,
+                    memory.objects.as_ref().unwrap().rows
+                        [memory.instance_slot(address).unwrap().unwrap()]
+                    .extent,
                     size as usize + 64
                 );
                 assert_eq!(memory.read(address + size as u64, 64).unwrap(), [0; 64]);

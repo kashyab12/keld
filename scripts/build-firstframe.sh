@@ -40,6 +40,10 @@ done
 clang "${flags[@]}" "${objc[@]}" -c "$t/lifecycle.m" -o "$out/lifecycle.o"
 clang "${flags[@]}" -fobjc-arc -fno-objc-exceptions -fobjc-runtime=ios-12.0 -c "$t/graph.m" -o "$out/graph.o"
 "$linker" "${link[@]}" -e _main "$out/lifecycle.o" "$out/graph.o" "$out/UIKit.dylib" "$out/Foundation.dylib" "$out/libobjc.dylib" "$out/libSystem.dylib" -o "$out/lifecycle.macho"
+# The lifecycle tests run these original binaries on every host (no SDK code).
+fixtures=modules/sable/fixtures/bin/firstframe
+mkdir -p "$fixtures"
+cp "$out"/{UIKit,Foundation,libobjc,libSystem}.dylib "$out/lifecycle.macho" "$out/churn-1000000.macho" "$fixtures/"
 if [[ "$(uname -s)" == Darwin && "${SABLE_FIRSTFRAME_SDK:-1}" == 1 ]]; then
   export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
   sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"

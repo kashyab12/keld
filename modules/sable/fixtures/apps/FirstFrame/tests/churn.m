@@ -30,7 +30,12 @@ int main(void) {
         objc_release(ring[at]);
         Class kind = (n % 3 == 0) ? [Small class] : (n % 3 == 1) ? [Medium class] : [Large class];
         ring[at] = [kind new];
-        if (!ring[at]) return 2;
+        if (!ring[at]) {
+            // Out of slots: free what is live so the failure is a clean exit.
+            for (Word i = 0; i < 64; i++) objc_release(ring[i]);
+            say("CHURN FULL\n");
+            return 2;
+        }
     }
     for (Word at = 0; at < 64; at++) objc_release(ring[at]);
     say("CHURN OK\n");

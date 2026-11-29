@@ -231,7 +231,7 @@ impl Memory {
         let s = self.ownership.as_mut().ok_or("ownership state absent")?;
         if s.callbacks.last() != Some(&a)
             || !matches!(
-                self.objects.as_ref().unwrap().arena.slot(a),
+                self.objects.as_ref().unwrap().slot(a),
                 Ok(Some((slot, _))) if self.objects.as_ref().unwrap().rows[slot].lifetime == Lifetime::Retired
             )
         {
@@ -463,6 +463,9 @@ mod tests {
             _ => panic!("unexpected callback"),
         }
     }
+    pub(super) fn idx(m: &Memory, a: u64) -> usize {
+        m.objects.as_ref().unwrap().slot(a).unwrap().unwrap().0
+    }
     fn make(plan: &Plan, m: &mut Memory) -> u64 {
         let class = plan.classes.iter().find(|c| c.name == "NSString").unwrap();
         m.create_instance(class.address, 32, 64).unwrap()
@@ -570,7 +573,7 @@ mod tests {
             scalar(plan, &mut m, op, literal);
         }
         assert_eq!(
-            m.objects.as_ref().unwrap().rows[0].lifetime,
+            m.objects.as_ref().unwrap().rows[idx(&m, a)].lifetime,
             Lifetime::Live(1)
         );
         let token = scalar(plan, &mut m, 0, 0);
@@ -586,7 +589,7 @@ mod tests {
             .as_ptr();
         scalar(plan, &mut m, 5, a);
         assert_eq!(
-            m.objects.as_ref().unwrap().rows[0].lifetime,
+            m.objects.as_ref().unwrap().rows[idx(&m, a)].lifetime,
             Lifetime::Live(2)
         );
         assert_eq!(m.ownership.as_ref().unwrap().queue, [a]);
@@ -595,7 +598,8 @@ mod tests {
         }
         rejected_unchanged(plan, &mut m, 5, a);
         m.ownership.as_mut().unwrap().queue.clear();
-        m.objects.as_mut().unwrap().rows[0].lifetime = Lifetime::Live(MAX_STRONG);
+        let i = idx(&m, a);
+        m.objects.as_mut().unwrap().rows[i].lifetime = Lifetime::Live(MAX_STRONG);
         for op in [2, 5, 6, 7, 13] {
             rejected_unchanged(plan, &mut m, op, a);
         }
@@ -642,6 +646,7 @@ mod tests {
             object,
             selector,
             imp,
+            drained: true,
         } = service(plan, &mut m, 1, t).unwrap()
         else {
             panic!("missing callback")
@@ -650,31 +655,44 @@ mod tests {
         assert!(image.contains_pc(imp));
         assert_eq!(selector, plan.dealloc_selector.unwrap());
         assert_eq!(
-            m.objects.as_ref().unwrap().rows[0].lifetime,
+            m.objects.as_ref().unwrap().rows[idx(&m, a)].lifetime,
             Lifetime::Finalizing
         );
         assert!(plan.finish_dealloc(&mut m, a).is_err());
         for op in 0..NAMES.len() {
             assert!(service(plan, &mut m, op, a).is_err());
         }
-        let r = plan.runtime.instances.unwrap();
-        assert!(
-            plan.trap(
-                &mut m,
-                r.create,
-                instances::CREATE,
-                plan.classes[0].address,
-                0,
-                0
-            )
-            .is_err()
-        );
         assert!(
             plan.trap(&mut m, plan.runtime.msg_send + 4, LOOKUP, a, selector, 0)
                 .is_err()
         );
-        let other = make(plan, &mut m); // low-level test setup only; guest CREATE is blocked while busy
+        // A dealloc may allocate, and releasing another object nests its dealloc.
+        let r = plan.runtime.instances.unwrap();
+        let class = plan.classes.iter().find(|c| c.name == "NSString").unwrap();
+        let other = plan
+            .trap(&mut m, r.create, instances::CREATE, class.address, 0, 0)
+            .unwrap();
+        assert_ne!(other, 0);
         assert!(m.dispose_instance(other).is_err());
+        let nested = make(plan, &mut m);
+        let Action::Dealloc {
+            object,
+            drained: false,
+            ..
+        } = service(plan, &mut m, 3, nested).unwrap()
+        else {
+            panic!("missing nested callback")
+        };
+        assert_eq!(object, nested);
+        assert_eq!(m.ownership.as_ref().unwrap().callbacks, [a, nested]);
+        // Only the innermost finalizing object may be disposed or finished.
+        assert!(m.dispose_instance(a).is_err());
+        assert!(plan.finish_dealloc(&mut m, nested).is_err());
+        m.dispose_instance(nested).unwrap();
+        assert!(plan.finish_dealloc(&mut m, a).is_err());
+        plan.finish_dealloc(&mut m, nested).unwrap();
+        // Pool push and pop stay rejected while a dealloc runs.
+        assert!(service(plan, &mut m, 0, 0).is_err());
         m.write(a + 8, &[0xa5; 64]).unwrap();
         m.dispose_instance(a).unwrap();
         assert!(
@@ -703,6 +721,7 @@ mod tests {
 
 #[cfg(test)]
 mod fallback_trace_tests {
+    use super::tests::idx;
     use super::*;
     #[test]
     fn ordinary_minimal_count_trace_and_invalid_drain_preflight() {
@@ -741,7 +760,7 @@ mod fallback_trace_tests {
         let a = memory.create_instance(class, 32, 17).unwrap();
         let check = |m: &Memory, n, q| {
             assert_eq!(
-                m.objects.as_ref().unwrap().rows[0].lifetime,
+                m.objects.as_ref().unwrap().rows[idx(m, a)].lifetime,
                 Lifetime::Live(n)
             );
             assert_eq!(m.ownership.as_ref().unwrap().queue.len(), q);
@@ -774,7 +793,8 @@ mod fallback_trace_tests {
         memory.ownership_complete().unwrap();
         // A freshly created live row with an invalid count is never treated as an immortal or zero release.
         let b = memory.create_instance(class, 32, 0).unwrap();
-        memory.objects.as_mut().unwrap().rows[1].lifetime = Lifetime::Live(0);
+        let i = idx(&memory, b);
+        memory.objects.as_mut().unwrap().rows[i].lifetime = Lifetime::Live(0);
         for op in [2, 3, 4, 5, 6, 7, 8] {
             assert!(service(&mut memory, op, b).is_err());
         }
