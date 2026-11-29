@@ -276,7 +276,12 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         5 | 398 if read_cstr(a[0]) == "/dev/console" => lx(nr::DUP, [2, 0, 0, 0, 0, 0]),
         5 | 398 => lx(nr::OPENAT, [AT_FDCWD_LINUX, a[0], open_flags(a[1]), a[2], 0, 0]),
         463 | 464 => lx(nr::OPENAT, [dirfd(a[0]), a[1], open_flags(a[2]), a[3], 0, 0]),
-        6 | 399 => lx(nr::CLOSE, [a[0], 0, 0, 0, 0, 0]),
+        6 | 399 => {
+            if super::kq::is_kq(a[0]) {
+                super::kq::close(a[0]);
+            }
+            lx(nr::CLOSE, [a[0], 0, 0, 0, 0, 0])
+        }
         20 => ok(unsafe { sys::getpid() } as u64),
         39 => lx(nr::GETPPID, [0; 6]),
         24 => lx(nr::GETUID, [0; 6]),
@@ -391,8 +396,13 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         344 => getdirentries64(a),
         345 | 346 => statfs64(n, a),
         347 => ok(0),
-        360 | 361 | 366 | 367 | 368 | 515 | 516 | 544 | 301 | 302 | 303 | 304 | 305 | 312 | 478 | 530 | 362 | 363
-        | 369 | 374 | 375 | 443 => thread::bsd(n, a, frame),
+        362 => super::kq::create(),
+        363 | 369 | 374 => super::kq::kevent(n, a),
+        375 => super::kq::kevent_id(a),
+        530 => Ret::Err(45), // kqueue_workloop_ctl (bound-thread workloops): unsupported
+        360 | 361 | 366 | 367 | 368 | 515 | 516 | 544 | 301 | 302 | 303 | 304 | 305 | 312 | 478 | 443 => {
+            thread::bsd(n, a, frame)
+        }
         372 => ok(unsafe { sys::gettid() } as u64),
         380 | 381 | 386 | 390 => Ret::Err(78),
         136 => lx(nr::MKDIRAT, [AT_FDCWD_LINUX, a[0], a[1], 0, 0, 0]),
@@ -677,21 +687,81 @@ fn csops(a: &[u64; 8]) -> Ret {
 
 fn proc_info(a: &[u64; 8]) -> Ret {
     // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
-    let (call, flavor, buf, size) = (a[0], a[2], a[4], a[5]);
-    super::note("proc_info", ((call << 16) | flavor) as i64, false);
-    crate::trace!("proc_info call {call} flavor {flavor} size {size}");
-    if call == 2 && flavor == 11 {
-        // PROC_PIDPATHINFO
-        let p = super::config().exe.clone();
-        let p = std::fs::canonicalize(&p).map(|p| p.to_string_lossy().into_owned()).unwrap_or(p);
-        wr_bytes(buf, p.as_bytes());
-        wr_bytes(buf + p.len() as u64, &[0]);
-        return Ret::Ok(p.len() as u64);
+    let (call, flavor, buf, size) = (a[0], a[2], a[4], a[5] as usize);
+    let pid = unsafe { sys::getpid() } as u32;
+    let put = |bytes: &[u8]| -> Ret {
+        if size < bytes.len() {
+            return Ret::Err(12);
+        }
+        wr_bytes(buf, bytes);
+        Ret::Ok(bytes.len() as u64)
+    };
+    let comm = || {
+        let exe = super::config().exe.rsplit('/').next().unwrap_or("").to_string();
+        let mut c = [0u8; 16];
+        let n = exe.len().min(15);
+        c[..n].copy_from_slice(&exe.as_bytes()[..n]);
+        (c, exe)
+    };
+    match (call, flavor) {
+        (2, 11) => {
+            // PROC_PIDPATHINFO
+            let p = super::config().exe.clone();
+            let p = std::fs::canonicalize(&p).map(|p| p.to_string_lossy().into_owned()).unwrap_or(p);
+            let mut v = p.into_bytes();
+            v.push(0);
+            let n = v.len() - 1;
+            put(&v).map_len(n)
+        }
+        (2, 17) => {
+            // PROC_PIDUNIQIDENTIFIERINFO: uuid[16], uniqueid, puniqueid, idversion, orig_ppidversion, reserved
+            let mut d = vec![0u8; 56];
+            d[16..24].copy_from_slice(&(0x5ab1_0000u64 + pid as u64).to_le_bytes());
+            d[24..32].copy_from_slice(&1u64.to_le_bytes());
+            d[32..36].copy_from_slice(&1u32.to_le_bytes());
+            put(&d)
+        }
+        (2, 13) => {
+            // PROC_PIDT_SHORTBSDINFO: pid, ppid, pgid, status, comm[16], flags, uid, gid, ruid, rgid, svuid, svgid, rfu
+            let mut d = vec![0u8; 64];
+            d[0..4].copy_from_slice(&pid.to_le_bytes());
+            d[4..8].copy_from_slice(&1u32.to_le_bytes());
+            d[8..12].copy_from_slice(&pid.to_le_bytes());
+            d[12..16].copy_from_slice(&2u32.to_le_bytes()); // SRUN
+            d[16..32].copy_from_slice(&comm().0);
+            put(&d)
+        }
+        (2, 3) => {
+            // PROC_PIDTBSDINFO (struct proc_bsdinfo, 136 bytes)
+            let mut d = vec![0u8; 136];
+            d[4..8].copy_from_slice(&2u32.to_le_bytes()); // status
+            d[12..16].copy_from_slice(&pid.to_le_bytes());
+            d[16..20].copy_from_slice(&1u32.to_le_bytes()); // ppid
+            let (c, exe) = comm();
+            d[48..64].copy_from_slice(&c);
+            let n = exe.len().min(31);
+            d[64..64 + n].copy_from_slice(&exe.as_bytes()[..n]);
+            put(&d)
+        }
+        (2, 4) => put(&vec![0u8; 96]), // PROC_PIDTASKINFO
+        _ => {
+            super::note("proc_info", ((call << 16) | flavor) as i64, false);
+            super::log(&format!("proc_info: unsupported call {call} flavor {flavor}"));
+            Ret::Err(45)
+        }
     }
-    if buf != 0 && size > 0 && size < 1 << 20 {
-        wr_bytes(buf, &vec![0u8; size as usize]);
+}
+
+trait MapLen {
+    fn map_len(self, n: usize) -> Ret;
+}
+impl MapLen for Ret {
+    fn map_len(self, n: usize) -> Ret {
+        match self {
+            Ret::Ok(_) => Ret::Ok(n as u64),
+            r => r,
+        }
     }
-    Ret::Err(45)
 }
 
 /// sysctl names Sable answers. Values follow what an Apple-silicon Mac host

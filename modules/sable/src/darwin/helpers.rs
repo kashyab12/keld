@@ -27,6 +27,10 @@ pub const NAMES: &[&str] = &[
 ];
 
 static PROCESS_INFO: Mutex<u64> = Mutex::new(0);
+
+pub fn process_info() -> u64 {
+    *PROCESS_INFO.lock().unwrap()
+}
 static ERRNO_POOL: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
 thread_local! {

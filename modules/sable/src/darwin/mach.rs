@@ -226,7 +226,12 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             wr32(a[1], unsafe { sys::getpid() } as u32);
             kr(KERN_SUCCESS)
         }
-        47 => msg2(a),
+        47 => {
+            if super::TRACE_BT.load(std::sync::atomic::Ordering::Relaxed) && a[1] & 1 != 0 {
+                super::log(&format!("mach_msg2 send from {}{}", super::describe(frame.x(30)), super::backtrace(frame.x(29), 30)));
+            }
+            msg2(a)
+        }
         50 => {
             let p = super::cur(|t| t.special_reply);
             let p = if p == 0 {
@@ -467,6 +472,7 @@ fn timer_arm(name: u32, deadline: u64) -> u32 {
             }
         });
         MSG_CV.notify_all();
+        super::kq::poke();
     });
     KERN_SUCCESS
 }
@@ -475,39 +481,59 @@ fn timeout_of(has: bool, ms: u64) -> Option<u64> {
     if has { Some(ms * 1_000_000) } else { None }
 }
 
-/// Port dispositions after transfer: MAKE_SEND/COPY_SEND/MOVE_SEND -> PORT_SEND (17), *SEND_ONCE -> 18, RECEIVE -> 16.
+/// Port dispositions after transfer: MOVE_RECEIVE -> PORT_RECEIVE (16),
+/// MOVE_SEND/COPY_SEND/MAKE_SEND -> PORT_SEND (17), MOVE/MAKE_SEND_ONCE -> PORT_SEND_ONCE (18).
 fn received_disposition(d: u32) -> u32 {
     match d {
-        16 | 17 | 19 | 20 => 17,
+        16 => 16,
+        17 | 19 | 20 => 17,
         18 | 21 => 18,
         x => x,
     }
 }
 
 fn msg2(a: &[u64; 8]) -> Ret {
-    // mach_msg2_trap(data, options, bits|send_size<<32, remote|local<<32, voucher|id<<32, desc_count|rcv_name<<32, rcv_size|priority<<32, timeout)
+    // mach_msg2_trap(data, options, bits|send_size<<32, remote|local<<32, voucher|id<<32,
+    //                desc_count|rcv_name<<32, rcv_size|priority<<32, timeout)
     let opts = a[1];
     let send = opts & 1 != 0;
     let rcv = opts & 2 != 0;
-    if opts & (1 << 32) != 0 {
-        // MACH64_MSG_VECTOR
-        super::log("mach_msg2: vector messages unimplemented");
-        return Ret::Raw(MACH_SEND_INVALID_DEST as u64);
-    }
-    let send_size = (a[2] >> 32) as u32;
     let rcv_name = (a[5] >> 32) as u32;
-    let rcv_size = a[6] as u32;
     let timeout = if opts & 0x100 != 0 || opts & 0x10 != 0 { Some(a[7] * 1_000_000) } else { None };
+    // MACH64_MSG_VECTOR: data is [message vector, aux vector]; the size fields carry vector counts
+    let (msg_addr, rcv_addr, send_size, rcv_size, aux) = if opts & (1 << 32) != 0 {
+        let v = a[0];
+        let count = ((a[2] >> 32) as u32).max(a[6] as u32);
+        let aux = (count >= 2).then(|| (rd64(v + 24), rd64(v + 32), rd32(v + 44)));
+        let rcv_at = if rd64(v + 8) != 0 { rd64(v + 8) } else { rd64(v) };
+        (rd64(v), rcv_at, rd32(v + 16), rd32(v + 20), aux)
+    } else {
+        (a[0], a[0], (a[2] >> 32) as u32, a[6] as u32, None)
+    };
     if send {
         // the kernel takes the header from the arguments
-        wr32(a[0], a[2] as u32);
-        wr32(a[0] + 4, send_size);
-        wr32(a[0] + 8, a[3] as u32);
-        wr32(a[0] + 12, (a[3] >> 32) as u32);
-        wr32(a[0] + 16, a[4] as u32);
-        wr32(a[0] + 20, (a[4] >> 32) as u32);
+        wr32(msg_addr, a[2] as u32);
+        wr32(msg_addr + 4, send_size);
+        wr32(msg_addr + 8, a[3] as u32);
+        wr32(msg_addr + 12, (a[3] >> 32) as u32);
+        wr32(msg_addr + 16, a[4] as u32);
+        wr32(msg_addr + 20, (a[4] >> 32) as u32);
+        let r = msg(msg_addr, true, false, send_size, 0, 0, None, opts);
+        if r != 0 {
+            return Ret::Raw(r as u64);
+        }
     }
-    Ret::Raw(msg(a[0], send, rcv, send_size, rcv_size, rcv_name, timeout, opts) as u64)
+    if rcv {
+        let r = msg(rcv_addr, false, true, 0, rcv_size, rcv_name, timeout, opts);
+        if let Some((_, aux_rcv, aux_rcv_size)) = aux {
+            // no auxiliary data is ever attached: report an empty aux header
+            if aux_rcv != 0 && aux_rcv_size >= 8 {
+                wr32(aux_rcv, 0);
+            }
+        }
+        return Ret::Raw(r as u64);
+    }
+    Ret::Raw(0)
 }
 
 /// Send and/or receive. `buf` holds the message on send and receives into it.
@@ -515,13 +541,23 @@ fn msg2(a: &[u64; 8]) -> Ret {
 pub fn msg(buf: u64, send: bool, rcv: bool, send_size: u32, rcv_size: u32, rcv_name: u32, timeout_ns: Option<u64>, opts: u64) -> u32 {
     if send {
         let m = super::rd_bytes(buf, send_size as usize).to_vec();
+        let (remote, local, id) = (rd32(buf + 8), rd32(buf + 12), rd32(buf + 20));
+        let head: Vec<u8> = m.iter().take(64).copied().collect();
         let r = send_msg(m);
+        crate::trace!("mach_msg send to {remote:#x} reply {local:#x} id {id} size {send_size} = {r:#x} bytes {head:02x?}");
         if r != 0 {
             return r;
         }
     }
     if rcv {
-        return receive(buf, rcv_size, rcv_name, timeout_ns, opts);
+        let r = receive(buf, rcv_size, rcv_name, timeout_ns, opts);
+        crate::trace!(
+            "mach_msg receive on {rcv_name:#x} = {r:#x} id {} from {:#x} bytes {:02x?}",
+            rd32(buf + 20),
+            rd32(buf + 8),
+            if r == 0 { super::rd_bytes(buf, (rd32(buf + 4) as usize).min(64)) } else { &[] }
+        );
+        return r;
     }
     0
 }
@@ -551,6 +587,7 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
             fix_descriptors(&mut m);
             with(|s| s.ports.get_mut(&remote).unwrap().queue.push_back(m));
             MSG_CV.notify_all();
+            super::kq::poke();
             0
         }
         Kind::PortSet(_) | Kind::DeadName => MACH_SEND_INVALID_DEST,
@@ -579,6 +616,7 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
                         crate::trace!("mig reply port {local:#x} gone");
                     }
                     MSG_CV.notify_all();
+                    super::kq::poke();
                 }
             }
             0
@@ -630,6 +668,18 @@ fn fix_descriptors(m: &mut [u8]) {
     }
 }
 
+/// For kqueue: the first port (of `name`, or of its set) with a queued message, and that message's size.
+pub fn queued(name: u32) -> Option<(u32, usize)> {
+    with(|s| {
+        let members = match s.ports.get(&name).map(|p| &p.kind) {
+            Some(Kind::PortSet(m)) => m.clone(),
+            Some(_) => vec![name],
+            None => return None,
+        };
+        members.into_iter().find_map(|m| s.ports.get(&m).and_then(|p| p.queue.front().map(|q| (m, q.len()))))
+    })
+}
+
 fn find_message(s: &mut Space, name: u32) -> Result<Option<(u32, Vec<u8>)>, u32> {
     let members = match s.ports.get(&name).map(|p| &p.kind) {
         None => return Err(MACH_RCV_INVALID_NAME),
@@ -671,9 +721,9 @@ fn receive(buf: u64, rcv_size: u32, name: u32, timeout_ns: Option<u64>, opts: u6
                 let mut trailer = vec![0u8; tsize];
                 trailer[4..8].copy_from_slice(&(tsize as u32).to_le_bytes());
                 if tsize >= 52 {
-                    // audit token: euid/pid fields
-                    let pid = unsafe { sys::getpid() } as u32;
-                    trailer[20 + 20..20 + 24].copy_from_slice(&pid.to_le_bytes());
+                    for (i, v) in audit_token().iter().enumerate() {
+                        trailer[20 + i * 4..24 + i * 4].copy_from_slice(&v.to_le_bytes());
+                    }
                 }
                 wr_bytes(buf + m.len() as u64, &trailer);
                 return 0;
@@ -857,7 +907,14 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             reply_with(0, &body)
         }
         202 => reply_with(0, &0x4000u64.to_le_bytes()),
-        412 => reply_port(0, 17),
+        412 => {
+            // host_get_special_port(host, node, which): HOST_PORT is the host port;
+            // privileged ports are not available (KERN_INVALID_ARGUMENT, as for an unprivileged task)
+            match u32_at(m, b + 4) {
+                1 => reply_port(HOST, 17),
+                _ => reply_simple(KERN_INVALID_ARGUMENT),
+            }
+        }
         4810 | 4802 => reply_simple(0),
         4801 => {
             let (addr, size) = (u64_at(m, b), u64_at(m, b + 8));
@@ -973,16 +1030,60 @@ fn host_info_bytes(flavor: u32, info: &mut [u8]) -> usize {
     }
 }
 
+pub fn audit_token() -> [u32; 8] {
+    // auid, euid, egid, ruid, rgid, pid, asid, pidversion
+    let pid = unsafe { sys::getpid() } as u32;
+    let id = |n| sys::call(n, [0; 6]).unwrap_or(0) as u32;
+    let (uid, gid, euid, egid) = (id(sys::nr::GETUID), id(sys::nr::GETGID), id(sys::nr::GETEUID), id(sys::nr::GETEGID));
+    [uid, euid, egid, uid, gid, pid, pid, 1]
+}
+
+fn put32(info: &mut [u8], i: usize, v: u32) {
+    if (i + 1) * 4 <= info.len() {
+        info[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn put64(info: &mut [u8], byte: usize, v: u64) {
+    if byte + 8 <= info.len() {
+        info[byte..byte + 8].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
 fn task_info_bytes(flavor: u32, info: &mut [u8]) -> (u32, usize) {
+    let words = info.len() / 4;
     match flavor {
-        17 => {
-            // TASK_DYLD_INFO: all_image_info_addr, size, format
-            (0, (info.len() / 4).min(5))
+        15 => {
+            // TASK_AUDIT_TOKEN
+            for (i, v) in audit_token().iter().enumerate() {
+                put32(info, i, *v);
+            }
+            (0, words.min(8))
         }
-        18 | 20 | 22 | 3 | 4 | 21 | 23 => (0, info.len() / 4),
+        17 => {
+            // TASK_DYLD_INFO: all_image_info_addr, all_image_info_size, all_image_info_format
+            put64(info, 0, super::helpers::process_info());
+            put64(info, 8, 0x200);
+            put32(info, 4, 1); // TASK_DYLD_ALL_IMAGE_INFO_64
+            (0, words.min(5))
+        }
+        20 => {
+            // MACH_TASK_BASIC_INFO: virtual, resident, resident_max, user_time, system_time, policy, suspend_count
+            put64(info, 0, 1 << 32);
+            put64(info, 8, 64 << 20);
+            put64(info, 16, 64 << 20);
+            (0, words.min(12))
+        }
+        22 => {
+            // TASK_VM_INFO: virtual_size, region_count, page_size, resident_size, ...
+            put64(info, 0, 1 << 32);
+            put32(info, 3, 0x4000);
+            put64(info, 16, 64 << 20);
+            (0, words)
+        }
         _ => {
             crate::trace!("task_info flavor {flavor}");
-            (0, info.len() / 4)
+            (0, words)
         }
     }
 }

@@ -17,6 +17,7 @@
 pub mod bsd;
 pub mod commpage;
 pub mod helpers;
+pub mod kq;
 pub mod loader;
 pub mod mach;
 pub mod mem;
@@ -65,10 +66,15 @@ pub struct Thread {
     pub workq: bool,
     pub stack: (u64, u64),
     pub special_reply: u32,
+    pub servicing: i64,
+    pub in_call: bool,
+    pub call: u64,
+    pub call_fp: u64,
+    pub call_pc: u64,
 }
 
 thread_local! {
-    pub static CUR: RefCell<Thread> = const { RefCell::new(Thread { port: 0, tsd: 0, pthread: 0, linux_tid: 0, workq: false, stack: (0, 0), special_reply: 0 }) };
+    pub static CUR: RefCell<Thread> = const { RefCell::new(Thread { port: 0, tsd: 0, pthread: 0, linux_tid: 0, workq: false, stack: (0, 0), special_reply: 0, servicing: 0, in_call: false, call: 0, call_fp: 0, call_pc: 0 }) };
 }
 
 pub fn cur<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
@@ -159,6 +165,24 @@ fn fault(sig: i32, info: *mut u8, frame: &mut trap::Frame) -> ! {
     unsafe { sys::_exit(128 + sig) }
 }
 
+/// Return addresses along the guest frame-pointer chain.
+pub fn backtrace(mut fp: u64, depth: usize) -> String {
+    let mut s = String::new();
+    for _ in 0..depth {
+        if fp == 0 || fp % 8 != 0 || !readable(fp) {
+            break;
+        }
+        let ret = unsafe { *((fp + 8) as *const u64) };
+        s.push_str(&format!("\n    at {}", describe(ret)));
+        fp = unsafe { *(fp as *const u64) };
+    }
+    s
+}
+
+pub static TRACE_BT: AtomicBool = AtomicBool::new(false);
+/// SABLE_BT_CALLS=-18,47,... : log a guest backtrace for these x16 values.
+pub static BT_CALLS: OnceLock<Vec<i64>> = OnceLock::new();
+
 fn readable(addr: u64) -> bool {
     let space = mem::SPACE.lock().unwrap();
     space.find(addr).is_some_and(|(_, r)| r.prot & 1 != 0)
@@ -191,10 +215,32 @@ pub fn exit(code: i32) -> ! {
 /// Called from the signal trampoline with host TLS restored. Returns the
 /// thread pointer to restore for the guest.
 pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64) -> u64 {
+    if sig == sys::SIGUSR1 {
+        // watchdog dump: guest state if interrupted in guest code, else the call it is blocked in
+        let (in_call, call, cfp, cpc) = CUR.with(|t| t.try_borrow().map(|t| (t.in_call, t.call, t.call_fp, t.call_pc)).unwrap_or((true, 0, 0, 0)));
+        let s = if in_call {
+            format!("blocked in call x16={:#x} at {}{}", call, describe(cpc), backtrace(cfp, 40))
+        } else {
+            format!("running at {} lr={}{}", describe(frame.pc()), describe(frame.x(30)), backtrace(frame.x(29), 40))
+        };
+        log(&format!("watchdog: {s}"));
+        return guest_tp;
+    }
     cur(|t| t.tsd = guest_tp);
     if sig != sys::SIGSYS {
         fault(sig, info, frame);
     }
+    if let Some(list) = BT_CALLS.get() {
+        if list.contains(&(frame.x(16) as i64)) {
+            log(&format!("backtrace for call {}{}", frame.x(16) as i64, backtrace(frame.x(29), 40)));
+        }
+    }
+    cur(|t| {
+        t.in_call = true;
+        t.call = frame.x(16);
+        t.call_fp = frame.x(29);
+        t.call_pc = frame.pc();
+    });
     let x16 = frame.x(16);
     let ret = if x16 >= helpers::BASE && x16 < helpers::BASE + 0x100 {
         let i = (x16 - helpers::BASE) as usize;
@@ -243,7 +289,10 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
         Ret::Raw(v) => frame.set_x(0, v),
         Ret::Frame => {}
     }
-    cur(|t| t.tsd)
+    cur(|t| {
+        t.in_call = false;
+        t.tsd
+    })
 }
 
 /// Guest memory helpers. The guest shares our address space.
@@ -302,6 +351,20 @@ pub fn main(args: &[String]) -> i32 {
         return 2;
     }
     TRACE.store(trace, Ordering::Relaxed);
+    TRACE_BT.store(std::env::var("SABLE_TRACE_BT").is_ok(), Ordering::Relaxed);
+    if let Ok(v) = std::env::var("SABLE_BT_CALLS") {
+        let _ = BT_CALLS.set(v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+    }
+    if let Some(secs) = std::env::var("SABLE_WATCHDOG").ok().and_then(|v| v.parse::<u64>().ok()) {
+        thread::spawn_host("watchdog", move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            let pid = unsafe { sys::getpid() };
+            for tid in thread::guest_tids() {
+                unsafe { sys::raw(sys::nr::TGKILL, [pid as u64, tid as u64, sys::SIGUSR1 as u64, 0, 0, 0]) };
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+    }
     let _ = CONFIG.set(Config { root: root.clone(), exe: rest[0].clone(), trace });
     match loader::launch(&root, rest) {
         Ok(never) => match never {},

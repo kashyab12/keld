@@ -184,6 +184,9 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
         "SIMULATOR_MAINSCREEN_HEIGHT=2622".into(),
         "SIMULATOR_MAINSCREEN_SCALE=3.000000".into(),
         "XPC_FLAGS=0x0".into(),
+        // No cfprefsd runs under Sable: CoreFoundation reads preference plists
+        // directly (its own daemon-less mode) from CFFIXED_USER_HOME.
+        "__CFPREFERENCES_AVOID_DAEMON=1".into(),
         "XPC_SERVICE_NAME=com.apple.xpc.launchd.oneshot.sable".into(),
     ];
     for (k, v) in std::env::vars() {

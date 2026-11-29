@@ -50,6 +50,7 @@ pub const SIGFPE: i32 = 8;
 pub const SIGSEGV: i32 = 11;
 pub const SIGPIPE: i32 = 13;
 pub const SIGSYS: i32 = 31;
+pub const SIGUSR1: i32 = 10;
 
 /// glibc `struct sigaction` on aarch64.
 #[repr(C)]

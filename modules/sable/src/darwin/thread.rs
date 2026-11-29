@@ -18,8 +18,16 @@ const PTH_DEFAULT_STACKSIZE: u64 = 512 * 1024;
 const PTHREAD_T_OFFSET: u64 = 12 * 1024;
 
 /// Pending workqueue requests: (upcall flags) and parked threads waiting for them.
+/// A unit of workqueue work: upcall flags and, for kevent threads, the events.
+struct Item {
+    flags: u32,
+    events: Vec<super::kq::Kev>,
+    /// workloop id for WQ_FLAG_THREAD_WORKLOOP items (0 otherwise)
+    kqid: i64,
+}
+
 struct Workq {
-    pending: std::collections::VecDeque<u32>,
+    pending: std::collections::VecDeque<Item>,
     idle: usize,
     total: usize,
 }
@@ -27,7 +35,14 @@ static WQ: Mutex<Workq> = Mutex::new(Workq { pending: std::collections::VecDeque
 static WQ_CV: Condvar = Condvar::new();
 const WQ_MAX_THREADS: usize = 64;
 
+static TIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+pub fn guest_tids() -> Vec<i32> {
+    TIDS.lock().unwrap().clone()
+}
+
 pub fn init_main(stack_lo: u64, stack_hi: u64) {
+    TIDS.lock().unwrap().push(unsafe { sys::gettid() });
     super::cur(|t| {
         t.linux_tid = unsafe { sys::gettid() };
         t.stack = (stack_lo, stack_hi);
@@ -44,11 +59,12 @@ pub fn spawn_host(name: &str, f: impl FnOnce() + Send + 'static) {
     });
 }
 
-fn spawn_guest(regs: GuestRegs, port: u32, workq: bool, stack: (u64, u64)) {
+fn spawn_guest(regs: GuestRegs, port: u32, workq: bool, stack: (u64, u64), servicing: i64) {
     let r = std::thread::Builder::new().name(if workq { "wq" } else { "pthread" }.into()).stack_size(256 * 1024).spawn(
         move || {
             trap::install_altstack();
             trap::unblock_all();
+            TIDS.lock().unwrap().push(unsafe { sys::gettid() });
             super::cur(|t| {
                 t.port = port;
                 t.tsd = regs.tpidr;
@@ -56,6 +72,7 @@ fn spawn_guest(regs: GuestRegs, port: u32, workq: bool, stack: (u64, u64)) {
                 t.workq = workq;
                 t.stack = stack;
                 t.pthread = regs.x[0];
+                t.servicing = servicing;
             });
             if let Some(Some(mach::Port { kind: mach::Kind::Thread(tid), .. })) =
                 mach::SPACE.lock().unwrap().as_mut().map(|s| s.ports.get_mut(&port))
@@ -84,24 +101,38 @@ fn wq_flags(pp: u64) -> u32 {
     f
 }
 
-/// Registers for entering `_pthread_wqthread` on a workqueue stack.
-fn wq_regs(stackaddr: u64, port: u32, flags: u32) -> GuestRegs {
+const WQ_KEVENT_LIST_LEN: u64 = 16;
+const WQ_KEVENT_DATA_SIZE: u64 = 32 * 1024;
+
+/// Registers for entering `_pthread_wqthread` on a workqueue stack. Kevents
+/// go in the list just below the pthread_t, like XNU's workq_kevent().
+fn wq_regs(stackaddr: u64, port: u32, item: &Item) -> GuestRegs {
     let guard = mem::PAGE;
     let self_ = stackaddr + PTH_DEFAULT_STACKSIZE + guard + PTHREAD_T_OFFSET;
+    let list = self_ - WQ_KEVENT_LIST_LEN * 72;
     let mut r = GuestRegs::default();
     r.x[0] = self_;
     r.x[1] = port as u64;
     r.x[2] = stackaddr + guard;
     r.x[3] = 0;
-    r.x[4] = flags as u64 | 0x0020_0000; // TSD_BASE_SET
+    r.x[4] = item.flags as u64 | 0x0020_0000; // TSD_BASE_SET
     r.x[5] = 0;
-    r.sp = self_ & !0xf;
+    if item.flags & 0x0008_0000 != 0 {
+        for (i, e) in item.events.iter().enumerate() {
+            super::wr_bytes(list + i as u64 * 72, &e.to_qos());
+        }
+        r.x[3] = if item.events.is_empty() { 0 } else { list };
+        r.x[5] = item.events.len() as u64;
+        // workloop threads find their kqueue id just before the kevent list
+        wr64(list - 8, item.kqid as u64);
+    }
+    r.sp = (list - WQ_KEVENT_DATA_SIZE) & !0xf;
     r.pc = WQ_START.load(Ordering::Relaxed);
     r.tpidr = self_ + TSD_OFFSET.load(Ordering::Relaxed);
     r
 }
 
-fn wq_new_thread(flags: u32) {
+fn wq_new_thread(item: Item) {
     let guard = mem::PAGE;
     let psize = mem::round_up(PTHREAD_SIZE.load(Ordering::Relaxed) + PTHREAD_T_OFFSET, mem::PAGE);
     let alloc = guard + PTH_DEFAULT_STACKSIZE + psize;
@@ -111,38 +142,61 @@ fn wq_new_thread(flags: u32) {
     };
     let _ = mem::protect(stackaddr, guard, 0);
     let port = mach::new_port(mach::Kind::Thread(0));
-    let regs = wq_regs(stackaddr, port, flags);
+    let regs = wq_regs(stackaddr, port, &item);
     // the kernel stores the thread port in the TSD
     wr64(regs.tpidr + MACH_SELF_OFFSET.load(Ordering::Relaxed), port as u64);
-    spawn_guest(regs, port, true, (stackaddr, stackaddr + alloc));
+    spawn_guest(regs, port, true, (stackaddr, stackaddr + alloc), item.kqid);
 }
 
-fn wq_request(n: u64, pp: u64) {
-    let flags = wq_flags(pp);
-    let mut spawn = 0;
+fn wq_submit(items: Vec<Item>) {
+    let mut spawn = Vec::new();
     {
         let mut wq = WQ.lock().unwrap();
-        for _ in 0..n.max(1) {
+        for it in items {
             if wq.idle > 0 {
                 wq.idle -= 1;
-                wq.pending.push_back(flags);
+                wq.pending.push_back(it);
             } else if wq.total < WQ_MAX_THREADS {
                 wq.total += 1;
-                spawn += 1;
+                spawn.push(it);
             } else {
-                wq.pending.push_back(flags);
+                wq.pending.push_back(it);
             }
         }
     }
     WQ_CV.notify_all();
-    for _ in 0..spawn {
-        wq_new_thread(flags);
+    for it in spawn {
+        wq_new_thread(it);
     }
+}
+
+fn wq_request(n: u64, pp: u64) {
+    let flags = wq_flags(pp);
+    wq_submit((0..n.max(1)).map(|_| Item { flags, events: vec![], kqid: 0 }).collect());
+}
+
+/// Hand ready kevents to a workqueue thread (the event manager or a kevent thread).
+pub fn wq_deliver(events: Vec<super::kq::Kev>, manager: bool) {
+    let flags = if manager {
+        0x0004_0000 | 0x0008_0000 | 0x0010_0000 | 0x4000 | 4 // NEWSPI | KEVENT | EVENT_MANAGER | PRIO_QOS | default
+    } else {
+        let pp = events.iter().map(|e| e.qos as u32 as u64).max().unwrap_or(0);
+        wq_flags(pp) | 0x0008_0000
+    };
+    wq_submit(vec![Item { flags, events, kqid: 0 }]);
+}
+
+/// Bring up a servicer for a workloop with its thread request and events.
+pub fn wq_deliver_workloop(id: i64, events: Vec<super::kq::Kev>) {
+    let pp = events.iter().map(|e| e.qos as u32 as u64).max().unwrap_or(0);
+    let flags = wq_flags(pp) | 0x0008_0000 | 0x0040_0000; // KEVENT | WORKLOOP
+    wq_submit(vec![Item { flags, events, kqid: id }]);
 }
 
 /// WQOPS_THREAD_RETURN: park until there is work, then re-enter _pthread_wqthread.
 fn wq_park(frame: &mut Frame) -> Ret {
-    let flags = {
+    super::kq::release_owner(unsafe { sys::gettid() });
+    let mut item = {
         let mut wq = WQ.lock().unwrap();
         wq.idle += 1;
         loop {
@@ -152,8 +206,10 @@ fn wq_park(frame: &mut Frame) -> Ret {
             wq = WQ_CV.wait(wq).unwrap();
         }
     };
+    item.flags |= 0x0002_0000; // REUSE
+    super::cur(|t| t.servicing = item.kqid);
     let (port, stack_lo) = super::cur(|t| (t.port, t.stack.0));
-    let r = wq_regs(stack_lo, port, flags | 0x0002_0000); // REUSE
+    let r = wq_regs(stack_lo, port, &item);
     for i in 0..6 {
         frame.set_x(i, r.x[i]);
     }
@@ -182,7 +238,7 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                 }
             }
             crate::trace!("bsdthread_register start={:#x} wq={:#x} pthsize={:#x} tsd_off={:#x}", a[0], a[1], a[2], TSD_OFFSET.load(Ordering::Relaxed));
-            Ret::Ok(0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x4000_0000)
+            Ret::Ok(0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x80 | 0x4000_0000)
         }
         360 => {
             // bsdthread_create(func, arg, stack, pthread, flags)
@@ -200,7 +256,7 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             r.sp = stack;
             r.pc = THREAD_START.load(Ordering::Relaxed);
             r.tpidr = tsd;
-            spawn_guest(r, port, false, (0, stack));
+            spawn_guest(r, port, false, (0, stack), 0);
             Ret::Ok(pthread)
         }
         361 => {
@@ -224,7 +280,18 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                     wq_request(a[1], a[3]);
                     Ret::Ok(0)
                 }
-                0x04 | 0x40 | 0x100 => wq_park(frame),
+                0x04 => wq_park(frame),
+                0x40 => {
+                    // WQOPS_THREAD_KEVENT_RETURN: apply the thread's changes, then park
+                    super::kq::workq_changes(a[1], a[2] as usize);
+                    wq_park(frame)
+                }
+                0x100 => {
+                    // WQOPS_THREAD_WORKLOOP_RETURN
+                    let id = super::cur(|t| std::mem::take(&mut t.servicing));
+                    super::kq::workloop_return(id, a[1], a[2] as usize);
+                    wq_park(frame)
+                }
                 op => {
                     super::log(&format!("workq_kernreturn: unsupported op {op:#x}"));
                     Ret::Err(45)

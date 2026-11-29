@@ -149,7 +149,7 @@ pub fn install_altstack() {
 }
 
 pub fn install_handlers() {
-    for sig in [sys::SIGSYS, sys::SIGSEGV, sys::SIGBUS, sys::SIGILL, sys::SIGTRAP, sys::SIGFPE] {
+    for sig in [sys::SIGSYS, sys::SIGSEGV, sys::SIGBUS, sys::SIGILL, sys::SIGTRAP, sys::SIGFPE, sys::SIGUSR1] {
         let act = SigAction {
             handler: sable_darwin_signal as *const () as usize,
             mask: [0; 16],
