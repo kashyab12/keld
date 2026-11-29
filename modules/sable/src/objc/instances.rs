@@ -5,11 +5,94 @@ use crate::{
     memory::{Memory, STACK_BASE, STACK_SIZE},
 };
 pub const BASE: u64 = 0x7200_0000;
-pub const SLOTS: usize = 256;
-/// One size class large enough for UIKit-profile views (UIView is 136 bytes).
-pub const SLOT_SIZE: usize = 512;
-pub const LENGTH: usize = SLOTS * SLOT_SIZE;
 pub const MAX_EXTRA: u64 = 64;
+/// Slot size classes; the last one is the bounded large-object path.
+pub const CLASS_SIZES: [usize; 7] = [32, 64, 128, 256, 512, 1024, 64 * 1024];
+/// Largest supported instance extent (class size plus extra bytes).
+pub const SLOT_SIZE: usize = CLASS_SIZES[CLASS_SIZES.len() - 1];
+
+/// Arena length with the default configuration.
+pub const LENGTH: usize = Arena::DEFAULT.length();
+
+/// Instance arena and lifecycle limits; fixed for a prepared image so the
+/// translator and every run agree on the memory layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arena {
+    /// Slots per size class (same order as `CLASS_SIZES`).
+    pub counts: [usize; CLASS_SIZES.len()],
+    /// Deepest stack of guest dealloc continuations (nested deallocs).
+    pub dealloc_depth: usize,
+}
+impl Default for Arena {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+impl Arena {
+    pub const DEFAULT: Self = Self {
+        counts: [2048, 2048, 1024, 512, 512, 128, 16],
+        dealloc_depth: 64,
+    };
+    pub const fn length(&self) -> usize {
+        let mut total = 0;
+        let mut i = 0;
+        while i < CLASS_SIZES.len() {
+            total += self.counts[i] * CLASS_SIZES[i];
+            i += 1;
+        }
+        total
+    }
+    pub fn slots(&self) -> usize {
+        self.counts.iter().sum()
+    }
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.slots() == 0
+            || self.slots() > 1 << 20
+            || self.length() > 48 * 1024 * 1024
+            || !(1..=4096).contains(&self.dealloc_depth)
+        {
+            return Err("unsupported instance arena configuration".into());
+        }
+        Ok(())
+    }
+    /// (class, first global slot, first address) of every size class.
+    fn classes(&self) -> impl Iterator<Item = (usize, usize, u64)> + '_ {
+        let mut slot = 0;
+        let mut address = BASE;
+        (0..CLASS_SIZES.len()).map(move |c| {
+            let entry = (c, slot, address);
+            slot += self.counts[c];
+            address += (self.counts[c] * CLASS_SIZES[c]) as u64;
+            entry
+        })
+    }
+    /// Global slot and size class of an exact slot address, `Ok(None)` outside
+    /// the arena, and an error for interior pointers.
+    pub(crate) fn slot(&self, address: u64) -> crate::Result<Option<(usize, usize)>> {
+        if !(BASE..BASE + self.length() as u64).contains(&address) {
+            return Ok(None);
+        }
+        for (c, first, start) in self.classes() {
+            let end = start + (self.counts[c] * CLASS_SIZES[c]) as u64;
+            if (start..end).contains(&address) {
+                let offset = (address - start) as usize;
+                if !offset.is_multiple_of(CLASS_SIZES[c]) {
+                    return Err("interior owned instance identity".into());
+                }
+                return Ok(Some((first + offset / CLASS_SIZES[c], c)));
+            }
+        }
+        unreachable!()
+    }
+    fn address(&self, slot: usize) -> (u64, usize) {
+        for (c, first, start) in self.classes() {
+            if slot < first + self.counts[c] {
+                return (start + ((slot - first) * CLASS_SIZES[c]) as u64, c);
+            }
+        }
+        unreachable!()
+    }
+}
 pub(crate) const CREATE: u32 = 0xd4000001 | (0x5ab8 << 5);
 pub(crate) const DISPOSE: u32 = 0xd4000001 | (0x5ab9 << 5);
 #[derive(Clone, Copy, Debug)]
@@ -41,13 +124,16 @@ pub(crate) fn layout(image: &Image, tls_length: usize) -> Result<usize> {
     if !image.objc.as_ref().is_some_and(|p| p.instances_enabled()) {
         return Ok(0);
     }
+    let arena = image.objc.as_ref().unwrap().arena();
+    arena.validate()?;
+    let length = arena.length();
     let overlap = |a: u64, n: usize| -> Result<bool> {
         let end = a
             .checked_add(n as u64)
             .ok_or("instance layout range overflow")?;
-        Ok(n != 0 && a < BASE + LENGTH as u64 && BASE < end)
+        Ok(n != 0 && a < BASE + length as u64 && BASE < end)
     };
-    let mut total = LENGTH + STACK_SIZE + tls_length;
+    let mut total = length + STACK_SIZE + tls_length;
     for s in &image.segments {
         if overlap(s.address, s.bytes.len())? {
             return Err("instance arena overlaps image".into());
@@ -62,12 +148,15 @@ pub(crate) fn layout(image: &Image, tls_length: usize) -> Result<usize> {
     {
         return Err("instance arena overlaps reserved storage or exceeds memory cap".into());
     }
-    Ok(LENGTH)
+    Ok(length)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lifetime {
+    /// Never handed out in this run.
+    Unused,
     Live(u32),
     Finalizing,
+    /// Disposed and scrubbed; waiting in its class's FIFO free list.
     Retired,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -75,45 +164,72 @@ pub(crate) struct Allocation {
     pub class: u64,
     pub extent: usize,
     pub lifetime: Lifetime,
+    /// Incremented every time the slot is handed out again.
+    pub generation: u32,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Allocations {
-    /// Indexed by slot; slots are first handed out in address order.
+    pub arena: Arena,
+    /// One row per slot (global slot index), reserved up front.
     pub rows: Vec<Allocation>,
-    /// Disposed slots in retirement order. Once every slot has been used, the
-    /// oldest retired slot is reused, so identities stay quarantined as long as
-    /// the arena allows. Capacity is reserved up front and never grows.
-    pub retired: std::collections::VecDeque<usize>,
+    /// Never-used slots handed out so far, per class.
+    fresh: Vec<usize>,
+    /// Retired slots per class in retirement order. A class's fresh slots are
+    /// used first and then the oldest retired slot, which keeps every freed
+    /// identity quarantined (use-after-free and double free reject) for as long
+    /// as the class allows. Capacity is reserved and never grows.
+    free: Vec<std::collections::VecDeque<usize>>,
 }
-impl Default for Allocations {
-    fn default() -> Self {
+impl Allocations {
+    pub(crate) fn new(arena: Arena) -> Self {
+        let rows = (0..arena.slots())
+            .map(|_| Allocation {
+                class: 0,
+                extent: 0,
+                lifetime: Lifetime::Unused,
+                generation: 0,
+            })
+            .collect();
         Self {
-            rows: Vec::with_capacity(SLOTS),
-            retired: std::collections::VecDeque::with_capacity(SLOTS),
+            arena,
+            rows,
+            fresh: vec![0; CLASS_SIZES.len()],
+            free: arena
+                .counts
+                .iter()
+                .map(|&n| std::collections::VecDeque::with_capacity(n))
+                .collect(),
         }
+    }
+    pub(crate) fn live(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| matches!(r.lifetime, Lifetime::Live(_) | Lifetime::Finalizing))
+            .count()
     }
 }
 impl Memory {
-    pub(crate) fn instance_class(&self, address: u64) -> Result<Option<u64>> {
+    /// Global slot of an exact, currently allocated instance address.
+    pub(crate) fn instance_slot(&self, address: u64) -> Result<Option<usize>> {
         let Some(objects) = &self.objects else {
             return Ok(None);
         };
-        if !(BASE..BASE + LENGTH as u64).contains(&address) {
+        let Some((slot, _)) = objects.arena.slot(address)? else {
             return Ok(None);
+        };
+        let record = &objects.rows[slot];
+        if matches!(record.lifetime, Lifetime::Unused | Lifetime::Retired) {
+            return Err("unallocated or disposed instance identity".into());
         }
-        let offset = (address - BASE) as usize;
-        if !offset.is_multiple_of(SLOT_SIZE) {
-            return Err("interior owned instance identity".into());
-        }
-        let record = objects
-            .rows
-            .get(offset / SLOT_SIZE)
-            .filter(|r| r.lifetime != Lifetime::Retired)
-            .ok_or("unallocated or disposed instance identity")?;
         if u64::from_le_bytes(self.read(address, 8)?.try_into().unwrap()) != record.class {
             return Err("mutated owned instance isa".into());
         }
-        Ok(Some(record.class))
+        Ok(Some(slot))
+    }
+    pub(crate) fn instance_class(&self, address: u64) -> Result<Option<u64>> {
+        Ok(self
+            .instance_slot(address)?
+            .map(|slot| self.objects.as_ref().unwrap().rows[slot].class))
     }
     pub(crate) fn create_instance(&mut self, class: u64, size: usize, extra: u64) -> Result<u64> {
         if !(8..=SLOT_SIZE).contains(&size) {
@@ -123,44 +239,59 @@ impl Memory {
             return Err("instance extra bytes exceed supported cap".into());
         }
         let objects = self.objects.as_ref().ok_or("instance arena absent")?;
-        let count = objects.rows.len();
         let extent = size
             .checked_add(extra as usize)
             .filter(|&span| span <= SLOT_SIZE)
             .ok_or("instance size overflow or slot cap")?;
-        let slot = if count < SLOTS {
-            count
-        } else if let Some(&oldest) = objects.retired.front() {
-            oldest
-        } else {
+        // Smallest fitting class first; a full class spills to the next larger one.
+        let mut chosen = None;
+        for c in CLASS_SIZES.iter().position(|&n| n >= extent).unwrap()..CLASS_SIZES.len() {
+            if objects.fresh[c] < objects.arena.counts[c] {
+                let first: usize = objects.arena.counts[..c].iter().sum();
+                chosen = Some((c, first + objects.fresh[c], true));
+                break;
+            }
+            if let Some(&slot) = objects.free[c].front() {
+                chosen = Some((c, slot, false));
+                break;
+            }
+        }
+        let Some((c, slot, fresh)) = chosen else {
             return Ok(0);
         };
-        let address = BASE + (slot * SLOT_SIZE) as u64;
-        self.write(address, &[0; SLOT_SIZE])?;
+        let (address, _) = objects.arena.address(slot);
+        self.scrub(address, CLASS_SIZES[c])?;
         self.write(address, &class.to_le_bytes())?;
-        let row = Allocation {
-            class,
-            extent,
-            lifetime: Lifetime::Live(1),
-        };
         let objects = self.objects.as_mut().unwrap();
-        if slot == count {
-            objects.rows.push(row);
+        if fresh {
+            objects.fresh[c] += 1;
         } else {
-            objects.retired.pop_front();
-            objects.rows[slot] = row;
+            objects.free[c].pop_front();
         }
+        let row = &mut objects.rows[slot];
+        row.class = class;
+        row.extent = extent;
+        row.lifetime = Lifetime::Live(1);
+        row.generation = row.generation.wrapping_add(1);
         Ok(address)
     }
+    fn scrub(&mut self, address: u64, length: usize) -> Result<()> {
+        const ZERO: [u8; 1024] = [0; 1024];
+        for at in (0..length).step_by(ZERO.len()) {
+            self.write(address + at as u64, &ZERO[..(length - at).min(ZERO.len())])?;
+        }
+        Ok(())
+    }
     pub(crate) fn dispose_instance(&mut self, address: u64) -> Result<u64> {
-        self.instance_class(address)?
+        let slot = self
+            .instance_slot(address)?
             .ok_or("disposal requires an owned instance")?;
         self.check_final_disposal(address)?;
-        self.write(address, &[0; SLOT_SIZE])?;
-        let slot = (address - BASE) as usize / SLOT_SIZE;
+        let (_, c) = self.objects.as_ref().unwrap().arena.address(slot);
+        self.scrub(address, CLASS_SIZES[c])?;
         let objects = self.objects.as_mut().unwrap();
         objects.rows[slot].lifetime = Lifetime::Retired;
-        objects.retired.push_back(slot);
+        objects.free[c].push_back(slot);
         Ok(0)
     }
 }

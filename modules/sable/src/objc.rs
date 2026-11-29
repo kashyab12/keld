@@ -8,7 +8,7 @@ use crate::{
 pub(crate) mod constants;
 #[cfg(test)]
 mod hierarchy_tests;
-pub(crate) mod instances;
+pub mod instances;
 pub(crate) mod ownership;
 mod payload;
 pub(crate) mod protocol;
@@ -279,6 +279,7 @@ pub struct Plan {
     constants: constants::Registry,
     dealloc_selector: Option<u64>,
     destruct_selector: Option<u64>,
+    arena: instances::Arena,
     runtime: Runtime,
     protocols: protocol::Plan,
 }
@@ -878,11 +879,21 @@ pub(crate) fn register(
         constants,
         dealloc_selector,
         destruct_selector,
+        arena: instances::Arena::DEFAULT,
         runtime,
         protocols,
     }))
 }
 impl Plan {
+    pub fn arena(&self) -> instances::Arena {
+        self.arena
+    }
+    /// Configure instance capacity and dealloc depth before preparing the image.
+    pub fn set_arena(&mut self, arena: instances::Arena) -> Result<()> {
+        arena.validate()?;
+        self.arena = arena;
+        Ok(())
+    }
     pub(crate) fn ui_runtime(&self) -> Option<crate::ui::Runtime> {
         self.runtime.ui
     }
@@ -1016,9 +1027,6 @@ impl Plan {
         }
         self.check_memory(memory)?;
         if word == instances::CREATE {
-            if memory.ownership_busy() {
-                return Err("lifecycle reentrancy unsupported".into());
-            }
             if x0 == 0 {
                 return Ok(0);
             }
@@ -1113,7 +1121,16 @@ impl Plan {
                 .find(|c| c.name == name)
                 .map_or(0, |c| c.address));
         }
-        if self.ownership_enabled() && self.dealloc_selector == Some(x1) {
+        // Only `[super dealloc]` on the object currently being finalized may reach a
+        // dealloc method; direct dealloc messages stay rejected.
+        if self.ownership_enabled()
+            && self.dealloc_selector == Some(x1)
+            && !(word == SUPER_LOOKUP
+                && memory
+                    .ownership
+                    .as_ref()
+                    .is_some_and(|s| s.callbacks.last() == Some(&x0)))
+        {
             return Err("direct dealloc dispatch unsupported in ownership mode".into());
         }
         if !self.selectors.contains(&x1) {

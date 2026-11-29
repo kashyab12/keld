@@ -905,7 +905,14 @@ impl<'a> Prepared<'a> {
         return_pc: Option<u64>,
         host: &mut Option<&mut dyn crate::ui::Host>,
     ) -> Result<Option<u8>> {
-        let mut continuation: Option<(Cpu, u64)> = None;
+        // Bounded stack of guest dealloc continuations: (caller state, object, started by
+        // a pool drain). A release inside a dealloc or .cxx_destruct pushes another frame.
+        let mut stack: Vec<(Cpu, u64, bool)> = Vec::new();
+        let depth = self
+            .image
+            .objc
+            .as_ref()
+            .map_or(0, |p| p.arena().dealloc_depth);
         let Process {
             cpu,
             memory,
@@ -915,14 +922,36 @@ impl<'a> Prepared<'a> {
         } = process;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let compiled = &self.compiled;
+        let enter = |stack: &mut Vec<(Cpu, u64, bool)>,
+                     cpu: &mut Cpu,
+                     action: crate::objc::ownership::Action|
+         -> Result<()> {
+            if let crate::objc::ownership::Action::Dealloc {
+                object,
+                selector,
+                imp,
+                drained,
+            } = action
+            {
+                if stack.len() >= depth {
+                    return Err(format!("dealloc nesting exceeds depth {depth}"));
+                }
+                stack.push((cpu.clone(), object, drained));
+                cpu.x[0] = object;
+                cpu.x[1] = selector;
+                cpu.x[30] = crate::objc::ownership::RETURN;
+                cpu.pc = imp;
+            }
+            Ok(())
+        };
         loop {
-            let active_return = if continuation.is_some() {
-                Some(crate::objc::ownership::RETURN)
-            } else {
+            let active_return = if stack.is_empty() {
                 return_pc
+            } else {
+                Some(crate::objc::ownership::RETURN)
             };
-            if continuation.is_some() && active_return == Some(cpu.pc) {
-                let (saved, object) = continuation.take().unwrap();
+            if !stack.is_empty() && active_return == Some(cpu.pc) {
+                let (saved, object, drained) = stack.pop().unwrap();
                 if cpu.sp != saved.sp {
                     return Err("guest dealloc returned with unbalanced SP".into());
                 }
@@ -942,17 +971,10 @@ impl<'a> Prepared<'a> {
                 cpu.sp = saved.sp;
                 cpu.pc = saved.pc;
                 cpu.x[0] = 0;
-                if let crate::objc::ownership::Action::Dealloc {
-                    object,
-                    selector,
-                    imp,
-                } = plan.drain_next(memory)?
-                {
-                    continuation = Some((cpu.clone(), object));
-                    cpu.x[0] = object;
-                    cpu.x[1] = selector;
-                    cpu.x[30] = crate::objc::ownership::RETURN;
-                    cpu.pc = imp;
+                // Only a dealloc started by a pool drain continues that drain.
+                if drained {
+                    let next = plan.drain_next(memory)?;
+                    enter(&mut stack, cpu, next)?;
                 }
                 continue;
             }
@@ -975,9 +997,6 @@ impl<'a> Prepared<'a> {
                 }
                 let word = self.image.instruction(trap)?;
                 if crate::objc::ownership::is_service(word) {
-                    if continuation.is_some() {
-                        return Err("lifecycle reentrancy unsupported".into());
-                    }
                     let plan = self
                         .image
                         .objc
@@ -991,22 +1010,12 @@ impl<'a> Prepared<'a> {
                         crate::objc::ownership::release_register(word).map_or(0, |r| cpu.x[r]),
                     )? {
                         crate::objc::ownership::Action::Return(value) => cpu.x[0] = value,
-                        crate::objc::ownership::Action::Dealloc {
-                            object,
-                            selector,
-                            imp,
-                        } => {
-                            continuation = Some((cpu.clone(), object));
-                            cpu.x[0] = object;
-                            cpu.x[1] = selector;
-                            cpu.x[30] = crate::objc::ownership::RETURN;
-                            cpu.pc = imp;
-                        }
+                        action => enter(&mut stack, cpu, action)?,
                     }
                     continue;
                 }
                 if crate::ui::is_service(word) {
-                    if continuation.is_some() {
+                    if !stack.is_empty() {
                         return Err("UI service during dealloc unsupported".into());
                     }
                     let runtime = self
@@ -1039,7 +1048,7 @@ impl<'a> Prepared<'a> {
                 }
                 *syscalls += 1;
                 if let Some(exit) = syscall(cpu, memory, out, *started)? {
-                    if continuation.is_some() {
+                    if !stack.is_empty() {
                         return Err("guest exit during dealloc".into());
                     }
                     return Ok(Some(exit));

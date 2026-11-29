@@ -1,6 +1,8 @@
 //! Bounded ordinary ownership. No optimized return handoff or host objects.
 use super::*;
-use crate::objc::instances::{BASE, LENGTH, Lifetime};
+use crate::objc::instances::Lifetime;
+#[cfg(test)]
+use crate::objc::instances::{BASE, LENGTH};
 
 pub(crate) const NAMES: [&str; 14] = [
     "_objc_autoreleasePoolPush",
@@ -147,7 +149,8 @@ pub(crate) struct State {
     queue: Vec<u64>,
     next_token: u32,
     drain: Option<usize>,
-    pub(crate) callback: Option<u64>,
+    /// Objects whose guest dealloc is running, innermost last.
+    pub(crate) callbacks: Vec<u64>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -156,7 +159,7 @@ impl Default for State {
             queue: Vec::with_capacity(MAX_QUEUE),
             next_token: 0,
             drain: None,
-            callback: None,
+            callbacks: Vec::with_capacity(64),
         }
     }
 }
@@ -167,14 +170,15 @@ pub(crate) enum Action {
         object: u64,
         selector: u64,
         imp: u64,
+        /// Started by a pool drain, which continues after this dealloc returns.
+        drained: bool,
     },
 }
 impl Memory {
     /// This also checks the quarantined allocation ledger and immutable raw isa.
     fn owned_index(&self, a: u64) -> Result<usize> {
-        self.instance_class(a)?
-            .ok_or("ownership requires an exact owned instance")?;
-        Ok((a - BASE) as usize / instances::SLOT_SIZE)
+        self.instance_slot(a)?
+            .ok_or_else(|| "ownership requires an exact owned instance".into())
     }
     fn strong(&self, a: u64) -> Result<(usize, u32)> {
         let i = self.owned_index(a)?;
@@ -188,14 +192,14 @@ impl Memory {
             && (!s.pools.is_empty()
                 || !s.queue.is_empty()
                 || s.drain.is_some()
-                || s.callback.is_some()
+                || !s.callbacks.is_empty()
                 || self
                     .objects
                     .as_ref()
                     .unwrap()
                     .rows
                     .iter()
-                    .any(|r| r.lifetime != Lifetime::Retired))
+                    .any(|r| matches!(r.lifetime, Lifetime::Live(_) | Lifetime::Finalizing)))
         {
             return Err("unfinished ownership: live objects, pools or pending work".into());
         }
@@ -210,12 +214,12 @@ impl Memory {
     pub(crate) fn ownership_busy(&self) -> bool {
         self.ownership
             .as_ref()
-            .is_some_and(|s| s.drain.is_some() || s.callback.is_some())
+            .is_some_and(|s| s.drain.is_some() || !s.callbacks.is_empty())
     }
     pub(crate) fn check_final_disposal(&self, a: u64) -> Result<()> {
         if let Some(s) = &self.ownership {
             let i = self.owned_index(a)?;
-            if s.callback != Some(a)
+            if s.callbacks.last() != Some(&a)
                 || self.objects.as_ref().unwrap().rows[i].lifetime != Lifetime::Finalizing
             {
                 return Err("ownership disposal requires expected finalizing callback".into());
@@ -225,15 +229,15 @@ impl Memory {
     }
     fn finish_dealloc(&mut self, a: u64) -> Result<()> {
         let s = self.ownership.as_mut().ok_or("ownership state absent")?;
-        if s.callback != Some(a)
-            || !(BASE..BASE + LENGTH as u64).contains(&a)
-            || self.objects.as_ref().unwrap().rows[(a - BASE) as usize / instances::SLOT_SIZE]
-                .lifetime
-                != Lifetime::Retired
+        if s.callbacks.last() != Some(&a)
+            || !matches!(
+                self.objects.as_ref().unwrap().arena.slot(a),
+                Ok(Some((slot, _))) if self.objects.as_ref().unwrap().rows[slot].lifetime == Lifetime::Retired
+            )
         {
             return Err("guest dealloc returned without exactly one final disposal".into());
         }
-        s.callback = None;
+        s.callbacks.pop();
         Ok(())
     }
 }
@@ -263,14 +267,15 @@ impl Plan {
             .last()
             .filter(|p| p.token == token)
             .ok_or("invalid or non-top autorelease pool token")?;
-        let mut releases = [0u32; instances::SLOTS];
+        let mut releases = BTreeMap::<usize, u32>::new();
         for &a in s.queue.get(pool.begin..).ok_or("invalid drain boundary")? {
             let (i, n) = memory.strong(a)?;
-            releases[i] = releases[i]
+            let count = releases.entry(i).or_insert(0);
+            *count = count
                 .checked_add(1)
                 .filter(|&v| v <= n)
                 .ok_or("deferred releases exceed strong count")?;
-            if releases[i] == n {
+            if *count == n {
                 self.dealloc_target(memory.objects.as_ref().unwrap().rows[i].class)?;
             }
         }
@@ -288,15 +293,19 @@ impl Plan {
         // Resolve and validate the hook before publishing the zero-count transition.
         let class = memory.objects.as_ref().unwrap().rows[i].class;
         let (selector, imp) = self.dealloc_target(class)?;
-        if memory.ownership.as_ref().unwrap().callback.is_some() {
-            return Err("lifecycle reentrancy unsupported".into());
+        if memory.ownership.as_ref().unwrap().callbacks.len() >= self.arena.dealloc_depth {
+            return Err(format!(
+                "dealloc nesting exceeds depth {}",
+                self.arena.dealloc_depth
+            ));
         }
         memory.objects.as_mut().unwrap().rows[i].lifetime = Lifetime::Finalizing;
-        memory.ownership.as_mut().unwrap().callback = Some(a);
+        memory.ownership.as_mut().unwrap().callbacks.push(a);
         Ok(Action::Dealloc {
             object: a,
             selector,
             imp,
+            drained: false,
         })
     }
     pub(crate) fn finish_dealloc(&self, memory: &mut Memory, object: u64) -> Result<()> {
@@ -310,7 +319,7 @@ impl Plan {
             let Some(begin) = s.drain else {
                 return Ok(Action::Return(0));
             };
-            if s.callback.is_some() {
+            if !s.callbacks.is_empty() {
                 return Err("lifecycle reentrancy unsupported".into());
             }
             if s.queue.len() == begin {
@@ -323,8 +332,19 @@ impl Plan {
             // A failing release keeps this entry pending. No count is changed before hook checks.
             let action = self.release_owned(memory, a)?;
             memory.ownership.as_mut().unwrap().queue.pop();
-            if matches!(action, Action::Dealloc { .. }) {
-                return Ok(action);
+            if let Action::Dealloc {
+                object,
+                selector,
+                imp,
+                ..
+            } = action
+            {
+                return Ok(Action::Dealloc {
+                    object,
+                    selector,
+                    imp,
+                    drained: true,
+                });
             }
         }
     }
@@ -342,10 +362,12 @@ impl Plan {
             .ok_or("unregistered ownership trap")?
             .index(pc, w)?;
         self.check_memory(memory)?;
-        if memory.ownership_busy() {
+        let (kind, register) = bridge(op);
+        // Releases, retains and autoreleases of other objects may run inside a
+        // dealloc (nested deallocs stack up); pool push/pop may not.
+        if matches!(kind, Kind::Push | Kind::Pop) && memory.ownership_busy() {
             return Err("lifecycle reentrancy unsupported".into());
         }
-        let (kind, register) = bridge(op);
         if kind == Kind::Push {
             let s = memory.ownership.as_mut().ok_or("ownership state absent")?;
             if s.pools.len() == MAX_POOLS {
