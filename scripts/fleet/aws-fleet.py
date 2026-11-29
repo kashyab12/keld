@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One owned, tagged, self-terminating x86-64 EC2 host for the Sable fleet run.
+"""One owned, tagged, self-terminating EC2 host (x86-64, or Graviton with --arch arm64) for Sable runs.
 
 Unlike scripts/aws-smoke.py (one scripted pass, then cleanup), this keeps the
 host up between steps so the fleet sweep can be iterated, and reuses that
@@ -11,7 +11,7 @@ script's verified cleanup. Safety is the same:
   - The payload is an allowlist of source files. It refuses any Mach-O or
     anything from artifacts/, so no SDK-linked binary or Apple file leaves the Mac.
 
-  python3 scripts/fleet/aws-fleet.py launch [--type c7i.16xlarge] [--minutes 85]
+  python3 scripts/fleet/aws-fleet.py launch [--type c7i.16xlarge] [--minutes 85] [--arch arm64]
   python3 scripts/fleet/aws-fleet.py push STATE
   python3 scripts/fleet/aws-fleet.py ssh STATE 'command'
   python3 scripts/fleet/aws-fleet.py pull STATE REMOTE_DIR LOCAL_DIR
@@ -104,7 +104,8 @@ def launch(o):
         subnet = next(s['SubnetId'] for s in subnets if public(s['SubnetId']))
         state['subnet'] = subnet
         images = aws('ec2', 'describe-images', '--owners', '099720109477', '--filters',
-                     'Name=name,Values=ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*', 'Name=state,Values=available')['Images']
+                     'Name=name,Values=ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-' + ('arm64' if o.arch == 'arm64' else 'amd64') + '-server-*',
+                     'Name=state,Values=available')['Images']
         image = max(images, key=lambda i: i['CreationDate'])
         state['image'] = image['Name']
         group = aws('ec2', 'create-security-group', '--group-name', name, '--description', 'Disposable Sable fleet test', '--vpc-id', vpc)['GroupId']
@@ -164,7 +165,8 @@ touch /tmp/sable-ready
 def payload_files():
     tracked = command(['git', '-C', str(ROOT), 'ls-files', 'Cargo.toml', 'Cargo.lock', 'modules/sable/Cargo.toml', 'modules/sable/src',
                        'modules/sable/examples', 'modules/sable/fixtures/apps/FirstFrame', 'modules/sable/fixtures/*.s',
-                       'scripts/build-firstframe.sh', 'scripts/firstframe-driver.py']).decode().split()
+                       'scripts/build-firstframe.sh', 'scripts/firstframe-driver.py',
+                       'modules/sable/fixtures/fp/hfa.c', 'modules/sable/fixtures/fp/hfa-expected.txt', 'scripts/build-fp.sh', 'scripts/check-fp.sh']).decode().split()
     fleet = sorted(str(p.relative_to(ROOT)) for p in (ROOT / 'scripts/fleet').rglob('*') if p.is_file() and '__pycache__' not in p.parts)
     files = tracked + fleet
     for rel in files:
@@ -195,6 +197,7 @@ def main():
     a.add_argument('--type', default='c7i.16xlarge')
     a.add_argument('--minutes', type=int, default=85)
     a.add_argument('--az', help='availability zone, e.g. us-east-1b (default: first)')
+    a.add_argument('--arch', choices=['x86_64', 'arm64'], default='x86_64', help='AMI architecture (arm64 for Graviton types)')
     for name in ['push', 'cleanup', 'info']:
         sub.add_parser(name).add_argument('state', type=Path)
     s = sub.add_parser('ssh')

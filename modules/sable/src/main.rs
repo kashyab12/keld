@@ -1,4 +1,8 @@
-use sable::{Result, engine::run, macho::Image};
+use sable::{
+    Result,
+    engine::{Engine, Prepared, run},
+    macho::Image,
+};
 use std::{io::Write, time::Instant};
 
 fn main() {
@@ -48,7 +52,7 @@ fn execute() -> Result<u8> {
         }
     }
     if args.len() < 3 {
-        return Err("usage: sable inspect FILE | sable run FILE [interp|jit] [BUDGET] [--main] [--info-plist P --input FIFO --frames DIR [--frame-ring FILE --frame-notify FIFO [--frame-slots N] [--frame-sha-every K]]] | sable bench FILE [PAIRS]".into());
+        return Err("usage: sable inspect FILE | sable run FILE [interp|jit|native] [BUDGET] [--main] [--info-plist P --input FIFO --frames DIR [--frame-ring FILE --frame-notify FIFO [--frame-slots N] [--frame-sha-every K]]] | sable bench FILE [PAIRS]".into());
     }
     let main = std::fs::read(&args[2]).map_err(|e| e.to_string())?;
     let link = if main_entry {
@@ -73,19 +77,19 @@ fn execute() -> Result<u8> {
             Ok(0)
         }
         "run" => {
-            let jit = match args.get(3).map(String::as_str).unwrap_or("interp") {
-                "jit" => true,
-                "interp" => false,
-                _ => return Err("engine must be interp or jit".into()),
-            };
+            let engine: Engine = args.get(3).map_or("interp", String::as_str).parse()?;
             let budget = args
                 .get(4)
                 .map(|s| s.parse::<u64>())
                 .transpose()
                 .map_err(|e| e.to_string())?
                 .unwrap_or(100_000_000);
+            let prepared = Prepared::with_engine(&image, engine)?;
             let result = match (plist, input, frames) {
-                (None, None, None) => run(&image, budget, jit)?,
+                (None, None, None) => {
+                    sandbox(engine)?;
+                    prepared.run(budget)?
+                }
                 (Some(plist), Some(input), Some(frames)) => {
                     let data = std::fs::read(plist).map_err(|e| e.to_string())?;
                     let input = std::fs::File::open(input).map_err(|e| e.to_string())?;
@@ -111,7 +115,8 @@ fn execute() -> Result<u8> {
                         events: Vec::new(),
                         ring,
                     };
-                    sable::engine::Prepared::new(&image, jit)?.run_ui(budget, &mut host)?
+                    sandbox(engine)?;
+                    prepared.run_ui(budget, &mut host)?
                 }
                 _ => return Err("--info-plist, --input and --frames go together".into()),
             };
@@ -176,4 +181,20 @@ fn execute() -> Result<u8> {
         }
         _ => Err("unknown command".into()),
     }
+}
+
+/// Native runs confine the process once every input is open and the image is
+/// mapped (one guest per process). SABLE_SECCOMP=off disables it for debugging.
+fn sandbox(engine: Engine) -> Result<()> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if engine == Engine::Native && std::env::var("SABLE_SECCOMP").as_deref() != Ok("off") {
+        sable::native::sandbox::install()?;
+        if std::env::var("SABLE_SECCOMP").as_deref() == Ok("selftest") {
+            // A syscall outside the allowlist: the filter must kill us (exit 159).
+            std::fs::create_dir("/tmp/sable-seccomp-selftest").map_err(|e| e.to_string())?;
+            return Err("seccomp allowed mkdirat".into());
+        }
+    }
+    let _ = engine;
+    Ok(())
 }

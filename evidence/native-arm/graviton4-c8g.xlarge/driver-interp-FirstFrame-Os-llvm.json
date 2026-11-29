@@ -1,0 +1,43 @@
+{
+  "engine": "interp",
+  "app": "FirstFrame-Os-llvm",
+  "seed": 7,
+  "positive": [
+    {
+      "x": 126.295,
+      "y": 127.317,
+      "expected": "blue",
+      "frame1_sha256": "e00675d87df3368b253622ca5d3142f60ae043d252fd5546d78a69552d884b8d",
+      "frame2_sha256": "999f01ea1a7956740cb18efe5774d75149d3d789ec3f7d42c833c034f5880dcb",
+      "stderr": "instructions=126018 syscalls=1 exit=0 x9=390"
+    },
+    {
+      "x": 253.864,
+      "y": 61.136,
+      "expected": "green",
+      "frame1_sha256": "e00675d87df3368b253622ca5d3142f60ae043d252fd5546d78a69552d884b8d",
+      "frame2_sha256": "69f64bddb06d634fe00d979c0e24d45bc08cb427b858ba370586c1c097d53c11",
+      "stderr": "instructions=126017 syscalls=1 exit=0 x9=390"
+    },
+    {
+      "x": 208.994,
+      "y": 308.641,
+      "expected": "green",
+      "frame1_sha256": "e00675d87df3368b253622ca5d3142f60ae043d252fd5546d78a69552d884b8d",
+      "frame2_sha256": "69f64bddb06d634fe00d979c0e24d45bc08cb427b858ba370586c1c097d53c11",
+      "stderr": "instructions=126017 syscalls=1 exit=0 x9=390"
+    },
+    {
+      "x": 22.62,
+      "y": 428.276,
+      "expected": "blue",
+      "frame1_sha256": "e00675d87df3368b253622ca5d3142f60ae043d252fd5546d78a69552d884b8d",
+      "frame2_sha256": "999f01ea1a7956740cb18efe5774d75149d3d789ec3f7d42c833c034f5880dcb",
+      "stderr": "instructions=126018 syscalls=1 exit=0 x9=390"
+    }
+  ],
+  "no_input": "no frame 2 within 2 s without input; quit exits 0",
+  "malformed": "sable: malformed input event: \"{\\\"type\\\":\\\"touch\\\",\\\"phase\\\":\\\"began\\\",\\\"x\\\":1e999,\\\"y\\\":3}\\n\"",
+  "forged_framebuffer": "sable: guest memory fault at 0x240008e80, length 1316640, permission 1",
+  "missing_export": "sable: unresolved import _UIApplicationMain (ordinal 1)"
+}

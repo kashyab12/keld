@@ -4,6 +4,12 @@
 original providers, draws a guest-rendered red frame, takes an external tap and
 draws blue or green, checked by a separate driver process.
 
+[Native ARM64 execution](../../docs/native-arm.md): on Linux arm64 hosts
+(Graviton, arm64 Docker) guest code runs directly on the CPU; only `svc`, x18
+users, FPCR/FPSR access and words outside the reference subset trap to the
+interpreter. FirstFrame runs about 28x faster than `interp` on Graviton4
+([evidence](../../evidence/native-arm/RESULTS.md)).
+
 [FP/SIMD state and the HFA calling convention](../../docs/fp-simd.md): V registers,
 FPCR/FPSR and the scalar FP forms clang emits for CGRect/CGFloat code, checked
 against Unicorn; other FP/SIMD encodings reject by name.

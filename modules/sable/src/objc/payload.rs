@@ -317,13 +317,13 @@ mod tests {
         }
         let ty = word(&o, rows + 24);
         // Typed ivars: 8-byte object/class/integer types match the declared size.
-        for byte in [b'@', b'q', b'#'] {
+        for byte in *b"@q#" {
             let (mut ok, r) = loaded(0);
             patch_bytes(&mut ok, ty, &[byte]);
             assert!(register(&mut [ok], &[0], &[0], Some(r)).is_ok());
         }
         // Malformed or size-inconsistent types still reject.
-        for byte in [b'[', b'^', b'B', b'v', b'?'] {
+        for byte in *b"[^Bv?" {
             let (mut bad, r) = loaded(0);
             patch_bytes(&mut bad, ty, &[byte]);
             reject(bad, r);

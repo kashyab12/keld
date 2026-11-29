@@ -1,0 +1,2 @@
+sable: seccomp denied syscall 34
+selftest exit=159
