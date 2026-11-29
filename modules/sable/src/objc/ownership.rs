@@ -91,7 +91,10 @@ pub(crate) fn release_register(w: u32) -> Option<usize> {
         .find(|&i| word(i) == w)
         .and_then(|i| bridge(i).1)
 }
-pub(crate) const RETURN: u64 = 0xffff_ffff_ffff_ffe0;
+/// Dealloc continuation return sentinel. Canonical (39-bit-VA safe) and refused
+/// as image memory, so the native backend can map a landing stub here instead
+/// of taking a fault signal per dealloc; the other engines only compare PCs.
+pub(crate) const RETURN: u64 = 0x6f_ffff_ffe0;
 const TOKEN_BASE: u64 = 0xffff_0000_0000_0000;
 const MAX_POOLS: usize = 32;
 const MAX_QUEUE: usize = 1024;

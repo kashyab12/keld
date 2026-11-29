@@ -36,6 +36,8 @@ sable_native_enter:
     str x1, [x0, #{target}]
     mov x10, #1
     str x10, [x0, #{in_guest}]
+    mrs x10, cntvct_el0
+    str x10, [x0, #{entered}]
     mov x18, x0
     add x9, x18, #{v}
     ldp q0, q1, [x9, #0]
@@ -111,6 +113,12 @@ sable_native_trap_exit:
     str x0, [x18, #{fpsr}]
     mrs x0, fpcr
     str x0, [x18, #{fpcr}]
+    mrs x0, cntvct_el0
+    ldr x1, [x18, #{entered}]
+    sub x0, x0, x1
+    ldr x1, [x18, #{guest_ticks}]
+    add x1, x1, x0
+    str x1, [x18, #{guest_ticks}]
     add x9, x18, #{v}
     stp q0, q1, [x9, #0]
     stp q2, q3, [x9, #32]
@@ -164,6 +172,8 @@ sable_native_signal_exit:
     target = const offset_of!(Ctx, target),
     in_guest = const offset_of!(Ctx, in_guest),
     signal_pc = const offset_of!(Ctx, signal_pc),
+    entered = const offset_of!(Ctx, entered),
+    guest_ticks = const offset_of!(Ctx, guest_ticks),
     x0 = const cpu(offset_of!(Cpu, x)),
     sp = const cpu(offset_of!(Cpu, sp)),
     pc = const cpu(offset_of!(Cpu, pc)),

@@ -65,7 +65,7 @@ fn link(main: &Path, libs: &[PathBuf]) -> Image {
     let libs: Vec<_> = libs.iter().map(|l| std::fs::read(l).unwrap()).collect();
     let libs: Vec<_> = libs.iter().map(Vec::as_slice).collect();
     let text = main.to_string_lossy();
-    if text.contains("/fp/") || text.contains("/ownership/") {
+    if text.contains("/fp/") || text.contains("/ownership/") || text.contains("/firstframe/") {
         Image::link_main(&raw, &libs).unwrap()
     } else {
         Image::link(&raw, &libs).unwrap()
@@ -119,6 +119,24 @@ fn hfa_output_is_byte_exact() {
         let outcome = compare(&image, opt).unwrap();
         assert_eq!(outcome.stdout, expected);
         assert_eq!(outcome.exit, 0);
+    }
+}
+
+#[test]
+fn lifecycle_nested_deallocs_and_arena_churn_match_through_the_continuation_stack() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/bin/firstframe");
+    let libs = [
+        "UIKit.dylib",
+        "Foundation.dylib",
+        "libobjc.dylib",
+        "libSystem.dylib",
+    ]
+    .map(|n| dir.join(n));
+    for app in ["lifecycle.macho", "churn-1000000.macho"] {
+        let image = link(&dir.join(app), &libs);
+        let outcome = compare(&image, app).expect(app);
+        assert_eq!(outcome.exit, 0, "{app}");
+        assert_eq!(outcome.memory.live_instances(), 0, "{app}");
     }
 }
 

@@ -22,7 +22,7 @@ mod asm;
 pub mod sandbox;
 pub mod scan;
 
-use crate::{Result, engine::Cpu, macho::Image, memory::Memory};
+use crate::{Result, engine::Cpu, macho::Image, memory::Memory, objc::ownership::RETURN};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -67,6 +67,11 @@ pub(crate) struct Ctx {
     reason: u64,
     in_guest: u64,
     pending: u64,
+    /// CNTVCT_EL0 at the last entry, and counter ticks spent in guest code.
+    entered: u64,
+    guest_ticks: u64,
+    limit_ticks: u64,
+    timer: u64,
     tid: u64,
     ranges_len: u64,
     ranges: [[u64; 2]; MAX_RANGES],
@@ -162,12 +167,52 @@ fn write_words(address: u64, words: &[u32]) {
     }
 }
 
+/// `stp x29, x30, [x18, #232]; ldr x30, =site; ldr x29, [x18, #exit]; br x29`
+fn trap_stub(stub: u64, site: u64) {
+    let exit_offset = std::mem::offset_of!(Ctx, exit) as u32;
+    write_words(
+        stub,
+        &[
+            0xa900_0000 | (29 << 15) | (30 << 10) | (18 << 5) | 29,
+            0x5800_0000 | (3 << 5) | 30,
+            0xf940_0000 | ((exit_offset / 8) << 10) | (18 << 5) | 29,
+            0xd61f_0000 | (29 << 5),
+        ],
+    );
+    // SAFETY: the 8-byte literal lies inside the 24-byte stub.
+    unsafe { ((stub + 16) as *mut u64).write_unaligned(site) };
+}
+
 fn branch(from: u64, to: u64) -> Result<u32> {
     let delta = to.wrapping_sub(from) as i64;
     if !(-(128 << 20)..(128 << 20)).contains(&delta) {
         return Err(format!("native: branch {from:#x} -> {to:#x} out of range"));
     }
     Ok(0x1400_0000 | ((delta >> 2) as u32 & 0x03ff_ffff))
+}
+
+/// Guest PCs are word-aligned and well distributed; a multiplicative hash is enough.
+#[derive(Default, Clone, Copy)]
+struct PcHash;
+impl std::hash::BuildHasher for PcHash {
+    type Hasher = PcHasher;
+    fn build_hasher(&self) -> PcHasher {
+        PcHasher(0)
+    }
+}
+struct PcHasher(u64);
+impl std::hash::Hasher for PcHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (v >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
 }
 
 struct Area {
@@ -187,7 +232,7 @@ pub struct Native {
     ctx: Box<RefCell<Ctx>>,
     mappings: Vec<Mapping>,
     areas: RefCell<Vec<Area>>,
-    resume: RefCell<HashMap<u64, u64>>,
+    resume: RefCell<HashMap<u64, u64, PcHash>>,
     layout: Vec<(u64, usize, u32)>,
     sites: Vec<(u64, scan::Why)>,
 }
@@ -216,13 +261,17 @@ impl Native {
                 reason: 0,
                 in_guest: 0,
                 pending: 0,
+                entered: 0,
+                guest_ticks: 0,
+                limit_ticks: 0,
+                timer: 0,
                 tid: 0,
                 ranges_len: 0,
                 ranges: [[0; 2]; MAX_RANGES],
             })),
             mappings: Vec::new(),
             areas: RefCell::new(Vec::new()),
-            resume: RefCell::new(HashMap::new()),
+            resume: RefCell::new(HashMap::default()),
             layout: layout.clone(),
             sites: Vec::new(),
         };
@@ -280,26 +329,37 @@ impl Native {
             let size = round_up(count * (STUB + 8) + AREA_EXTRA);
             native.reserve_area(start, len, size, &pages)?;
         }
-        let exit_offset = std::mem::offset_of!(Ctx, exit) as u32;
         for &(site, _) in &native.sites.clone() {
             let stub = native.allocate(site, STUB)?;
-            write_words(
-                stub,
-                &[
-                    // stp x29, x30, [x18, #232]
-                    0xa900_0000 | (29 << 15) | (30 << 10) | (18 << 5) | 29,
-                    // ldr x30, #12 (the site PC below)
-                    0x5800_0000 | (3 << 5) | 30,
-                    // ldr x29, [x18, #exit]
-                    0xf940_0000 | ((exit_offset / 8) << 10) | (18 << 5) | 29,
-                    // br x29
-                    0xd61f_0000 | (29 << 5),
-                ],
-            );
-            // SAFETY: the literal lies inside the stub just allocated.
-            unsafe { ((stub + 16) as *mut u64).write_unaligned(site) };
+            trap_stub(stub, site);
             write_words(site, &[branch(site, stub)?]);
         }
+        // The dealloc continuation returns to `ownership::RETURN`, a canonical
+        // address the image may not cover. A trap stub there turns that `ret`
+        // into an ordinary exit with PC = RETURN (no fault signal).
+        let landing = round_down(RETURN);
+        if pages
+            .iter()
+            .chain(
+                native
+                    .areas
+                    .borrow()
+                    .iter()
+                    .map(|a| (a.base, a.base + a.size))
+                    .collect::<Vec<_>>()
+                    .iter(),
+            )
+            .any(|&(s, e)| landing < e && s < landing + PAGE)
+        {
+            return Err("native: dealloc return landing overlaps guest memory".into());
+        }
+        map_fixed(landing, PAGE)?;
+        native.areas.borrow_mut().push(Area {
+            base: landing,
+            size: PAGE,
+            used: PAGE,
+        });
+        trap_stub(RETURN, RETURN);
         for &(site, _) in &native.sites.clone() {
             if image.contains_pc(site + 4) {
                 native.resume_stub(site + 4, false)?;
@@ -428,12 +488,21 @@ impl Native {
         ctx.in_guest = 0;
         // SAFETY: gettid has no preconditions.
         ctx.tid = unsafe { syscall(178) } as u64;
+        TID.set(ctx.tid);
         // SAFETY: one Native exists per process (LOCK); handlers read it only
         // on this thread while a session is active.
         unsafe { CURRENT = &mut *ctx };
         drop(ctx);
         let limit = budget.saturating_mul(NS_PER_INSTRUCTION).max(MIN_LIMIT_NS);
-        let timer = arm_timer(limit, self.ctx.borrow().tid as i32)?;
+        let timer = create_timer(self.ctx.borrow().tid as i32)?;
+        {
+            let mut ctx = self.ctx.borrow_mut();
+            ctx.guest_ticks = 0;
+            ctx.limit_ticks = (u128::from(limit) * u128::from(counter_frequency()) / 1_000_000_000)
+                .min(u128::from(u64::MAX)) as u64;
+            ctx.timer = timer as u64;
+        }
+        set_timer(timer, limit)?;
         Ok(Session {
             native: self,
             timer,
@@ -457,7 +526,7 @@ impl Native {
             let ctx = self.ctx.as_ptr();
             // SAFETY: the signal handler may set `pending` on this thread.
             if unsafe { read_volatile(addr_of!((*ctx).pending)) } != 0 {
-                return Err(budget_error());
+                self.recheck_budget()?;
             }
             if !image.contains_pc(cpu.pc) {
                 return Err(format!("PC outside __text: {:#x}", cpu.pc));
@@ -475,11 +544,14 @@ impl Native {
             };
             match reason {
                 REASON_TRAP => {
+                    if return_pc == Some(cpu.pc) {
+                        return Ok(false);
+                    }
                     if crate::engine::step_memory(cpu, image, memory)? {
                         return Ok(true);
                     }
                 }
-                REASON_PREEMPT => return Err(budget_error()),
+                REASON_PREEMPT => self.recheck_budget()?,
                 _ => {
                     if return_pc == Some(cpu.pc) {
                         return Ok(false);
@@ -494,6 +566,29 @@ impl Native {
             }
         }
     }
+}
+
+impl Native {
+    /// The CPU-time timer also counts Sable's own service time. When it fires,
+    /// bill only the counter ticks measured inside guest code; if the guest is
+    /// still under its limit, re-arm for the remainder and continue.
+    fn recheck_budget(&self) -> Result<()> {
+        let mut ctx = self.ctx.borrow_mut();
+        if ctx.guest_ticks >= ctx.limit_ticks {
+            return Err(budget_error());
+        }
+        let left = u128::from(ctx.limit_ticks - ctx.guest_ticks) * 1_000_000_000
+            / u128::from(counter_frequency());
+        ctx.pending = 0;
+        set_timer(ctx.timer as i32, (left as u64).max(1_000_000))
+    }
+}
+
+fn counter_frequency() -> u64 {
+    let f: u64;
+    // SAFETY: CNTFRQ_EL0 is readable at EL0 on Linux.
+    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) f) };
+    f.max(1)
 }
 
 fn budget_error() -> String {
@@ -547,7 +642,7 @@ pub(crate) fn leave(memory: &mut Memory) {
     memory.native_view = false;
 }
 
-fn arm_timer(limit_ns: u64, tid: i32) -> Result<i32> {
+fn create_timer(tid: i32) -> Result<i32> {
     // Kernel sigevent: value, signo, notify, then the thread id.
     let mut event = [0u8; 64];
     event[8..12].copy_from_slice(&TIMER_SIGNAL.to_le_bytes());
@@ -561,13 +656,18 @@ fn arm_timer(limit_ns: u64, tid: i32) -> Result<i32> {
             std::io::Error::last_os_error()
         ));
     }
-    // After expiry, re-fire every millisecond until the guest is caught in its
-    // own code (a tick that lands in host code only marks `pending`).
+    Ok(timer)
+}
+
+/// Fire after `ns` of thread CPU time, then every millisecond until the guest
+/// is caught in its own code (a tick that lands in host code only marks
+/// `pending`).
+fn set_timer(timer: i32, ns: u64) -> Result<()> {
     let spec: [i64; 4] = [
         0,
         1_000_000,
-        (limit_ns / 1_000_000_000) as i64,
-        (limit_ns % 1_000_000_000) as i64,
+        (ns / 1_000_000_000) as i64,
+        (ns % 1_000_000_000) as i64,
     ];
     // SAFETY: valid itimerspec; old value not requested.
     if unsafe { syscall(110, timer as i64, 0i64, spec.as_ptr(), 0usize) } != 0 {
@@ -576,11 +676,13 @@ fn arm_timer(limit_ns: u64, tid: i32) -> Result<i32> {
             std::io::Error::last_os_error()
         ));
     }
-    Ok(timer)
+    Ok(())
 }
 
 thread_local! {
     static ALTSTACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread's id, cached so the signal handler needs no syscall.
+    static TID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn ensure_altstack() -> Result<()> {
@@ -637,7 +739,8 @@ extern "C" fn handler(sig: i32, info: *mut u8, uc: *mut u8) {
     // CURRENT is only non-null while a session is active.
     unsafe {
         let ctx = CURRENT;
-        let ours = !ctx.is_null() && syscall(178) as u64 == (*ctx).tid;
+        // A const-initialized thread-local is a plain TLS load: signal safe.
+        let ours = !ctx.is_null() && TID.get() == (*ctx).tid;
         let pc_slot = uc.add(UC_PC).cast::<u64>();
         let pc = pc_slot.read();
         let guest = ours && read_volatile(addr_of!((*ctx).in_guest)) == 1;

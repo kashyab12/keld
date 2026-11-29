@@ -43,4 +43,14 @@ done
 for opt in O0 Os; do
   "$bench/native_bench" "artifacts/fp/hfa-$opt.macho" --main --lib artifacts/fp/libsable_system.dylib --samples 51 | tee -a results/hfa-bench.jsonl
 done
+# Lifecycle churn (1M alloc/release with dealloc continuations): service-bound.
+a=artifacts/firstframe
+for rep in 1 2 3; do
+  for engine in interp native; do
+    start=$(date +%s%N)
+    "${CARGO_TARGET_DIR:-target}/release/sable" run "$a/churn-1000000.macho" "$engine" 1000000000 --main \
+      --lib "$a/libobjc.dylib" --lib "$a/libSystem.dylib" > /dev/null 2> "results/churn-$engine.stderr"
+    echo "{\"program\":\"churn-1000000\",\"rep\":$rep,\"engine\":\"$engine\",\"ms\":$(( ($(date +%s%N) - start) / 1000000 )),\"stderr\":\"$(tr -d '\n' < "results/churn-$engine.stderr")\"}"
+  done
+done | tee -a results/churn-bench.jsonl
 echo NATIVE_ARM_DONE
