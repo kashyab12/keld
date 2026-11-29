@@ -4,13 +4,17 @@
 
 use super::bsd::errno;
 use super::sys::{self, nr};
-use super::{Ret, rd32, rd64, wr32, wr_bytes};
+use super::{Ret, rd32, rd64, wr_bytes, wr32};
 
 const AF_INET6_DARWIN: u16 = 30;
 const AF_INET6_LINUX: u16 = 10;
 
 fn family_to_linux(f: u64) -> u64 {
-    if f as u16 == AF_INET6_DARWIN { AF_INET6_LINUX as u64 } else { f }
+    if f as u16 == AF_INET6_DARWIN {
+        AF_INET6_LINUX as u64
+    } else {
+        f
+    }
 }
 
 /// Darwin sockaddr (guest memory) -> Linux sockaddr bytes.
@@ -20,12 +24,19 @@ fn addr_in(p: u64, len: u64) -> Vec<u8> {
     }
     let b = super::rd_bytes(p, len as usize);
     let fam = b[1] as u16;
-    let lfam = if fam == AF_INET6_DARWIN { AF_INET6_LINUX } else { fam };
+    let lfam = if fam == AF_INET6_DARWIN {
+        AF_INET6_LINUX
+    } else {
+        fam
+    };
     let mut out = lfam.to_le_bytes().to_vec();
     out.extend_from_slice(&b[2..]);
     if fam == 1 {
         // AF_UNIX: Linux sun_path is 108 bytes; keep the NUL-terminated path
-        let path_end = b[2..].iter().position(|&c| c == 0).map_or(b.len(), |i| i + 2);
+        let path_end = b[2..]
+            .iter()
+            .position(|&c| c == 0)
+            .map_or(b.len(), |i| i + 2);
         out.truncate(path_end);
         out.push(0);
     }
@@ -39,7 +50,11 @@ fn addr_out(lin: &[u8], llen: usize, p: u64, lenp: u64) {
     }
     let cap = rd32(lenp) as usize;
     let lfam = u16::from_le_bytes([lin[0], lin[1]]);
-    let fam = if lfam == AF_INET6_LINUX { AF_INET6_DARWIN } else { lfam };
+    let fam = if lfam == AF_INET6_LINUX {
+        AF_INET6_DARWIN
+    } else {
+        lfam
+    };
     let mut d = vec![0u8; llen.max(2)];
     d[0] = llen.min(255) as u8;
     d[1] = fam as u8;
@@ -79,19 +94,19 @@ fn msg_flags(f: u64) -> u64 {
 fn sockopt(level: u64, name: u64) -> Option<(u64, u64)> {
     if level == 0xffff {
         let n = match name {
-            0x0004 => 2,  // SO_REUSEADDR
-            0x0008 => 9,  // SO_KEEPALIVE
-            0x0020 => 6,  // SO_BROADCAST
-            0x0080 => 13, // SO_LINGER
-            0x0200 => 15, // SO_REUSEPORT
-            0x1001 => 7,  // SO_SNDBUF
-            0x1002 => 8,  // SO_RCVBUF
-            0x1003 => 19, // SO_SNDLOWAT
-            0x1004 => 18, // SO_RCVLOWAT
-            0x1005 => 21, // SO_SNDTIMEO
-            0x1006 => 20, // SO_RCVTIMEO
-            0x1007 => 4,  // SO_ERROR
-            0x1008 => 3,  // SO_TYPE
+            0x0004 => 2,      // SO_REUSEADDR
+            0x0008 => 9,      // SO_KEEPALIVE
+            0x0020 => 6,      // SO_BROADCAST
+            0x0080 => 13,     // SO_LINGER
+            0x0200 => 15,     // SO_REUSEPORT
+            0x1001 => 7,      // SO_SNDBUF
+            0x1002 => 8,      // SO_RCVBUF
+            0x1003 => 19,     // SO_SNDLOWAT
+            0x1004 => 18,     // SO_RCVLOWAT
+            0x1005 => 21,     // SO_SNDTIMEO
+            0x1006 => 20,     // SO_RCVTIMEO
+            0x1007 => 4,      // SO_ERROR
+            0x1008 => 3,      // SO_TYPE
             _ => return None, // SO_NOSIGPIPE, SO_NOADDRERR, SO_NREAD, ...
         };
         return Some((1, n));
@@ -108,7 +123,10 @@ pub fn call(n: u64, a: &[u64; 8]) -> Ret {
         97 => lx(nr::SOCKET, [family_to_linux(a[0]), a[1], a[2], 0, 0, 0]),
         135 => {
             // socketpair(domain, type, protocol, int sv[2])
-            lx(nr::SOCKETPAIR, [family_to_linux(a[0]), a[1], a[2], a[3], 0, 0])
+            lx(
+                nr::SOCKETPAIR,
+                [family_to_linux(a[0]), a[1], a[2], a[3], 0, 0],
+            )
         }
         104 | 98 | 409 => {
             let sa = addr_in(a[1], a[2]);
@@ -126,7 +144,17 @@ pub fn call(n: u64, a: &[u64; 8]) -> Ret {
                 32 => nr::GETSOCKNAME,
                 _ => nr::GETPEERNAME,
             };
-            match sys::call(no, [a[0], buf.as_mut_ptr() as u64, &mut len as *mut u32 as u64, 0, 0, 0]) {
+            match sys::call(
+                no,
+                [
+                    a[0],
+                    buf.as_mut_ptr() as u64,
+                    &mut len as *mut u32 as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            ) {
                 Ok(v) => {
                     addr_out(&buf, len as usize, a[1], a[2]);
                     Ret::Ok(v)
@@ -150,7 +178,11 @@ pub fn call(n: u64, a: &[u64; 8]) -> Ret {
         133 | 413 => {
             // sendto(s, buf, len, flags, to, tolen)
             let sa = addr_in(a[4], a[5]);
-            let (p, l) = if sa.is_empty() { (0, 0) } else { (sa.as_ptr() as u64, sa.len() as u64) };
+            let (p, l) = if sa.is_empty() {
+                (0, 0)
+            } else {
+                (sa.as_ptr() as u64, sa.len() as u64)
+            };
             lx(nr::SENDTO, [a[0], a[1], a[2], msg_flags(a[3]), p, l])
         }
         29 | 403 => {
@@ -188,16 +220,30 @@ pub fn call(n: u64, a: &[u64; 8]) -> Ret {
 /// sendmsg/recvmsg: Darwin msghdr (48 bytes, 32-bit lengths) <-> Linux msghdr (56 bytes).
 fn msg(n: u64, a: &[u64; 8]) -> Ret {
     let m = a[1];
-    let (name, namelen, iov, iovlen, control, controllen) =
-        (rd64(m), rd32(m + 8), rd64(m + 16), rd32(m + 24), rd64(m + 32), rd32(m + 40));
+    let (name, namelen, iov, iovlen, control, controllen) = (
+        rd64(m),
+        rd32(m + 8),
+        rd64(m + 16),
+        rd32(m + 24),
+        rd64(m + 32),
+        rd32(m + 40),
+    );
     let send = matches!(n, 28 | 402);
-    let mut sa = if send { addr_in(name, namelen as u64) } else { vec![0u8; 128] };
+    let mut sa = if send {
+        addr_in(name, namelen as u64)
+    } else {
+        vec![0u8; 128]
+    };
     if !send && name == 0 {
         sa.clear();
     }
     // Linux struct msghdr
     let mut h = [0u64; 7];
-    h[0] = if sa.is_empty() { 0 } else { sa.as_mut_ptr() as u64 };
+    h[0] = if sa.is_empty() {
+        0
+    } else {
+        sa.as_mut_ptr() as u64
+    };
     h[1] = sa.len() as u64;
     h[2] = iov; // struct iovec is identical (base, len)
     h[3] = iovlen as u64;
@@ -207,7 +253,17 @@ fn msg(n: u64, a: &[u64; 8]) -> Ret {
     h[5] = 0;
     let flags = msg_flags(a[2]);
     let no = if send { nr::SENDMSG } else { nr::RECVMSG };
-    match sys::call(no, [a[0], h.as_mut_ptr() as u64, if send { flags } else { flags & !0x4000 }, 0, 0, 0]) {
+    match sys::call(
+        no,
+        [
+            a[0],
+            h.as_mut_ptr() as u64,
+            if send { flags } else { flags & !0x4000 },
+            0,
+            0,
+            0,
+        ],
+    ) {
         Ok(v) => {
             if !send {
                 if name != 0 {

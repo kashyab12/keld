@@ -11,19 +11,73 @@ use std::sync::{Condvar, Mutex};
 pub const BASE: u64 = 0x0AB1_0000;
 
 pub const NAMES: &[&str] = &[
-    "open", "close", "pread", "write", "mmap", "munmap", "madvise", "stat", "fcntl", "ioctl", "issetugid", "getcwd",
-    "realpath", "vm_allocate", "vm_deallocate", "vm_protect", "vlog", "vwarn", "pthread_mutex_lock",
-    "pthread_mutex_unlock", "mach_thread_self", "mach_port_deallocate", "task_self_trap", "mach_timebase_info",
-    "OSAtomicCompareAndSwapPtrBarrier", "OSMemoryBarrier", "getProcessInfo", "errnoAddress", "mach_absolute_time",
-    "thread_switch", "opendir", "readdir_r", "closedir", "coresymbolication_load_notifier",
-    "coresymbolication_unload_notifier", "proc_regionfilename", "getpid", "mach_port_insert_right",
-    "mach_port_allocate", "mach_msg", "abort_with_payload", "task_register_dyld_image_infos",
-    "task_unregister_dyld_image_infos", "task_get_dyld_image_infos", "task_register_dyld_shared_cache_image_info",
-    "task_register_dyld_set_dyld_state", "task_register_dyld_get_process_state", "task_info", "thread_info",
-    "kdebug_is_enabled", "kdebug_trace", "kdebug_trace_string", "amfi_check_dyld_policy_self",
-    "notifyMonitorOfMainCalled", "notifyMonitorOfImageListChanges", "mach_msg_destroy", "mach_port_construct",
-    "mach_port_destruct", "fstat", "vm_copy", "task_dyld_process_info_notify_get", "fsgetpath", "getattrlistbulk",
-    "getattrlist", "getfsstat", "notifyMonitorOfDyldBeforeInitializers", "sysctlbyname",
+    "open",
+    "close",
+    "pread",
+    "write",
+    "mmap",
+    "munmap",
+    "madvise",
+    "stat",
+    "fcntl",
+    "ioctl",
+    "issetugid",
+    "getcwd",
+    "realpath",
+    "vm_allocate",
+    "vm_deallocate",
+    "vm_protect",
+    "vlog",
+    "vwarn",
+    "pthread_mutex_lock",
+    "pthread_mutex_unlock",
+    "mach_thread_self",
+    "mach_port_deallocate",
+    "task_self_trap",
+    "mach_timebase_info",
+    "OSAtomicCompareAndSwapPtrBarrier",
+    "OSMemoryBarrier",
+    "getProcessInfo",
+    "errnoAddress",
+    "mach_absolute_time",
+    "thread_switch",
+    "opendir",
+    "readdir_r",
+    "closedir",
+    "coresymbolication_load_notifier",
+    "coresymbolication_unload_notifier",
+    "proc_regionfilename",
+    "getpid",
+    "mach_port_insert_right",
+    "mach_port_allocate",
+    "mach_msg",
+    "abort_with_payload",
+    "task_register_dyld_image_infos",
+    "task_unregister_dyld_image_infos",
+    "task_get_dyld_image_infos",
+    "task_register_dyld_shared_cache_image_info",
+    "task_register_dyld_set_dyld_state",
+    "task_register_dyld_get_process_state",
+    "task_info",
+    "thread_info",
+    "kdebug_is_enabled",
+    "kdebug_trace",
+    "kdebug_trace_string",
+    "amfi_check_dyld_policy_self",
+    "notifyMonitorOfMainCalled",
+    "notifyMonitorOfImageListChanges",
+    "mach_msg_destroy",
+    "mach_port_construct",
+    "mach_port_destruct",
+    "fstat",
+    "vm_copy",
+    "task_dyld_process_info_notify_get",
+    "fsgetpath",
+    "getattrlistbulk",
+    "getattrlist",
+    "getfsstat",
+    "notifyMonitorOfDyldBeforeInitializers",
+    "sysctlbyname",
 ];
 
 static PROCESS_INFO: Mutex<u64> = Mutex::new(0);
@@ -55,7 +109,8 @@ fn errno_addr() -> u64 {
 /// Build the stubs and the table. Returns the table's address.
 pub fn build(_stack_lo: u64, _stack_hi: u64) -> Result<u64, String> {
     let n = NAMES.len();
-    let page = mem::map_anon(None, mem::PAGE * 2, 3, mem::PAGE, 0).map_err(|e| format!("helpers: {e}"))?;
+    let page =
+        mem::map_anon(None, mem::PAGE * 2, 3, mem::PAGE, 0).map_err(|e| format!("helpers: {e}"))?;
     let table = page + mem::PAGE;
     wr64(table, 18);
     for i in 0..n {
@@ -74,7 +129,8 @@ pub fn build(_stack_lo: u64, _stack_hi: u64) -> Result<u64, String> {
     }
     mem::protect(page, mem::PAGE, 5).map_err(|e| format!("helpers protect: {e}"))?;
     record_name(page, "[sable host dyld helpers]");
-    let info = mem::map_anon(None, mem::PAGE, 3, mem::PAGE, 0).map_err(|e| format!("all_image_infos: {e}"))?;
+    let info = mem::map_anon(None, mem::PAGE, 3, mem::PAGE, 0)
+        .map_err(|e| format!("all_image_infos: {e}"))?;
     wr32(info, 17); // dyld_all_image_infos.version
     *PROCESS_INFO.lock().unwrap() = info;
     Ok(table)
@@ -83,7 +139,14 @@ pub fn build(_stack_lo: u64, _stack_hi: u64) -> Result<u64, String> {
 fn record_name(addr: u64, name: &str) {
     let mut s = mem::SPACE.lock().unwrap();
     if let Some((k, r)) = s.find(addr) {
-        s.record(k, r.len, mem::Region { path: Some(name.into()), ..r });
+        s.record(
+            k,
+            r.len,
+            mem::Region {
+                path: Some(name.into()),
+                ..r
+            },
+        );
     }
 }
 
@@ -91,7 +154,8 @@ fn record_name(addr: u64, name: &str) {
 /// 9th argument at [sp], then the returned start_sim(argc, argv, envp, apple),
 /// then exit with its result.
 pub fn bootstrap() -> Result<u64, String> {
-    let page = mem::map_anon(None, mem::PAGE, 3, mem::PAGE, 0).map_err(|e| format!("bootstrap: {e}"))?;
+    let page =
+        mem::map_anon(None, mem::PAGE, 3, mem::PAGE, 0).map_err(|e| format!("bootstrap: {e}"))?;
     let words = [
         0xD63F_0120u32, // blr x9
         0xAA00_03E9,    // mov x9, x0
@@ -141,9 +205,20 @@ pub fn call(i: usize, frame: &mut Frame) -> Ret {
             Ret::Raw(v) => format!("{v:#x}"),
             _ => "?".into(),
         };
-        let p = if matches!(name, "open" | "stat" | "realpath") { format!(" \"{}\"", read_cstr(a[0])) } else { String::new() };
-        let e = if v == "0xffffffffffffffff" { format!(" errno {}", super::rd32(errno_addr())) } else { String::new() };
-        super::log(&format!("helper {name}({:#x}, {:#x}, {:#x}, {:#x}){p} = {v}{e}", a[0], a[1], a[2], a[3]));
+        let p = if matches!(name, "open" | "stat" | "realpath") {
+            format!(" \"{}\"", read_cstr(a[0]))
+        } else {
+            String::new()
+        };
+        let e = if v == "0xffffffffffffffff" {
+            format!(" errno {}", super::rd32(errno_addr()))
+        } else {
+            String::new()
+        };
+        super::log(&format!(
+            "helper {name}({:#x}, {:#x}, {:#x}, {:#x}){p} = {v}{e}",
+            a[0], a[1], a[2], a[3]
+        ));
     }
     r
 }
@@ -152,7 +227,10 @@ fn call_inner(i: usize, name: &str, a: &[u64; 8], sarg: u64, frame: &mut Frame) 
     let a = *a;
     let stack_arg = || sarg;
     match name {
-        "open" => c_ret(bsd::call(5, &[a[0], a[1], stack_arg(), 0, 0, 0, 0, 0], frame), u64::MAX),
+        "open" => c_ret(
+            bsd::call(5, &[a[0], a[1], stack_arg(), 0, 0, 0, 0, 0], frame),
+            u64::MAX,
+        ),
         "close" => c_ret(bsd::call(6, &a, frame), u64::MAX),
         "pread" => c_ret(bsd::call(153, &a, frame), u64::MAX),
         "write" => c_ret(bsd::call(4, &a, frame), u64::MAX),
@@ -161,8 +239,14 @@ fn call_inner(i: usize, name: &str, a: &[u64; 8], sarg: u64, frame: &mut Frame) 
         "madvise" => c_ret(bsd::call(75, &a, frame), u64::MAX),
         "stat" => c_ret(bsd::call(338, &a, frame), u64::MAX),
         "fstat" => c_ret(bsd::call(339, &a, frame), u64::MAX),
-        "fcntl" => c_ret(bsd::call(92, &[a[0], a[1], stack_arg(), 0, 0, 0, 0, 0], frame), u64::MAX),
-        "ioctl" => c_ret(bsd::call(54, &[a[0], a[1], stack_arg(), 0, 0, 0, 0, 0], frame), u64::MAX),
+        "fcntl" => c_ret(
+            bsd::call(92, &[a[0], a[1], stack_arg(), 0, 0, 0, 0, 0], frame),
+            u64::MAX,
+        ),
+        "ioctl" => c_ret(
+            bsd::call(54, &[a[0], a[1], stack_arg(), 0, 0, 0, 0, 0], frame),
+            u64::MAX,
+        ),
         "issetugid" => Ret::Raw(0),
         "getpid" => c_ret(bsd::call(20, &a, frame), u64::MAX),
         "getcwd" => match bsd::getcwd_into(a[0], a[1]) {
@@ -229,7 +313,12 @@ fn call_inner(i: usize, name: &str, a: &[u64; 8], sarg: u64, frame: &mut Frame) 
         }
         "OSAtomicCompareAndSwapPtrBarrier" => {
             let p = unsafe { &*(a[2] as *const std::sync::atomic::AtomicU64) };
-            let ok = p.compare_exchange(a[0], a[1], std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+            let ok = p.compare_exchange(
+                a[0],
+                a[1],
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
             Ret::Raw(ok.is_ok() as u64)
         }
         "OSMemoryBarrier" => {
@@ -251,7 +340,10 @@ fn call_inner(i: usize, name: &str, a: &[u64; 8], sarg: u64, frame: &mut Frame) 
         }
         "abort_with_payload" => {
             let reason = read_cstr(a[4]);
-            super::log(&format!("abort_with_payload: namespace {} code {:#x}: {reason}", a[0], a[1]));
+            super::log(&format!(
+                "abort_with_payload: namespace {} code {:#x}: {reason}",
+                a[0], a[1]
+            ));
             super::exit(134)
         }
         "task_get_dyld_image_infos" => Ret::Raw(5),
@@ -268,8 +360,25 @@ fn call_inner(i: usize, name: &str, a: &[u64; 8], sarg: u64, frame: &mut Frame) 
             Ret::Raw(0)
         }
         "kdebug_is_enabled" => Ret::Raw(0),
-        "sysctlbyname" => c_ret(bsd::call(274, &[a[0], read_cstr(a[0]).len() as u64, a[1], a[2], a[3], a[4], 0, 0], frame), u64::MAX),
-        "opendir" | "readdir_r" | "closedir" | "fsgetpath" | "getattrlistbulk" | "getattrlist" | "getfsstat" => {
+        "sysctlbyname" => c_ret(
+            bsd::call(
+                274,
+                &[
+                    a[0],
+                    read_cstr(a[0]).len() as u64,
+                    a[1],
+                    a[2],
+                    a[3],
+                    a[4],
+                    0,
+                    0,
+                ],
+                frame,
+            ),
+            u64::MAX,
+        ),
+        "opendir" | "readdir_r" | "closedir" | "fsgetpath" | "getattrlistbulk" | "getattrlist"
+        | "getfsstat" => {
             super::note("helper", i as i64, false);
             wr32(errno_addr(), 45);
             Ret::Raw(if name == "opendir" { 0 } else { u64::MAX })
@@ -314,9 +423,15 @@ pub fn format_with(fmt: &str, next: &mut dyn FnMut() -> u64) -> String {
         }
         let c = b[i];
         i += 1;
-        let long = spec.contains('l') || spec.contains('q') || spec.contains('z') || spec.contains('j') || spec.contains('t');
+        let long = spec.contains('l')
+            || spec.contains('q')
+            || spec.contains('z')
+            || spec.contains('j')
+            || spec.contains('t');
         let width: usize = spec
-            .trim_start_matches(|c: char| c == '%' || c == '-' || c == '0' || c == '+' || c == ' ' || c == '#')
+            .trim_start_matches(|c: char| {
+                c == '%' || c == '-' || c == '0' || c == '+' || c == ' ' || c == '#'
+            })
             .split(|c: char| !c.is_ascii_digit())
             .next()
             .and_then(|w| w.parse().ok())
@@ -325,11 +440,19 @@ pub fn format_with(fmt: &str, next: &mut dyn FnMut() -> u64) -> String {
             b'%' => "%".to_string(),
             b'd' | b'i' => {
                 let v = next();
-                if long { (v as i64).to_string() } else { (v as i32).to_string() }
+                if long {
+                    (v as i64).to_string()
+                } else {
+                    (v as i32).to_string()
+                }
             }
             b'u' => {
                 let v = next();
-                if long { v.to_string() } else { (v as u32).to_string() }
+                if long {
+                    v.to_string()
+                } else {
+                    (v as u32).to_string()
+                }
             }
             b'x' | b'X' => {
                 let v = next();

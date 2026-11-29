@@ -35,7 +35,13 @@ pub fn map() -> Result<(), String> {
         super::mem::SPACE.lock().unwrap().record(
             base,
             0x4000,
-            super::mem::Region { len: 0x4000, prot: 1, path: Some("[commpage]".into()), file_off: 0, tag: 0 },
+            super::mem::Region {
+                len: 0x4000,
+                prot: 1,
+                path: Some("[commpage]".into()),
+                file_off: 0,
+                tag: 0,
+            },
         );
     }
     // the guest only reads it
@@ -58,7 +64,16 @@ fn fill(base: u64) {
     // _cpu_capabilities: a conservative ARMv8.2 set every Apple-silicon host
     // (and Linux guest on it) has: FP16, 64B lines, fast TLS, AdvSIMD (+HP cvt),
     // VFP, FMA, crypto, LSE, CRC32; number of CPUs in bits 16..23.
-    let caps: u64 = 0x08 | 0x20 | 0x80 | 0x100 | 0x200 | 0x400 | 0x2000 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000
+    let caps: u64 = 0x08
+        | 0x20
+        | 0x80
+        | 0x100
+        | 0x200
+        | 0x400
+        | 0x2000
+        | 0x0100_0000
+        | 0x0200_0000
+        | 0x0400_0000
         | ((n as u64) << 16)
         | if n == 1 { 0x8000 } else { 0 };
     put(base, 0x010, caps);

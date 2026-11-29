@@ -139,7 +139,7 @@ fn put_val(out: &mut Vec<u8>, v: &Val) {
             w32(out, s.len() as u32 + 1);
             out.extend(s.as_bytes());
             out.push(0);
-            while out.len() % 4 != 0 {
+            while !out.len().is_multiple_of(4) {
                 out.push(0);
             }
         }
@@ -147,7 +147,7 @@ fn put_val(out: &mut Vec<u8>, v: &Val) {
             w32(out, 0x8000);
             w32(out, d.len() as u32);
             out.extend(d);
-            while out.len() % 4 != 0 {
+            while !out.len().is_multiple_of(4) {
                 out.push(0);
             }
         }
@@ -170,7 +170,7 @@ fn put_val(out: &mut Vec<u8>, v: &Val) {
             for (k, i) in items {
                 body.extend(k.as_bytes());
                 body.push(0);
-                while body.len() % 4 != 0 {
+                while !body.len().is_multiple_of(4) {
                     body.push(0);
                 }
                 put_val(&mut body, i);
@@ -201,7 +201,15 @@ pub fn get<'a>(d: &'a Val, key: &str) -> Option<&'a Val> {
 pub static LOOKUPS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 pub fn printable(b: &[u8]) -> String {
-    b.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' }).collect()
+    b.iter()
+        .map(|&c| {
+            if (0x20..0x7f).contains(&c) {
+                c as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
 }
 
 const ESRCH: i64 = 3;
@@ -238,30 +246,42 @@ pub fn handle(m: &[u8]) -> Option<Vec<u8>> {
                     };
                     match super::services::lookup(&name) {
                         Some(port) => {
-                            crate::trace!("launchd: lookup of service \"{name}\": Sable's port {port:#x}");
+                            crate::trace!(
+                                "launchd: lookup of service \"{name}\": Sable's port {port:#x}"
+                            );
                             Val::Dict(vec![("port".into(), Val::Port(port))])
                         }
                         None => {
                             if first {
-                                crate::trace!("launchd: lookup of service \"{name}\": not provided");
+                                crate::trace!(
+                                    "launchd: lookup of service \"{name}\": not provided"
+                                );
                             }
                             reply_err(ESRCH)
                         }
                     }
                 }
                 _ => {
-                    log(&format!("launchd: unsupported pipe routine {routine} {d:?}"));
+                    log(&format!(
+                        "launchd: unsupported pipe routine {routine} {d:?}"
+                    ));
                     reply_err(ENOTSUP)
                 }
             }
         }
         _ => {
-            log(&format!("launchd: unrecognized message id {id:#x} [{}]", printable(&m[24..m.len().min(300)])));
+            log(&format!(
+                "launchd: unrecognized message id {id:#x} [{}]",
+                printable(&m[24..m.len().min(300)])
+            ));
             return None;
         }
     };
     let ports: Vec<u32> = match &reply {
-        Val::Dict(v) => v.iter().filter_map(|(_, x)| if let Val::Port(p) = x { Some(*p) } else { None }).collect(),
+        Val::Dict(v) => v
+            .iter()
+            .filter_map(|(_, x)| if let Val::Port(p) = x { Some(*p) } else { None })
+            .collect(),
         _ => vec![],
     };
     let mut msg = vec![0u8; 24];

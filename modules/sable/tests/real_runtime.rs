@@ -16,16 +16,25 @@ use std::process::Command;
 const FIXTURES: &[&str] = &["foundation_tool", "runloop_tool"];
 
 fn env_dir(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_dir())
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
 }
 
 #[test]
 fn simulator_binaries_match_the_real_simulator() {
-    let (Some(root), Some(bins), Some(_libs)) =
-        (env_dir("SABLE_SIM_ROOT"), env_dir("SABLE_SIM_FIXTURES"), env_dir("SABLE_SIM_HOST_LIBS"))
-    else {
-        assert!(std::env::var("SABLE_REQUIRE_SIM").is_err(), "SABLE_REQUIRE_SIM set but the simulator inputs are missing");
-        eprintln!("skipping: run scripts/real-runtime.sh to provide the simulator runtime and fixtures");
+    let (Some(root), Some(bins), Some(_libs)) = (
+        env_dir("SABLE_SIM_ROOT"),
+        env_dir("SABLE_SIM_FIXTURES"),
+        env_dir("SABLE_SIM_HOST_LIBS"),
+    ) else {
+        assert!(
+            std::env::var("SABLE_REQUIRE_SIM").is_err(),
+            "SABLE_REQUIRE_SIM set but the simulator inputs are missing"
+        );
+        eprintln!(
+            "skipping: run scripts/real-runtime.sh to provide the simulator runtime and fixtures"
+        );
         return;
     };
     let expected_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/sim");
@@ -39,9 +48,18 @@ fn simulator_binaries_match_the_real_simulator() {
             .arg(&exe)
             .output()
             .expect("run sable sim");
-        let expected = std::fs::read_to_string(expected_dir.join(format!("{name}.expected"))).unwrap();
+        let expected =
+            std::fs::read_to_string(expected_dir.join(format!("{name}.expected"))).unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "{name}: exit {:?}\nstderr:\n{}", out.status, String::from_utf8_lossy(&out.stderr));
-        assert_eq!(stdout, expected, "{name}: stdout differs from the real Simulator");
+        assert!(
+            out.status.success(),
+            "{name}: exit {:?}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            stdout, expected,
+            "{name}: stdout differs from the real Simulator"
+        );
     }
 }

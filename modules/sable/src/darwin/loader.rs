@@ -40,13 +40,21 @@ pub fn parse(b: &[u8]) -> Result<MachO, String> {
     let filetype = u32le(b, 12);
     let ncmds = u32le(b, 16);
     let mut o = 32;
-    let mut m = MachO { filetype, segments: vec![], unixthread_pc: None, entryoff: None, platform: None };
+    let mut m = MachO {
+        filetype,
+        segments: vec![],
+        unixthread_pc: None,
+        entryoff: None,
+        platform: None,
+    };
     for _ in 0..ncmds {
         let cmd = u32le(b, o);
         let size = u32le(b, o + 4) as usize;
         match cmd {
             0x19 => {
-                let name = String::from_utf8_lossy(&b[o + 8..o + 24]).trim_end_matches('\0').to_string();
+                let name = String::from_utf8_lossy(&b[o + 8..o + 24])
+                    .trim_end_matches('\0')
+                    .to_string();
                 m.segments.push(Segment {
                     name,
                     vmaddr: u64le(b, o + 24),
@@ -83,8 +91,15 @@ pub fn map_image(path: &str, m: &MachO, slide: u64) -> Result<u64, String> {
             header = addr;
         }
         if s.filesize > 0 {
-            mem::map_file(Some(addr), s.filesize, s.prot | if s.filesize % 0x1000 != 0 { 2 } else { 0 }, false, fd, s.fileoff)
-                .map_err(|e| format!("map {} of {path}: errno {e}", s.name))?;
+            mem::map_file(
+                Some(addr),
+                s.filesize,
+                s.prot | if s.filesize % 0x1000 != 0 { 2 } else { 0 },
+                false,
+                fd,
+                s.fileoff,
+            )
+            .map_err(|e| format!("map {} of {path}: errno {e}", s.name))?;
             // zero the tail of the last file page
             let end = addr + s.filesize;
             let page_end = mem::round_up(end, 0x1000);
@@ -93,7 +108,8 @@ pub fn map_image(path: &str, m: &MachO, slide: u64) -> Result<u64, String> {
             }
             if s.filesize % 0x1000 != 0 && s.prot & 2 == 0 {
                 unsafe { std::ptr::write_bytes(end as *mut u8, 0, (page_end - end) as usize) };
-                mem::protect(addr, s.filesize, s.prot).map_err(|e| format!("protect {}: {e}", s.name))?;
+                mem::protect(addr, s.filesize, s.prot)
+                    .map_err(|e| format!("protect {}: {e}", s.name))?;
             }
         }
         let filled = mem::round_up(s.filesize, 0x1000);
@@ -122,7 +138,10 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
         return Err("not an MH_EXECUTE".into());
     }
     if !matches!(exe.platform, Some(7) | Some(9) | Some(8)) {
-        return Err(format!("not an iOS Simulator binary (platform {:?})", exe.platform));
+        return Err(format!(
+            "not an iOS Simulator binary (platform {:?})",
+            exe.platform
+        ));
     }
     let dyld_path = format!("{root}/usr/lib/dyld_sim");
     let dyld_bytes = std::fs::read(&dyld_path).map_err(|e| format!("{dyld_path}: {e}"))?;
@@ -153,13 +172,21 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     let main_mh = map_image(&exe_path, &exe, 0)?;
     // dyld_sim anywhere in the arena
     let (lo, hi) = span(&dyld);
-    let base = mem::SPACE.lock().unwrap().reserve(hi - lo, 0x10_0000).ok_or("no space for dyld_sim")?;
+    let base = mem::SPACE
+        .lock()
+        .unwrap()
+        .reserve(hi - lo, 0x10_0000)
+        .ok_or("no space for dyld_sim")?;
     let dyld_slide = base - lo;
     let dyld_mh = map_image(&dyld_path, &dyld, dyld_slide)?;
-    crate::trace!("main executable at {main_mh:#x}, dyld_sim at {dyld_mh:#x} (entry {:#x})", entry + dyld_slide);
+    crate::trace!(
+        "main executable at {main_mh:#x}, dyld_sim at {dyld_mh:#x} (entry {:#x})",
+        entry + dyld_slide
+    );
 
     // environment: what CoreSimulator gives a simctl-spawned process
-    let host_home = std::env::var("SABLE_SIM_HOME").unwrap_or_else(|_| "/tmp/sable-sim-home".into());
+    let host_home =
+        std::env::var("SABLE_SIM_HOME").unwrap_or_else(|_| "/tmp/sable-sim-home".into());
     let _ = std::fs::create_dir_all(format!("{host_home}/tmp"));
     let mut env: Vec<String> = vec![
         format!("DYLD_ROOT_PATH={root}"),
@@ -200,7 +227,8 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     }
     // main thread stack: 8 MiB, Darwin-style
     let stack_size = 8 << 20;
-    let stack_lo = mem::map_anon(None, stack_size + mem::PAGE, 3, mem::PAGE, 30).map_err(|e| format!("stack: {e}"))?;
+    let stack_lo = mem::map_anon(None, stack_size + mem::PAGE, 3, mem::PAGE, 30)
+        .map_err(|e| format!("stack: {e}"))?;
     unsafe { sys::mprotect(stack_lo as *mut c_void, mem::PAGE as usize, 0) };
     let stack_hi = stack_lo + mem::PAGE + stack_size;
     super::bsd::MAIN_STACK_TOP.store(stack_hi, std::sync::atomic::Ordering::Relaxed);
@@ -210,7 +238,10 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
         String::new(),
         String::new(),
         format!("ptr_munge={:#x}", entropy() | 1),
-        format!("main_stack={stack_hi:#x},{stack_size:#x},{stack_lo:#x},{:#x}", stack_size + mem::PAGE),
+        format!(
+            "main_stack={stack_hi:#x},{stack_size:#x},{stack_lo:#x},{:#x}",
+            stack_size + mem::PAGE
+        ),
         "executable_file=0x0,0x0".into(),
         "dyld_file=0x0,0x0".into(),
         "executable_cdhash=0000000000000000000000000000000000000000".into(),
@@ -228,7 +259,11 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
         super::wr_bytes(top + s.len() as u64, &[0]);
         top
     };
-    let argv_p: Vec<u64> = argv.iter().enumerate().map(|(i, a)| put_str(if i == 0 { &exe_path } else { a })).collect();
+    let argv_p: Vec<u64> = argv
+        .iter()
+        .enumerate()
+        .map(|(i, a)| put_str(if i == 0 { &exe_path } else { a }))
+        .collect();
     let env_p: Vec<u64> = env.iter().map(|s| put_str(s)).collect();
     let apple_p: Vec<u64> = apple.iter().map(|s| put_str(s)).collect();
     let mut words: Vec<u64> = vec![main_mh, argv_p.len() as u64];
@@ -257,7 +292,8 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     // Main thread: libpthread's __pthread_init takes the main thread's
     // pthread_s to be at TPIDRRO_EL0 - 0xe0 (the TSD is embedded at that
     // offset), so the initial TSD points 0xe0 into zeroed pthread storage.
-    let pthread_main = mem::map_anon(None, 4 * mem::PAGE, 3, mem::PAGE, 0).map_err(|e| format!("tsd: {e}"))?;
+    let pthread_main =
+        mem::map_anon(None, 4 * mem::PAGE, 3, mem::PAGE, 0).map_err(|e| format!("tsd: {e}"))?;
     let tsd = pthread_main + 0xe0;
     thread::init_main(stack_lo, stack_hi);
 

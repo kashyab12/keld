@@ -2,7 +2,7 @@
 
 use super::sys::{self, nr};
 use super::trap::Frame;
-use super::{Ret, mem, read_cstr, thread, wr32, wr64, wr_bytes};
+use super::{Ret, mem, read_cstr, thread, wr_bytes, wr32, wr64};
 
 pub static MAIN_STACK_TOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -69,20 +69,24 @@ fn lx(n: i64, a: [u64; 6]) -> Ret {
 }
 
 fn dirfd(fd: u64) -> u64 {
-    if fd == AT_FDCWD_DARWIN || fd as i32 == -2 { AT_FDCWD_LINUX } else { fd }
+    if fd == AT_FDCWD_DARWIN || fd as i32 == -2 {
+        AT_FDCWD_LINUX
+    } else {
+        fd
+    }
 }
 
 pub fn open_flags(f: u64) -> u64 {
     let mut o = f & 3;
     for (d, l) in [
-        (0x4, 0x800),       // O_NONBLOCK
-        (0x8, 0x400),       // O_APPEND
-        (0x100, 0x8000),    // O_NOFOLLOW
-        (0x200, 0x40),      // O_CREAT
-        (0x400, 0x200),     // O_TRUNC
-        (0x800, 0x80),      // O_EXCL
-        (0x20000, 0x100),   // O_NOCTTY
-        (0x100000, 0x4000), // O_DIRECTORY
+        (0x4, 0x800),         // O_NONBLOCK
+        (0x8, 0x400),         // O_APPEND
+        (0x100, 0x8000),      // O_NOFOLLOW
+        (0x200, 0x40),        // O_CREAT
+        (0x400, 0x200),       // O_TRUNC
+        (0x800, 0x80),        // O_EXCL
+        (0x20000, 0x100),     // O_NOCTTY
+        (0x100000, 0x4000),   // O_DIRECTORY
         (0x1000000, 0x80000), // O_CLOEXEC
         (0x400000, 0x101000), // O_SYNC
         (0x20000000, 0x8000), // O_NOFOLLOW_ANY (approximate)
@@ -96,7 +100,12 @@ pub fn open_flags(f: u64) -> u64 {
 
 fn open_flags_back(l: u64) -> u64 {
     let mut d = l & 3;
-    for (dw, lw) in [(0x4, 0x800), (0x8, 0x400), (0x100, 0x8000), (0x100000, 0x4000)] {
+    for (dw, lw) in [
+        (0x4, 0x800),
+        (0x8, 0x400),
+        (0x100, 0x8000),
+        (0x100000, 0x4000),
+    ] {
         if l & lw != 0 {
             d |= dw;
         }
@@ -150,8 +159,11 @@ fn put_stat(dst: u64, s: &[u8; 128]) {
 
 fn do_stat(dfd: u64, path: u64, buf: u64, flags: u64) -> Ret {
     let mut st = [0u8; 128];
-    let p = if path == 0 { b"\0".as_ptr() as u64 } else { path };
-    match sys::call(nr::NEWFSTATAT, [dfd, p, st.as_mut_ptr() as u64, flags, 0, 0]) {
+    let p = if path == 0 { c"".as_ptr() as u64 } else { path };
+    match sys::call(
+        nr::NEWFSTATAT,
+        [dfd, p, st.as_mut_ptr() as u64, flags, 0, 0],
+    ) {
         Ok(_) => {
             put_stat(buf, &st);
             Ret::Ok(0)
@@ -173,7 +185,11 @@ pub fn realpath_into(path: u64, out: u64) -> Result<(), i32> {
         return Err(errno(sys::errno()));
     }
     let n = tmp.iter().position(|&b| b == 0).unwrap_or(0);
-    let out = if out == 0 { mem::map_anon(None, mem::PAGE, 3, mem::PAGE, 0).map_err(|_| 12)? } else { out };
+    let out = if out == 0 {
+        mem::map_anon(None, mem::PAGE, 3, mem::PAGE, 0).map_err(|_| 12)?
+    } else {
+        out
+    };
     wr_bytes(out, &tmp[..=n]);
     Ok(())
 }
@@ -274,8 +290,14 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         3 | 396 => lx(nr::READ, [a[0], a[1], a[2], 0, 0, 0]),
         4 | 397 => lx(nr::WRITE, [a[0], a[1], a[2], 0, 0, 0]),
         5 | 398 if read_cstr(a[0]) == "/dev/console" => lx(nr::DUP, [2, 0, 0, 0, 0, 0]),
-        5 | 398 => lx(nr::OPENAT, [AT_FDCWD_LINUX, a[0], open_flags(a[1]), a[2], 0, 0]),
-        463 | 464 => lx(nr::OPENAT, [dirfd(a[0]), a[1], open_flags(a[2]), a[3], 0, 0]),
+        5 | 398 => lx(
+            nr::OPENAT,
+            [AT_FDCWD_LINUX, a[0], open_flags(a[1]), a[2], 0, 0],
+        ),
+        463 | 464 => lx(
+            nr::OPENAT,
+            [dirfd(a[0]), a[1], open_flags(a[2]), a[3], 0, 0],
+        ),
         6 | 399 => {
             if super::kq::is_kq(a[0]) {
                 super::kq::close(a[0]);
@@ -357,7 +379,13 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                 let mut lim = [0u64; 2];
                 match sys::call(nr::GETRLIMIT, [r, lim.as_mut_ptr() as u64, 0, 0, 0, 0]) {
                     Ok(_) => {
-                        let fix = |v: u64| if v == u64::MAX { 0x7fff_ffff_ffff_ffff } else { v };
+                        let fix = |v: u64| {
+                            if v == u64::MAX {
+                                0x7fff_ffff_ffff_ffff
+                            } else {
+                                v
+                            }
+                        };
                         wr64(a[1], fix(lim[0]));
                         wr64(a[1] + 8, fix(lim[1]));
                         ok(0)
@@ -386,13 +414,18 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                 ok(0)
             }
         }
-        331 | 332 | 333 => ok(0),
+        331..=333 => ok(0),
         334 | 423 => thread::semwait_signal(a),
         336 => proc_info(a),
         338 => do_stat(AT_FDCWD_LINUX, a[0], a[1], 0),
         340 => do_stat(AT_FDCWD_LINUX, a[0], a[1], 0x100),
         339 => do_stat(a[0], 0, a[1], 0x1000), // AT_EMPTY_PATH
-        469 | 470 => do_stat(dirfd(a[0]), a[1], a[2], at_flags(a[3]) | if a[1] == 0 { 0x1000 } else { 0 }),
+        469 | 470 => do_stat(
+            dirfd(a[0]),
+            a[1],
+            a[2],
+            at_flags(a[3]) | if a[1] == 0 { 0x1000 } else { 0 },
+        ),
         344 => getdirentries64(a),
         345 | 346 => statfs64(n, a),
         347 => ok(0),
@@ -400,9 +433,8 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         363 | 369 | 374 => super::kq::kevent(n, a),
         375 => super::kq::kevent_id(a),
         530 => Ret::Err(45), // kqueue_workloop_ctl (bound-thread workloops): unsupported
-        360 | 361 | 366 | 367 | 368 | 515 | 516 | 544 | 301 | 302 | 303 | 304 | 305 | 312 | 478 | 443 => {
-            thread::bsd(n, a, frame)
-        }
+        360 | 361 | 366 | 367 | 368 | 515 | 516 | 544 | 301 | 302 | 303 | 304 | 305 | 312 | 478
+        | 443 => thread::bsd(n, a, frame),
         372 => ok(unsafe { sys::gettid() } as u64),
         380 | 381 | 386 | 390 => Ret::Err(78),
         136 => lx(nr::MKDIRAT, [AT_FDCWD_LINUX, a[0], a[1], 0, 0, 0]),
@@ -410,14 +442,21 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         137 => lx(nr::UNLINKAT, [AT_FDCWD_LINUX, a[0], 0x200, 0, 0, 0]),
         10 => lx(nr::UNLINKAT, [AT_FDCWD_LINUX, a[0], 0, 0, 0, 0]),
         472 => lx(nr::UNLINKAT, [dirfd(a[0]), a[1], at_flags(a[2]), 0, 0, 0]),
-        128 => lx(nr::RENAMEAT, [AT_FDCWD_LINUX, a[0], AT_FDCWD_LINUX, a[1], 0, 0]),
+        128 => lx(
+            nr::RENAMEAT,
+            [AT_FDCWD_LINUX, a[0], AT_FDCWD_LINUX, a[1], 0, 0],
+        ),
         465 => lx(nr::RENAMEAT, [dirfd(a[0]), a[1], dirfd(a[2]), a[3], 0, 0]),
         60 => ok(0o022),
         12 => lx(nr::CHDIR, [a[0], 0, 0, 0, 0, 0]),
         13 => lx(nr::FCHDIR, [a[0], 0, 0, 0, 0, 0]),
         41 => lx(nr::DUP, [a[0], 0, 0, 0, 0, 0]),
         90 => {
-            if a[0] == a[1] { ok(a[1]) } else { lx(nr::DUP3, [a[0], a[1], 0, 0, 0, 0]) }
+            if a[0] == a[1] {
+                ok(a[1])
+            } else {
+                lx(nr::DUP3, [a[0], a[1], 0, 0, 0, 0])
+            }
         }
         42 => {
             let mut fds = [0i32; 2];
@@ -429,7 +468,11 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         15 => lx(nr::FCHMODAT, [AT_FDCWD_LINUX, a[0], a[1], 0, 0, 0]),
         124 => lx(nr::FCHMOD, [a[0], a[1], 0, 0, 0, 0]),
         37 => {
-            if a[1] == 0 { ok(0) } else { lx(nr::KILL, [a[0], a[1], 0, 0, 0, 0]) }
+            if a[1] == 0 {
+                ok(0)
+            } else {
+                lx(nr::KILL, [a[0], a[1], 0, 0, 0, 0])
+            }
         }
         81 | 151 | 310 => ok(unsafe { sys::getpid() } as u64),
         83 | 86 | 147 | 82 | 183 | 181 | 182 | 23 | 126 | 127 | 96 => ok(0),
@@ -444,14 +487,18 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         520 | 521 => {
             // terminate_with_payload(pid, ns, code, payload, size, reason, flags) / abort_with_payload(ns, code, payload, size, reason, flags)
-            let reason = if n == 520 { read_cstr(a[5]) } else { read_cstr(a[4]) };
+            let reason = if n == 520 {
+                read_cstr(a[5])
+            } else {
+                read_cstr(a[4])
+            };
             super::log(&format!("{} reason: {reason}", super::names::bsd(n)));
             super::exit(134)
         }
         529 => ok(0),
         169 | 170 => csops(a),
         177 => Ret::Err(2),
-        178 | 179 | 180 => ok(0),
+        178..=180 => ok(0),
         322 | 323 | 446 | 482 | 489 | 533 | 547 | 548 | 440 => ok(0),
         453 => {
             if a[0] != 0 {
@@ -462,12 +509,22 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         534 => ok(super::commpage::memsize() / 2),
         220 | 228 | 461 | 476 | 427 | 499 | 535 | 494 | 483 | 545 => Ret::Err(45),
         234 | 235 => Ret::Err(93),
-        236 | 237 | 238 | 239 => Ret::Err(45),
+        236..=239 => Ret::Err(45),
         240 | 241 => ok(0),
         93 | 407 | 394 | 395 => select(a),
-        230 | 417 => lx(nr::PPOLL, [a[0], a[1], if (a[2] as i32) < 0 { 0 } else { ms_ts(a[2]) }, 0, 8, 0]),
-        97 | 98 | 104 | 105 | 106 | 30 | 31 | 32 | 133 | 29 | 118 | 134 | 135 | 27 | 28 | 409 | 413 | 403 | 404 | 401
-        | 402 => super::socket::call(n, a),
+        230 | 417 => lx(
+            nr::PPOLL,
+            [
+                a[0],
+                a[1],
+                if (a[2] as i32) < 0 { 0 } else { ms_ts(a[2]) },
+                0,
+                8,
+                0,
+            ],
+        ),
+        97 | 98 | 104 | 105 | 106 | 30 | 31 | 32 | 133 | 29 | 118 | 134 | 135 | 27 | 28 | 409
+        | 413 | 403 | 404 | 401 | 402 => super::socket::call(n, a),
         286 => Ret::Err(3), // gettid: no per-thread credentials assumed (ESRCH), as on a stock kernel
         186 => Ret::Err(45), // thread_selfcounts: no per-thread PMC counters
         _ => {
@@ -519,13 +576,16 @@ fn ioctl(a: &[u64; 8]) -> Ret {
             // TIOCGWINSZ
             lx(nr::IOCTL, [a[0], 0x5413, a[2], 0, 0, 0])
         }
-        0x2000_6601 => lx(nr::FCNTL, [a[0], 2, 1, 0, 0, 0]),  // FIOCLEX
-        0x2000_6602 => lx(nr::FCNTL, [a[0], 2, 0, 0, 0, 0]),  // FIONCLEX
+        0x2000_6601 => lx(nr::FCNTL, [a[0], 2, 1, 0, 0, 0]), // FIOCLEX
+        0x2000_6602 => lx(nr::FCNTL, [a[0], 2, 0, 0, 0, 0]), // FIONCLEX
         0x8004_667e => {
             // FIONBIO
             let on = super::rd32(a[2]) != 0;
             let fl = sys::call(nr::FCNTL, [a[0], 3, 0, 0, 0, 0]).unwrap_or(0);
-            lx(nr::FCNTL, [a[0], 4, if on { fl | 0x800 } else { fl & !0x800 }, 0, 0, 0])
+            lx(
+                nr::FCNTL,
+                [a[0], 4, if on { fl | 0x800 } else { fl & !0x800 }, 0, 0, 0],
+            )
         }
         0x4004_667f => lx(nr::IOCTL, [a[0], 0x541B, a[2], 0, 0, 0]), // FIONREAD
         _ => Ret::Err(25),
@@ -552,7 +612,7 @@ fn fcntl(a: &[u64; 8]) -> Ret {
             }
             None => Ret::Err(9),
         },
-        7 | 8 | 9 => Ret::Ok(0), // record locks: single process
+        7..=9 => Ret::Ok(0), // record locks: single process
         48 | 44 | 45 | 42 | 51 | 85 | 73 | 74 | 63 | 64 | 101 | 76 | 49 => Ret::Ok(0),
         // F_ADDFILESIGS_RETURN / F_ADDFILESIGS_FOR_DYLD_SIM: the kernel reports
         // the end of the signed range in fs_file_start. Sable does not
@@ -584,7 +644,13 @@ fn mmap(a: &[u64; 8]) -> Ret {
     let shared = flags & 1 != 0;
     let want = if fixed { Some(addr) } else { None };
     let r = if anon {
-        mem::map_anon(want, len, prot, mem::PAGE, if fd > 0 { (fd as u32) >> 24 } else { 0 })
+        mem::map_anon(
+            want,
+            len,
+            prot,
+            mem::PAGE,
+            if fd > 0 { (fd as u32) >> 24 } else { 0 },
+        )
     } else {
         mem::map_file(want, len, prot, shared, fd, off)
     };
@@ -599,7 +665,10 @@ fn getdirentries64(a: &[u64; 8]) -> Ret {
     let mut tmp = vec![0u8; size.min(65536)];
     // Each Darwin record is at most 8 bytes larger than... reserve room by reading half.
     let want = (size / 2).max(512).min(tmp.len());
-    let n = match sys::call(nr::GETDENTS64, [fd, tmp.as_mut_ptr() as u64, want as u64, 0, 0, 0]) {
+    let n = match sys::call(
+        nr::GETDENTS64,
+        [fd, tmp.as_mut_ptr() as u64, want as u64, 0, 0, 0],
+    ) {
         Ok(n) => n as usize,
         Err(e) => return Ret::Err(errno(e)),
     };
@@ -695,7 +764,12 @@ fn proc_info(a: &[u64; 8]) -> Ret {
         Ret::Ok(bytes.len() as u64)
     };
     let comm = || {
-        let exe = super::config().exe.rsplit('/').next().unwrap_or("").to_string();
+        let exe = super::config()
+            .exe
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
         let mut c = [0u8; 16];
         let n = exe.len().min(15);
         c[..n].copy_from_slice(&exe.as_bytes()[..n]);
@@ -705,7 +779,9 @@ fn proc_info(a: &[u64; 8]) -> Ret {
         (2, 11) => {
             // PROC_PIDPATHINFO
             let p = super::config().exe.clone();
-            let p = std::fs::canonicalize(&p).map(|p| p.to_string_lossy().into_owned()).unwrap_or(p);
+            let p = std::fs::canonicalize(&p)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(p);
             let mut v = p.into_bytes();
             v.push(0);
             let n = v.len() - 1;
@@ -741,7 +817,7 @@ fn proc_info(a: &[u64; 8]) -> Ret {
             d[64..64 + n].copy_from_slice(&exe.as_bytes()[..n]);
             put(&d)
         }
-        (2, 4) => put(&vec![0u8; 96]), // PROC_PIDTASKINFO
+        (2, 4) => put(&[0u8; 96]), // PROC_PIDTASKINFO
         (5, 2) => {
             // PROC_INFO_CALL_SETCONTROL / PROC_SELFSET_THREADNAME: name the host thread too
             let name = super::read_cstr(buf);
@@ -752,7 +828,9 @@ fn proc_info(a: &[u64; 8]) -> Ret {
         }
         _ => {
             super::note("proc_info", ((call << 16) | flavor) as i64, false);
-            super::log(&format!("proc_info: unsupported call {call} flavor {flavor}"));
+            super::log(&format!(
+                "proc_info: unsupported call {call} flavor {flavor}"
+            ));
             Ret::Err(45)
         }
     }
@@ -785,7 +863,9 @@ fn by_name(name: &str) -> Option<Val> {
         "kern.ostype" => Val::Str("Darwin".into()),
         "kern.osrelease" => Val::Str("25.2.0".into()),
         "kern.osrevision" => Val::Int(199506),
-        "kern.version" => Val::Str("Darwin Kernel Version 25.2.0: Sable; root:xnu/RELEASE_ARM64".into()),
+        "kern.version" => {
+            Val::Str("Darwin Kernel Version 25.2.0: Sable; root:xnu/RELEASE_ARM64".into())
+        }
         "kern.osversion" => Val::Str("25C56".into()),
         "kern.osproductversion" => Val::Str("26.2".into()),
         "kern.hostname" => Val::Str("sable".into()),
@@ -803,14 +883,24 @@ fn by_name(name: &str) -> Option<Val> {
         }
         "kern.usrstack64" => Val::Quad(MAIN_STACK_TOP.load(std::sync::atomic::Ordering::Relaxed)),
         "kern.usrstack" => Val::Quad(MAIN_STACK_TOP.load(std::sync::atomic::Ordering::Relaxed)),
-        "kern.secure_kernel" | "kern.development" | "kern.hv_vmm_present" | "sysctl.proc_translated" => Val::Int(0),
+        "kern.secure_kernel"
+        | "kern.development"
+        | "kern.hv_vmm_present"
+        | "sysctl.proc_translated" => Val::Int(0),
         "kern.bootargs" => Val::Str(String::new()),
         "kern.num_tasks" | "kern.num_threads" => Val::Int(10000),
         "hw.machine" => Val::Str("arm64".into()),
         "hw.model" => Val::Str("Mac15,9".into()),
-        "hw.ncpu" | "hw.activecpu" | "hw.logicalcpu" | "hw.logicalcpu_max" | "hw.physicalcpu"
-        | "hw.physicalcpu_max" | "hw.perflevel0.logicalcpu" | "hw.perflevel0.physicalcpu"
-        | "hw.perflevel0.logicalcpu_max" | "hw.perflevel0.physicalcpu_max" => Val::Int(n),
+        "hw.ncpu"
+        | "hw.activecpu"
+        | "hw.logicalcpu"
+        | "hw.logicalcpu_max"
+        | "hw.physicalcpu"
+        | "hw.physicalcpu_max"
+        | "hw.perflevel0.logicalcpu"
+        | "hw.perflevel0.physicalcpu"
+        | "hw.perflevel0.logicalcpu_max"
+        | "hw.perflevel0.physicalcpu_max" => Val::Int(n),
         "hw.nperflevels" => Val::Int(1),
         "hw.byteorder" => Val::Int(1234),
         "hw.memsize" | "hw.memsize_usable" => Val::Quad(super::commpage::memsize()),
@@ -837,11 +927,31 @@ fn by_name(name: &str) -> Option<Val> {
             let f = &name["hw.optional.".len()..];
             let on = matches!(
                 f,
-                "neon" | "neon_hpfp" | "neon_fp16" | "floatingpoint" | "armv8_crc32" | "armv8_1_atomics"
-                    | "arm.FEAT_LSE" | "arm.FEAT_CRC32" | "arm.FEAT_FP16" | "arm.FEAT_AES" | "arm.FEAT_SHA1"
-                    | "arm.FEAT_SHA256" | "arm.FEAT_PMULL" | "arm64" | "AdvSIMD" | "AdvSIMD_HPFPCvt"
-                    | "arm.AdvSIMD" | "arm.AdvSIMD_HPFPCvt" | "arm.FEAT_FHM" | "arm.FEAT_DotProd" | "arm.FEAT_RDM"
-                    | "arm.FEAT_LRCPC" | "arm.FEAT_LRCPC2" | "arm.FEAT_JSCVT" | "arm.FEAT_FCMA"
+                "neon"
+                    | "neon_hpfp"
+                    | "neon_fp16"
+                    | "floatingpoint"
+                    | "armv8_crc32"
+                    | "armv8_1_atomics"
+                    | "arm.FEAT_LSE"
+                    | "arm.FEAT_CRC32"
+                    | "arm.FEAT_FP16"
+                    | "arm.FEAT_AES"
+                    | "arm.FEAT_SHA1"
+                    | "arm.FEAT_SHA256"
+                    | "arm.FEAT_PMULL"
+                    | "arm64"
+                    | "AdvSIMD"
+                    | "AdvSIMD_HPFPCvt"
+                    | "arm.AdvSIMD"
+                    | "arm.AdvSIMD_HPFPCvt"
+                    | "arm.FEAT_FHM"
+                    | "arm.FEAT_DotProd"
+                    | "arm.FEAT_RDM"
+                    | "arm.FEAT_LRCPC"
+                    | "arm.FEAT_LRCPC2"
+                    | "arm.FEAT_JSCVT"
+                    | "arm.FEAT_FCMA"
             );
             Val::Int(on as i32)
         }
@@ -879,7 +989,9 @@ fn sysctl_out(v: Option<Val>, oldp: u64, oldlenp: u64, name: &str) -> Ret {
     let Some(v) = v else {
         crate::trace!("sysctl {name}: unknown");
         super::note("sysctl-unknown", 0, false);
-        if super::TRACE.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("SABLE_LOG_SYSCTL").is_ok() {
+        if super::TRACE.load(std::sync::atomic::Ordering::Relaxed)
+            || std::env::var("SABLE_LOG_SYSCTL").is_ok()
+        {
             super::log(&format!("sysctl: unknown name {name}"));
         }
         return Ret::Err(2);
@@ -925,10 +1037,14 @@ pub fn sysctl_by_name(name: &str, oldp: u64, oldlenp: u64, _newp: u64, _newlen: 
 
 fn sysctl(a: &[u64; 8]) -> Ret {
     let (namep, namelen, oldp, oldlenp) = (a[0], a[1] as usize, a[2], a[3]);
-    let mib: Vec<u32> = (0..namelen.min(24)).map(|i| super::rd32(namep + i as u64 * 4)).collect();
+    let mib: Vec<u32> = (0..namelen.min(24))
+        .map(|i| super::rd32(namep + i as u64 * 4))
+        .collect();
     if mib.len() >= 2 && mib[0] == 0 && mib[1] == 3 {
         // sysctl.name2oid: name in newp
-        let name = String::from_utf8_lossy(super::rd_bytes(a[4], a[5] as usize)).trim_end_matches('\0').to_string();
+        let name = String::from_utf8_lossy(super::rd_bytes(a[4], a[5] as usize))
+            .trim_end_matches('\0')
+            .to_string();
         if by_name(&name).is_none() {
             crate::trace!("sysctl name2oid {name}: unknown");
             return Ret::Err(2);
@@ -948,7 +1064,12 @@ fn sysctl(a: &[u64; 8]) -> Ret {
         return Ret::Ok(0);
     }
     if mib.len() == 2 && mib[0] == 0x5AB {
-        let name = OIDS.lock().unwrap().get(mib[1] as usize).cloned().unwrap_or_default();
+        let name = OIDS
+            .lock()
+            .unwrap()
+            .get(mib[1] as usize)
+            .cloned()
+            .unwrap_or_default();
         return sysctl_out(by_name(&name), oldp, oldlenp, &name);
     }
     if mib.len() >= 3 && mib[0] == 1 && mib[1] == 14 {

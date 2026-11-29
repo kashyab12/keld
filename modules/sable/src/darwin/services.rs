@@ -17,11 +17,17 @@ pub fn lookup(name: &str) -> Option<u32> {
     }
     let mut g = PORTS.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
-    Some(*m.entry(name.to_string()).or_insert_with(|| mach::new_port(Kind::Service(name.to_string()))))
+    Some(
+        *m.entry(name.to_string())
+            .or_insert_with(|| mach::new_port(Kind::Service(name.to_string()))),
+    )
 }
 
 fn env_f32(k: &str, d: f32) -> f32 {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(d)
 }
 
 /// MIG request to a Sable service port. Returns the reply body after the

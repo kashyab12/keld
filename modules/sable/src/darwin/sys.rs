@@ -6,7 +6,14 @@ use std::ffi::{c_char, c_int, c_long, c_void};
 pub type size_t = usize;
 
 unsafe extern "C" {
-    pub fn mmap(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    pub fn mmap(
+        addr: *mut c_void,
+        len: size_t,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        off: i64,
+    ) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, len: size_t) -> c_int;
     pub fn mprotect(addr: *mut c_void, len: size_t, prot: c_int) -> c_int;
     pub fn madvise(addr: *mut c_void, len: size_t, advice: c_int) -> c_int;
@@ -147,6 +154,8 @@ pub mod nr {
     pub const STATX: i64 = 291;
 }
 
+/// # Safety
+/// A raw Linux syscall: the caller guarantees the arguments are valid for `n`.
 pub unsafe fn raw(n: i64, a: [u64; 6]) -> i64 {
     unsafe { syscall(n as c_long, a[0], a[1], a[2], a[3], a[4], a[5]) as i64 }
 }
@@ -159,14 +168,31 @@ pub fn call(n: i64, a: [u64; 6]) -> Result<u64, i32> {
 
 pub fn now_ns(clock: i32) -> u64 {
     let mut ts = [0i64; 2];
-    unsafe { raw(nr::CLOCK_GETTIME, [clock as u64, ts.as_mut_ptr() as u64, 0, 0, 0, 0]) };
+    unsafe {
+        raw(
+            nr::CLOCK_GETTIME,
+            [clock as u64, ts.as_mut_ptr() as u64, 0, 0, 0, 0],
+        )
+    };
     ts[0] as u64 * 1_000_000_000 + ts[1] as u64
 }
 
 pub fn write_all(fd: i32, bytes: &[u8]) {
     let mut off = 0;
     while off < bytes.len() {
-        let r = unsafe { raw(nr::WRITE, [fd as u64, bytes[off..].as_ptr() as u64, (bytes.len() - off) as u64, 0, 0, 0]) };
+        let r = unsafe {
+            raw(
+                nr::WRITE,
+                [
+                    fd as u64,
+                    bytes[off..].as_ptr() as u64,
+                    (bytes.len() - off) as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        };
         if r <= 0 {
             break;
         }

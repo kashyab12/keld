@@ -143,23 +143,62 @@ pub fn install_altstack() {
         let tp: u64;
         core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp);
         *(base as *mut u64) = tp;
-        let ss = StackT { sp: (base + 64) as *mut c_void, flags: 0, size: ALT_SIZE - 64 };
-        assert!(sys::sigaltstack(&ss, std::ptr::null_mut()) == 0, "sigaltstack failed");
+        let ss = StackT {
+            sp: (base + 64) as *mut c_void,
+            flags: 0,
+            size: ALT_SIZE - 64,
+        };
+        assert!(
+            sys::sigaltstack(&ss, std::ptr::null_mut()) == 0,
+            "sigaltstack failed"
+        );
     }
 }
 
 pub fn install_handlers() {
-    for sig in [sys::SIGSYS, sys::SIGSEGV, sys::SIGBUS, sys::SIGILL, sys::SIGTRAP, sys::SIGFPE, sys::SIGUSR1, sys::SIGUSR2] {
+    for sig in [
+        sys::SIGSYS,
+        sys::SIGSEGV,
+        sys::SIGBUS,
+        sys::SIGILL,
+        sys::SIGTRAP,
+        sys::SIGFPE,
+        sys::SIGUSR1,
+        sys::SIGUSR2,
+    ] {
         let act = SigAction {
             handler: sable_darwin_signal as *const () as usize,
             mask: [0; 16],
-            flags: (sys::SA_SIGINFO | sys::SA_ONSTACK | if sig == sys::SIGUSR1 || sig == sys::SIGUSR2 { sys::SA_RESTART } else { 0 }) as i32,
+            flags: (sys::SA_SIGINFO
+                | sys::SA_ONSTACK
+                | if sig == sys::SIGUSR1 || sig == sys::SIGUSR2 {
+                    sys::SA_RESTART
+                } else {
+                    0
+                }) as i32,
             restorer: 0,
         };
-        unsafe { sys::sigaction(sig, &act as *const SigAction as *const u8, std::ptr::null_mut()) };
+        unsafe {
+            sys::sigaction(
+                sig,
+                &act as *const SigAction as *const u8,
+                std::ptr::null_mut(),
+            )
+        };
     }
-    let ign = SigAction { handler: 1, mask: [0; 16], flags: 0, restorer: 0 };
-    unsafe { sys::sigaction(sys::SIGPIPE, &ign as *const SigAction as *const u8, std::ptr::null_mut()) };
+    let ign = SigAction {
+        handler: 1,
+        mask: [0; 16],
+        flags: 0,
+        restorer: 0,
+    };
+    unsafe {
+        sys::sigaction(
+            sys::SIGPIPE,
+            &ign as *const SigAction as *const u8,
+            std::ptr::null_mut(),
+        )
+    };
 }
 
 pub fn unblock_all() {
@@ -184,12 +223,17 @@ fn host_exec_ranges() -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::new();
     for line in maps.lines() {
         let mut f = line.split_whitespace();
-        let (Some(range), Some(perms)) = (f.next(), f.next()) else { continue };
+        let (Some(range), Some(perms)) = (f.next(), f.next()) else {
+            continue;
+        };
         if !perms.contains('x') {
             continue;
         }
         let (a, b) = range.split_once('-').unwrap();
-        let (a, b) = (u64::from_str_radix(a, 16).unwrap(), u64::from_str_radix(b, 16).unwrap());
+        let (a, b) = (
+            u64::from_str_radix(a, 16).unwrap(),
+            u64::from_str_radix(b, 16).unwrap(),
+        );
         match out.last_mut() {
             Some(last) if last.1 == a => last.1 = b,
             _ => out.push((a, b)),
@@ -229,45 +273,111 @@ pub fn install_seccomp() -> Result<(), String> {
     let n = ranges.len();
     // layout: [ld arch, jeq, ret kill] + 5 per range + [ret trap, ret allow]
     let mut p = vec![
-        Filter { code: LD_ABS, jt: 0, jf: 0, k: 4 },
-        Filter { code: JEQ, jt: 1, jf: 0, k: 0xC000_00B7 },
-        Filter { code: RET, jt: 0, jf: 0, k: KILL },
+        Filter {
+            code: LD_ABS,
+            jt: 0,
+            jf: 0,
+            k: 4,
+        },
+        Filter {
+            code: JEQ,
+            jt: 1,
+            jf: 0,
+            k: 0xC000_00B7,
+        },
+        Filter {
+            code: RET,
+            jt: 0,
+            jf: 0,
+            k: KILL,
+        },
     ];
     let allow_index = 3 + 5 * n + 1;
     for (i, (s, e)) in ranges.iter().enumerate() {
         let b = 3 + 5 * i;
         let hi = (s >> 32) as u32;
         let lo_s = *s as u32;
-        let lo_e = if (e >> 32) as u32 != hi { u64::from(u32::MAX) + 1 } else { u64::from(*e as u32) };
-        p.push(Filter { code: LD_ABS, jt: 0, jf: 0, k: 12 });
-        p.push(Filter { code: JEQ, jt: 0, jf: 3, k: hi });
-        p.push(Filter { code: LD_ABS, jt: 0, jf: 0, k: 8 });
-        p.push(Filter { code: JGE, jt: 0, jf: 1, k: lo_s });
+        let lo_e = if (e >> 32) as u32 != hi {
+            u64::from(u32::MAX) + 1
+        } else {
+            u64::from(*e as u32)
+        };
+        p.push(Filter {
+            code: LD_ABS,
+            jt: 0,
+            jf: 0,
+            k: 12,
+        });
+        p.push(Filter {
+            code: JEQ,
+            jt: 0,
+            jf: 3,
+            k: hi,
+        });
+        p.push(Filter {
+            code: LD_ABS,
+            jt: 0,
+            jf: 0,
+            k: 8,
+        });
+        p.push(Filter {
+            code: JGE,
+            jt: 0,
+            jf: 1,
+            k: lo_s,
+        });
         let to_allow = allow_index - (b + 4) - 1;
         if to_allow > 255 {
             return Err("too many host executable ranges for the seccomp filter".into());
         }
         if lo_e > u64::from(u32::MAX) {
             // unconditional: JGE #0 is always true
-            p.push(Filter { code: JGE, jt: to_allow as u8, jf: 0, k: 0 });
+            p.push(Filter {
+                code: JGE,
+                jt: to_allow as u8,
+                jf: 0,
+                k: 0,
+            });
         } else {
-            p.push(Filter { code: JGE, jt: 0, jf: to_allow as u8, k: lo_e as u32 });
+            p.push(Filter {
+                code: JGE,
+                jt: 0,
+                jf: to_allow as u8,
+                k: lo_e as u32,
+            });
         }
     }
-    p.push(Filter { code: RET, jt: 0, jf: 0, k: TRAP });
-    p.push(Filter { code: RET, jt: 0, jf: 0, k: ALLOW });
+    p.push(Filter {
+        code: RET,
+        jt: 0,
+        jf: 0,
+        k: TRAP,
+    });
+    p.push(Filter {
+        code: RET,
+        jt: 0,
+        jf: 0,
+        k: ALLOW,
+    });
     #[repr(C)]
     struct Prog {
         len: u16,
         filter: *const Filter,
     }
-    let prog = Prog { len: p.len() as u16, filter: p.as_ptr() };
+    let prog = Prog {
+        len: p.len() as u16,
+        filter: p.as_ptr(),
+    };
     unsafe {
         if sys::prctl(38, 1u64, 0u64, 0u64, 0u64) != 0 {
             return Err("PR_SET_NO_NEW_PRIVS failed".into());
         }
         // SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC
-        if sys::raw(sys::nr::SECCOMP, [1, 1, &prog as *const Prog as u64, 0, 0, 0]) != 0 {
+        if sys::raw(
+            sys::nr::SECCOMP,
+            [1, 1, &prog as *const Prog as u64, 0, 0, 0],
+        ) != 0
+        {
             return Err(format!("seccomp failed: errno {}", sys::errno()));
         }
     }

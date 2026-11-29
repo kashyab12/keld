@@ -174,7 +174,11 @@ static CV: Condvar = Condvar::new();
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap();
-    let s = g.get_or_insert_with(|| State { kqs: HashMap::new(), service: false, manager_active: false });
+    let s = g.get_or_insert_with(|| State {
+        kqs: HashMap::new(),
+        service: false,
+        manager_active: false,
+    });
     f(s)
 }
 
@@ -200,14 +204,29 @@ fn timer_deadline(k: &Kev) -> (u64, u64) {
     } else {
         1_000_000
     };
-    let span = if mult == 0 { mach::abs_to_ns(data) } else { data * mult };
+    let span = if mult == 0 {
+        mach::abs_to_ns(data)
+    } else {
+        data * mult
+    };
     if ff & 8 != 0 {
         // NOTE_ABSOLUTE: machtime is on the mach_absolute_time clock, else wall clock
-        let now_abs = if ff & 0x100 != 0 { mach::abs_to_ns(super::commpage::abs_time()) } else { sys::now_ns(0) };
+        let now_abs = if ff & 0x100 != 0 {
+            mach::abs_to_ns(super::commpage::abs_time())
+        } else {
+            sys::now_ns(0)
+        };
         let left = span.saturating_sub(now_abs);
         (now_mono() + left, 0)
     } else {
-        (now_mono() + span, if k.flags & EV_ONESHOT == 0 { span.max(1) } else { 0 })
+        (
+            now_mono() + span,
+            if k.flags & EV_ONESHOT == 0 {
+                span.max(1)
+            } else {
+                0
+            },
+        )
     }
 }
 
@@ -274,7 +293,14 @@ fn apply(kq: &mut Kq, c: &Kev) -> i32 {
     let i = match idx {
         Some(i) => i,
         None if c.flags & EV_ADD != 0 => {
-            kq.notes.push(Knote { kev: *c, disabled: false, fired: false, deadline_ns: None, period_ns: 0, owner: 0 });
+            kq.notes.push(Knote {
+                kev: *c,
+                disabled: false,
+                fired: false,
+                deadline_ns: None,
+                period_ns: 0,
+                owner: 0,
+            });
             kq.notes.len() - 1
         }
         None => return 2,
@@ -282,7 +308,10 @@ fn apply(kq: &mut Kq, c: &Kev) -> i32 {
     let n = &mut kq.notes[i];
     if c.flags & EV_ADD != 0 {
         let keep = n.kev.flags & (EV_DISPATCH | EV_CLEAR | EV_ONESHOT | EV_UDATA_SPECIFIC);
-        n.kev = Kev { flags: c.flags | keep, ..*c };
+        n.kev = Kev {
+            flags: c.flags | keep,
+            ..*c
+        };
     } else {
         n.kev.udata = c.udata;
     }
@@ -321,7 +350,12 @@ fn apply(kq: &mut Kq, c: &Kev) -> i32 {
 fn fd_ready(fd: u64, write: bool) -> Option<i64> {
     let mut p = [fd as i32, if write { 4 } else { 1 }, 0i32];
     let ts = [0i64, 0];
-    let r = unsafe { sys::raw(sys::nr::PPOLL, [p.as_mut_ptr() as u64, 1, ts.as_ptr() as u64, 0, 8, 0]) };
+    let r = unsafe {
+        sys::raw(
+            sys::nr::PPOLL,
+            [p.as_mut_ptr() as u64, 1, ts.as_ptr() as u64, 0, 8, 0],
+        )
+    };
     if r <= 0 {
         return None;
     }
@@ -333,7 +367,10 @@ fn fd_ready(fd: u64, write: bool) -> Option<i64> {
         return Some(65536);
     }
     let mut n = 0i32;
-    let _ = sys::call(sys::nr::IOCTL, [fd, 0x541B, &mut n as *mut i32 as u64, 0, 0, 0]);
+    let _ = sys::call(
+        sys::nr::IOCTL,
+        [fd, 0x541B, &mut n as *mut i32 as u64, 0, 0, 0],
+    );
     Some(n.max(if revents & 0x10 != 0 { 0 } else { 1 }) as i64)
 }
 
@@ -392,7 +429,11 @@ fn consumed(kq: &mut Kq, i: usize, owner: i32) -> bool {
         n.fired = false;
     }
     if n.kev.filter == EVFILT_TIMER {
-        n.deadline_ns = if n.period_ns > 0 { Some(now_mono() + n.period_ns) } else { None };
+        n.deadline_ns = if n.period_ns > 0 {
+            Some(now_mono() + n.period_ns)
+        } else {
+            None
+        };
     }
     if owner != 0 && f & (EV_DISPATCH | EV_CLEAR) == 0 && n.kev.filter == EVFILT_MACHPORT {
         // level-triggered: hold it until the handling thread returns
@@ -445,7 +486,11 @@ fn service() {
         let manager_busy = s.manager_active;
         if let Some(kq) = s.kqs.get_mut(&WORKQ_KQ) {
             // the event manager gets EVFILT_USER manager knotes; everything else goes to kevent threads
-            let mgr = if manager_busy { vec![] } else { collect(kq, 16, 0, |n| n.kev.qos & MANAGER_FLAG != 0) };
+            let mgr = if manager_busy {
+                vec![]
+            } else {
+                collect(kq, 16, 0, |n| n.kev.qos & MANAGER_FLAG != 0)
+            };
             let rest = collect(kq, 16, -1, |n| n.kev.qos & MANAGER_FLAG == 0);
             if !mgr.is_empty() || !rest.is_empty() {
                 if !mgr.is_empty() {
@@ -464,7 +509,9 @@ fn service() {
             }
             let (d, fds) = next_deadline(kq);
             if let Some(d) = d {
-                wait = wait.min(std::time::Duration::from_nanos(d.saturating_sub(now_mono())));
+                wait = wait.min(std::time::Duration::from_nanos(
+                    d.saturating_sub(now_mono()),
+                ));
             }
             if fds {
                 wait = wait.min(std::time::Duration::from_millis(5));
@@ -490,7 +537,9 @@ fn service() {
             } else {
                 let (d, fds) = next_deadline(kq);
                 if let Some(d) = d {
-                    wait = wait.min(std::time::Duration::from_nanos(d.saturating_sub(now_mono())));
+                    wait = wait.min(std::time::Duration::from_nanos(
+                        d.saturating_sub(now_mono()),
+                    ));
                 }
                 if fds {
                     wait = wait.min(std::time::Duration::from_millis(5));
@@ -500,7 +549,10 @@ fn service() {
         if !deliveries.is_empty() {
             drop(g);
             for (id, evs) in deliveries {
-                crate::trace!("kq: deliver {} events to a servicer for workloop {id:#x}: {evs:?}", evs.len());
+                crate::trace!(
+                    "kq: deliver {} events to a servicer for workloop {id:#x}: {evs:?}",
+                    evs.len()
+                );
                 super::thread::wq_deliver_workloop(id, evs);
             }
             g = STATE.lock().unwrap();
@@ -513,8 +565,13 @@ fn service() {
 /// A workloop servicer returned (WQOPS_THREAD_WORKLOOP_RETURN) with its changes.
 pub fn workloop_return(id: i64, list: u64, n: usize) {
     crate::trace!("kq: servicer returned from workloop {id:#x} with {n} changes");
-    let changes: Vec<Kev> =
-        if list == 0 { vec![] } else { (0..n).map(|i| Kev::from_qos(rd_bytes(list + i as u64 * 72, 72))).collect() };
+    let changes: Vec<Kev> = if list == 0 {
+        vec![]
+    } else {
+        (0..n)
+            .map(|i| Kev::from_qos(rd_bytes(list + i as u64 * 72, 72)))
+            .collect()
+    };
     with(|s| {
         if let Some(kq) = s.kqs.get_mut(&id) {
             for c in &changes {
@@ -528,21 +585,35 @@ pub fn workloop_return(id: i64, list: u64, n: usize) {
 
 /// kevent_id(id, changes, nchanges, events, nevents, data_out, data_avail, flags)
 pub fn kevent_id(a: &[u64; 8]) -> Ret {
-    let (id, changes, nchanges, events, nevents) = (a[0] as i64, a[1], a[2] as usize, a[3], a[4] as usize);
-    let ch: Vec<Kev> = (0..nchanges).map(|i| Kev::from_qos(rd_bytes(changes + i as u64 * 72, 72))).collect();
-    crate::trace!("kevent_id wl={id:#x} changes={ch:?} nevents={nevents} flags={:#x}", a[7]);
+    let (id, changes, nchanges, events, nevents) =
+        (a[0] as i64, a[1], a[2] as usize, a[3], a[4] as usize);
+    let ch: Vec<Kev> = (0..nchanges)
+        .map(|i| Kev::from_qos(rd_bytes(changes + i as u64 * 72, 72)))
+        .collect();
+    crate::trace!(
+        "kevent_id wl={id:#x} changes={ch:?} nevents={nevents} flags={:#x}",
+        a[7]
+    );
     let mut out: Vec<Kev> = Vec::new();
     let mut waits: Vec<u64> = Vec::new();
     with(|s| {
         let kq = s.kqs.entry(id).or_default();
         kq.workloop = true;
         for c in &ch {
-            let (err, wait) = if c.filter == EVFILT_WORKLOOP { apply_workloop(kq, c) } else { (apply(kq, c), None) };
+            let (err, wait) = if c.filter == EVFILT_WORKLOOP {
+                apply_workloop(kq, c)
+            } else {
+                (apply(kq, c), None)
+            };
             if let Some(w) = wait {
                 waits.push(w);
             }
             if (err != 0 || c.flags & EV_RECEIPT != 0) && out.len() < nevents {
-                out.push(Kev { flags: c.flags | EV_ERROR, data: err as i64, ..*c });
+                out.push(Kev {
+                    flags: c.flags | EV_ERROR,
+                    data: err as i64,
+                    ..*c
+                });
             }
         }
     });
@@ -561,7 +632,10 @@ pub fn kevent_id(a: &[u64; 8]) -> Ret {
                     break;
                 }
             }
-            g = CV.wait_timeout(g, std::time::Duration::from_millis(200)).unwrap().0;
+            g = CV
+                .wait_timeout(g, std::time::Duration::from_millis(200))
+                .unwrap()
+                .0;
         }
     }
     for (i, k) in out.iter().enumerate() {
@@ -606,7 +680,9 @@ pub fn workq_changes(list: u64, n: usize) {
     if list == 0 || n == 0 {
         return;
     }
-    let changes: Vec<Kev> = (0..n).map(|i| Kev::from_qos(rd_bytes(list + i as u64 * 72, 72))).collect();
+    let changes: Vec<Kev> = (0..n)
+        .map(|i| Kev::from_qos(rd_bytes(list + i as u64 * 72, 72)))
+        .collect();
     with(|s| {
         let kq = s.kqs.entry(WORKQ_KQ).or_default();
         for c in &changes {
@@ -650,13 +726,18 @@ pub fn kevent(n: u64, a: &[u64; 8]) -> Ret {
         369 => (Abi::K64, 48),
         _ => (Abi::Qos, 72),
     };
-    let (kqfd, changes, nchanges, events, nevents) = (a[0] as i64, a[1], a[2] as usize, a[3], a[4] as usize);
+    let (kqfd, changes, nchanges, events, nevents) =
+        (a[0] as i64, a[1], a[2] as usize, a[3], a[4] as usize);
     let (flags, timeout) = match abi {
         Abi::K32 => (0u64, a[5]),
         Abi::K64 => (a[5], a[6]),
         Abi::Qos => (a[7], 0),
     };
-    let kqid = if abi == Abi::Qos && flags & KEVENT_FLAG_WORKQ != 0 { WORKQ_KQ } else { kqfd };
+    let kqid = if abi == Abi::Qos && flags & KEVENT_FLAG_WORKQ != 0 {
+        WORKQ_KQ
+    } else {
+        kqfd
+    };
     let decode = |p: u64| -> Kev {
         let b = rd_bytes(p, size);
         match abi {
@@ -670,18 +751,26 @@ pub fn kevent(n: u64, a: &[u64; 8]) -> Ret {
         Abi::K64 => wr_bytes(p, &k.to64()),
         Abi::Qos => wr_bytes(p, &k.to_qos()),
     };
-    let ch: Vec<Kev> = (0..nchanges).map(|i| decode(changes + (i * size) as u64)).collect();
+    let ch: Vec<Kev> = (0..nchanges)
+        .map(|i| decode(changes + (i * size) as u64))
+        .collect();
     crate::trace!("kevent kq={kqid} changes={ch:?} nevents={nevents} flags={flags:#x}");
     let mut out: Vec<Kev> = Vec::new();
     let known = with(|s| {
         if kqid == WORKQ_KQ {
             s.kqs.entry(WORKQ_KQ).or_default();
         }
-        let Some(kq) = s.kqs.get_mut(&kqid) else { return false };
+        let Some(kq) = s.kqs.get_mut(&kqid) else {
+            return false;
+        };
         for c in &ch {
             let err = apply(kq, c);
             if (err != 0 || c.flags & EV_RECEIPT != 0) && out.len() < nevents {
-                out.push(Kev { flags: c.flags | EV_ERROR, data: err as i64, ..*c });
+                out.push(Kev {
+                    flags: c.flags | EV_ERROR,
+                    data: err as i64,
+                    ..*c
+                });
             }
         }
         true
@@ -708,7 +797,9 @@ pub fn kevent(n: u64, a: &[u64; 8]) -> Ret {
         let mut g = STATE.lock().unwrap();
         loop {
             let s = g.as_mut().unwrap();
-            let Some(kq) = s.kqs.get_mut(&kqid) else { return Ret::Err(9) };
+            let Some(kq) = s.kqs.get_mut(&kqid) else {
+                return Ret::Err(9);
+            };
             let got = collect(kq, nevents - out.len(), 0, |_| true);
             if !got.is_empty() {
                 out.extend(got);

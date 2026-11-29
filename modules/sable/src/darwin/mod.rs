@@ -14,6 +14,12 @@
 //! that is not implemented is logged with its number, name and caller; see
 //! docs/real-runtime.md for the inventory.
 
+#![allow(
+    clippy::collapsible_if,
+    clippy::type_complexity,
+    clippy::needless_range_loop
+)]
+
 pub mod bsd;
 pub mod commpage;
 pub mod helpers;
@@ -86,7 +92,8 @@ pub fn cur<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
 }
 
 /// Inventory: (kind, number) -> (calls, implemented).
-pub static INVENTORY: Mutex<BTreeMap<(&'static str, i64), (u64, bool)>> = Mutex::new(BTreeMap::new());
+pub static INVENTORY: Mutex<BTreeMap<(&'static str, i64), (u64, bool)>> =
+    Mutex::new(BTreeMap::new());
 
 pub fn note(kind: &'static str, n: i64, implemented: bool) {
     let mut inv = INVENTORY.lock().unwrap();
@@ -112,7 +119,9 @@ macro_rules! trace {
 /// Describe a guest address as image+offset.
 pub fn describe(addr: u64) -> String {
     let space = mem::SPACE.lock();
-    let Ok(space) = space else { return format!("{addr:#x}") };
+    let Ok(space) = space else {
+        return format!("{addr:#x}");
+    };
     match space.find(addr) {
         Some((start, r)) => match &r.path {
             Some(p) => {
@@ -151,12 +160,16 @@ fn fault(sig: i32, info: *mut u8, frame: &mut trap::Frame) -> ! {
             frame.sp()
         );
         for i in 0..31 {
-            s.push_str(&format!("x{i}={:#x}{}", frame.x(i), if i % 4 == 3 { "\n" } else { " " }));
+            s.push_str(&format!(
+                "x{i}={:#x}{}",
+                frame.x(i),
+                if i % 4 == 3 { "\n" } else { " " }
+            ));
         }
         // a few frames of fp chain
         let mut fp = frame.x(29);
         for _ in 0..24 {
-            if fp == 0 || fp % 8 != 0 || !readable(fp) {
+            if fp == 0 || !fp.is_multiple_of(8) || !readable(fp) {
                 break;
             }
             let ret = unsafe { *((fp + 8) as *const u64) };
@@ -173,7 +186,7 @@ fn fault(sig: i32, info: *mut u8, frame: &mut trap::Frame) -> ! {
 pub fn backtrace(mut fp: u64, depth: usize) -> String {
     let mut s = String::new();
     for _ in 0..depth {
-        if fp == 0 || fp % 8 != 0 || !readable(fp) {
+        if fp == 0 || !fp.is_multiple_of(8) || !readable(fp) {
             break;
         }
         let ret = unsafe { *((fp + 8) as *const u64) };
@@ -194,7 +207,9 @@ fn readable(addr: u64) -> bool {
 
 /// Write the syscall/trap inventory if SABLE_INVENTORY names a file.
 pub fn write_inventory() {
-    let Ok(path) = std::env::var("SABLE_INVENTORY") else { return };
+    let Ok(path) = std::env::var("SABLE_INVENTORY") else {
+        return;
+    };
     let inv = INVENTORY.lock().unwrap();
     let mut out = String::new();
     for ((kind, n), (count, ok)) in inv.iter() {
@@ -202,11 +217,18 @@ pub fn write_inventory() {
             "bsd" => names::bsd(*n as u64).to_string(),
             "mach" => names::mach(n.unsigned_abs()).to_string(),
             "mig" => mach::mig_name(*n as u32).to_string(),
-            "helper" => helpers::NAMES.get(*n as usize).copied().unwrap_or("?").to_string(),
+            "helper" => helpers::NAMES
+                .get(*n as usize)
+                .copied()
+                .unwrap_or("?")
+                .to_string(),
             "machdep" => "thread_set_tsd_base".into(),
             _ => String::new(),
         };
-        out.push_str(&format!("{kind}\t{n}\t{name}\t{count}\t{}\n", if *ok { "implemented" } else { "MISSING" }));
+        out.push_str(&format!(
+            "{kind}\t{n}\t{name}\t{count}\t{}\n",
+            if *ok { "implemented" } else { "MISSING" }
+        ));
     }
     for (name, count) in launchd::LOOKUPS.lock().unwrap().iter() {
         out.push_str(&format!("service\t0\t{name}\t{count}\tnot provided\n"));
@@ -225,7 +247,11 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
     if sig == sys::SIGUSR2 {
         // thread_get_state sample: guest registers, or the call this thread is blocked in
         let tid = unsafe { sys::gettid() };
-        let blocked = CUR.with(|t| t.try_borrow().map(|t| t.in_call.then_some((t.call_pc, t.call_fp))).unwrap_or(None));
+        let blocked = CUR.with(|t| {
+            t.try_borrow()
+                .map(|t| t.in_call.then_some((t.call_pc, t.call_fp)))
+                .unwrap_or(None)
+        });
         let regs = match blocked {
             Some((pc, fp)) => (pc, 0, fp, 0),
             None => (frame.pc(), frame.sp(), frame.x(29), frame.x(30)),
@@ -235,11 +261,25 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
     }
     if sig == sys::SIGUSR1 {
         // watchdog dump: guest state if interrupted in guest code, else the call it is blocked in
-        let (in_call, call, cfp, cpc) = CUR.with(|t| t.try_borrow().map(|t| (t.in_call, t.call, t.call_fp, t.call_pc)).unwrap_or((true, 0, 0, 0)));
+        let (in_call, call, cfp, cpc) = CUR.with(|t| {
+            t.try_borrow()
+                .map(|t| (t.in_call, t.call, t.call_fp, t.call_pc))
+                .unwrap_or((true, 0, 0, 0))
+        });
         let s = if in_call {
-            format!("blocked in call x16={:#x} at {}{}", call, describe(cpc), backtrace(cfp, 40))
+            format!(
+                "blocked in call x16={:#x} at {}{}",
+                call,
+                describe(cpc),
+                backtrace(cfp, 40)
+            )
         } else {
-            format!("running at {} lr={}{}", describe(frame.pc()), describe(frame.x(30)), backtrace(frame.x(29), 40))
+            format!(
+                "running at {} lr={}{}",
+                describe(frame.pc()),
+                describe(frame.x(30)),
+                backtrace(frame.x(29), 40)
+            )
         };
         log(&format!("watchdog: {s}"));
         return guest_tp;
@@ -250,7 +290,11 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
     }
     if let Some(list) = BT_CALLS.get() {
         if list.contains(&(frame.x(16) as i64)) {
-            log(&format!("backtrace for call {}{}", frame.x(16) as i64, backtrace(frame.x(29), 40)));
+            log(&format!(
+                "backtrace for call {}{}",
+                frame.x(16) as i64,
+                backtrace(frame.x(29), 40)
+            ));
         }
     }
     cur(|t| {
@@ -260,7 +304,7 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
         t.call_pc = frame.pc();
     });
     let x16 = frame.x(16);
-    let ret = if x16 >= helpers::BASE && x16 < helpers::BASE + 0x100 {
+    let ret = if (helpers::BASE..helpers::BASE + 0x100).contains(&x16) {
         let i = (x16 - helpers::BASE) as usize;
         note("helper", i as i64, true);
         helpers::call(i, frame)
@@ -373,7 +417,10 @@ pub fn main(args: &[String]) -> i32 {
     if let Ok(v) = std::env::var("SABLE_BT_CALLS") {
         let _ = BT_CALLS.set(v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
     }
-    if let Some(secs) = std::env::var("SABLE_EXIT_AFTER").ok().and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(secs) = std::env::var("SABLE_EXIT_AFTER")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
         // for apps that never exit: stop after N seconds (inventory written), status 124
         thread::spawn_host("exit-after", move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
@@ -381,17 +428,29 @@ pub fn main(args: &[String]) -> i32 {
             exit(124)
         });
     }
-    if let Some(secs) = std::env::var("SABLE_WATCHDOG").ok().and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(secs) = std::env::var("SABLE_WATCHDOG")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
         thread::spawn_host("watchdog", move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             let pid = unsafe { sys::getpid() };
             for tid in thread::guest_tids() {
-                unsafe { sys::raw(sys::nr::TGKILL, [pid as u64, tid as u64, sys::SIGUSR1 as u64, 0, 0, 0]) };
+                unsafe {
+                    sys::raw(
+                        sys::nr::TGKILL,
+                        [pid as u64, tid as u64, sys::SIGUSR1 as u64, 0, 0, 0],
+                    )
+                };
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         });
     }
-    let _ = CONFIG.set(Config { root: root.clone(), exe: rest[0].clone(), trace });
+    let _ = CONFIG.set(Config {
+        root: root.clone(),
+        exe: rest[0].clone(),
+        trace,
+    });
     match loader::launch(&root, rest) {
         Ok(never) => match never {},
         Err(e) => {

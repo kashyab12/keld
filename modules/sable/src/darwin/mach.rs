@@ -3,7 +3,7 @@
 //! semaphores). One task, one IPC space: port names are global.
 
 use super::trap::Frame;
-use super::{Ret, mem, rd32, rd64, sys, wr32, wr64, wr_bytes};
+use super::{Ret, mem, rd32, rd64, sys, wr_bytes, wr32, wr64};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -79,7 +79,14 @@ pub fn with<R>(f: impl FnOnce(&mut Space) -> R) -> R {
 
 impl Port {
     pub fn new(kind: Kind) -> Port {
-        Port { kind, queue: VecDeque::new(), context: 0, set: None, seqno: 0, timer_gen: 0 }
+        Port {
+            kind,
+            queue: VecDeque::new(),
+            context: 0,
+            set: None,
+            seqno: 0,
+            timer_gen: 0,
+        }
     }
 }
 
@@ -120,7 +127,14 @@ pub fn trap(n: u64, frame: &mut Frame) -> Ret {
             Ret::Raw(v) => format!("{v:#x}"),
             _ => "?".into(),
         };
-        super::log(&format!("mach -{n} {}({:#x}, {:#x}, {:#x}, {:#x}) = {v}", super::names::mach(n), a[0], a[1], a[2], a[3]));
+        super::log(&format!(
+            "mach -{n} {}({:#x}, {:#x}, {:#x}, {:#x}) = {v}",
+            super::names::mach(n),
+            a[0],
+            a[1],
+            a[2],
+            a[3]
+        ));
     }
     r
 }
@@ -199,7 +213,16 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         31 | 32 => {
             // mach_msg_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
             let opt = a[1];
-            let r = msg(a[0], opt & 1 != 0, opt & 2 != 0, a[2] as u32, a[3] as u32, a[4] as u32, timeout_of(opt & 0x100 != 0 || opt & 0x10 != 0, a[5]), opt);
+            let r = msg(
+                a[0],
+                opt & 1 != 0,
+                opt & 2 != 0,
+                a[2] as u32,
+                a[3] as u32,
+                a[4] as u32,
+                timeout_of(opt & 0x100 != 0 || opt & 0x10 != 0, a[5]),
+                opt,
+            );
             Ret::Raw(r as u64)
         }
         33 => kr(sema_signal(a[0] as u32, false)),
@@ -225,7 +248,10 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         43 => {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            wr64(a[2], NEXT.fetch_add(a[1].max(1), std::sync::atomic::Ordering::Relaxed));
+            wr64(
+                a[2],
+                NEXT.fetch_add(a[1].max(1), std::sync::atomic::Ordering::Relaxed),
+            );
             kr(KERN_SUCCESS)
         }
         46 => {
@@ -234,7 +260,11 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         47 => {
             if super::TRACE_BT.load(std::sync::atomic::Ordering::Relaxed) && a[1] & 1 != 0 {
-                super::log(&format!("mach_msg2 send from {}{}", super::describe(frame.x(30)), super::backtrace(frame.x(29), 30)));
+                super::log(&format!(
+                    "mach_msg2 send from {}{}",
+                    super::describe(frame.x(30)),
+                    super::backtrace(frame.x(29), 30)
+                ));
             }
             msg2(a)
         }
@@ -250,7 +280,7 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             Ret::Raw(p as u64)
         }
         58 => kr(0),
-        59 | 60 | 61 => {
+        59..=61 => {
             unsafe { sys::sched_yield() };
             kr(0)
         }
@@ -346,7 +376,11 @@ fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
     }
     let size = mem::round_up(size, mem::PAGE);
     if anywhere {
-        let align = if mask > 0 { (mask + 1).max(mem::PAGE) } else { mem::PAGE };
+        let align = if mask > 0 {
+            (mask + 1).max(mem::PAGE)
+        } else {
+            mem::PAGE
+        };
         match mem::map_anon(None, size, 3, align, tag) {
             Ok(a) => {
                 wr64(addrp, a);
@@ -360,7 +394,8 @@ fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
             // without VM_FLAGS_OVERWRITE the range must be free
             let busy = {
                 let s = mem::SPACE.lock().unwrap();
-                s.next_from(at).is_some_and(|(k, r)| k < at + size && k + r.len > at)
+                s.next_from(at)
+                    .is_some_and(|(k, r)| k < at + size && k + r.len > at)
             };
             if busy {
                 return KERN_NO_SPACE;
@@ -383,13 +418,20 @@ fn destroy(name: u32) {
 fn move_member(member: u32, set: u32) -> u32 {
     with(|s| {
         if let Some(old) = s.ports.get(&member).and_then(|p| p.set) {
-            if let Some(Port { kind: Kind::PortSet(m), .. }) = s.ports.get_mut(&old) {
+            if let Some(Port {
+                kind: Kind::PortSet(m),
+                ..
+            }) = s.ports.get_mut(&old)
+            {
                 m.retain(|x| *x != member);
             }
         }
         if set != 0 {
             match s.ports.get_mut(&set) {
-                Some(Port { kind: Kind::PortSet(m), .. }) => m.push(member),
+                Some(Port {
+                    kind: Kind::PortSet(m),
+                    ..
+                }) => m.push(member),
                 _ => return KERN_INVALID_RIGHT,
             }
         }
@@ -411,7 +453,9 @@ fn sema_of(name: u32) -> Option<Arc<Sema>> {
 }
 
 pub fn sema_signal(name: u32, all: bool) -> u32 {
-    let Some(s) = sema_of(name) else { return KERN_INVALID_ARGUMENT };
+    let Some(s) = sema_of(name) else {
+        return KERN_INVALID_ARGUMENT;
+    };
     let mut c = s.count.lock().unwrap();
     if all {
         if *c < 0 {
@@ -427,9 +471,12 @@ pub fn sema_signal(name: u32, all: bool) -> u32 {
 
 /// Mach semaphore semantics: count may go negative (waiters).
 pub fn sema_wait(name: u32, timeout_ns: Option<u64>) -> u32 {
-    let Some(s) = sema_of(name) else { return KERN_INVALID_ARGUMENT };
+    let Some(s) = sema_of(name) else {
+        return KERN_INVALID_ARGUMENT;
+    };
     let mut c = s.count.lock().unwrap();
-    let deadline = timeout_ns.map(|t| std::time::Instant::now() + std::time::Duration::from_nanos(t));
+    let deadline =
+        timeout_ns.map(|t| std::time::Instant::now() + std::time::Duration::from_nanos(t));
     while *c <= 0 {
         match deadline {
             None => c = s.cv.wait(c).unwrap(),
@@ -454,14 +501,18 @@ fn timer_arm(name: u32, deadline: u64) -> u32 {
         }
         None => None,
     });
-    let Some(tgen) = tgen else { return KERN_INVALID_ARGUMENT };
+    let Some(tgen) = tgen else {
+        return KERN_INVALID_ARGUMENT;
+    };
     super::thread::spawn_host("mk_timer", move || {
         loop {
             let now = super::commpage::abs_time();
             if now >= deadline {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_nanos(abs_to_ns(deadline - now).min(50_000_000)));
+            std::thread::sleep(std::time::Duration::from_nanos(
+                abs_to_ns(deadline - now).min(50_000_000),
+            ));
             if with(|s| s.ports.get(&name).map(|p| p.timer_gen)) != Some(tgen) {
                 return;
             }
@@ -505,13 +556,21 @@ fn msg2(a: &[u64; 8]) -> Ret {
     let send = opts & 1 != 0;
     let rcv = opts & 2 != 0;
     let rcv_name = (a[5] >> 32) as u32;
-    let timeout = if opts & 0x100 != 0 || opts & 0x10 != 0 { Some(a[7] * 1_000_000) } else { None };
+    let timeout = if opts & 0x100 != 0 || opts & 0x10 != 0 {
+        Some(a[7] * 1_000_000)
+    } else {
+        None
+    };
     // MACH64_MSG_VECTOR: data is [message vector, aux vector]; the size fields carry vector counts
     let (msg_addr, rcv_addr, send_size, rcv_size, aux) = if opts & (1 << 32) != 0 {
         let v = a[0];
         let count = ((a[2] >> 32) as u32).max(a[6] as u32);
         let aux = (count >= 2).then(|| (rd64(v + 24), rd64(v + 32), rd32(v + 44)));
-        let rcv_at = if rd64(v + 8) != 0 { rd64(v + 8) } else { rd64(v) };
+        let rcv_at = if rd64(v + 8) != 0 {
+            rd64(v + 8)
+        } else {
+            rd64(v)
+        };
         (rd64(v), rcv_at, rd32(v + 16), rd32(v + 20), aux)
     } else {
         (a[0], a[0], (a[2] >> 32) as u32, a[6] as u32, None)
@@ -544,13 +603,24 @@ fn msg2(a: &[u64; 8]) -> Ret {
 
 /// Send and/or receive. `buf` holds the message on send and receives into it.
 #[allow(clippy::too_many_arguments)]
-pub fn msg(buf: u64, send: bool, rcv: bool, send_size: u32, rcv_size: u32, rcv_name: u32, timeout_ns: Option<u64>, opts: u64) -> u32 {
+pub fn msg(
+    buf: u64,
+    send: bool,
+    rcv: bool,
+    send_size: u32,
+    rcv_size: u32,
+    rcv_name: u32,
+    timeout_ns: Option<u64>,
+    opts: u64,
+) -> u32 {
     if send {
         let m = super::rd_bytes(buf, send_size as usize).to_vec();
         let (remote, local, id) = (rd32(buf + 8), rd32(buf + 12), rd32(buf + 20));
         let head: Vec<u8> = m.iter().take(64).copied().collect();
         let r = send_msg(m);
-        crate::trace!("mach_msg send to {remote:#x} reply {local:#x} id {id} size {send_size} = {r:#x} bytes {head:02x?}");
+        crate::trace!(
+            "mach_msg send to {remote:#x} reply {local:#x} id {id} size {send_size} = {r:#x} bytes {head:02x?}"
+        );
         if r != 0 {
             return r;
         }
@@ -561,7 +631,11 @@ pub fn msg(buf: u64, send: bool, rcv: bool, send_size: u32, rcv_size: u32, rcv_n
             "mach_msg receive on {rcv_name:#x} = {r:#x} id {} from {:#x} bytes {:02x?}",
             rd32(buf + 20),
             rd32(buf + 8),
-            if r == 0 { super::rd_bytes(buf, (rd32(buf + 4) as usize).min(64)) } else { &[] }
+            if r == 0 {
+                super::rd_bytes(buf, (rd32(buf + 4) as usize).min(64))
+            } else {
+                &[]
+            }
         );
         return r;
     }
@@ -586,7 +660,8 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
             // swap ports as the receiver sees them
             let rbits = bits & 0x1f;
             let lbits = (bits >> 8) & 0x1f;
-            let nbits = (bits & !0x1f1f) | received_disposition(lbits) | (received_disposition(rbits) << 8);
+            let nbits =
+                (bits & !0x1f1f) | received_disposition(lbits) | (received_disposition(rbits) << 8);
             m[0..4].copy_from_slice(&nbits.to_le_bytes());
             m[8..12].copy_from_slice(&local.to_le_bytes());
             m[12..16].copy_from_slice(&remote.to_le_bytes());
@@ -677,10 +752,19 @@ fn fix_descriptors(m: &mut [u8]) {
                 // copy into fresh memory for the receiver
                 if size > 0 {
                     if let Ok(na) = mem::map_anon(None, size, 3, mem::PAGE, 0) {
-                        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, na as *mut u8, size as usize) };
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                addr as *const u8,
+                                na as *mut u8,
+                                size as usize,
+                            )
+                        };
                         m[o..o + 8].copy_from_slice(&na.to_le_bytes());
                         if dealloc {
-                            let _ = mem::unmap(addr & !0xfff, mem::round_up(size + (addr & 0xfff), 0x1000));
+                            let _ = mem::unmap(
+                                addr & !0xfff,
+                                mem::round_up(size + (addr & 0xfff), 0x1000),
+                            );
                         }
                     }
                 }
@@ -703,7 +787,11 @@ pub fn queued(name: u32) -> Option<(u32, usize)> {
             Some(_) => vec![name],
             None => return None,
         };
-        members.into_iter().find_map(|m| s.ports.get(&m).and_then(|p| p.queue.front().map(|q| (m, q.len()))))
+        members.into_iter().find_map(|m| {
+            s.ports
+                .get(&m)
+                .and_then(|p| p.queue.front().map(|q| (m, q.len())))
+        })
     })
 }
 
@@ -725,7 +813,8 @@ fn find_message(s: &mut Space, name: u32) -> Result<Option<(u32, Vec<u8>)>, u32>
 }
 
 fn receive(buf: u64, rcv_size: u32, name: u32, timeout_ns: Option<u64>, opts: u64) -> u32 {
-    let deadline = timeout_ns.map(|t| std::time::Instant::now() + std::time::Duration::from_nanos(t));
+    let deadline =
+        timeout_ns.map(|t| std::time::Instant::now() + std::time::Duration::from_nanos(t));
     let mut g = SPACE.lock().unwrap();
     loop {
         let s = g.as_mut().unwrap();
@@ -764,7 +853,10 @@ fn receive(buf: u64, rcv_size: u32, name: u32, timeout_ns: Option<u64>, opts: u6
                 if now >= d {
                     return MACH_RCV_TIMED_OUT;
                 }
-                g = MSG_CV.wait_timeout(g, (d - now).min(std::time::Duration::from_millis(100))).unwrap().0;
+                g = MSG_CV
+                    .wait_timeout(g, (d - now).min(std::time::Duration::from_millis(100)))
+                    .unwrap()
+                    .0;
             }
         }
     }
@@ -804,10 +896,12 @@ fn reply_port(port: u32, disposition: u8) -> Vec<u8> {
 }
 
 fn u32_at(m: &[u8], o: usize) -> u32 {
-    m.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+    m.get(o..o + 4)
+        .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 fn u64_at(m: &[u8], o: usize) -> u64 {
-    m.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
+    m.get(o..o + 8)
+        .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
 }
 
 fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
@@ -834,7 +928,10 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
         3418 => {
             // semaphore_create(task, policy, value)
             let value = u32_at(m, b + 4) as i32;
-            let name = new_port(Kind::Semaphore(Arc::new(Sema { count: Mutex::new(value as i64), cv: Condvar::new() })));
+            let name = new_port(Kind::Semaphore(Arc::new(Sema {
+                count: Mutex::new(value as i64),
+                cv: Condvar::new(),
+            })));
             reply_port(name, 17)
         }
         3419 => {
@@ -850,8 +947,8 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
                 _ => reply_port(0, 17),
             }
         }
-        3410 | 3413 | 3420 | 3440 | 3613 | 3617 | 8000 | 8001 | 3213 | 3218 | 3229 | 3214 | 3206 | 3208 | 3444 | 3445
-        | 3447 | 3448 | 3611 | 3626 | 3205 | 3216 | 3210 => {
+        3410 | 3413 | 3420 | 3440 | 3613 | 3617 | 8000 | 8001 | 3213 | 3218 | 3229 | 3214
+        | 3206 | 3208 | 3444 | 3445 | 3447 | 3448 | 3611 | 3626 | 3205 | 3216 | 3210 => {
             if id == 3213 {
                 // previous notify port: none
                 reply_port(0, 18)
@@ -865,7 +962,7 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             let mut body = 0u32.to_le_bytes().to_vec(); // offset
             body.extend((v.len() as u32).to_le_bytes());
             body.extend(v);
-            while body.len() % 4 != 0 {
+            while !body.len().is_multiple_of(4) {
                 body.push(0);
             }
             reply_with(0, &body)
@@ -881,7 +978,11 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
         3204 => {
             // mach_port_allocate(task, right) -> name
             let right = u32_at(m, b);
-            let kind = if right == 3 { Kind::PortSet(vec![]) } else { Kind::Receive };
+            let kind = if right == 3 {
+                Kind::PortSet(vec![])
+            } else {
+                Kind::Receive
+            };
             reply_with(0, &new_port(kind).to_le_bytes())
         }
         3226 => {
@@ -960,7 +1061,11 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
         3402 => {
             // task_threads -> OOL array of thread ports (every guest thread)
             let ports: Vec<u32> = with(|s| {
-                let mut v: Vec<u32> = s.ports.iter().filter_map(|(n, p)| matches!(p.kind, Kind::Thread(t) if t != 0).then_some(*n)).collect();
+                let mut v: Vec<u32> = s
+                    .ports
+                    .iter()
+                    .filter_map(|(n, p)| matches!(p.kind, Kind::Thread(t) if t != 0).then_some(*n))
+                    .collect();
                 v.sort();
                 v
             });
@@ -1028,7 +1133,9 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             let (size, mask, flags) = (u64_at(m, o + 8), u64_at(m, o + 16), u32_at(m, o + 24));
             let object = u32_at(m, 28);
             if object != 0 {
-                super::log(&format!("mach_vm_map with memory object {object:#x} unimplemented"));
+                super::log(&format!(
+                    "mach_vm_map with memory object {object:#x} unimplemented"
+                ));
                 reply_with(KERN_FAILURE, &0u64.to_le_bytes())
             } else {
                 let r = vm_allocate(&mut addr as *mut u64 as u64, size, flags, mask);
@@ -1044,7 +1151,11 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
         }
         _ => {
             super::note("mig", id as i64, false);
-            super::log(&format!("unimplemented MIG routine {id} ({}) on {:?}", mig_name(id), kind_name(_kind)));
+            super::log(&format!(
+                "unimplemented MIG routine {id} ({}) on {:?}",
+                mig_name(id),
+                kind_name(_kind)
+            ));
             reply_simple(MIG_BAD_ID as u32)
         }
     })
@@ -1077,11 +1188,20 @@ impl std::fmt::Debug for Kind {
 /// page only).
 fn vm_remap(m: &[u8]) -> Vec<u8> {
     let o = 24 + 4 + 12 + 8;
-    let (want, size, mask, flags) = (u64_at(m, o), u64_at(m, o + 8), u64_at(m, o + 16), u32_at(m, o + 24));
+    let (want, size, mask, flags) = (
+        u64_at(m, o),
+        u64_at(m, o + 8),
+        u64_at(m, o + 16),
+        u32_at(m, o + 24),
+    );
     let src = u64_at(m, o + 28);
     let size = mem::round_up(size, mem::PAGE);
     let anywhere = flags & 1 != 0;
-    let align = if mask > 0 { (mask + 1).max(mem::PAGE) } else { mem::PAGE };
+    let align = if mask > 0 {
+        (mask + 1).max(mem::PAGE)
+    } else {
+        mem::PAGE
+    };
     let dst = match mem::map_anon(if anywhere { None } else { Some(want) }, size, 3, align, 0) {
         Ok(a) => a,
         Err(_) => return reply_with(KERN_NO_SPACE, &[0u8; 16]),
@@ -1091,7 +1211,11 @@ fn vm_remap(m: &[u8]) -> Vec<u8> {
     let mut cur = 7u32;
     let mut a = 0;
     while a < size {
-        let prot = mem::SPACE.lock().unwrap().find(src + a).map_or(3, |(_, r)| r.prot);
+        let prot = mem::SPACE
+            .lock()
+            .unwrap()
+            .find(src + a)
+            .map_or(3, |(_, r)| r.prot);
         cur &= prot as u32;
         let _ = mem::protect(dst + a, mem::PAGE, prot);
         if prot & 4 != 0 {
@@ -1162,7 +1286,12 @@ pub fn audit_token() -> [u32; 8] {
     // auid, euid, egid, ruid, rgid, pid, asid, pidversion
     let pid = unsafe { sys::getpid() } as u32;
     let id = |n| sys::call(n, [0; 6]).unwrap_or(0) as u32;
-    let (uid, gid, euid, egid) = (id(sys::nr::GETUID), id(sys::nr::GETGID), id(sys::nr::GETEUID), id(sys::nr::GETEGID));
+    let (uid, gid, euid, egid) = (
+        id(sys::nr::GETUID),
+        id(sys::nr::GETGID),
+        id(sys::nr::GETEUID),
+        id(sys::nr::GETEGID),
+    );
     [uid, euid, egid, uid, gid, pid, pid, 1]
 }
 

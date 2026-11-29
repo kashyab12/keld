@@ -26,7 +26,10 @@ pub struct Space {
     pub regions: BTreeMap<u64, Region>,
 }
 
-pub static SPACE: Mutex<Space> = Mutex::new(Space { next: ARENA_START, regions: BTreeMap::new() });
+pub static SPACE: Mutex<Space> = Mutex::new(Space {
+    next: ARENA_START,
+    regions: BTreeMap::new(),
+});
 
 pub fn round_up(v: u64, a: u64) -> u64 {
     (v + a - 1) & !(a - 1)
@@ -50,11 +53,24 @@ impl Space {
             }
             self.regions.remove(&k);
             if k < addr {
-                self.regions.insert(k, Region { len: addr - k, ..r.clone() });
+                self.regions.insert(
+                    k,
+                    Region {
+                        len: addr - k,
+                        ..r.clone()
+                    },
+                );
             }
             if rend > end {
                 let delta = end - k;
-                self.regions.insert(end, Region { len: rend - end, file_off: r.file_off + delta, ..r });
+                self.regions.insert(
+                    end,
+                    Region {
+                        len: rend - end,
+                        file_off: r.file_off + delta,
+                        ..r
+                    },
+                );
             }
         }
     }
@@ -76,7 +92,15 @@ impl Space {
             let s = k.max(addr);
             let e = rend.min(end);
             let off = r.file_off + (s - k);
-            self.record(s, e - s, Region { prot, file_off: off, ..r });
+            self.record(
+                s,
+                e - s,
+                Region {
+                    prot,
+                    file_off: off,
+                    ..r
+                },
+            );
         }
     }
 
@@ -90,7 +114,10 @@ impl Space {
         if let Some(hit) = self.find(addr) {
             return Some(hit);
         }
-        self.regions.range(addr..).next().map(|(k, r)| (*k, r.clone()))
+        self.regions
+            .range(addr..)
+            .next()
+            .map(|(k, r)| (*k, r.clone()))
     }
 
     /// Reserve address space anywhere in the arena (no mapping yet beyond PROT_NONE).
@@ -107,7 +134,10 @@ impl Space {
                     addr as *mut c_void,
                     len as usize,
                     0,
-                    sys::MAP_PRIVATE | sys::MAP_ANON | sys::MAP_NORESERVE | sys::MAP_FIXED_NOREPLACE,
+                    sys::MAP_PRIVATE
+                        | sys::MAP_ANON
+                        | sys::MAP_NORESERVE
+                        | sys::MAP_FIXED_NOREPLACE,
                     -1,
                     0,
                 )
@@ -146,17 +176,36 @@ pub fn map_anon(addr: Option<u64>, len: u64, prot: i32, align: u64, tag: u32) ->
     if p == sys::MAP_FAILED {
         return Err(sys::errno());
     }
-    space.record(addr, len, Region { len, prot, path: None, file_off: 0, tag });
+    space.record(
+        addr,
+        len,
+        Region {
+            len,
+            prot,
+            path: None,
+            file_off: 0,
+            tag,
+        },
+    );
     Ok(addr)
 }
 
 pub fn fd_path(fd: i32) -> Option<String> {
-    std::fs::read_link(format!("/proc/self/fd/{fd}")).ok().map(|p| p.to_string_lossy().into_owned())
+    std::fs::read_link(format!("/proc/self/fd/{fd}"))
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 /// Map a file range. Executable mappings are mapped writable first, patched,
 /// then given their final protection.
-pub fn map_file(addr: Option<u64>, len: u64, prot: i32, shared: bool, fd: i32, off: u64) -> Result<u64, i32> {
+pub fn map_file(
+    addr: Option<u64>,
+    len: u64,
+    prot: i32,
+    shared: bool,
+    fd: i32,
+    off: u64,
+) -> Result<u64, i32> {
     let maplen = round_up(len, 0x1000);
     let mut space = SPACE.lock().unwrap();
     let addr = match addr {
@@ -164,9 +213,26 @@ pub fn map_file(addr: Option<u64>, len: u64, prot: i32, shared: bool, fd: i32, o
         None => space.reserve(round_up(len, PAGE), PAGE).ok_or(12)?,
     };
     let exec = prot & sys::PROT_EXEC != 0;
-    let first = if exec { sys::PROT_READ | sys::PROT_WRITE } else { host_prot(prot) };
-    let flags = if shared && !exec { sys::MAP_SHARED } else { sys::MAP_PRIVATE } | sys::MAP_FIXED;
-    let p = unsafe { sys::mmap(addr as *mut c_void, maplen as usize, first, flags, fd, off as i64) };
+    let first = if exec {
+        sys::PROT_READ | sys::PROT_WRITE
+    } else {
+        host_prot(prot)
+    };
+    let flags = if shared && !exec {
+        sys::MAP_SHARED
+    } else {
+        sys::MAP_PRIVATE
+    } | sys::MAP_FIXED;
+    let p = unsafe {
+        sys::mmap(
+            addr as *mut c_void,
+            maplen as usize,
+            first,
+            flags,
+            fd,
+            off as i64,
+        )
+    };
     if p == sys::MAP_FAILED {
         return Err(sys::errno());
     }
@@ -175,7 +241,17 @@ pub fn map_file(addr: Option<u64>, len: u64, prot: i32, shared: bool, fd: i32, o
         patch_exec(addr, len, path.as_deref(), off);
         unsafe { sys::mprotect(addr as *mut c_void, maplen as usize, host_prot(prot)) };
     }
-    space.record(addr, round_up(len, PAGE), Region { len, prot, path, file_off: off, tag: 0 });
+    space.record(
+        addr,
+        round_up(len, PAGE),
+        Region {
+            len,
+            prot,
+            path,
+            file_off: off,
+            tag: 0,
+        },
+    );
     Ok(addr)
 }
 
@@ -201,7 +277,13 @@ pub fn protect(addr: u64, len: u64, prot: i32) -> Result<(), i32> {
             }
         }
         if need {
-            let r = unsafe { sys::mprotect(addr as *mut c_void, len as usize, sys::PROT_READ | sys::PROT_WRITE) };
+            let r = unsafe {
+                sys::mprotect(
+                    addr as *mut c_void,
+                    len as usize,
+                    sys::PROT_READ | sys::PROT_WRITE,
+                )
+            };
             if r != 0 {
                 return Err(sys::errno());
             }
@@ -240,8 +322,9 @@ pub fn unmap(addr: u64, len: u64) -> Result<(), i32> {
 pub static PATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Rewrite Darwin EL0 system register reads that mean something else on Linux:
-///  - `mrs Xt, TPIDRRO_EL0` (Darwin TSD base) -> `mrs Xt, TPIDR_EL0`
-///  - `mrs Xt, TPIDR_EL0` (Darwin CPU number/cluster) -> `movz Xt, #0`
+/// - `mrs Xt, TPIDRRO_EL0` (Darwin TSD base) -> `mrs Xt, TPIDR_EL0`
+/// - `mrs Xt, TPIDR_EL0` (Darwin CPU number/cluster) -> `movz Xt, #0`
+///
 /// The range must be writable. Results for file mappings are cached on disk
 /// (keyed by path, size, mtime and range) so the 2 GB simulator cache text is
 /// scanned once, not on every launch.
@@ -253,7 +336,11 @@ pub fn patch_exec(addr: u64, len: u64, path: Option<&str>, off: u64) {
         for b in p.bytes() {
             h = (h ^ b as u64).wrapping_mul(0x100000001b3);
         }
-        Some(format!("{h:016x}-{}-{}-{off:x}-{len:x}", md.size(), md.mtime()))
+        Some(format!(
+            "{h:016x}-{}-{}-{off:x}-{len:x}",
+            md.size(),
+            md.mtime()
+        ))
     });
     let cache_dir = std::env::var("SABLE_SIM_CACHE").ok();
     let cache_file = match (&key, &cache_dir) {
@@ -264,7 +351,12 @@ pub fn patch_exec(addr: u64, len: u64, path: Option<&str>, off: u64) {
     let base = addr as *mut u32;
     let mut hits: Vec<u32> = Vec::new();
     if let Some(cf) = cache_file.as_ref().and_then(|f| std::fs::read(f).ok()) {
-        hits = cf.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        hits = cf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
     } else {
         for i in 0..words {
             let w = unsafe { *base.add(i as usize) };
