@@ -24,11 +24,24 @@ launch)
       --tag-specifications "ResourceType=security-group,Tags=[{Key=Owner,Value=fin:baselines}]" --query GroupId --output text)
     a ec2 authorize-security-group-ingress --group-id "$sg" --protocol tcp --port 22 --cidr "$(curl -s https://checkip.amazonaws.com)/32" >/dev/null
   fi
+  # A public subnet (its route table sends 0.0.0.0/0 to an internet gateway) in an AZ that offers $TYPE:
+  # the default VPC here also holds private subnets behind a NAT, where SSH from outside can't reach.
+  if [ -z "${SUBNET:-}" ]; then
+    vpc=$(a ec2 describe-security-groups --group-ids "$sg" --query 'SecurityGroups[0].VpcId' --output text)
+    azs=$(a ec2 describe-instance-type-offerings --location-type availability-zone --filters Name=instance-type,Values=$TYPE --query 'InstanceTypeOfferings[].Location' --output text | tr '\t' ' ')
+    for s in $(a ec2 describe-subnets --filters Name=vpc-id,Values=$vpc Name=map-public-ip-on-launch,Values=true --query 'Subnets[].[SubnetId,AvailabilityZone]' --output text | awk '{print $1":"$2}'); do
+      id=${s%%:*}; az=${s#*:}; case " $azs " in *" $az "*) ;; *) continue ;; esac
+      gw=$(a ec2 describe-route-tables --filters Name=association.subnet-id,Values=$id --query 'RouteTables[].Routes[?DestinationCidrBlock==`0.0.0.0/0`].GatewayId' --output text)
+      case "$gw" in igw-*) SUBNET=$id; break ;; esac
+    done
+    [ -n "${SUBNET:-}" ] || { echo "no public subnet offering $TYPE in $vpc" >&2; exit 1; }
+  fi
+  echo "subnet $SUBNET" | tee -a "$OUT/launch.log"
   ami=$(a ssm get-parameter --name /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id --query Parameter.Value --output text)
   # Hard stop: the instance powers off (=terminates) 115 minutes after boot, whatever happens here.
   ud=$(printf '#!/bin/bash\nshutdown -h +115 "fin:baselines 2h limit"\n')
   market=(); [ "$MARKET" = spot ] && market=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
-  a ec2 run-instances --image-id "$ami" --instance-type "$TYPE" --key-name $TAG --security-group-ids "$sg" \
+  a ec2 run-instances --image-id "$ami" --instance-type "$TYPE" --key-name $TAG --security-group-ids "$sg" --subnet-id "$SUBNET" \
     --instance-initiated-shutdown-behavior terminate ${market[@]+"${market[@]}"} \
     --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=250,VolumeType=gp3,DeleteOnTermination=true}' \
     --tag-specifications "$tags" "ResourceType=volume,Tags=[{Key=Owner,Value=fin:baselines}]" \
@@ -39,7 +52,8 @@ ssh)
   ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 ubuntu@"$ip" "$@" ;;
 terminate)
   ids=$(a ec2 describe-instances --filters Name=tag:Name,Values=$TAG Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)
-  [ -n "$ids" ] && a ec2 terminate-instances --instance-ids $ids && a ec2 wait instance-terminated --instance-ids $ids
+  # a metal instance takes 15 to 25 minutes to reach terminated; one waiter gives up after 10
+  [ -n "$ids" ] && a ec2 terminate-instances --instance-ids $ids >/dev/null && { a ec2 wait instance-terminated --instance-ids $ids || a ec2 wait instance-terminated --instance-ids $ids || a ec2 wait instance-terminated --instance-ids $ids; }
   a ec2 delete-security-group --group-name $TAG 2>/dev/null || true
   a ec2 delete-key-pair --key-name $TAG || true
   "$0" status ;;
