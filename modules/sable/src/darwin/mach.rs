@@ -1,0 +1,1020 @@
+//! Mach traps (x16 < 0), an in-process port table, message queues, and a MIG
+//! server for the kernel objects a process talks to (task, thread, host,
+//! semaphores). One task, one IPC space: port names are global.
+
+use super::trap::Frame;
+use super::{Ret, mem, rd32, rd64, sys, wr32, wr64, wr_bytes};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
+
+pub const TASK: u32 = 0x103;
+pub const HOST: u32 = 0x203;
+pub const KERN_SUCCESS: u32 = 0;
+pub const KERN_INVALID_ADDRESS: u32 = 1;
+pub const KERN_NO_SPACE: u32 = 3;
+pub const KERN_INVALID_ARGUMENT: u32 = 4;
+pub const KERN_FAILURE: u32 = 5;
+pub const KERN_NOT_SUPPORTED: u32 = 46;
+pub const KERN_INVALID_NAME: u32 = 15;
+pub const KERN_INVALID_RIGHT: u32 = 17;
+pub const KERN_OPERATION_TIMED_OUT: u32 = 49;
+pub const MACH_SEND_INVALID_DEST: u32 = 0x1000_0003;
+pub const MACH_RCV_TIMED_OUT: u32 = 0x1000_4003;
+pub const MACH_RCV_INVALID_NAME: u32 = 0x1000_4002;
+pub const MACH_RCV_TOO_LARGE: u32 = 0x1000_4004;
+pub const MIG_BAD_ID: i32 = -303;
+
+pub struct Sema {
+    pub count: Mutex<i64>,
+    pub cv: Condvar,
+}
+
+#[derive(Clone)]
+pub enum Kind {
+    Task,
+    Host,
+    Thread(i32),
+    Receive,
+    PortSet(Vec<u32>),
+    Semaphore(Arc<Sema>),
+    Timer,
+    Voucher,
+    Clock,
+    DeadName,
+}
+
+pub struct Port {
+    pub kind: Kind,
+    pub queue: VecDeque<Vec<u8>>,
+    pub context: u64,
+    pub set: Option<u32>,
+    pub seqno: u32,
+    pub timer_gen: u64,
+}
+
+pub struct Space {
+    pub ports: HashMap<u32, Port>,
+    next: u32,
+}
+
+pub static SPACE: Mutex<Option<Space>> = Mutex::new(None);
+pub static MSG_CV: Condvar = Condvar::new();
+
+pub fn with<R>(f: impl FnOnce(&mut Space) -> R) -> R {
+    let mut g = SPACE.lock().unwrap();
+    let s = g.get_or_insert_with(|| {
+        let mut ports = HashMap::new();
+        ports.insert(TASK, Port::new(Kind::Task));
+        ports.insert(HOST, Port::new(Kind::Host));
+        Space { ports, next: 3 }
+    });
+    f(s)
+}
+
+impl Port {
+    pub fn new(kind: Kind) -> Port {
+        Port { kind, queue: VecDeque::new(), context: 0, set: None, seqno: 0, timer_gen: 0 }
+    }
+}
+
+impl Space {
+    pub fn alloc(&mut self, kind: Kind) -> u32 {
+        let name = (self.next << 8) | 3;
+        self.next += 1;
+        self.ports.insert(name, Port::new(kind));
+        name
+    }
+}
+
+pub fn new_port(kind: Kind) -> u32 {
+    with(|s| s.alloc(kind))
+}
+
+/// The calling thread's kernel port.
+pub fn thread_port() -> u32 {
+    let p = super::cur(|t| t.port);
+    if p != 0 {
+        return p;
+    }
+    let tid = unsafe { sys::gettid() };
+    let p = new_port(Kind::Thread(tid));
+    super::cur(|t| t.port = p);
+    p
+}
+
+fn args(frame: &Frame) -> [u64; 8] {
+    std::array::from_fn(|i| frame.x(i))
+}
+
+pub fn trap(n: u64, frame: &mut Frame) -> Ret {
+    let a = args(frame);
+    let r = trap_inner(n, &a, frame);
+    if super::TRACE.load(std::sync::atomic::Ordering::Relaxed) && n != 47 && n != 31 {
+        let v = match &r {
+            Ret::Raw(v) => format!("{v:#x}"),
+            _ => "?".into(),
+        };
+        super::log(&format!("mach -{n} {}({:#x}, {:#x}, {:#x}, {:#x}) = {v}", super::names::mach(n), a[0], a[1], a[2], a[3]));
+    }
+    r
+}
+
+fn kr(v: u32) -> Ret {
+    Ret::Raw(v as u64)
+}
+
+fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
+    super::note("mach", -(n as i64), true);
+    match n {
+        3 | 4 => Ret::Raw(super::commpage::abs_time()),
+        10 => {
+            // mach_vm_allocate(target, *addr, size, flags)
+            kr(vm_allocate(a[1], a[2], a[3] as u32, 0))
+        }
+        12 => {
+            if a[2] != 0 {
+                let _ = mem::unmap(a[1] & !0xfff, mem::round_up(a[2] + (a[1] & 0xfff), 0x1000));
+            }
+            kr(KERN_SUCCESS)
+        }
+        14 => {
+            // mach_vm_protect(target, addr, size, set_max, prot)
+            if a[3] != 0 || a[2] == 0 {
+                return kr(KERN_SUCCESS);
+            }
+            match mem::protect(a[1] & !0xfff, a[2] + (a[1] & 0xfff), a[4] as i32 & 7) {
+                Ok(()) => kr(KERN_SUCCESS),
+                Err(_) => kr(KERN_INVALID_ADDRESS),
+            }
+        }
+        15 => {
+            // mach_vm_map(target, *addr, size, mask, flags, cur_prot)
+            kr(vm_allocate(a[1], a[2], a[4] as u32, a[3]))
+        }
+        16 => {
+            // mach_port_allocate(task, right, *name)
+            let kind = match a[1] {
+                1 => Kind::Receive,
+                3 => Kind::PortSet(vec![]),
+                4 => Kind::DeadName,
+                _ => return kr(KERN_INVALID_ARGUMENT),
+            };
+            wr32(a[2], new_port(kind));
+            kr(KERN_SUCCESS)
+        }
+        18 | 21 | 41 | 42 => kr(KERN_SUCCESS), // deallocate / insert_right / guard / unguard
+        19 => {
+            // mach_port_mod_refs(task, name, right, delta)
+            if a[2] == 1 && (a[3] as i32) < 0 {
+                destroy(a[1] as u32);
+            }
+            kr(KERN_SUCCESS)
+        }
+        20 => kr(move_member(a[1] as u32, a[2] as u32)),
+        22 => kr(move_member(a[1] as u32, a[2] as u32)),
+        23 => kr(move_member(a[1] as u32, 0)),
+        24 => {
+            // mach_port_construct(task, options*, context, *name)
+            let flags = rd32(a[1]);
+            let name = new_port(Kind::Receive);
+            with(|s| s.ports.get_mut(&name).unwrap().context = a[2]);
+            let _ = flags;
+            wr32(a[3], name);
+            kr(KERN_SUCCESS)
+        }
+        25 => {
+            destroy(a[1] as u32);
+            kr(KERN_SUCCESS)
+        }
+        26 => Ret::Raw(new_port(Kind::Receive) as u64),
+        27 => Ret::Raw(thread_port() as u64),
+        28 => Ret::Raw(TASK as u64),
+        29 => Ret::Raw(HOST as u64),
+        31 | 32 => {
+            // mach_msg_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
+            let opt = a[1];
+            let r = msg(a[0], opt & 1 != 0, opt & 2 != 0, a[2] as u32, a[3] as u32, a[4] as u32, timeout_of(opt & 0x100 != 0 || opt & 0x10 != 0, a[5]), opt);
+            Ret::Raw(r as u64)
+        }
+        33 => kr(sema_signal(a[0] as u32, false)),
+        34 => kr(sema_signal(a[0] as u32, true)),
+        36 => kr(sema_wait(a[0] as u32, None)),
+        37 => {
+            sema_signal(a[1] as u32, false);
+            kr(sema_wait(a[0] as u32, None))
+        }
+        38 => kr(sema_wait(a[0] as u32, Some(a[1] * 1_000_000_000 + a[2]))),
+        39 => {
+            sema_signal(a[1] as u32, false);
+            kr(sema_wait(a[0] as u32, Some(a[2] * 1_000_000_000 + a[3])))
+        }
+        40 => {
+            // mach_port_get_attributes(task, name, flavor, info, *count)
+            let cnt = rd32(a[4]) as usize;
+            wr_bytes(a[3], &vec![0u8; cnt * 4]);
+            if a[2] == 1 && cnt >= 1 {
+                wr32(a[3], 5); // MACH_PORT_LIMITS_INFO: qlimit
+            }
+            kr(KERN_SUCCESS)
+        }
+        43 => {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            wr64(a[2], NEXT.fetch_add(a[1].max(1), std::sync::atomic::Ordering::Relaxed));
+            kr(KERN_SUCCESS)
+        }
+        46 => {
+            wr32(a[1], unsafe { sys::getpid() } as u32);
+            kr(KERN_SUCCESS)
+        }
+        47 => msg2(a),
+        50 => {
+            let p = super::cur(|t| t.special_reply);
+            let p = if p == 0 {
+                let p = new_port(Kind::Receive);
+                super::cur(|t| t.special_reply = p);
+                p
+            } else {
+                p
+            };
+            Ret::Raw(p as u64)
+        }
+        58 => kr(0),
+        59 | 60 | 61 => {
+            unsafe { sys::sched_yield() };
+            kr(0)
+        }
+        62 => {
+            // clock_sleep_trap(clock, sleep_type, sec, nsec, wakeup*)
+            let ns = a[2] * 1_000_000_000 + a[3];
+            if a[1] == 0 {
+                let ts = [(ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64];
+                unsafe { sys::raw(sys::nr::NANOSLEEP, [ts.as_ptr() as u64, 0, 0, 0, 0, 0]) };
+            }
+            kr(0)
+        }
+        70 => {
+            // host_create_mach_voucher_trap(host, recipes, size, *voucher)
+            wr32(a[3], 0);
+            kr(KERN_SUCCESS)
+        }
+        72 => kr(KERN_NOT_SUPPORTED),
+        76 => {
+            // mach_port_type(task, name, *type)
+            let t = with(|s| s.ports.get(&(a[1] as u32)).map(|p| p.kind.clone()));
+            let ty = match t {
+                Some(Kind::Receive) => 0x0003_0000u32, // RECEIVE | SEND
+                Some(Kind::PortSet(_)) => 0x0008_0000,
+                Some(Kind::DeadName) => 0x0010_0000,
+                Some(_) => 0x0001_0000,
+                None => return kr(KERN_INVALID_NAME),
+            };
+            wr32(a[2], ty);
+            kr(KERN_SUCCESS)
+        }
+        77 => {
+            // mach_port_request_notification(task, name, msgid, sync, notify, poly, *previous)
+            if a[6] != 0 {
+                wr32(a[6], 0);
+            }
+            kr(KERN_SUCCESS)
+        }
+        89 => {
+            let (numer, denom) = super::commpage::timebase();
+            wr32(a[0], numer);
+            wr32(a[0] + 4, denom);
+            kr(KERN_SUCCESS)
+        }
+        90 => {
+            // mach_wait_until(deadline)
+            loop {
+                let now = super::commpage::abs_time();
+                if now >= a[0] {
+                    break;
+                }
+                let ns = abs_to_ns(a[0] - now);
+                let ts = [(ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64];
+                unsafe { sys::raw(sys::nr::NANOSLEEP, [ts.as_ptr() as u64, 0, 0, 0, 0, 0]) };
+            }
+            kr(KERN_SUCCESS)
+        }
+        91 => Ret::Raw(new_port(Kind::Timer) as u64),
+        92 => {
+            destroy(a[0] as u32);
+            kr(KERN_SUCCESS)
+        }
+        93 => kr(timer_arm(a[0] as u32, a[1])),
+        95 => kr(timer_arm(a[0] as u32, a[2])),
+        94 => {
+            with(|s| {
+                if let Some(p) = s.ports.get_mut(&(a[0] as u32)) {
+                    p.timer_gen += 1;
+                }
+            });
+            if a[1] != 0 {
+                wr64(a[1], 0);
+            }
+            kr(KERN_SUCCESS)
+        }
+        _ => {
+            super::unimplemented("mach", -(n as i64), super::names::mach(n), frame);
+            kr(KERN_FAILURE)
+        }
+    }
+}
+
+pub fn abs_to_ns(t: u64) -> u64 {
+    let (n, d) = super::commpage::timebase();
+    (t as u128 * n as u128 / d as u128) as u64
+}
+
+fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
+    let anywhere = flags & 1 != 0;
+    let tag = flags >> 24;
+    if size == 0 {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let size = mem::round_up(size, mem::PAGE);
+    if anywhere {
+        let align = if mask > 0 { (mask + 1).max(mem::PAGE) } else { mem::PAGE };
+        match mem::map_anon(None, size, 3, align, tag) {
+            Ok(a) => {
+                wr64(addrp, a);
+                KERN_SUCCESS
+            }
+            Err(_) => KERN_NO_SPACE,
+        }
+    } else {
+        let at = rd64(addrp);
+        if flags & 0x4000 == 0 {
+            // without VM_FLAGS_OVERWRITE the range must be free
+            let busy = {
+                let s = mem::SPACE.lock().unwrap();
+                s.next_from(at).is_some_and(|(k, r)| k < at + size && k + r.len > at)
+            };
+            if busy {
+                return KERN_NO_SPACE;
+            }
+        }
+        match mem::map_anon(Some(at), size, 3, 0, tag) {
+            Ok(_) => KERN_SUCCESS,
+            Err(_) => KERN_NO_SPACE,
+        }
+    }
+}
+
+fn destroy(name: u32) {
+    with(|s| {
+        s.ports.remove(&name);
+    });
+    MSG_CV.notify_all();
+}
+
+fn move_member(member: u32, set: u32) -> u32 {
+    with(|s| {
+        if let Some(old) = s.ports.get(&member).and_then(|p| p.set) {
+            if let Some(Port { kind: Kind::PortSet(m), .. }) = s.ports.get_mut(&old) {
+                m.retain(|x| *x != member);
+            }
+        }
+        if set != 0 {
+            match s.ports.get_mut(&set) {
+                Some(Port { kind: Kind::PortSet(m), .. }) => m.push(member),
+                _ => return KERN_INVALID_RIGHT,
+            }
+        }
+        match s.ports.get_mut(&member) {
+            Some(p) => {
+                p.set = if set == 0 { None } else { Some(set) };
+                KERN_SUCCESS
+            }
+            None => KERN_INVALID_NAME,
+        }
+    })
+}
+
+fn sema_of(name: u32) -> Option<Arc<Sema>> {
+    with(|s| match s.ports.get(&name).map(|p| &p.kind) {
+        Some(Kind::Semaphore(x)) => Some(x.clone()),
+        _ => None,
+    })
+}
+
+pub fn sema_signal(name: u32, all: bool) -> u32 {
+    let Some(s) = sema_of(name) else { return KERN_INVALID_ARGUMENT };
+    let mut c = s.count.lock().unwrap();
+    if all {
+        if *c < 0 {
+            *c = 0;
+        }
+        s.cv.notify_all();
+    } else {
+        *c += 1;
+        s.cv.notify_one();
+    }
+    KERN_SUCCESS
+}
+
+/// Mach semaphore semantics: count may go negative (waiters).
+pub fn sema_wait(name: u32, timeout_ns: Option<u64>) -> u32 {
+    let Some(s) = sema_of(name) else { return KERN_INVALID_ARGUMENT };
+    let mut c = s.count.lock().unwrap();
+    let deadline = timeout_ns.map(|t| std::time::Instant::now() + std::time::Duration::from_nanos(t));
+    while *c <= 0 {
+        match deadline {
+            None => c = s.cv.wait(c).unwrap(),
+            Some(d) => {
+                let now = std::time::Instant::now();
+                if now >= d {
+                    return KERN_OPERATION_TIMED_OUT;
+                }
+                c = s.cv.wait_timeout(c, d - now).unwrap().0;
+            }
+        }
+    }
+    *c -= 1;
+    KERN_SUCCESS
+}
+
+fn timer_arm(name: u32, deadline: u64) -> u32 {
+    let tgen = with(|s| match s.ports.get_mut(&name) {
+        Some(p) => {
+            p.timer_gen += 1;
+            Some(p.timer_gen)
+        }
+        None => None,
+    });
+    let Some(tgen) = tgen else { return KERN_INVALID_ARGUMENT };
+    super::thread::spawn_host("mk_timer", move || {
+        loop {
+            let now = super::commpage::abs_time();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_nanos(abs_to_ns(deadline - now).min(50_000_000)));
+            if with(|s| s.ports.get(&name).map(|p| p.timer_gen)) != Some(tgen) {
+                return;
+            }
+        }
+        with(|s| {
+            if let Some(p) = s.ports.get_mut(&name) {
+                if p.timer_gen == tgen {
+                    let mut m = vec![0u8; 48];
+                    m[0..4].copy_from_slice(&0u32.to_le_bytes());
+                    m[4..8].copy_from_slice(&48u32.to_le_bytes());
+                    m[12..16].copy_from_slice(&name.to_le_bytes());
+                    p.queue.push_back(m);
+                }
+            }
+        });
+        MSG_CV.notify_all();
+    });
+    KERN_SUCCESS
+}
+
+fn timeout_of(has: bool, ms: u64) -> Option<u64> {
+    if has { Some(ms * 1_000_000) } else { None }
+}
+
+/// Port dispositions after transfer: MAKE_SEND/COPY_SEND/MOVE_SEND -> PORT_SEND (17), *SEND_ONCE -> 18, RECEIVE -> 16.
+fn received_disposition(d: u32) -> u32 {
+    match d {
+        16 | 17 | 19 | 20 => 17,
+        18 | 21 => 18,
+        x => x,
+    }
+}
+
+fn msg2(a: &[u64; 8]) -> Ret {
+    // mach_msg2_trap(data, options, bits|send_size<<32, remote|local<<32, voucher|id<<32, desc_count|rcv_name<<32, rcv_size|priority<<32, timeout)
+    let opts = a[1];
+    let send = opts & 1 != 0;
+    let rcv = opts & 2 != 0;
+    if opts & (1 << 32) != 0 {
+        // MACH64_MSG_VECTOR
+        super::log("mach_msg2: vector messages unimplemented");
+        return Ret::Raw(MACH_SEND_INVALID_DEST as u64);
+    }
+    let send_size = (a[2] >> 32) as u32;
+    let rcv_name = (a[5] >> 32) as u32;
+    let rcv_size = a[6] as u32;
+    let timeout = if opts & 0x100 != 0 || opts & 0x10 != 0 { Some(a[7] * 1_000_000) } else { None };
+    if send {
+        // the kernel takes the header from the arguments
+        wr32(a[0], a[2] as u32);
+        wr32(a[0] + 4, send_size);
+        wr32(a[0] + 8, a[3] as u32);
+        wr32(a[0] + 12, (a[3] >> 32) as u32);
+        wr32(a[0] + 16, a[4] as u32);
+        wr32(a[0] + 20, (a[4] >> 32) as u32);
+    }
+    Ret::Raw(msg(a[0], send, rcv, send_size, rcv_size, rcv_name, timeout, opts) as u64)
+}
+
+/// Send and/or receive. `buf` holds the message on send and receives into it.
+#[allow(clippy::too_many_arguments)]
+pub fn msg(buf: u64, send: bool, rcv: bool, send_size: u32, rcv_size: u32, rcv_name: u32, timeout_ns: Option<u64>, opts: u64) -> u32 {
+    if send {
+        let m = super::rd_bytes(buf, send_size as usize).to_vec();
+        let r = send_msg(m);
+        if r != 0 {
+            return r;
+        }
+    }
+    if rcv {
+        return receive(buf, rcv_size, rcv_name, timeout_ns, opts);
+    }
+    0
+}
+
+fn send_msg(mut m: Vec<u8>) -> u32 {
+    if m.len() < 24 {
+        return 0x1000_0002; // MACH_SEND_MSG_TOO_SMALL
+    }
+    let bits = u32::from_le_bytes(m[0..4].try_into().unwrap());
+    let remote = u32::from_le_bytes(m[8..12].try_into().unwrap());
+    let local = u32::from_le_bytes(m[12..16].try_into().unwrap());
+    let id = u32::from_le_bytes(m[20..24].try_into().unwrap());
+    let kind = with(|s| s.ports.get(&remote).map(|p| p.kind.clone()));
+    let Some(kind) = kind else {
+        crate::trace!("mach_msg: send to dead/unknown port {remote:#x} id {id}");
+        return MACH_SEND_INVALID_DEST;
+    };
+    match kind {
+        Kind::Receive | Kind::Timer => {
+            // swap ports as the receiver sees them
+            let rbits = bits & 0x1f;
+            let lbits = (bits >> 8) & 0x1f;
+            let nbits = (bits & !0x1f1f) | received_disposition(lbits) | (received_disposition(rbits) << 8);
+            m[0..4].copy_from_slice(&nbits.to_le_bytes());
+            m[8..12].copy_from_slice(&local.to_le_bytes());
+            m[12..16].copy_from_slice(&remote.to_le_bytes());
+            fix_descriptors(&mut m);
+            with(|s| s.ports.get_mut(&remote).unwrap().queue.push_back(m));
+            MSG_CV.notify_all();
+            0
+        }
+        Kind::PortSet(_) | Kind::DeadName => MACH_SEND_INVALID_DEST,
+        _ => {
+            // a kernel object: run the MIG routine and queue the reply
+            let reply = mig(&kind, &m, id, remote);
+            if let Some(mut r) = reply {
+                if local != 0 {
+                    // reply header: remote = reply port, local = 0, bits = MOVE_SEND_ONCE as seen by the receiver
+                    let complex = u32::from_le_bytes(r[0..4].try_into().unwrap()) & 0x8000_0000;
+                    r[0..4].copy_from_slice(&(18u32 | complex).to_le_bytes());
+                    let len = r.len() as u32;
+                    r[4..8].copy_from_slice(&len.to_le_bytes());
+                    r[8..12].copy_from_slice(&0u32.to_le_bytes());
+                    r[12..16].copy_from_slice(&local.to_le_bytes());
+                    r[16..20].copy_from_slice(&0u32.to_le_bytes());
+                    r[20..24].copy_from_slice(&(id + 100).to_le_bytes());
+                    let ok = with(|s| match s.ports.get_mut(&local) {
+                        Some(p) => {
+                            p.queue.push_back(r);
+                            true
+                        }
+                        None => false,
+                    });
+                    if !ok {
+                        crate::trace!("mig reply port {local:#x} gone");
+                    }
+                    MSG_CV.notify_all();
+                }
+            }
+            0
+        }
+    }
+}
+
+fn fix_descriptors(m: &mut [u8]) {
+    let bits = u32::from_le_bytes(m[0..4].try_into().unwrap());
+    if bits & 0x8000_0000 == 0 || m.len() < 28 {
+        return;
+    }
+    let count = u32::from_le_bytes(m[24..28].try_into().unwrap()) as usize;
+    let mut o = 28;
+    for _ in 0..count {
+        if o + 12 > m.len() {
+            break;
+        }
+        let ty = m[o + 11];
+        match ty {
+            0 => {
+                // port descriptor: name, pad, pad2(u16), disposition(u8), type(u8)
+                m[o + 10] = received_disposition(m[o + 10] as u32) as u8;
+                o += 12;
+            }
+            1 | 3 => {
+                // OOL / OOL volatile (64-bit): address, deallocate/copy/pad, type, size
+                let addr = u64::from_le_bytes(m[o..o + 8].try_into().unwrap());
+                let size = u32::from_le_bytes(m[o + 12..o + 16].try_into().unwrap()) as u64;
+                let dealloc = m[o + 8] != 0;
+                // copy into fresh memory for the receiver
+                if size > 0 {
+                    if let Ok(na) = mem::map_anon(None, size, 3, mem::PAGE, 0) {
+                        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, na as *mut u8, size as usize) };
+                        m[o..o + 8].copy_from_slice(&na.to_le_bytes());
+                        if dealloc {
+                            let _ = mem::unmap(addr & !0xfff, mem::round_up(size + (addr & 0xfff), 0x1000));
+                        }
+                    }
+                }
+                o += 16;
+            }
+            2 => {
+                // OOL ports: address, deallocate, copy, disposition, type, count
+                o += 16;
+            }
+            _ => break,
+        }
+    }
+}
+
+fn find_message(s: &mut Space, name: u32) -> Result<Option<(u32, Vec<u8>)>, u32> {
+    let members = match s.ports.get(&name).map(|p| &p.kind) {
+        None => return Err(MACH_RCV_INVALID_NAME),
+        Some(Kind::PortSet(m)) => m.clone(),
+        Some(_) => vec![name],
+    };
+    for m in members {
+        if let Some(p) = s.ports.get_mut(&m) {
+            if let Some(msg) = p.queue.pop_front() {
+                p.seqno += 1;
+                return Ok(Some((m, msg)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn receive(buf: u64, rcv_size: u32, name: u32, timeout_ns: Option<u64>, opts: u64) -> u32 {
+    let deadline = timeout_ns.map(|t| std::time::Instant::now() + std::time::Duration::from_nanos(t));
+    let mut g = SPACE.lock().unwrap();
+    loop {
+        let s = g.as_mut().unwrap();
+        match find_message(s, name) {
+            Err(e) => return e,
+            Ok(Some((port, m))) => {
+                let elements = ((opts >> 24) & 0xf) as usize;
+                let tsize = [8usize, 12, 20, 52, 60, 68, 68, 68][elements.min(7)];
+                if m.len() + tsize > rcv_size as usize {
+                    if opts & 4 != 0 {
+                        // MACH_RCV_LARGE: leave it queued, report the size
+                        let need = (m.len() + tsize) as u32;
+                        s.ports.get_mut(&port).unwrap().queue.push_front(m);
+                        wr32(buf + 4, need);
+                        return MACH_RCV_TOO_LARGE;
+                    }
+                    return MACH_RCV_TOO_LARGE;
+                }
+                wr_bytes(buf, &m);
+                let mut trailer = vec![0u8; tsize];
+                trailer[4..8].copy_from_slice(&(tsize as u32).to_le_bytes());
+                if tsize >= 52 {
+                    // audit token: euid/pid fields
+                    let pid = unsafe { sys::getpid() } as u32;
+                    trailer[20 + 20..20 + 24].copy_from_slice(&pid.to_le_bytes());
+                }
+                wr_bytes(buf + m.len() as u64, &trailer);
+                return 0;
+            }
+            Ok(None) => {}
+        }
+        match deadline {
+            None => g = MSG_CV.wait(g).unwrap(),
+            Some(d) => {
+                let now = std::time::Instant::now();
+                if now >= d {
+                    return MACH_RCV_TIMED_OUT;
+                }
+                g = MSG_CV.wait_timeout(g, (d - now).min(std::time::Duration::from_millis(100))).unwrap().0;
+            }
+        }
+    }
+}
+
+// ---- MIG ----
+
+pub fn mig_name(id: u32) -> &'static str {
+    super::names::mig(id)
+}
+
+const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
+
+fn reply_simple(ret: u32) -> Vec<u8> {
+    let mut r = vec![0u8; 24];
+    r.extend(NDR);
+    r.extend(ret.to_le_bytes());
+    r
+}
+
+fn reply_with(ret: u32, body: &[u8]) -> Vec<u8> {
+    let mut r = reply_simple(ret);
+    r.extend(body);
+    r
+}
+
+fn reply_port(port: u32, disposition: u8) -> Vec<u8> {
+    let mut r = vec![0u8; 24];
+    r[0..4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    r.extend(1u32.to_le_bytes()); // descriptor count
+    r.extend(port.to_le_bytes());
+    r.extend([0u8; 4]);
+    r.extend([0u8, 0]);
+    r.push(disposition);
+    r.push(0); // MACH_MSG_PORT_DESCRIPTOR
+    r
+}
+
+fn u32_at(m: &[u8], o: usize) -> u32 {
+    m.get(o..o + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
+}
+fn u64_at(m: &[u8], o: usize) -> u64 {
+    m.get(o..o + 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
+    super::note("mig", id as i64, true);
+    crate::trace!("mig {id} ({})", mig_name(id));
+    // body after header (24) + NDR (8) for simple requests
+    let b = 32;
+    Some(match id {
+        3418 => {
+            // semaphore_create(task, policy, value)
+            let value = u32_at(m, b + 4) as i32;
+            let name = new_port(Kind::Semaphore(Arc::new(Sema { count: Mutex::new(value as i64), cv: Condvar::new() })));
+            reply_port(name, 17)
+        }
+        3419 => {
+            // semaphore_destroy(task, semaphore port descriptor)
+            let name = u32_at(m, 28);
+            destroy(name);
+            reply_simple(0)
+        }
+        3409 => {
+            // task_get_special_port(task, which) -> port; bootstrap etc. are absent
+            reply_port(0, 17)
+        }
+        3410 | 3413 | 3420 | 3440 | 3613 | 3617 | 8000 | 8001 | 3213 | 3218 | 3229 | 3214 | 3206 | 3208 | 3444 | 3445
+        | 3447 | 3448 | 3611 | 3626 | 3205 | 3216 | 3210 => {
+            if id == 3213 {
+                // previous notify port: none
+                reply_port(0, 18)
+            } else {
+                reply_simple(0)
+            }
+        }
+        201 => {
+            // host_kernel_version -> kernel_version_t (inline string, 512 max)
+            let v = b"Darwin Kernel Version 25.2.0: Sable; root:xnu/RELEASE_ARM64\0";
+            let mut body = 0u32.to_le_bytes().to_vec(); // offset
+            body.extend((v.len() as u32).to_le_bytes());
+            body.extend(v);
+            while body.len() % 4 != 0 {
+                body.push(0);
+            }
+            reply_with(0, &body)
+        }
+        206 => reply_port(new_port(Kind::Clock), 17),
+        1000 => {
+            // clock_get_time -> mach_timespec_t (u32 sec, i32 nsec)
+            let ns = sys::now_ns(1);
+            let mut body = ((ns / 1_000_000_000) as u32).to_le_bytes().to_vec();
+            body.extend(((ns % 1_000_000_000) as u32).to_le_bytes());
+            reply_with(0, &body)
+        }
+        3204 => {
+            // mach_port_allocate(task, right) -> name
+            let right = u32_at(m, b);
+            let kind = if right == 3 { Kind::PortSet(vec![]) } else { Kind::Receive };
+            reply_with(0, &new_port(kind).to_le_bytes())
+        }
+        3226 => {
+            let (member, set) = (u32_at(m, b), u32_at(m, b + 4));
+            reply_simple(move_member(member, set))
+        }
+        3228 => {
+            let name = u32_at(m, b);
+            let ctx = with(|s| s.ports.get(&name).map_or(0, |p| p.context));
+            reply_with(0, &ctx.to_le_bytes())
+        }
+        3217 => {
+            // mach_port_get_attributes(task, name, flavor, count) -> info[count], count
+            let cnt = u32_at(m, b + 8) as usize;
+            let mut body = (cnt as u32).to_le_bytes().to_vec();
+            body.extend(vec![0u8; cnt * 4]);
+            reply_with(0, &body)
+        }
+        3405 => {
+            let flavor = u32_at(m, b);
+            let cnt = u32_at(m, b + 4) as usize;
+            let mut info = vec![0u8; cnt * 4];
+            let (r, n) = task_info_bytes(flavor, &mut info);
+            let mut body = (n as u32).to_le_bytes().to_vec();
+            body.extend(&info[..n * 4]);
+            reply_with(r, &body)
+        }
+        3612 => {
+            let flavor = u32_at(m, b);
+            let cnt = u32_at(m, b + 4) as usize;
+            let mut info = vec![0u8; cnt * 4];
+            let (r, n) = thread_info_bytes(flavor, &mut info);
+            let mut body = (n as u32).to_le_bytes().to_vec();
+            body.extend(&info[..n * 4]);
+            reply_with(r, &body)
+        }
+        3618 | 3421 => {
+            // thread_policy_get / task_policy_get(thread, flavor, count, get_default) -> info, count, get_default
+            let cnt = u32_at(m, b + 4) as usize;
+            let mut body = (cnt as u32).to_le_bytes().to_vec();
+            body.extend(vec![0u8; cnt * 4]);
+            body.extend(1u32.to_le_bytes());
+            reply_with(0, &body)
+        }
+        3414 => {
+            // task_get_exception_ports: count 0 (no ports descriptors)
+            let mut r = vec![0u8; 24];
+            r[0..4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+            r.extend(0u32.to_le_bytes());
+            r.extend(NDR);
+            r.extend(0u32.to_le_bytes());
+            r
+        }
+        200 => {
+            // host_info(host, flavor, count)
+            let flavor = u32_at(m, b);
+            let cnt = u32_at(m, b + 4) as usize;
+            let mut info = vec![0u8; cnt * 4];
+            let n = host_info_bytes(flavor, &mut info);
+            let mut body = (n as u32).to_le_bytes().to_vec();
+            body.extend(&info[..n * 4]);
+            reply_with(if n == 0 { KERN_INVALID_ARGUMENT } else { 0 }, &body)
+        }
+        219 => {
+            let cnt = u32_at(m, b + 4) as usize;
+            let mut body = (cnt as u32).to_le_bytes().to_vec();
+            body.extend(vec![0u8; cnt * 4]);
+            reply_with(0, &body)
+        }
+        202 => reply_with(0, &0x4000u64.to_le_bytes()),
+        412 => reply_port(0, 17),
+        4810 | 4802 => reply_simple(0),
+        4801 => {
+            let (addr, size) = (u64_at(m, b), u64_at(m, b + 8));
+            if size > 0 {
+                let _ = mem::unmap(addr & !0xfff, mem::round_up(size + (addr & 0xfff), 0x1000));
+            }
+            reply_simple(0)
+        }
+        4800 => {
+            let mut addr = u64_at(m, b);
+            let (size, flags) = (u64_at(m, b + 8), u32_at(m, b + 16));
+            let r = vm_allocate(&mut addr as *mut u64 as u64, size, flags, 0);
+            reply_with(r, &addr.to_le_bytes())
+        }
+        4811 => {
+            // mach_vm_map(target, address, size, mask, flags, object(port desc), offset, copy, cur, max, inherit)
+            // complex request: header 24 + body count 4 + port desc 12 + NDR 8 + address...
+            let o = 24 + 4 + 12 + 8;
+            let mut addr = u64_at(m, o);
+            let (size, mask, flags) = (u64_at(m, o + 8), u64_at(m, o + 16), u32_at(m, o + 24));
+            let object = u32_at(m, 28);
+            if object != 0 {
+                super::log(&format!("mach_vm_map with memory object {object:#x} unimplemented"));
+                reply_with(KERN_FAILURE, &0u64.to_le_bytes())
+            } else {
+                let r = vm_allocate(&mut addr as *mut u64 as u64, size, flags, mask);
+                reply_with(r, &addr.to_le_bytes())
+            }
+        }
+        4816 | 4815 => vm_region(id, m),
+        4808 => {
+            // mach_vm_read_overwrite(target, address, size, data) -> outsize
+            let (addr, size, data) = (u64_at(m, b), u64_at(m, b + 8), u64_at(m, b + 16));
+            unsafe { std::ptr::copy(addr as *const u8, data as *mut u8, size as usize) };
+            reply_with(0, &size.to_le_bytes())
+        }
+        _ => {
+            super::note("mig", id as i64, false);
+            super::log(&format!("unimplemented MIG routine {id} ({}) on {:?}", mig_name(id), kind_name(_kind)));
+            reply_simple(MIG_BAD_ID as u32)
+        }
+    })
+}
+
+fn kind_name(k: &Kind) -> &'static str {
+    match k {
+        Kind::Task => "task",
+        Kind::Host => "host",
+        Kind::Thread(_) => "thread",
+        Kind::Semaphore(_) => "semaphore",
+        Kind::Voucher => "voucher",
+        Kind::Clock => "clock",
+        _ => "port",
+    }
+}
+
+impl std::fmt::Debug for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(kind_name(self))
+    }
+}
+
+fn vm_region(id: u32, m: &[u8]) -> Vec<u8> {
+    // mach_vm_region(target, address, flavor, count) -> address, size, info, count, object_name(port)
+    let b = 32;
+    let addr = u64_at(m, b);
+    let hit = mem::SPACE.lock().unwrap().next_from(addr);
+    let Some((start, r)) = hit else {
+        return reply_simple(KERN_INVALID_ADDRESS);
+    };
+    // complex reply: header, body(1), port desc(object_name), NDR, address, size, count, info
+    let mut out = vec![0u8; 24];
+    out[0..4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    out.extend([0u8; 12]);
+    out.extend(NDR);
+    out.extend(start.to_le_bytes());
+    out.extend(r.len.to_le_bytes());
+    if id == 4815 {
+        // region_recurse: nesting depth then info
+        out.extend(0u32.to_le_bytes());
+    }
+    let cnt = 9u32;
+    out.extend(cnt.to_le_bytes());
+    let mut info = vec![0u8; cnt as usize * 4];
+    info[0..4].copy_from_slice(&(r.prot as u32).to_le_bytes());
+    info[4..8].copy_from_slice(&7u32.to_le_bytes());
+    out.extend(info);
+    out
+}
+
+fn host_info_bytes(flavor: u32, info: &mut [u8]) -> usize {
+    let n = super::commpage::ncpus() as u32;
+    match flavor {
+        1 => {
+            // HOST_BASIC_INFO: max_cpus, avail_cpus, memory_size, cpu_type, cpu_subtype, cpu_threadtype, physical_cpu, physical_cpu_max, logical_cpu, logical_cpu_max, max_mem
+            let vals: [u32; 10] = [n, n, 0x8000_0000, 0x0100_000c, 2, 1, n, n, n, n];
+            for (i, v) in vals.iter().enumerate() {
+                if (i + 1) * 4 <= info.len() {
+                    info[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            if info.len() >= 48 {
+                info[40..48].copy_from_slice(&super::commpage::memsize().to_le_bytes());
+            }
+            (info.len() / 4).min(12)
+        }
+        3 | 5 => {
+            // HOST_SCHED_INFO / HOST_PRIORITY_INFO
+            info.len() / 4
+        }
+        _ => 0,
+    }
+}
+
+fn task_info_bytes(flavor: u32, info: &mut [u8]) -> (u32, usize) {
+    match flavor {
+        17 => {
+            // TASK_DYLD_INFO: all_image_info_addr, size, format
+            (0, (info.len() / 4).min(5))
+        }
+        18 | 20 | 22 | 3 | 4 | 21 | 23 => (0, info.len() / 4),
+        _ => {
+            crate::trace!("task_info flavor {flavor}");
+            (0, info.len() / 4)
+        }
+    }
+}
+
+fn thread_info_bytes(flavor: u32, info: &mut [u8]) -> (u32, usize) {
+    match flavor {
+        4 => {
+            // THREAD_IDENTIFIER_INFO: thread_id, thread_handle, dispatch_qaddr
+            let tid = unsafe { sys::gettid() } as u64;
+            if info.len() >= 8 {
+                info[0..8].copy_from_slice(&tid.to_le_bytes());
+            }
+            (0, (info.len() / 4).min(6))
+        }
+        _ => (0, info.len() / 4),
+    }
+}
+
+pub fn task_info(_task: u32, flavor: u32, out: u64, cntp: u64) -> u32 {
+    let cnt = rd32(cntp) as usize;
+    let mut info = vec![0u8; cnt * 4];
+    let (r, n) = task_info_bytes(flavor, &mut info);
+    wr_bytes(out, &info[..n * 4]);
+    wr32(cntp, n as u32);
+    r
+}
+
+pub fn thread_info(_thread: u32, flavor: u32, out: u64, cntp: u64) -> u32 {
+    let cnt = rd32(cntp) as usize;
+    let mut info = vec![0u8; cnt * 4];
+    let (r, n) = thread_info_bytes(flavor, &mut info);
+    wr_bytes(out, &info[..n * 4]);
+    wr32(cntp, n as u32);
+    r
+}

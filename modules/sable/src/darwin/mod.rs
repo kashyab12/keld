@@ -1,0 +1,313 @@
+//! Darwin kernel and host-dyld personality: runs unmodified iOS Simulator
+//! binaries, with Apple's own simulator runtime (dyld_sim, the simulator dyld
+//! shared cache: libSystem, libobjc, CoreFoundation, Foundation, ...), natively
+//! on Linux arm64.
+//!
+//! Sable plays two roles the Mac normally plays for a simulator process:
+//!  - the XNU kernel: BSD syscalls, Mach traps and messages, the commpage,
+//!    pthread/workqueue thread creation, ulock/psynch, kqueue;
+//!  - the macOS host dyld: it maps the main executable and `dyld_sim`, then
+//!    calls `_dyld_sim_prepare` with the `SyscallHelpers` table dyld_sim
+//!    expects from its host (see `helpers`).
+//!
+//! Guest code runs natively (see `trap` for how calls reach Sable). Every call
+//! that is not implemented is logged with its number, name and caller; see
+//! docs/real-runtime.md for the inventory.
+
+pub mod bsd;
+pub mod commpage;
+pub mod helpers;
+pub mod loader;
+pub mod mach;
+pub mod mem;
+pub mod names;
+pub mod sys;
+pub mod thread;
+pub mod trap;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+/// Result of a kernel call, in Darwin terms.
+pub enum Ret {
+    /// BSD success: x0 (and x1), carry clear.
+    Ok(u64),
+    Ok2(u64, u64),
+    /// BSD failure: x0 = Darwin errno, carry set.
+    Err(i32),
+    /// Mach trap / helper: plain x0, flags untouched.
+    Raw(u64),
+    /// The handler already rewrote the frame (thread entry, workqueue park).
+    Frame,
+}
+
+pub struct Config {
+    pub root: String,
+    pub exe: String,
+    pub trace: bool,
+}
+
+pub static CONFIG: OnceLock<Config> = OnceLock::new();
+pub static TRACE: AtomicBool = AtomicBool::new(false);
+
+pub fn config() -> &'static Config {
+    CONFIG.get().expect("darwin config")
+}
+
+/// Per guest thread kernel state.
+pub struct Thread {
+    pub port: u32,
+    pub tsd: u64,
+    pub pthread: u64,
+    pub linux_tid: i32,
+    pub workq: bool,
+    pub stack: (u64, u64),
+    pub special_reply: u32,
+}
+
+thread_local! {
+    pub static CUR: RefCell<Thread> = const { RefCell::new(Thread { port: 0, tsd: 0, pthread: 0, linux_tid: 0, workq: false, stack: (0, 0), special_reply: 0 }) };
+}
+
+pub fn cur<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
+    CUR.with(|t| f(&mut t.borrow_mut()))
+}
+
+/// Inventory: (kind, number) -> (calls, implemented).
+pub static INVENTORY: Mutex<BTreeMap<(&'static str, i64), (u64, bool)>> = Mutex::new(BTreeMap::new());
+
+pub fn note(kind: &'static str, n: i64, implemented: bool) {
+    let mut inv = INVENTORY.lock().unwrap();
+    let e = inv.entry((kind, n)).or_insert((0, implemented));
+    e.0 += 1;
+    e.1 &= implemented;
+}
+
+pub fn log(msg: &str) {
+    let line = format!("[sable {}] {msg}\n", unsafe { sys::gettid() });
+    sys::write_all(2, line.as_bytes());
+}
+
+#[macro_export]
+macro_rules! trace {
+    ($($t:tt)*) => {
+        if $crate::darwin::TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+            $crate::darwin::log(&format!($($t)*));
+        }
+    };
+}
+
+/// Describe a guest address as image+offset.
+pub fn describe(addr: u64) -> String {
+    let space = mem::SPACE.lock();
+    let Ok(space) = space else { return format!("{addr:#x}") };
+    match space.find(addr) {
+        Some((start, r)) => match &r.path {
+            Some(p) => {
+                let name = p.rsplit('/').next().unwrap_or(p);
+                format!("{addr:#x} ({name}+{:#x})", addr - start + r.file_off)
+            }
+            None => format!("{addr:#x} (anon {start:#x}+{:#x})", addr - start),
+        },
+        None => format!("{addr:#x}"),
+    }
+}
+
+pub fn unimplemented(kind: &'static str, n: i64, name: &str, frame: &trap::Frame) {
+    note(kind, n, false);
+    log(&format!(
+        "unimplemented {kind} {n} ({name}) x0={:#x} x1={:#x} x2={:#x} x3={:#x} from {} lr={}",
+        frame.x(0),
+        frame.x(1),
+        frame.x(2),
+        frame.x(3),
+        describe(frame.pc() - 4),
+        describe(frame.x(30))
+    ));
+}
+
+static FAULTS: AtomicU32 = AtomicU32::new(0);
+
+fn fault(sig: i32, info: *mut u8, frame: &mut trap::Frame) -> ! {
+    let code = unsafe { *(info.add(8) as *const i32) };
+    let addr = unsafe { *(info.add(16) as *const u64) };
+    if FAULTS.fetch_add(1, Ordering::SeqCst) == 0 {
+        let mut s = format!(
+            "guest signal {sig} code {code} at pc={} addr={addr:#x} lr={} sp={:#x}\n",
+            describe(frame.pc()),
+            describe(frame.x(30)),
+            frame.sp()
+        );
+        for i in 0..31 {
+            s.push_str(&format!("x{i}={:#x}{}", frame.x(i), if i % 4 == 3 { "\n" } else { " " }));
+        }
+        // a few frames of fp chain
+        let mut fp = frame.x(29);
+        for _ in 0..24 {
+            if fp == 0 || fp % 8 != 0 || !readable(fp) {
+                break;
+            }
+            let ret = unsafe { *((fp + 8) as *const u64) };
+            s.push_str(&format!("\n  frame {}", describe(ret)));
+            fp = unsafe { *(fp as *const u64) };
+        }
+        log(&s);
+        write_inventory();
+    }
+    unsafe { sys::_exit(128 + sig) }
+}
+
+fn readable(addr: u64) -> bool {
+    let space = mem::SPACE.lock().unwrap();
+    space.find(addr).is_some_and(|(_, r)| r.prot & 1 != 0)
+}
+
+/// Write the syscall/trap inventory if SABLE_INVENTORY names a file.
+pub fn write_inventory() {
+    let Ok(path) = std::env::var("SABLE_INVENTORY") else { return };
+    let inv = INVENTORY.lock().unwrap();
+    let mut out = String::new();
+    for ((kind, n), (count, ok)) in inv.iter() {
+        let name = match *kind {
+            "bsd" => names::bsd(*n as u64).to_string(),
+            "mach" => names::mach(n.unsigned_abs()).to_string(),
+            "mig" => mach::mig_name(*n as u32).to_string(),
+            "helper" => helpers::NAMES.get(*n as usize).copied().unwrap_or("?").to_string(),
+            "machdep" => "thread_set_tsd_base".into(),
+            _ => String::new(),
+        };
+        out.push_str(&format!("{kind}\t{n}\t{name}\t{count}\t{}\n", if *ok { "implemented" } else { "MISSING" }));
+    }
+    let _ = std::fs::write(path, out);
+}
+
+pub fn exit(code: i32) -> ! {
+    write_inventory();
+    unsafe { sys::_exit(code) }
+}
+
+/// Called from the signal trampoline with host TLS restored. Returns the
+/// thread pointer to restore for the guest.
+pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64) -> u64 {
+    cur(|t| t.tsd = guest_tp);
+    if sig != sys::SIGSYS {
+        fault(sig, info, frame);
+    }
+    let x16 = frame.x(16);
+    let ret = if x16 >= helpers::BASE && x16 < helpers::BASE + 0x100 {
+        let i = (x16 - helpers::BASE) as usize;
+        note("helper", i as i64, true);
+        helpers::call(i, frame)
+    } else if x16 == 0x8000_0000 {
+        note("machdep", 2, true);
+        match frame.x(3) {
+            2 => {
+                cur(|t| t.tsd = frame.x(0));
+                Ret::Raw(0)
+            }
+            3 => Ret::Raw(cur(|t| t.tsd)),
+            n => {
+                log(&format!("unimplemented machdep call {n}"));
+                Ret::Raw(0)
+            }
+        }
+    } else if (x16 as i64) < 0 {
+        mach::trap(-(x16 as i64) as u64, frame)
+    } else if x16 == 0 {
+        // indirect syscall(): number in x0, shift the arguments
+        let n = frame.x(0);
+        for i in 0..7 {
+            let v = frame.x(i + 1);
+            frame.set_x(i, v);
+        }
+        bsd::syscall(n, frame)
+    } else {
+        bsd::syscall(x16, frame)
+    };
+    match ret {
+        Ret::Ok(v) => {
+            frame.set_x(0, v);
+            frame.set_carry(false);
+        }
+        Ret::Ok2(a, b) => {
+            frame.set_x(0, a);
+            frame.set_x(1, b);
+            frame.set_carry(false);
+        }
+        Ret::Err(e) => {
+            frame.set_x(0, e as u64);
+            frame.set_carry(true);
+        }
+        Ret::Raw(v) => frame.set_x(0, v),
+        Ret::Frame => {}
+    }
+    cur(|t| t.tsd)
+}
+
+/// Guest memory helpers. The guest shares our address space.
+pub fn read_cstr(addr: u64) -> String {
+    if addr == 0 {
+        return String::new();
+    }
+    let p = addr as *const u8;
+    let mut n = 0;
+    while unsafe { *p.add(n) } != 0 && n < 65536 {
+        n += 1;
+    }
+    String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, n) }).into_owned()
+}
+
+pub fn rd32(addr: u64) -> u32 {
+    unsafe { std::ptr::read_unaligned(addr as *const u32) }
+}
+pub fn rd64(addr: u64) -> u64 {
+    unsafe { std::ptr::read_unaligned(addr as *const u64) }
+}
+pub fn wr32(addr: u64, v: u32) {
+    unsafe { std::ptr::write_unaligned(addr as *mut u32, v) }
+}
+pub fn wr64(addr: u64, v: u64) {
+    unsafe { std::ptr::write_unaligned(addr as *mut u64, v) }
+}
+pub fn wr_bytes(addr: u64, b: &[u8]) {
+    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), addr as *mut u8, b.len()) }
+}
+pub fn rd_bytes(addr: u64, len: usize) -> &'static [u8] {
+    unsafe { std::slice::from_raw_parts(addr as *const u8, len) }
+}
+
+/// `sable sim [--root DIR] [--trace] EXE [ARGS...]`
+pub fn main(args: &[String]) -> i32 {
+    let mut root = std::env::var("SABLE_SIM_ROOT").unwrap_or_default();
+    let mut trace = std::env::var("SABLE_TRACE").is_ok_and(|v| v == "1");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                root = args.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--trace" => {
+                trace = true;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    let rest = &args[i..];
+    if rest.is_empty() || root.is_empty() {
+        eprintln!("usage: sable sim --root RUNTIME_ROOT [--trace] EXECUTABLE [ARGS...]");
+        return 2;
+    }
+    TRACE.store(trace, Ordering::Relaxed);
+    let _ = CONFIG.set(Config { root: root.clone(), exe: rest[0].clone(), trace });
+    match loader::launch(&root, rest) {
+        Ok(never) => match never {},
+        Err(e) => {
+            eprintln!("sable sim: {e}");
+            125
+        }
+    }
+}

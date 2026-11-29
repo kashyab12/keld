@@ -1,0 +1,310 @@
+//! Threads: pthread's kernel half (bsdthread_register/create/terminate), the
+//! workqueue that libdispatch's root queues run on, ulock (os_unfair_lock,
+//! dispatch_once) on Linux futexes, and __semwait_signal. Every guest thread
+//! is a real host thread.
+
+use super::trap::{self, Frame, GuestRegs};
+use super::{Ret, mach, mem, rd64, sys, wr32, wr64};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+
+static THREAD_START: AtomicU64 = AtomicU64::new(0);
+static WQ_START: AtomicU64 = AtomicU64::new(0);
+static PTHREAD_SIZE: AtomicU64 = AtomicU64::new(0);
+static TSD_OFFSET: AtomicU64 = AtomicU64::new(0);
+static MACH_SELF_OFFSET: AtomicU64 = AtomicU64::new(0);
+
+const PTH_DEFAULT_STACKSIZE: u64 = 512 * 1024;
+const PTHREAD_T_OFFSET: u64 = 12 * 1024;
+
+/// Pending workqueue requests: (upcall flags) and parked threads waiting for them.
+struct Workq {
+    pending: std::collections::VecDeque<u32>,
+    idle: usize,
+    total: usize,
+}
+static WQ: Mutex<Workq> = Mutex::new(Workq { pending: std::collections::VecDeque::new(), idle: 0, total: 0 });
+static WQ_CV: Condvar = Condvar::new();
+const WQ_MAX_THREADS: usize = 64;
+
+pub fn init_main(stack_lo: u64, stack_hi: u64) {
+    super::cur(|t| {
+        t.linux_tid = unsafe { sys::gettid() };
+        t.stack = (stack_lo, stack_hi);
+    });
+    let _ = mach::thread_port();
+}
+
+/// Start a host thread that is not guest code (timers). It gets an alt stack
+/// so a stray signal still lands in a valid handler.
+pub fn spawn_host(name: &str, f: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.into()).stack_size(256 * 1024).spawn(move || {
+        trap::install_altstack();
+        f();
+    });
+}
+
+fn spawn_guest(regs: GuestRegs, port: u32, workq: bool, stack: (u64, u64)) {
+    let r = std::thread::Builder::new().name(if workq { "wq" } else { "pthread" }.into()).stack_size(256 * 1024).spawn(
+        move || {
+            trap::install_altstack();
+            trap::unblock_all();
+            super::cur(|t| {
+                t.port = port;
+                t.tsd = regs.tpidr;
+                t.linux_tid = unsafe { sys::gettid() };
+                t.workq = workq;
+                t.stack = stack;
+                t.pthread = regs.x[0];
+            });
+            if let Some(Some(mach::Port { kind: mach::Kind::Thread(tid), .. })) =
+                mach::SPACE.lock().unwrap().as_mut().map(|s| s.ports.get_mut(&port))
+            {
+                *tid = unsafe { sys::gettid() };
+            }
+            trap::enter(&regs)
+        },
+    );
+    if let Err(e) = r {
+        super::log(&format!("cannot spawn thread: {e}"));
+    }
+}
+
+/// QoS bits of a pthread_priority_t -> THREAD_QOS value (1..6), default 4.
+fn qos_of(pp: u64) -> u32 {
+    let bits = ((pp >> 8) & 0x3fff) as u32;
+    if bits == 0 { 4 } else { bits.trailing_zeros() + 1 }
+}
+
+fn wq_flags(pp: u64) -> u32 {
+    let mut f = 0x0004_0000 | 0x4000 | qos_of(pp).min(0xfff); // NEWSPI | PRIO_QOS | qos
+    if pp & 0x8000_0000 != 0 {
+        f |= 0x0001_0000; // OVERCOMMIT
+    }
+    f
+}
+
+/// Registers for entering `_pthread_wqthread` on a workqueue stack.
+fn wq_regs(stackaddr: u64, port: u32, flags: u32) -> GuestRegs {
+    let guard = mem::PAGE;
+    let self_ = stackaddr + PTH_DEFAULT_STACKSIZE + guard + PTHREAD_T_OFFSET;
+    let mut r = GuestRegs::default();
+    r.x[0] = self_;
+    r.x[1] = port as u64;
+    r.x[2] = stackaddr + guard;
+    r.x[3] = 0;
+    r.x[4] = flags as u64 | 0x0020_0000; // TSD_BASE_SET
+    r.x[5] = 0;
+    r.sp = self_ & !0xf;
+    r.pc = WQ_START.load(Ordering::Relaxed);
+    r.tpidr = self_ + TSD_OFFSET.load(Ordering::Relaxed);
+    r
+}
+
+fn wq_new_thread(flags: u32) {
+    let guard = mem::PAGE;
+    let psize = mem::round_up(PTHREAD_SIZE.load(Ordering::Relaxed) + PTHREAD_T_OFFSET, mem::PAGE);
+    let alloc = guard + PTH_DEFAULT_STACKSIZE + psize;
+    let Ok(stackaddr) = mem::map_anon(None, alloc, 3, mem::PAGE, 30) else {
+        super::log("workq: cannot allocate a thread stack");
+        return;
+    };
+    let _ = mem::protect(stackaddr, guard, 0);
+    let port = mach::new_port(mach::Kind::Thread(0));
+    let regs = wq_regs(stackaddr, port, flags);
+    // the kernel stores the thread port in the TSD
+    wr64(regs.tpidr + MACH_SELF_OFFSET.load(Ordering::Relaxed), port as u64);
+    spawn_guest(regs, port, true, (stackaddr, stackaddr + alloc));
+}
+
+fn wq_request(n: u64, pp: u64) {
+    let flags = wq_flags(pp);
+    let mut spawn = 0;
+    {
+        let mut wq = WQ.lock().unwrap();
+        for _ in 0..n.max(1) {
+            if wq.idle > 0 {
+                wq.idle -= 1;
+                wq.pending.push_back(flags);
+            } else if wq.total < WQ_MAX_THREADS {
+                wq.total += 1;
+                spawn += 1;
+            } else {
+                wq.pending.push_back(flags);
+            }
+        }
+    }
+    WQ_CV.notify_all();
+    for _ in 0..spawn {
+        wq_new_thread(flags);
+    }
+}
+
+/// WQOPS_THREAD_RETURN: park until there is work, then re-enter _pthread_wqthread.
+fn wq_park(frame: &mut Frame) -> Ret {
+    let flags = {
+        let mut wq = WQ.lock().unwrap();
+        wq.idle += 1;
+        loop {
+            if let Some(f) = wq.pending.pop_front() {
+                break f;
+            }
+            wq = WQ_CV.wait(wq).unwrap();
+        }
+    };
+    let (port, stack_lo) = super::cur(|t| (t.port, t.stack.0));
+    let r = wq_regs(stack_lo, port, flags | 0x0002_0000); // REUSE
+    for i in 0..6 {
+        frame.set_x(i, r.x[i]);
+    }
+    frame.set_sp(r.sp);
+    frame.set_pc(r.pc);
+    frame.set_x(30, 0);
+    frame.set_x(29, 0);
+    Ret::Frame
+}
+
+pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
+    match n {
+        366 => {
+            // bsdthread_register(threadstart, wqthread, pthsize, data, datasize, dispatchqueue_offset)
+            THREAD_START.store(a[0], Ordering::Relaxed);
+            WQ_START.store(a[1], Ordering::Relaxed);
+            PTHREAD_SIZE.store(a[2], Ordering::Relaxed);
+            if a[3] != 0 && a[4] >= 40 {
+                let d = a[3];
+                TSD_OFFSET.store(super::rd32(d + 24) as u64, Ordering::Relaxed);
+                MACH_SELF_OFFSET.store(super::rd32(d + 32) as u64, Ordering::Relaxed);
+                wr64(d + 16, 0); // main_qos: unspecified
+                wr64(d + 36, 0); // stack_addr_hint
+                if a[4] >= 48 {
+                    wr32(d + 44, 0x100); // mutex_default_policy: use ulock
+                }
+            }
+            crate::trace!("bsdthread_register start={:#x} wq={:#x} pthsize={:#x} tsd_off={:#x}", a[0], a[1], a[2], TSD_OFFSET.load(Ordering::Relaxed));
+            Ret::Ok(0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x4000_0000)
+        }
+        360 => {
+            // bsdthread_create(func, arg, stack, pthread, flags)
+            let (func, arg, stack, pthread, flags) = (a[0], a[1], a[2], a[3], a[4] as u32);
+            let port = mach::new_port(mach::Kind::Thread(0));
+            let tsd = pthread + TSD_OFFSET.load(Ordering::Relaxed);
+            wr64(tsd + MACH_SELF_OFFSET.load(Ordering::Relaxed), port as u64);
+            let mut r = GuestRegs::default();
+            r.x[0] = pthread;
+            r.x[1] = port as u64;
+            r.x[2] = func;
+            r.x[3] = arg;
+            r.x[4] = stack;
+            r.x[5] = (flags | 0x1000_0000) as u64; // PTHREAD_START_TSD_BASE_SET
+            r.sp = stack;
+            r.pc = THREAD_START.load(Ordering::Relaxed);
+            r.tpidr = tsd;
+            spawn_guest(r, port, false, (0, stack));
+            Ret::Ok(pthread)
+        }
+        361 => {
+            // bsdthread_terminate(freeaddr, freesize, kport, joinsem)
+            if a[3] != 0 {
+                mach::sema_signal(a[3] as u32, false);
+            }
+            if a[1] != 0 {
+                let _ = mem::unmap(a[0], a[1]);
+            }
+            unsafe { sys::raw(sys::nr::EXIT, [0, 0, 0, 0, 0, 0]) };
+            unreachable!()
+        }
+        367 => Ret::Ok(0),
+        368 => {
+            // workq_kernreturn(options, item, affinity, prio)
+            match a[0] {
+                0x10 | 0x80 | 0x400 => Ret::Ok(0),
+                0x200 => Ret::Ok(0),
+                0x20 => {
+                    wq_request(a[1], a[3]);
+                    Ret::Ok(0)
+                }
+                0x04 | 0x40 | 0x100 => wq_park(frame),
+                op => {
+                    super::log(&format!("workq_kernreturn: unsupported op {op:#x}"));
+                    Ret::Err(45)
+                }
+            }
+        }
+        515 | 544 => ulock_wait(n, a),
+        516 => ulock_wake(a),
+        478 => Ret::Ok(0), // bsdthread_ctl: QoS overrides are advisory here
+        _ => {
+            super::unimplemented("bsd", n as i64, super::names::bsd(n), frame);
+            Ret::Err(78)
+        }
+    }
+}
+
+const FUTEX_WAIT_PRIVATE: u64 = 128;
+const FUTEX_WAKE_PRIVATE: u64 = 129;
+
+fn ulock_wait(n: u64, a: &[u64; 8]) -> Ret {
+    // ulock_wait(op, addr, value, timeout_us) / ulock_wait2(op, addr, value, timeout_ns, value2)
+    let (op, addr, value) = (a[0], a[1], a[2]);
+    let no_errno = op & 0x0100_0000 != 0;
+    let timeout_ns = if n == 544 { a[3] } else { a[3] * 1000 };
+    let ts = [(timeout_ns / 1_000_000_000) as i64, (timeout_ns % 1_000_000_000) as i64];
+    let tsp = if timeout_ns == 0 { 0 } else { ts.as_ptr() as u64 };
+    let r = sys::call(sys::nr::FUTEX, [addr, FUTEX_WAIT_PRIVATE, value & 0xffff_ffff, tsp, 0, 0]);
+    let res = match r {
+        Ok(_) => Ok(1), // woken; there may be more waiters
+        Err(11) => Ok(0),
+        Err(110) => Err(60),
+        Err(4) => Err(4),
+        Err(e) => Err(super::bsd::errno(e)),
+    };
+    match res {
+        Ok(v) => Ret::Ok(v),
+        Err(e) if no_errno => Ret::Ok((-(e as i64)) as u64),
+        Err(e) => Ret::Err(e),
+    }
+}
+
+fn ulock_wake(a: &[u64; 8]) -> Ret {
+    let (op, addr) = (a[0], a[1]);
+    let all = op & 0x100 != 0;
+    let no_errno = op & 0x0100_0000 != 0;
+    let r = sys::call(sys::nr::FUTEX, [addr, FUTEX_WAKE_PRIVATE, if all { i32::MAX as u64 } else { 1 }, 0, 0, 0]);
+    match r {
+        Ok(0) if no_errno => Ret::Ok((-2i64) as u64),
+        Ok(0) => Ret::Err(2),
+        Ok(_) => Ret::Ok(0),
+        Err(e) => Ret::Err(super::bsd::errno(e)),
+    }
+}
+
+/// __semwait_signal(cond_sem, mutex_sem, timeout, relative, tv_sec, tv_nsec)
+pub fn semwait_signal(a: &[u64; 8]) -> Ret {
+    let (cond, mutex, timeout, relative, sec, nsec) = (a[0] as u32, a[1] as u32, a[2] != 0, a[3] != 0, a[4], a[5]);
+    if mutex != 0 {
+        mach::sema_signal(mutex, false);
+    }
+    let ns = if timeout {
+        let t = sec * 1_000_000_000 + nsec;
+        if relative { Some(t) } else { Some(t.saturating_sub(sys::now_ns(0))) }
+    } else {
+        None
+    };
+    if cond == 0 {
+        let ns = ns.unwrap_or(0);
+        let ts = [(ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64];
+        unsafe { sys::raw(sys::nr::NANOSLEEP, [ts.as_ptr() as u64, 0, 0, 0, 0, 0]) };
+        return Ret::Err(60);
+    }
+    match mach::sema_wait(cond, ns) {
+        0 => Ret::Ok(0),
+        49 => Ret::Err(60),
+        _ => Ret::Err(22),
+    }
+}
+
+#[allow(dead_code)]
+pub fn stack_of_frame(frame: &Frame) -> u64 {
+    rd64(frame.sp())
+}
