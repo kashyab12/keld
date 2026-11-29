@@ -1,0 +1,5 @@
+threads 4 ops 8000000 fetch_add 32000000 cas_sum 28000056000000 cas_max 6000011 mutex_count 2000000
+litmus store-buffer iterations 1000000 violations 0
+litmus message-passing iterations 499999 violations 0
+checksum a3d6c809272ddd80 violations 0
+atomics-bench OK
