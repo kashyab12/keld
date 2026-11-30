@@ -1319,11 +1319,11 @@ EXPORT void mach_error(const char *str, kern_return_t kr) {
 /* Send the request in m (header filled but for the reply port), receive the
  * reply into the same buffer of max bytes and check it is reply_id. A
  * simple reply with a nonzero RetCode returns it. */
-HIDDEN kern_return_t __sable_mig_rpc(mach_msg_header_t *m, mach_msg_size_t max, int reply_id) {
+HIDDEN kern_return_t __sable_mig_rpc(mach_msg_header_t *m, mach_msg_size_t max, int reply_id, int mq) {
   mach_port_t reply = mig_get_reply_port();
   m->msgh_local_port = reply;
   mach_msg_return_t mr = msg2_kind(m, MACH_SEND_MSG | MACH_RCV_MSG, m->msgh_size, max, reply, 0, 0,
-                                   MACH64_SEND_KOBJECT_CALL);
+                                   mq ? MACH64_SEND_MQ_CALL : MACH64_SEND_KOBJECT_CALL);
   if (mr != MACH_MSG_SUCCESS) {
     if (mr >= 0x10004000 && mr <= 0x1000400f) mig_dealloc_reply_port(reply);
     return mr;
@@ -1340,6 +1340,44 @@ HIDDEN kern_return_t __sable_mig_rpc(mach_msg_header_t *m, mach_msg_size_t max, 
   }
   return KERN_SUCCESS;
 }
-HIDDEN kern_return_t __sable_mig_send(mach_msg_header_t *m) {
-  return msg2_kind(m, MACH_SEND_MSG, m->msgh_size, 0, 0, 0, 0, MACH64_SEND_KOBJECT_CALL);
+HIDDEN kern_return_t __sable_mig_send(mach_msg_header_t *m, int mq) {
+  return msg2_kind(m, MACH_SEND_MSG, m->msgh_size, 0, 0, 0, 0, mq ? MACH64_SEND_MQ_CALL : MACH64_SEND_KOBJECT_CALL);
+}
+
+/* ---- notifications a server forwards (notify.defs): one-way messages to a
+ * send-once right ---- */
+
+static kern_return_t notify_send(mach_port_t notify, int id, const void *body, unsigned n, mach_port_t rights) {
+  struct { mach_msg_header_t h; unsigned char b[32]; } __attribute__((aligned(8))) m;
+  sable_bzero(&m, sizeof(m));
+  unsigned off = 0;
+  if (rights) {
+    uint32_t c = 1, w[3] = {rights, 0, (uint32_t)MACH_MSG_TYPE_MOVE_RECEIVE << 16};
+    sable_copy(m.b, &c, 4);
+    sable_copy(m.b + 4, w, 12);
+    off = 16;
+  }
+  if (n) {
+    sable_copy(m.b + off, &NDR_record, 8);
+    sable_copy(m.b + off + 8, body, n);
+    off += 8 + n;
+  }
+  m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_MOVE_SEND_ONCE, 0) | (rights ? MACH_MSGH_BITS_COMPLEX : 0);
+  m.h.msgh_remote_port = notify;
+  m.h.msgh_id = id;
+  m.h.msgh_size = (mach_msg_size_t)(sizeof(mach_msg_header_t) + off);
+  return mach_msg(&m.h, MACH_SEND_MSG, m.h.msgh_size, 0, 0, 0, 0);
+}
+EXPORT kern_return_t mach_notify_port_deleted(mach_port_t notify, mach_port_name_t name) {
+  return notify_send(notify, 65, &name, 4, 0);
+}
+EXPORT kern_return_t mach_notify_port_destroyed(mach_port_t notify, mach_port_t rights) {
+  return notify_send(notify, 69, NULL, 0, rights);
+}
+EXPORT kern_return_t mach_notify_no_senders(mach_port_t notify, uint32_t mscount) {
+  return notify_send(notify, 70, &mscount, 4, 0);
+}
+EXPORT kern_return_t mach_notify_send_once(mach_port_t notify) { return notify_send(notify, 71, NULL, 0, 0); }
+EXPORT kern_return_t mach_notify_dead_name(mach_port_t notify, mach_port_name_t name) {
+  return notify_send(notify, 72, &name, 4, 0);
 }

@@ -911,6 +911,86 @@ field Head 0 24 mach_msg_header_t
 field NDR 24 8 NDR_record_t
 field RetCode 32 4 kern_return_t
 end
+routine exception_raise 2401 routine exception_raise exc
+param mach_port_t exception_port COPY_SEND
+param mach_port_t thread COPY_SEND
+param mach_port_t task COPY_SEND
+param exception_type_t exception
+param exception_data_t code
+param mach_msg_type_number_t codeCnt
+req 76
+field Head 0 24 mach_msg_header_t
+field msgh_body 24 4 mach_msg_body_t
+field thread 28 12 mach_msg_port_descriptor_t
+field task 40 12 mach_msg_port_descriptor_t
+field NDR 52 8 NDR_record_t
+field exception 60 4 exception_type_t
+field codeCnt 64 4 mach_msg_type_number_t
+field code 68 8 integer_t 2
+rep 36
+field Head 0 24 mach_msg_header_t
+field NDR 24 8 NDR_record_t
+field RetCode 32 4 kern_return_t
+end
+routine exception_raise_state 2402 routine exception_raise_state exc
+param mach_port_t exception_port COPY_SEND
+param exception_type_t exception
+param constexception_data_t code
+param mach_msg_type_number_t codeCnt
+param int* flavor
+param constthread_state_t old_state
+param mach_msg_type_number_t old_stateCnt
+param thread_state_t new_state
+param mach_msg_type_number_t* new_stateCnt
+req 5240
+field Head 0 24 mach_msg_header_t
+field NDR 24 8 NDR_record_t
+field exception 32 4 exception_type_t
+field codeCnt 36 4 mach_msg_type_number_t
+field code 40 8 integer_t 2
+field flavor 48 4 int
+field old_stateCnt 52 4 mach_msg_type_number_t
+field old_state 56 5184 natural_t 1296
+rep 5228
+field Head 0 24 mach_msg_header_t
+field NDR 24 8 NDR_record_t
+field RetCode 32 4 kern_return_t
+field flavor 36 4 int
+field new_stateCnt 40 4 mach_msg_type_number_t
+field new_state 44 5184 natural_t 1296
+end
+routine exception_raise_state_identity 2403 routine exception_raise_state_identity exc
+param mach_port_t exception_port COPY_SEND
+param mach_port_t thread COPY_SEND
+param mach_port_t task COPY_SEND
+param exception_type_t exception
+param exception_data_t code
+param mach_msg_type_number_t codeCnt
+param int* flavor
+param thread_state_t old_state
+param mach_msg_type_number_t old_stateCnt
+param thread_state_t new_state
+param mach_msg_type_number_t* new_stateCnt
+req 5268
+field Head 0 24 mach_msg_header_t
+field msgh_body 24 4 mach_msg_body_t
+field thread 28 12 mach_msg_port_descriptor_t
+field task 40 12 mach_msg_port_descriptor_t
+field NDR 52 8 NDR_record_t
+field exception 60 4 exception_type_t
+field codeCnt 64 4 mach_msg_type_number_t
+field code 68 8 integer_t 2
+field flavor 76 4 int
+field old_stateCnt 80 4 mach_msg_type_number_t
+field old_state 84 5184 natural_t 1296
+rep 5228
+field Head 0 24 mach_msg_header_t
+field NDR 24 8 NDR_record_t
+field RetCode 32 4 kern_return_t
+field flavor 36 4 int
+field new_stateCnt 40 4 mach_msg_type_number_t
+field new_state 44 5184 natural_t 1296
+end
 routine processor_start 3000 routine processor_start processor
 param processor_t processor COPY_SEND
 req 24
@@ -4502,4 +4582,21 @@ field NDR 24 8 NDR_record_t
 field RetCode 32 4 kern_return_t
 field recipesCnt 36 4 mach_msg_type_number_t
 field recipes 40 5120 uint8_t 5120
+end
+routine clock_alarm_reply 3125107 simple clock_alarm_reply clock_reply
+param clock_reply_t alarm_port
+param mach_msg_type_name_t alarm_portPoly
+param kern_return_t alarm_code
+param alarm_type_t alarm_type
+param mach_timespec_t alarm_time
+req 48
+field Head 0 24 mach_msg_header_t
+field NDR 24 8 NDR_record_t
+field alarm_code 32 4 kern_return_t
+field alarm_type 36 4 alarm_type_t
+field alarm_time 40 8 mach_timespec_t
+rep 36
+field Head 0 24 mach_msg_header_t
+field NDR 24 8 NDR_record_t
+field RetCode 32 4 kern_return_t
 end

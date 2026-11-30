@@ -9,16 +9,20 @@ clock_flavor_t 4 1
 clock_id_t 4 1
 clock_reply_t 4 1
 clock_serv_t 4 1
+const exception_data_t 8 5
+const thread_state_t 8 5
 dyld_kernel_image_info_array_t 8 5
 dyld_kernel_image_info_t 40 12
 emulation_vector_t 8 5
 exception_behavior_array_t 8 5
 exception_behavior_t 4 1
+exception_data_t 8 5
 exception_flavor_array_t 8 5
 exception_handler_array_t 8 5
 exception_handler_info_array_t 8 5
 exception_mask_array_t 8 5
 exception_mask_t 4 1
+exception_type_t 4 1
 host_flavor_t 4 1
 host_info64_t 8 5
 host_info_t 8 5
@@ -31,6 +35,7 @@ ipc_space_read_t 4 1
 ipc_space_t 4 1
 ipc_voucher_t 4 1
 kcdata_object_t 4 1
+kern_return_t 4 1
 kernel_boot_info_t 4096 5
 kernel_version_t 512 5
 kmod_control_flavor_t 4 1

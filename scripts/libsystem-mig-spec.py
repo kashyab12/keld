@@ -21,7 +21,7 @@ SDK = subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-path"], capture_ou
 INC = os.path.join(SDK, "usr/include/mach")
 # kernel-object interfaces libsystem_kernel carries client stubs for
 HEADERS = ["mach_port", "task", "thread_act", "mach_host", "host_priv", "host_security", "mach_vm", "vm_map",
-           "clock", "clock_priv", "processor", "processor_set", "mach_voucher", "memory_entry"]
+           "clock", "clock_priv", "processor", "processor_set", "mach_voucher", "memory_entry", "exc", "notify", "clock_reply"]
 
 
 def read(p):
@@ -64,7 +64,7 @@ def probe(routines):
     """offsetof/sizeof for every field, compiled against the SDK headers."""
     src = ["#include <mach/mach.h>", "#include <mach/mach_vm.h>", "#include <mach/host_priv.h>",
            "#include <mach/host_security.h>", "#include <mach/clock_priv.h>", "#include <mach/processor.h>",
-           "#include <mach/processor_set.h>", "#include <mach/mach_voucher.h>", "#include <mach/memory_entry.h>",
+           "#include <mach/processor_set.h>", "#include <mach/mach_voucher.h>", "#include <mach/memory_entry.h>", "#include <mach/exc.h>", "#include <mach/notify.h>", "#include <mach/clock_reply.h>",
            "#include <stdio.h>", "#include <stddef.h>"]
     for h in HEADERS:
         src.append(f'#define __MigTypeCheck 1\n#include <mach/{h}.h>')
@@ -144,7 +144,7 @@ def probe_types(types):
     """size and __builtin_classify_type of each parameter type"""
     src = ["#include <mach/mach.h>", "#include <mach/mach_vm.h>", "#include <mach/host_priv.h>",
            "#include <mach/host_security.h>", "#include <mach/clock_priv.h>", "#include <mach/processor.h>",
-           "#include <mach/processor_set.h>", "#include <mach/mach_voucher.h>", "#include <mach/memory_entry.h>",
+           "#include <mach/processor_set.h>", "#include <mach/mach_voucher.h>", "#include <mach/memory_entry.h>", "#include <mach/exc.h>", "#include <mach/notify.h>", "#include <mach/clock_reply.h>",
            "#include <stdio.h>", "int main(void) {"]
     for t in sorted(types):
         src.append(f'{{ {t} *p = 0; printf("{t} %zu %d\\n", sizeof(*p), __builtin_classify_type(*p)); }}')
