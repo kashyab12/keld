@@ -30,11 +30,15 @@ fn escape_strings(s: &str) -> String {
 }
 
 /// The printf conversion of the first format specifier (`%lld` → `lld`).
-fn spec_of(s: &str) -> String {
+fn spec_of(s: &str) -> Option<String> {
     let b: Vec<char> = s.chars().collect();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == '%' && i + 1 < b.len() && b[i + 1] != '%' {
+        if b[i] == '%' && b.get(i + 1) == Some(&'%') {
+            i += 2;
+            continue;
+        }
+        if b[i] == '%' {
             let mut j = i + 1;
             while j < b.len() && (b[j].is_ascii_digit() || "$.-+ #'".contains(b[j])) {
                 j += 1;
@@ -44,45 +48,60 @@ fn spec_of(s: &str) -> String {
                 j += 1;
             }
             if j < b.len() && "@dDiuUxXoOfeEgGcCsSpaAF".contains(b[j]) {
-                return b[start..=j].iter().collect();
+                return Some(b[start..=j].iter().collect());
             }
         }
         i += 1;
     }
-    "d".into()
+    None
 }
 
-/// A plural/device variation dict for .stringsdict: rule type + cases.
-fn variation_dict(v: &Json, kind: &str) -> Option<Plist> {
-    let cases = match v.get(kind) {
-        Some(Json::Obj(m)) => m,
-        _ => return None,
+fn plural_rule(variations: &Json, format_specifier: Option<&str>) -> Option<Plist> {
+    let Json::Obj(cases) = variations.get("plural")? else {
+        return None;
     };
-    let mut d = Plist::dict();
-    let mut spec = String::new();
-    for (case, val) in cases {
-        if let Some(text) = unit_value(val) {
-            if spec.is_empty() {
-                spec = spec_of(&text);
-            }
-            d.insert(case, Plist::Str(text));
+    let mut rule = Plist::dict();
+    let mut spec = format_specifier.map(str::to_owned);
+    for (case, value) in cases {
+        if let Some(text) = unit_value(value) {
+            spec = spec.or_else(|| spec_of(&text));
+            rule.insert(case, Plist::Str(text));
         }
     }
-    d.insert(
-        "NSStringFormatSpecTypeKey",
-        Plist::Str(
-            if kind == "plural" {
-                "NSStringPluralRuleType"
-            } else {
-                "NSStringDeviceSpecificRuleType"
-            }
-            .into(),
-        ),
+    rule.insert("NSStringFormatSpecTypeKey", "NSStringPluralRuleType".into());
+    rule.insert(
+        "NSStringFormatValueTypeKey",
+        spec.unwrap_or_else(|| "d".into()).into(),
     );
-    if kind == "plural" {
-        d.insert("NSStringFormatValueTypeKey", Plist::Str(spec));
+    Some(rule)
+}
+
+/// Compile a string unit or plural format, including a device-specific one.
+fn localized_value(loc: &Json) -> Option<Plist> {
+    if let Some(rule) = loc.get("variations").and_then(|v| plural_rule(v, None)) {
+        return Some(
+            Plist::dict()
+                .set("NSStringLocalizedFormatKey", "%#@value@")
+                .set("value", rule),
+        );
     }
-    Some(d)
+    let mut format = unit_value(loc)?;
+    let Some(Json::Obj(subs)) = loc.get("substitutions") else {
+        return Some(Plist::Str(format));
+    };
+    let mut entry = Plist::dict();
+    for (name, sub) in subs {
+        if let Some(rule) = sub
+            .get("variations")
+            .and_then(|v| plural_rule(v, sub.str("formatSpecifier")))
+        {
+            if let Some(index) = sub.num("argNum") {
+                format = format.replace(&format!("%#@{name}@"), &format!("%{index}$#@{name}@"));
+            }
+            entry.insert(name, rule);
+        }
+    }
+    Some(entry.set("NSStringLocalizedFormatKey", format))
 }
 
 /// Compile one catalog into `bundle`; returns how many files were written.
@@ -123,47 +142,41 @@ pub fn compile_catalog(
                 .insert(key.clone(), key.clone());
         }
         for (lang, loc) in &locs {
-            if let Some(v) = unit_value(loc)
-                && loc.get("substitutions").is_none()
+            let value = if let Some(Json::Obj(devices)) =
+                loc.get("variations").and_then(|v| v.get("device"))
             {
-                strings
-                    .entry(lang.clone())
-                    .or_default()
-                    .insert(key.clone(), v);
-                continue;
-            }
-            // Variations or substitutions: a .stringsdict entry.
-            let mut d = Plist::dict();
-            if let Some(vars) = loc.get("variations") {
-                let kind = if vars.get("plural").is_some() {
-                    "plural"
-                } else {
-                    "device"
-                };
-                if let Some(vd) = variation_dict(vars, kind) {
-                    d.insert("NSStringLocalizedFormatKey", Plist::Str("%#@value@".into()));
-                    d.insert("value", vd);
-                }
-            } else if let Some(v) = unit_value(loc) {
-                d.insert("NSStringLocalizedFormatKey", Plist::Str(v));
-            }
-            if let Some(Json::Obj(subs)) = loc.get("substitutions") {
-                for (name, sub) in subs {
-                    if let Some(vars) = sub.get("variations")
-                        && let Some(mut vd) = variation_dict(vars, "plural")
-                    {
-                        if let Some(spec) = sub.str("formatSpecifier") {
-                            vd.insert("NSStringFormatValueTypeKey", Plist::Str(spec.into()));
+                // Foundation selects the device at lookup, before the caller formats any arguments.
+                let mut overrides = Plist::dict();
+                for (device, variant) in devices {
+                    if device == "other" {
+                        if let Some(fallback) = unit_value(variant) {
+                            strings
+                                .entry(lang.clone())
+                                .or_default()
+                                .insert(key.clone(), fallback);
                         }
-                        d.insert(name, vd);
+                    } else if let Some(value) = localized_value(variant) {
+                        overrides.insert(device, value);
                     }
                 }
-            }
-            if d.contains("NSStringLocalizedFormatKey") {
-                dicts
-                    .entry(lang.clone())
-                    .or_default()
-                    .insert(key.clone(), d);
+                Some(Plist::dict().set("NSStringDeviceSpecificRuleType", overrides))
+            } else {
+                localized_value(loc)
+            };
+            match value {
+                Some(Plist::Str(text)) => {
+                    strings
+                        .entry(lang.clone())
+                        .or_default()
+                        .insert(key.clone(), text);
+                }
+                Some(rule) => {
+                    dicts
+                        .entry(lang.clone())
+                        .or_default()
+                        .insert(key.clone(), rule);
+                }
+                None => {}
             }
         }
     }
@@ -201,7 +214,12 @@ mod tests {
         let src = dir.join("Localizable.xcstrings");
         std::fs::write(&src, r#"{"sourceLanguage":"en","version":"1.0","strings":{
           "Hello":{"localizations":{"fr":{"stringUnit":{"state":"translated","value":"Bonjour"}}}},
-          "%lld items":{"localizations":{"en":{"variations":{"plural":{"one":{"stringUnit":{"state":"translated","value":"%lld item"}},"other":{"stringUnit":{"state":"translated","value":"%lld items"}}}}}}}
+          "Account":{"localizations":{"en":{"variations":{"device":{
+            "other":{"stringUnit":{"value":"On My Device"}},
+            "iphone":{"stringUnit":{"value":"On My iPhone"}},
+            "ipad":{"variations":{"plural":{"one":{"stringUnit":{"value":"One tablet"}},"other":{"stringUnit":{"value":"%lld tablets"}}}}}
+          }}}}},
+          "%lld items":{"localizations":{"en":{"variations":{"plural":{"one":{"stringUnit":{"state":"translated","value":"One item"}},"other":{"stringUnit":{"state":"translated","value":"%lld items"}}}}}}}
         }}"#).unwrap();
         let out = dir.join("App.app");
         assert_eq!(super::compile_catalog(&src, &out, "en").unwrap(), 3);
@@ -211,6 +229,22 @@ mod tests {
         assert!(fr.contains("Bonjour"));
         let dict = std::fs::read_to_string(out.join("en.lproj/Localizable.stringsdict")).unwrap();
         assert!(dict.contains("NSStringPluralRuleType") && dict.contains("<string>lld</string>"));
+        assert!(en.contains("\"Account\" = \"On My Device\";"));
+        let rules = super::Plist::parse(dict.as_bytes()).unwrap();
+        let account = rules.get("Account").unwrap();
+        assert!(!account.contains("NSStringLocalizedFormatKey"));
+        let overrides = account.get("NSStringDeviceSpecificRuleType").unwrap();
+        assert_eq!(overrides.str("iphone"), Some("On My iPhone"));
+        assert!(!overrides.contains("other"));
+        assert_eq!(
+            overrides
+                .get("ipad")
+                .unwrap()
+                .get("value")
+                .unwrap()
+                .str("NSStringFormatValueTypeKey"),
+            Some("lld")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
