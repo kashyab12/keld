@@ -149,6 +149,8 @@ struct Kq {
     /// The thread request is EV_CLEAR: delivered once per attach/touch.
     request_active: bool,
     servicer: bool,
+    /// The servicer's Linux tid once a thread has taken the delivery (0 before).
+    servicer_tid: i32,
     sync: HashMap<u64, Sync>,
 }
 
@@ -578,6 +580,7 @@ fn service() {
             evs.extend(collect(kq, 16 - evs.len(), 0, |_| true));
             if !evs.is_empty() {
                 kq.servicer = true;
+                kq.servicer_tid = 0;
                 deliveries.push((*id, evs));
             } else {
                 let (d, fds) = next_deadline(kq);
@@ -608,6 +611,17 @@ fn service() {
 }
 
 /// A workloop servicer returned (WQOPS_THREAD_WORKLOOP_RETURN) with its changes.
+/// A workqueue thread took the delivery for workloop `id`.
+pub fn servicer_started(id: i64, tid: i32) {
+    with(|s| {
+        if let Some(kq) = s.kqs.get_mut(&id) {
+            if kq.servicer && kq.servicer_tid == 0 {
+                kq.servicer_tid = tid;
+            }
+        }
+    });
+}
+
 pub fn workloop_return(id: i64, list: u64, n: usize) {
     crate::trace!("kq: servicer returned from workloop {id:#x} with {n} changes");
     let changes: Vec<Kev> = if list == 0 {
@@ -622,7 +636,13 @@ pub fn workloop_return(id: i64, list: u64, n: usize) {
             for c in &changes {
                 apply(kq, c);
             }
-            kq.servicer = false;
+            // only the current servicer ends servicing: one that blocked in
+            // a sync wait gave it up (see kevent_id)
+            let me = unsafe { super::sys::gettid() };
+            if kq.servicer_tid == me || kq.servicer_tid == 0 {
+                kq.servicer = false;
+                kq.servicer_tid = 0;
+            }
         }
     });
     poke();
@@ -652,6 +672,16 @@ pub fn kevent_id(a: &[u64; 8]) -> Ret {
             };
             if let Some(w) = wait {
                 waits.push(w);
+                // The workloop's own servicer waiting for ownership of one of
+                // its queues stops servicing it, so a thread request for the
+                // queue it waits on can go to another thread (otherwise both
+                // wait for each other: dispatch_async_and_wait from inside a
+                // workloop's drain never returned).
+                let me = unsafe { super::sys::gettid() };
+                if kq.servicer && kq.servicer_tid == me {
+                    kq.servicer = false;
+                    kq.servicer_tid = 0;
+                }
             }
             if (err != 0 || c.flags & EV_RECEIPT != 0) && out.len() < nevents {
                 out.push(Kev {
