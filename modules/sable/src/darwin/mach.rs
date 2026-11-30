@@ -221,14 +221,6 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                 Err(_) => kr(KERN_INVALID_ADDRESS),
             }
         }
-        11 => {
-            // mach_vm_purgable_control(task, addr, control, *state): Sable never
-            // purges memory, so every region is (and was) nonvolatile
-            if a[3] != 0 {
-                wr32(a[3], 0);
-            }
-            kr(KERN_SUCCESS)
-        }
         15 => {
             // mach_vm_map(target, *addr, size, mask, flags, cur_prot)
             kr(vm_allocate(a[1], a[2], a[4] as u32, a[3]))
