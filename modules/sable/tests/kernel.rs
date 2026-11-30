@@ -1,0 +1,260 @@
+//! Stress and soak tests for the Darwin kernel personality (kqueue
+//! workloops, the workqueue, memory) with Apple's real runtime.
+//!
+//! The runtime and the SDK-built fixtures come from scripts/real-runtime.sh
+//! (or a lab box), as for tests/real_runtime.rs:
+//!   SABLE_SIM_ROOT      the simulator RuntimeRoot
+//!   SABLE_SIM_FIXTURES  directory with wlstress and wqstress
+//!                       (fixtures/sim/stress/*.c)
+//!   SABLE_SIM_APPS, SABLE_SIM_AGENT, SABLE_SIM_DEVICE_TYPE
+//!                       for the animation soak
+//! SABLE_REQUIRE_SIM=1 fails instead of skipping when they are absent.
+//! SABLE_STRESS_RUNS (default 16) sets how many wlstress runs, 4 at a time.
+//! The soak runs only with SABLE_SOAK_SECS set (600 for the 10-minute soak).
+#![cfg(all(target_os = "linux", target_arch = "aarch64"))]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn env_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+}
+
+fn skip(what: &str) {
+    assert!(
+        std::env::var("SABLE_REQUIRE_SIM").is_err(),
+        "SABLE_REQUIRE_SIM set but {what} are missing"
+    );
+    eprintln!("skipping: run scripts/real-runtime.sh to provide {what}");
+}
+
+fn tool(name: &str) -> Option<(PathBuf, PathBuf)> {
+    let (Some(root), Some(bins)) = (env_dir("SABLE_SIM_ROOT"), env_dir("SABLE_SIM_FIXTURES"))
+    else {
+        skip("the simulator runtime and stress fixtures");
+        return None;
+    };
+    let exe = bins.join(name);
+    if !exe.is_file() {
+        skip(&format!("the {name} fixture"));
+        return None;
+    }
+    Some((root, exe))
+}
+
+/// Run a fixture under `sable sim`; (exit status, stdout, stderr tail).
+fn run_tool(
+    root: &Path,
+    exe: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> (Option<i32>, String, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sable"))
+        .arg("sim")
+        .arg("--root")
+        .arg(root)
+        .arg(exe)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run sable sim");
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    let tail: Vec<&str> = err.lines().rev().take(12).collect();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
+    )
+}
+
+/// libdispatch's workloops under contention: async enqueues, contended
+/// dispatch_sync hand-offs, dispatch_async_and_wait, suspend/resume and a
+/// dispatch_workloop. Before the kqueue workloop model had owners, every run
+/// on a lab Graviton either stopped with "BUG IN LIBDISPATCH: Invalid wlh
+/// state" (SIGTRAP) or lost a wake and hung.
+#[test]
+fn workloop_stress_never_traps_or_hangs() {
+    let Some((root, exe)) = tool("wlstress") else {
+        return;
+    };
+    let runs: usize = std::env::var("SABLE_STRESS_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16);
+    let failures = std::sync::Mutex::new(Vec::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < runs {
+                    let (code, out, err) =
+                        run_tool(&root, &exe, &["4000"], Duration::from_secs(120));
+                    if code != Some(0) || !out.contains("wlstress ok") {
+                        failures
+                            .lock()
+                            .unwrap()
+                            .push(format!("exit {code:?}\nstdout: {out}\nstderr:\n{err}"));
+                    }
+                }
+            });
+        }
+    });
+    let f = failures.into_inner().unwrap();
+    assert!(
+        f.is_empty(),
+        "{} of {runs} wlstress runs failed:\n{}",
+        f.len(),
+        f.join("\n---\n")
+    );
+}
+
+/// Every worker thread libdispatch asks for arrives (WQOPS_QUEUE_REQTHREADS
+/// with a count): bringing up one of N left the root queue without workers
+/// for good, so async work on it never ran and dispatch_apply's helpers piled
+/// up (the animation memory leak).
+#[test]
+fn workqueue_thread_requests_all_arrive() {
+    let Some((root, exe)) = tool("wqstress") else {
+        return;
+    };
+    let (code, out, err) = run_tool(&root, &exe, &[], Duration::from_secs(300));
+    assert!(
+        code == Some(0) && out.contains("wqstress ok"),
+        "wqstress: exit {code:?}\nstdout: {out}\nstderr:\n{err}"
+    );
+}
+
+/// Anonymous private memory (kB) of a process: what grows when the guest or
+/// Sable leaks. File pages are left out: the runtime's are shared between
+/// phones on a real host, but private to the only process on a test box.
+fn anon_kb(pid: u32) -> Option<u64> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    s.lines()
+        .find(|l| l.starts_with("Anonymous:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// A SwiftUI app animating full screen for SABLE_SOAK_SECS keeps a flat
+/// anonymous USS after a minute of warm-up: least-squares slope under
+/// 16 kB/s and under 32 MB of growth. Before the workqueue fix it grew
+/// 4.4 MB/s and lab boxes ran out of memory.
+#[test]
+fn animation_soak_keeps_memory_flat() {
+    let Some(secs) = std::env::var("SABLE_SOAK_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    else {
+        eprintln!("skipping: set SABLE_SOAK_SECS (600 for the 10-minute soak)");
+        return;
+    };
+    let (Some(root), Some(apps), Some(dtype)) = (
+        env_dir("SABLE_SIM_ROOT"),
+        env_dir("SABLE_SIM_APPS"),
+        env_dir("SABLE_SIM_DEVICE_TYPE"),
+    ) else {
+        return skip("the simulator runtime, apps and device type");
+    };
+    let agent = std::env::var_os("SABLE_SIM_AGENT").map(PathBuf::from);
+    let Some(agent) = agent.filter(|a| a.is_file()) else {
+        return skip("the agent");
+    };
+    let app = std::env::var("SABLE_SOAK_APP").unwrap_or_else(|_| "SandboxDemo".into());
+    let exe = apps.join(format!("{app}.app")).join(&app);
+    let dir = std::env::temp_dir().join(format!("sable-soak-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("notify");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sable"))
+        .args(["sim", "--root"])
+        .arg(&root)
+        .arg("--device-type")
+        .arg(&dtype)
+        .arg("--agent")
+        .arg(&agent)
+        .arg("--frame-ring")
+        .arg(dir.join("ring"))
+        .arg("--frame-notify")
+        .arg(&fifo)
+        .arg(&exe)
+        .env("SIMCTL_CHILD_SABLE_AGENT_TEST_ANIMATION", "full")
+        .env("SABLE_EXIT_AFTER", (secs + 120).to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(dir.join("stderr")).unwrap(),
+        ))
+        .spawn()
+        .expect("run sable sim");
+    // drain frame notifications so the app never waits on them
+    let f2 = fifo.clone();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open(f2) {
+            let mut b = [0u8; 4096];
+            while f.read(&mut b).is_ok_and(|n| n > 0) {}
+        }
+    });
+    let warmup = 60;
+    let start = Instant::now();
+    let mut samples: Vec<(f64, f64)> = Vec::new();
+    while start.elapsed() < Duration::from_secs(warmup + secs) {
+        std::thread::sleep(Duration::from_secs(10));
+        if let Ok(Some(st)) = child.try_wait() {
+            let err = std::fs::read_to_string(dir.join("stderr")).unwrap_or_default();
+            panic!("{app} exited ({st}) during the soak:\n{err}");
+        }
+        let t = start.elapsed().as_secs_f64();
+        if t >= warmup as f64 {
+            samples.push((t, anon_kb(child.id()).expect("smaps_rollup") as f64));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let err = std::fs::read_to_string(dir.join("stderr")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        !err.contains("guest signal"),
+        "{app} faulted during the soak:\n{err}"
+    );
+    let n = samples.len() as f64;
+    assert!(n >= 3.0, "too few samples");
+    let (mt, mm) = (
+        samples.iter().map(|s| s.0).sum::<f64>() / n,
+        samples.iter().map(|s| s.1).sum::<f64>() / n,
+    );
+    let slope = samples.iter().map(|s| (s.0 - mt) * (s.1 - mm)).sum::<f64>()
+        / samples.iter().map(|s| (s.0 - mt).powi(2)).sum::<f64>();
+    let growth = samples.last().unwrap().1 - samples[0].1;
+    eprintln!(
+        "soak {app} {secs} s: anonymous USS {:.1} -> {:.1} MB, slope {slope:.1} kB/s",
+        samples[0].1 / 1024.0,
+        samples.last().unwrap().1 / 1024.0
+    );
+    assert!(
+        slope < 16.0 && growth < 32.0 * 1024.0,
+        "{app}: anonymous USS grows {slope:.1} kB/s ({:.1} MB over {secs} s)",
+        growth / 1024.0
+    );
+}
