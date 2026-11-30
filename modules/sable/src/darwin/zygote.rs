@@ -58,6 +58,7 @@ unsafe extern "C" {
     fn flock(fd: i32, op: i32) -> i32;
     fn setsid() -> i32;
     fn signal(sig: i32, h: usize) -> usize;
+    fn poll(fds: *mut c_void, n: u64, timeout: i32) -> i32;
 }
 
 #[repr(C)]
@@ -88,6 +89,19 @@ pub static SERVE: Mutex<Option<String>> = Mutex::new(None);
 static CONN: AtomicI32 = AtomicI32::new(-1);
 /// How long fork() took, seen from the child (ns).
 static FORK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Guest environment variables that differ per launch of one template (the
+/// phone's data container). A template reserves ENV_RESERVE bytes after each
+/// (loader.rs) and a child writes its own value there: they are only bytes
+/// on the stack until libSystem's initializer reads them, in the child.
+pub const PER_LAUNCH_ENV: &[&str] = &[
+    "HOME",
+    "CFFIXED_USER_HOME",
+    "TMPDIR",
+    "IPHONE_SHARED_RESOURCES_DIRECTORY",
+    "SIMULATOR_SHARED_RESOURCES_DIRECTORY",
+];
+pub const ENV_RESERVE: usize = 1024;
 
 pub fn serving() -> bool {
     SERVE.lock().unwrap().is_some()
@@ -172,6 +186,7 @@ struct Request {
     timing: bool,
     profile: Option<String>,
     t0_us: Option<String>,
+    home: Option<String>,
 }
 
 fn parse_request(b: &[u8]) -> Request {
@@ -192,6 +207,7 @@ fn parse_request(b: &[u8]) -> Request {
             "timing" => r.timing = v == "1",
             "profile" => r.profile = Some(v),
             "t0_us" => r.t0_us = Some(v),
+            "home" => r.home = Some(v),
             _ => {}
         }
     }
@@ -252,11 +268,35 @@ pub fn fork_point(at: ForkAt) {
     };
     // children are reaped by the kernel; clients learn their status directly
     unsafe { signal(SIGCHLD, SIG_IGN) };
-    log(&format!("zygote: template ready on {path}"));
+    let base = base_of(&path).to_string();
+    let _ = std::fs::write(
+        format!("{base}.pid"),
+        format!("{}\n", unsafe { sys::getpid() }),
+    );
+    let _ = std::fs::write(format!("{base}.used"), "");
+    let idle = idle_secs();
+    log(&format!(
+        "zygote: template ready on {path} (exits after {} s without a launch)",
+        idle
+    ));
     loop {
+        if idle > 0 {
+            let mut pfd = [listener.as_raw_fd() as u64 | (1u64 << 32)]; // fd, POLLIN
+            let ms = (idle * 1000).min(i32::MAX as u64) as i32;
+            let n = unsafe { poll(pfd.as_mut_ptr() as *mut c_void, 1, ms) };
+            if n == 0 {
+                log(&format!("zygote: no launch for {idle} s; template exits"));
+                for ext in ["sock", "pid", "used"] {
+                    let _ = std::fs::remove_file(format!("{base}.{ext}"));
+                }
+                super::exit(0);
+            }
+            let _ = &mut pfd;
+        }
         let Ok((stream, _)) = listener.accept() else {
             continue;
         };
+        let _ = std::fs::write(format!("{base}.used"), "");
         let (data, fds) = match recv_fds(stream.as_raw_fd()) {
             Ok(x) => x,
             Err(_) => continue,
@@ -318,6 +358,9 @@ fn child(stream: UnixStream, r: Request, fds: &[i32]) {
     }
     if let Some(d) = &r.cwd {
         let _ = std::env::set_current_dir(d);
+    }
+    if let Some(h) = &r.home {
+        set_home(h);
     }
     step("threads");
     super::thread::after_fork();
@@ -522,6 +565,131 @@ fn rewrite_guest_env(name: &str, value: &str) {
     }
 }
 
+/// This launch's data container: Sable's own SABLE_SIM_HOME (the sandbox
+/// and the agent's files use it) and the guest's HOME and friends.
+fn set_home(h: &str) {
+    unsafe { std::env::set_var("SABLE_SIM_HOME", h) };
+    let _ = std::fs::create_dir_all(format!("{h}/tmp"));
+    for k in PER_LAUNCH_ENV {
+        let v = if *k == "TMPDIR" {
+            format!("{h}/tmp/")
+        } else {
+            h.to_string()
+        };
+        set_guest_env(k, &v);
+    }
+}
+
+/// Replace `NAME=...` in the guest's environment strings in place with a new
+/// value of any length up to the string's room (the rest is zeroed).
+fn set_guest_env(name: &str, value: &str) {
+    let prefix = format!("{name}=");
+    for &(addr, room) in super::loader::ENV_STRINGS.lock().unwrap().iter() {
+        if !super::rd_bytes(addr, prefix.len().min(room)).starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        if prefix.len() + value.len() > room {
+            log(&format!(
+                "zygote: {name} ({} bytes) does not fit the template's {} bytes; the launch keeps the template's value",
+                value.len(),
+                room - prefix.len()
+            ));
+            return;
+        }
+        let mut b = value.as_bytes().to_vec();
+        b.resize(room - prefix.len() + 1, 0);
+        super::wr_bytes(addr + prefix.len() as u64, &b);
+    }
+}
+
+/// A template's files next to its socket: `KEY.pid`, `KEY.used` (touched on
+/// every launch), `KEY.log`, `KEY.lock`.
+fn base_of(sock: &str) -> &str {
+    sock.strip_suffix(".sock").unwrap_or(sock)
+}
+
+/// Seconds a template waits for a launch before it exits
+/// (SABLE_ZYGOTE_IDLE, default 1800; 0 waits forever).
+fn idle_secs() -> u64 {
+    std::env::var("SABLE_ZYGOTE_IDLE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1800)
+}
+
+/// Private memory of a process (USS, kB) from smaps_rollup.
+fn uss_kb(pid: i32) -> Option<u64> {
+    let t = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    let field = |k: &str| {
+        t.lines()
+            .find(|l| l.starts_with(k))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    Some(field("Private_Clean:") + field("Private_Dirty:"))
+}
+
+/// Keep the parked templates in DIR under SABLE_ZYGOTE_MAX_MB of private
+/// memory (default 512): stop the least recently used ones, never `keep`,
+/// and clear the files of templates that are gone.
+pub fn collect(dir: &str, keep: &str) {
+    let max_kb = std::env::var("SABLE_ZYGOTE_MAX_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(512)
+        * 1024;
+    let mut live: Vec<(std::time::SystemTime, String, i32, u64)> = vec![];
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(k) = name.strip_suffix(".pid") else {
+            continue;
+        };
+        let base = format!("{dir}/{k}");
+        let pid: i32 = std::fs::read_to_string(format!("{base}.pid"))
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let alive = pid > 0
+            && std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|c| c.windows(14).any(|w| w == b"--zygote-serve"));
+        if !alive {
+            for ext in ["sock", "pid", "used", "lock"] {
+                let _ = std::fs::remove_file(format!("{base}.{ext}"));
+            }
+            continue;
+        }
+        let used = std::fs::metadata(format!("{base}.used"))
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        live.push((used, k.to_string(), pid, uss_kb(pid).unwrap_or(0)));
+    }
+    let mut total: u64 = live.iter().map(|l| l.3).sum();
+    live.sort();
+    for (_, k, pid, kb) in live {
+        if total <= max_kb {
+            break;
+        }
+        if k == keep {
+            continue;
+        }
+        unsafe { kill(pid, 15) };
+        total = total.saturating_sub(kb);
+        let base = format!("{dir}/{k}");
+        for ext in ["sock", "pid", "used"] {
+            let _ = std::fs::remove_file(format!("{base}.{ext}"));
+        }
+        log(&format!(
+            "zygote: stopped template {k} ({} MB private) to keep parked templates under {} MB",
+            kb / 1024,
+            max_kb / 1024
+        ));
+    }
+}
+
 // ---- client ----
 
 /// Everything that changes the process before `main`: the template key.
@@ -553,7 +721,6 @@ fn key(args: &[String]) -> String {
                 || matches!(
                     k.as_str(),
                     "SABLE_SIM_ROOT"
-                        | "SABLE_SIM_HOME"
                         | "SABLE_SIM_HOST_LIBS"
                         | "SABLE_SIM_CACHE"
                         | "SABLE_SECCOMP"
@@ -598,7 +765,14 @@ extern "C" fn forward(sig: i32) {
 /// `sable sim --zygote DIR [options] EXE [ARGS]`: launch through a template.
 /// `template_args` are the arguments for the template (without per-launch
 /// options); `launch` the per-launch `key=value` settings.
-pub fn client(dir: &str, template_args: &[String], launch: &[(String, String)]) -> i32 {
+/// With `prewarm`, only make sure the template exists (build it if needed)
+/// and return.
+pub fn client(
+    dir: &str,
+    template_args: &[String],
+    launch: &[(String, String)],
+    prewarm: bool,
+) -> i32 {
     let _ = std::fs::create_dir_all(dir);
     let k = key(template_args);
     let sock = format!("{dir}/{k}.sock");
@@ -618,6 +792,11 @@ pub fn client(dir: &str, template_args: &[String], launch: &[(String, String)]) 
             "[sable] [timing] +{:.1} ms zygote: connected",
             t0.elapsed().as_secs_f64() * 1e3
         );
+    }
+    collect(dir, &k);
+    if prewarm {
+        println!("{sock}");
+        return 0;
     }
     let mut req = String::new();
     if let Ok(d) = std::env::current_dir() {

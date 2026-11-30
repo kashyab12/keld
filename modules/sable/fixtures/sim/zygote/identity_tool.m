@@ -16,6 +16,9 @@ int main(int argc, char **argv) {
         printf("uuid=%s\n", [[[NSUUID UUID] UUIDString] UTF8String]);
         printf("time=%ld\n", (long)tv.tv_sec);
         printf("args=%d\n", argc);
+        printf("home=%s\n", getenv("HOME"));
+        printf("nshome=%s\n", [NSHomeDirectory() UTF8String]);
+        printf("tmpdir=%s\n", getenv("TMPDIR"));
         // the main thread's dispatch queue and a worker still run
         dispatch_semaphore_t s = dispatch_semaphore_create(0);
         __block int worked = 0;

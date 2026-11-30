@@ -343,8 +343,10 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
 
     // strings at the very top
     let mut top = stack_hi - 0x10;
-    let mut put_str = |s: &str| -> u64 {
-        top -= s.len() as u64 + 1;
+    // `reserve` zero bytes after a string: room a zygote child uses to put
+    // its own value there (darwin/zygote.rs, per-launch homes)
+    let mut put_str = |s: &str, reserve: usize| -> u64 {
+        top -= (s.len() + 1 + reserve) as u64;
         super::wr_bytes(top, s.as_bytes());
         super::wr_bytes(top + s.len() as u64, &[0]);
         top
@@ -352,11 +354,27 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     let argv_p: Vec<u64> = argv
         .iter()
         .enumerate()
-        .map(|(i, a)| put_str(if i == 0 { &exe_path } else { a }))
+        .map(|(i, a)| put_str(if i == 0 { &exe_path } else { a }, 0))
         .collect();
-    let env_p: Vec<u64> = env.iter().map(|s| put_str(s)).collect();
-    *ENV_STRINGS.lock().unwrap() = env_p.iter().zip(&env).map(|(a, s)| (*a, s.len())).collect();
-    let apple_p: Vec<u64> = apple.iter().map(|s| put_str(s)).collect();
+    let template = super::zygote::serving();
+    let reserve = |s: &str| {
+        if template
+            && super::zygote::PER_LAUNCH_ENV
+                .iter()
+                .any(|k| s.starts_with(&format!("{k}=")))
+        {
+            super::zygote::ENV_RESERVE
+        } else {
+            0
+        }
+    };
+    let env_p: Vec<u64> = env.iter().map(|s| put_str(s, reserve(s))).collect();
+    *ENV_STRINGS.lock().unwrap() = env_p
+        .iter()
+        .zip(&env)
+        .map(|(a, s)| (*a, s.len() + reserve(s)))
+        .collect();
+    let apple_p: Vec<u64> = apple.iter().map(|s| put_str(s, 0)).collect();
     let mut words: Vec<u64> = vec![main_mh, argv_p.len() as u64];
     words.extend(&argv_p);
     words.push(0);
@@ -410,7 +428,8 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     trap::enter(&regs)
 }
 
-/// Guest environment strings on the initial stack: (address, length).
+/// Guest environment strings on the initial stack: (address, room for
+/// `NAME=value`, not counting the final NUL).
 pub static ENV_STRINGS: std::sync::Mutex<Vec<(u64, usize)>> = std::sync::Mutex::new(Vec::new());
 
 pub fn entropy() -> u64 {
