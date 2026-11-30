@@ -330,10 +330,11 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
             )
         } else {
             format!(
-                "running at {} lr={}{}",
+                "running at {} lr={}{} (sable: darwin::fault is at {:#x})",
                 describe(frame.pc()),
                 describe(frame.x(30)),
-                backtrace(frame.x(29), 40)
+                backtrace(frame.x(29), 40),
+                fault as *const () as usize
             )
         };
         log(&format!("watchdog: {s}"));

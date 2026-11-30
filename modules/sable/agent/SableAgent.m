@@ -643,6 +643,143 @@ static void sable_no_dictation_churn(void) {
     if (m) method_setImplementation(m, imp_implementationWithBlock(^(id me, id connection) {}));
 }
 
+// --- Liquid Glass on the software renderer ---
+// QuartzCore's CPU backend (CA::OGL::SWContext) lacks the texture functions
+// of glass: a layer whose filter it cannot run is left out, so the tab bar's
+// icons and labels (vibrantColorMatrix), its glass platter (a backdrop with
+// glassBackground over SDF shapes) and the selection lens did not appear, and
+// its backdrop sampling came out sheared. Without a GPU, Sable draws what
+// those layers stand for, from the same layer tree:
+//  - vibrantColorMatrix becomes a colorMatrix with the same matrix, under the
+//    same name, so UIKit's later "filters.vibrantColorMatrix..." updates land;
+//  - SDF layers (shapes for the glass shaders) are not drawn;
+//  - a backdrop is not sampled: a material backdrop (blur and color matrix)
+//    becomes a flat fill, its color matrix applied to white (a light-mode
+//    backdrop), and a glass backdrop draws nothing itself;
+//  - each glass shape (an SDF element that match-animates another layer, such
+//    as the tab bar platter) gives that layer a light fill, a hairline border
+//    and a soft shadow, as the glass shows on a white background.
+// The colors are the Simulator's own tab bar over white (iOS 27.2).
+static BOOL sable_glass_off;
+static id sable_color_matrix_like(id vibrant) {
+    id m = MSG(id, id)((id)objc_getClass("CAFilter"), sel_registerName("filterWithType:"), @"colorMatrix");
+    MSG(void, id)(m, sel_registerName("setName:"), [vibrant valueForKey:@"name"]);
+    id v = [vibrant valueForKey:@"inputColorMatrix"];
+    if (v) [m setValue:v forKey:@"inputColorMatrix"];
+    return m;
+}
+static NSArray *sable_soft_filters(NSArray *fs) {
+    if (!fs.count) return fs;
+    NSMutableArray *out = nil;
+    for (NSUInteger i = 0; i < fs.count; i++) {
+        id f = fs[i];
+        if ([f respondsToSelector:sel_registerName("type")] && [[f valueForKey:@"type"] isEqual:@"vibrantColorMatrix"]) {
+            if (!out) out = [fs mutableCopy];
+            out[i] = sable_color_matrix_like(f);
+        }
+    }
+    return out ?: fs;
+}
+// a color matrix (CAColorMatrix: 4 rows of 5 floats) applied to opaque white
+static CGColorRef sable_matrix_on_white(id value) {
+    float m[20] = {1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0};
+    if ([value isKindOfClass:NSData.class] && [value length] >= sizeof m) [value getBytes:m length:sizeof m];
+    else if ([value isKindOfClass:NSValue.class]) [value getValue:m size:sizeof m];
+    CGFloat c[4];
+    for (int r = 0; r < 4; r++) c[r] = fmin(1, fmax(0, m[r * 5] + m[r * 5 + 1] + m[r * 5 + 2] + m[r * 5 + 3] + m[r * 5 + 4]));
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGColorRef col = CGColorCreate(srgb, c);
+    CGColorSpaceRelease(srgb);
+    return col;
+}
+static void sable_backdrop_filters(CALayer *l, NSArray *fs) {
+    BOOL glass = NO;
+    id matrix = nil;
+    for (id f in fs) {
+        NSString *t = [f valueForKey:@"type"];
+        if ([t hasPrefix:@"glass"]) glass = YES;
+        if ([t isEqual:@"colorMatrix"] || [t isEqual:@"vibrantColorMatrix"]) matrix = [f valueForKey:@"inputColorMatrix"];
+    }
+    if ([l respondsToSelector:sel_registerName("setEnabled:")]) MSG(void, BOOL)(l, sel_registerName("setEnabled:"), NO);
+    if (!glass && matrix) {
+        CGColorRef c = sable_matrix_on_white(matrix);
+        l.backgroundColor = c;
+        CGColorRelease(c);
+    }
+}
+static void sable_glass_shape(CALayer *shape) {
+    if (!shape || shape.bounds.size.height <= 0) return;
+    CGFloat w = shape.bounds.size.width, h = shape.bounds.size.height;
+    shape.backgroundColor = [UIColor colorWithWhite:252 / 255.0 alpha:1].CGColor;
+    shape.cornerRadius = MIN(w, h) / 2;
+    shape.cornerCurve = kCACornerCurveContinuous;
+    shape.borderWidth = 2 / sable_device().scale;
+    shape.borderColor = [UIColor colorWithWhite:0 alpha:0.09].CGColor;
+    shape.shadowColor = UIColor.blackColor.CGColor;
+    shape.shadowOpacity = 0.06;
+    shape.shadowRadius = 8;
+    shape.shadowOffset = CGSizeMake(0, 2);
+}
+static void sable_glass_fallback(void) {
+    if (getenv("SABLE_VDISPLAY") || getenv("SABLE_GLASS_OFF")) { sable_glass_off = YES; return; }
+    // filters on any layer
+    Method m = class_getInstanceMethod(CALayer.class, @selector(setFilters:));
+    __block void (*set_filters)(id, SEL, NSArray *) = (void (*)(id, SEL, NSArray *))method_getImplementation(m);
+    Class backdrop = objc_getClass("CABackdropLayer");
+    method_setImplementation(m, imp_implementationWithBlock(^(CALayer *me, NSArray *fs) {
+        if (backdrop && [me isKindOfClass:backdrop]) {
+            sable_backdrop_filters(me, fs);
+            set_filters(me, @selector(setFilters:), nil);
+            return;
+        }
+        set_filters(me, @selector(setFilters:), sable_soft_filters(fs));
+    }));
+    // SDF shapes are inputs of the glass shaders, not drawn themselves
+    Class sdf = objc_getClass("CASDFLayer");
+    if (sdf) {
+        Method h = class_getInstanceMethod(sdf, @selector(setHidden:));
+        __block void (*set_hidden)(id, SEL, BOOL) = (void (*)(id, SEL, BOOL))method_getImplementation(h);
+        class_addMethod(sdf, @selector(setHidden:), imp_implementationWithBlock(^(id me, BOOL hide) {
+            set_hidden(me, @selector(setHidden:), YES);
+        }), method_getTypeEncoding(h));
+        Method in = class_getInstanceMethod(sdf, @selector(init));
+        __block id (*init_imp)(id, SEL) = (id (*)(id, SEL))method_getImplementation(in);
+        class_addMethod(sdf, @selector(init), imp_implementationWithBlock(^id(id me) {
+            id r = init_imp(me, @selector(init));
+            set_hidden(r, @selector(setHidden:), YES);
+            return r;
+        }), method_getTypeEncoding(in));
+    }
+    // glass shapes: an SDF element matching another layer's bounds
+    Class element = objc_getClass("CASDFElementLayer");
+    if (element) {
+        Method a = class_getInstanceMethod(CALayer.class, @selector(addAnimation:forKey:));
+        __block void (*add)(id, SEL, id, NSString *) = (void (*)(id, SEL, id, NSString *))method_getImplementation(a);
+        class_addMethod(element, @selector(addAnimation:forKey:), imp_implementationWithBlock(^(CALayer *me, CAAnimation *anim, NSString *key) {
+            add(me, @selector(addAnimation:forKey:), anim, key);
+            if ([key isEqual:@"match-bounds"] && [anim respondsToSelector:sel_registerName("sourceLayer")])
+                sable_glass_shape([(id)anim valueForKey:@"sourceLayer"]);
+        }), method_getTypeEncoding(a));
+    }
+}
+
+// SABLE_AGENT_TRACE_UPDATE_TIME=1 (debugging): log UIKit's update-cycle model time
+static void sable_trace_update_time(void) {
+    if (!getenv("SABLE_AGENT_TRACE_UPDATE_TIME")) return;
+    double (*model)(void) = dlsym(RTLD_DEFAULT, "_UIUpdateModelMediaTime");
+    void *cur = dlsym(RTLD_DEFAULT, "_UIUpdateCurrentTiming");
+    sable_log([NSString stringWithFormat:@"update time: model fn %p, current timing fn %p", model, cur]);
+    if (!model) return;
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(t, DISPATCH_TIME_NOW, NSEC_PER_SEC / 2, 0);
+    dispatch_source_set_event_handler(t, ^{
+        sable_log([NSString stringWithFormat:@"update time: model %.3f now %.3f", model(), CACurrentMediaTime()]);
+    });
+    dispatch_resume(t);
+    static id keep;
+    keep = t;
+}
+
 static void sable_display_links(void) {
     Class base = objc_getClass("CADisplayLink");
     if (!base || getenv("SABLE_VDISPLAY")) return; // with a display server, CADisplayLink is real
@@ -752,6 +889,57 @@ static id sable_vmain_display(id self, SEL _cmd) {
     sable_make_virtual_display();
     return sable_main_display_orig(self, _cmd);
 }
+// UIKit's update scheduler paces frames by a frame source for the main
+// display: +[_UIUpdateTarget targetWithCADisplay:[CADisplay mainDisplay]] and
+// its CADynamicFrameRateSource. With no display it had no target, so every
+// update ran with a model time of 0 (_UIUpdateSetCurrentTiming never ran):
+// UIKit's springs (the tab bar's lens) never advanced and the update sequence
+// re-ran without end on the first tab press. UIKit's scheduler gets the
+// placeholder display, whose CADynamicFrameRateSource answers from the frame
+// grid (SABLE_REFRESH_RATE) instead of a render server.
+static id sable_display_placeholder(void);
+static double sable_frame_grid_after(double t) {
+    double d = 1.0 / env_double("SABLE_REFRESH_RATE", 60);
+    return (floor(t / d) + 1) * d;
+}
+static id sable_main_display_for_uikit(id self, SEL _cmd) {
+    // only for UIKit's own frame scheduling: callers in UIKitCore
+    void *ret = __builtin_return_address(0);
+    Dl_info info;
+    if (ret && dladdr(ret, &info) && info.dli_fname && strstr(info.dli_fname, "/UIKitCore")) return sable_display_placeholder();
+    return nil;
+}
+// an init method: consumes the receiver, returns it retained (NSObject's -init is the identity)
+static id sable_frame_source_init(__attribute__((ns_consumed)) id self, SEL _cmd, id display) __attribute__((ns_returns_retained));
+static id sable_frame_source_init(__attribute__((ns_consumed)) id self, SEL _cmd, id display) { return self; }
+static double sable_fs_deadline(__unsafe_unretained id self, SEL _cmd) { return sable_frame_grid_after(CACurrentMediaTime()); }
+static double sable_fs_deadline_after(__unsafe_unretained id self, SEL _cmd, double t) { return sable_frame_grid_after(fmax(t, CACurrentMediaTime())); }
+static void sable_fs_ignore(__unsafe_unretained id self, SEL _cmd, ...) {}
+static BOOL sable_fs_no(__unsafe_unretained id self, SEL _cmd) { return NO; }
+static void sable_update_frame_source(void) {
+    if (getenv("SABLE_NO_UPDATE_FRAME_SOURCE")) return;
+    Class c = objc_getClass("CADisplay");
+    Method mm = class_getClassMethod(c, sel_registerName("mainDisplay"));
+    if (mm) method_setImplementation(mm, (IMP)sable_main_display_for_uikit);
+    Class fs = objc_getClass("CADynamicFrameRateSource");
+    if (!fs) return;
+    struct { const char *sel; IMP imp; } m[] = {
+        {"commitDeadline", (IMP)sable_fs_deadline},
+        {"commitDeadlineAfterTimestamp:", (IMP)sable_fs_deadline_after},
+        {"setPaused:", (IMP)sable_fs_ignore},
+        {"isPaused", (IMP)sable_fs_no},
+        {"shiftFramePhaseBy:", (IMP)sable_fs_ignore},
+        {"setHighFrameRateReasons:count:", (IMP)sable_fs_ignore},
+        {"setPreferredFrameRateRange:", (IMP)sable_fs_ignore},
+    };
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) {
+        Method x = class_getInstanceMethod(fs, sel_registerName(m[i].sel));
+        if (x) method_setImplementation(x, m[i].imp);
+    }
+    Method in = class_getInstanceMethod(fs, sel_registerName("initWithDisplay:"));
+    if (in) method_setImplementation(in, (IMP)sable_frame_source_init);
+}
+
 static void sable_cadisplay(void) {
     Class c = objc_getClass("CADisplay");
     Method m = class_getClassMethod(c, sel_registerName("displays"));
@@ -763,6 +951,7 @@ static void sable_cadisplay(void) {
     }
     if (m) method_setImplementation(m, (IMP)sable_no_displays);
     if (mm) method_setImplementation(mm, (IMP)sable_no_display);
+    sable_update_frame_source();
 }
 
 
@@ -801,6 +990,7 @@ static void sable_config_display(void) {
 // --- 2. CPU frames ---
 static size_t sable_w, sable_h;
 static uint8_t *sable_pixels, *sable_last;
+static size_t sable_stride; // bytes per row of sable_pixels
 static CGContextRef sable_ctx;
 static unsigned long sable_frames;
 
@@ -814,6 +1004,124 @@ static UIWindow *sable_key_window(void) {
     return nil;
 }
 
+
+// SABLE_AGENT_DUMP_LAYERS=SECONDS[,MIN_Y]: log the key window's layer tree
+// (class, frame in window points, opacity, filters, contents) for layers
+// reaching below MIN_Y, SECONDS after launch (debugging aid; also on the real
+// Simulator, to compare).
+static void sable_dump_layer(CALayer *l, CALayer *root, int depth, double min_y, NSMutableString *out) {
+    CGRect r = [l convertRect:l.bounds toLayer:root];
+    if (CGRectGetMaxY(r) >= min_y || depth < 2) {
+        NSMutableString *x = [NSMutableString string];
+        if (l.hidden) [x appendString:@" HIDDEN"];
+        if (l.opacity != 1) [x appendFormat:@" opacity=%.2f", l.opacity];
+        NSString *(^fl)(NSArray *) = ^NSString *(NSArray *fs) {
+            NSMutableArray *a = [NSMutableArray array];
+            for (id f in fs) {
+                id type = [f respondsToSelector:sel_registerName("type")] ? [f valueForKey:@"type"] : nil;
+                id name = [f respondsToSelector:sel_registerName("name")] ? [f valueForKey:@"name"] : nil;
+                [a addObject:[NSString stringWithFormat:@"%@:%@:%@", [f class], type, name]];
+            }
+            return [a componentsJoinedByString:@"|"];
+        };
+        if (l.filters.count) [x appendFormat:@" filters=%@", fl(l.filters)];
+        if (l.backgroundFilters.count) [x appendFormat:@" bgfilters=%@", fl(l.backgroundFilters)];
+        if (l.compositingFilter) [x appendFormat:@" compositing=%@", l.compositingFilter];
+        if (l.contents) [x appendFormat:@" contents=%@", [l.contents class]];
+        if (l.backgroundColor) [x appendFormat:@" bg=%@", [UIColor colorWithCGColor:l.backgroundColor]];
+        if (l.mask) [x appendFormat:@" mask=%@", [l.mask class]];
+        if (l.cornerRadius) [x appendFormat:@" radius=%.1f", l.cornerRadius];
+        if (l.shadowOpacity) [x appendFormat:@" shadow=%.2f", l.shadowOpacity];
+        if (getenv("SABLE_AGENT_DUMP_PROPS") && strstr(object_getClassName(l), getenv("SABLE_AGENT_DUMP_PROPS"))) {
+            for (Class c = [l class]; c && c != [CALayer class]; c = class_getSuperclass(c)) {
+                unsigned n = 0;
+                objc_property_t *ps = class_copyPropertyList(c, &n);
+                for (unsigned i = 0; i < n; i++) {
+                    NSString *k = @(property_getName(ps[i]));
+                    id v = nil;
+                    @try { v = [l valueForKey:k]; } @catch (id e) { v = @"?"; }
+                    [x appendFormat:@" %@=%@", k, [[v description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "]];
+                }
+                free(ps);
+            }
+        }
+        if (l.animationKeys.count) {
+            [x appendFormat:@" anims=%@", [l.animationKeys componentsJoinedByString:@","]];
+            CALayer *pl = l.presentationLayer;
+            if (pl) [x appendFormat:@" presentation=%@", NSStringFromCGRect([pl convertRect:pl.bounds toLayer:root.presentationLayer ?: root])];
+            for (NSString *k in l.animationKeys) {
+                CAAnimation *a = [l animationForKey:k];
+                if ([a isKindOfClass:CABasicAnimation.class])
+                    [x appendFormat:@" [%@ %@ from=%@ to=%@ by=%@ additive=%d dur=%.2f fill=%@]", k, ((CABasicAnimation *)a).keyPath, ((CABasicAnimation *)a).fromValue,
+                                    ((CABasicAnimation *)a).toValue, ((CABasicAnimation *)a).byValue, (int)((CABasicAnimation *)a).additive, a.duration, a.fillMode];
+                else if ([a respondsToSelector:sel_registerName("sourceLayer")]) {
+                    CALayer *src = [(id)a valueForKey:@"sourceLayer"];
+                    [x appendFormat:@" [%@ %@ source=%@(%@) %@ radius=%.1f]", k, [a class], [src class], [src.delegate class],
+                                    NSStringFromCGRect([src convertRect:src.bounds toLayer:root]), src.cornerRadius];
+                } else
+                    [x appendFormat:@" [%@ %@]", k, [a class]];
+            }
+        }
+        if ([l isKindOfClass:objc_getClass("CAPortalLayer")]) {
+            CALayer *src = [l valueForKey:@"sourceLayer"];
+            [x appendFormat:@" source=%@(%@) hidesSource=%@ sourceFrame=%@ sourceSuper=%@", [src class], [src.delegate class], [l valueForKey:@"hidesSourceLayer"],
+                            NSStringFromCGRect([src convertRect:src.bounds toLayer:root]), [src.superlayer.delegate class]];
+            if (getenv("SABLE_AGENT_DUMP_PORTALS") && src) {
+                NSMutableString *sub = [NSMutableString string];
+                sable_dump_layer(src, root, depth + 4, -1e9, sub);
+                [x appendFormat:@"\n%*s[portal source tree]\n%@", depth * 2 + 4, "", sub];
+            }
+        }
+        id d = l.delegate;
+        [out appendFormat:@"%*s%@ %@%@%@\n", depth * 2, "", [l class], NSStringFromCGRect(r), d ? [NSString stringWithFormat:@" (%@)", [d class]] : @"", x];
+    }
+    for (CALayer *c in l.sublayers) sable_dump_layer(c, root, depth + 1, min_y, out);
+    if (l.mask && depth < 40) { [out appendFormat:@"%*s[mask of %@]\n", depth * 2 + 2, "", [l class]]; sable_dump_layer(l.mask, root, depth + 2, -1e9, out); }
+}
+static void sable_dump_layers_later(void) {
+    const char *v = getenv("SABLE_AGENT_DUMP_LAYERS");
+    if (!v) return;
+    double secs = atof(v), min_y = strchr(v, ',') ? atof(strchr(v, ',') + 1) : -1e9;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIWindow *w = sable_key_window();
+        // SABLE_AGENT_HIDE_LAYERS=Class,Class: hide those layers first (experiment)
+        const char *hide = getenv("SABLE_AGENT_HIDE_LAYERS");
+        if (hide && w) {
+            NSArray *names = [@(hide) componentsSeparatedByString:@","];
+            NSMutableArray *todo = [NSMutableArray arrayWithObject:w.layer];
+            while (todo.count) {
+                CALayer *l = todo.lastObject;
+                [todo removeLastObject];
+                if ([names containsObject:NSStringFromClass([l class])] || [names containsObject:NSStringFromClass([l.delegate class])]) {
+                    l.hidden = YES;
+                    sable_log([NSString stringWithFormat:@"hid %@ (%@)", [l class], [l.delegate class]]);
+                }
+                [todo addObjectsFromArray:l.sublayers ?: @[]];
+            }
+        }
+        // SABLE_AGENT_STRIP_FILTERS=type,type: drop those filters first (experiment)
+        const char *strip = getenv("SABLE_AGENT_STRIP_FILTERS");
+        if (strip && w) {
+            NSArray *types = [@(strip) componentsSeparatedByString:@","];
+            NSMutableArray *todo = [NSMutableArray arrayWithObject:w.layer];
+            while (todo.count) {
+                CALayer *l = todo.lastObject;
+                [todo removeLastObject];
+                for (NSString *k in @[ @"filters", @"backgroundFilters" ]) {
+                    NSArray *fs = [l valueForKey:k];
+                    if (!fs.count) continue;
+                    NSMutableArray *keep = [NSMutableArray array];
+                    for (id f in fs) if (![types containsObject:[f valueForKey:@"type"] ?: @""]) [keep addObject:f];
+                    if (keep.count != fs.count) [l setValue:keep.count ? keep : nil forKey:k];
+                }
+                [todo addObjectsFromArray:l.sublayers ?: @[]];
+            }
+        }
+        NSMutableString *out = [NSMutableString string];
+        if (w) sable_dump_layer(w.layer, w.layer, 0, min_y, out);
+        sable_log([NSString stringWithFormat:@"layers of %@:\n%@", w, out]);
+    });
+}
 
 // --- QuartzCore's own compositor on its CPU backend (SABLE_RENDERER=ca) ---
 // The render server's renderer (CA::OGL) has a software context
@@ -867,7 +1175,7 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     if (set_cs) set_cs(ogl, *(CGColorSpaceRef *)(priv + 72) ?: srgb);
     *(uint16_t *)((char *)octx + 1480) |= (uint16_t)env_double("SABLE_CA_F1480", 4);
     if (set_flags) set_flags(ogl, *(uint32_t *)(priv + 88) | (uint32_t)env_double("SABLE_CA_FEATURES", 3)); // bit 0: top-down rows, bit 1: top-down textures
-    set_dest(ogl, pixels, (long)(w * 4), 32, NULL, 0, 0, 0, (int)w, (int)h);
+    set_dest(ogl, pixels, (long)sable_stride, 32, NULL, 0, 0, 0, (int)w, (int)h);
     // The display's side, as the system compositor does it: our own context
     // whose root scales points to pixels and hosts the app window's context.
     CALayer *root = [CALayer layer];
@@ -1122,10 +1430,11 @@ static void sable_render(void) {
         sable_h = (size_t)sable_device().ph;
         // tell Sable the screen, for input bounds (points)
         sable_call(5, (long)sable_w, (long)sable_h, (long)(scale * 1000), 0); // display()
-        sable_pixels = calloc(sable_w * sable_h, 4);
-        sable_last = calloc(sable_w * sable_h, 4);
+        sable_stride = sable_w * 4;
+        sable_pixels = calloc(sable_stride * sable_h, 1);
+        sable_last = calloc(sable_stride * sable_h, 1);
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        sable_ctx = CGBitmapContextCreate(sable_pixels, sable_w, sable_h, 8, sable_w * 4, cs,
+        sable_ctx = CGBitmapContextCreate(sable_pixels, sable_w, sable_h, 8, sable_stride, cs,
                                           kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
         CGColorSpaceRelease(cs);
     }
@@ -1171,9 +1480,9 @@ static void sable_render(void) {
             }
             CGRect px = CGRectIntegral(dirty);
             sable_schedule_next_frame();
-            long n = sable_frames ? sable_call8(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)(sable_w * 4), (long)px.origin.x,
+            long n = sable_frames ? sable_call8(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)sable_stride, (long)px.origin.x,
                                                 (long)px.origin.y, (long)px.size.width, (long)px.size.height)
-                                  : sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)(sable_w * 4));
+                                  : sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)sable_stride);
             sable_frames++;
             if (sable_frames == 1) {
                 sable_log([NSString stringWithFormat:@"first frame presented at %.0f ms (#%ld, %zux%zu, ca renderer)", sable_ms(), n, sable_w, sable_h]);
@@ -1242,11 +1551,11 @@ static void sable_render(void) {
     [CATransaction commit];
     last_seed = sable_commit_seed(); // after our own (empty) commit
     CGContextRestoreGState(sable_ctx);
-    BOOL same = sable_frames && !memcmp(sable_pixels, sable_last, sable_w * sable_h * 4);
+    BOOL same = sable_frames && !memcmp(sable_pixels, sable_last, sable_stride * sable_h);
     render_s += CACurrentMediaTime() - t0;
     if (same) return;
-    memcpy(sable_last, sable_pixels, sable_w * sable_h * 4);
-    long n = sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)(sable_w * 4));
+    memcpy(sable_last, sable_pixels, sable_stride * sable_h);
+    long n = sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)sable_stride);
     sable_frames++;
     if (sable_frames == 1) {
         sable_log([NSString stringWithFormat:@"first frame presented at %.0f ms (#%ld, %zux%zu)", sable_ms(), n, sable_w, sable_h]);
@@ -2077,6 +2386,7 @@ static void sable_no_dictation(void) {
 __attribute__((constructor)) static void sable_agent_init(void) {
     sable_log([NSString stringWithFormat:@"loaded at %.0f ms", sable_ms()]);
     sable_trace_getter();
+    sable_dump_layers_later();
     if (!getenv("SABLE_AGENT_HOST")) {
         // On the real Simulator (for comparisons) the agent only observes
         // (SABLE_AGENT_PROBE) or replays touches (SABLE_AGENT_INPUT).
@@ -2102,6 +2412,8 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     sable_cadisplay();
     sable_display_links();
     sable_no_dictation_churn();
+    sable_glass_fallback();
+    sable_trace_update_time();
     sable_display_corners();
     sable_launch_context();
     __block BOOL done = NO;
