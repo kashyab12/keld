@@ -358,14 +358,15 @@ pub fn private_destination(ip: IpAddr) -> bool {
                 return v4(m);
             }
             let segments = a.segments();
-            // Both NAT64 prefixes can carry an IPv4 destination in the low 32 bits.
-            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || segments[..3] == [0x64, 0xff9b, 1] {
+            // Only the well-known /96 specifies the embedded IPv4 layout here.
+            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
                 let bytes = a.octets();
                 return v4(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]));
             }
             let s0 = segments[0];
             a.is_loopback()
                 || a.is_unspecified()
+                || segments[..3] == [0x64, 0xff9b, 1] // local-use translation (RFC 8215)
                 || (s0 & 0xffc0) == 0xfe80 // link-local
                 || (s0 & 0xfe00) == 0xfc00 // ULA
                 || (s0 & 0xff00) == 0xff00 // multicast
@@ -1359,6 +1360,7 @@ mod tests {
             "64:ff9b::a9fe:a9fe",
             "64:ff9b::a00:2",
             "64:ff9b:1:1234:5678:9abc:a00:2",
+            "64:ff9b:1:1234:5678:9abc:808:808",
         ] {
             assert!(private_destination(a.parse().unwrap()), "{a}");
         }
@@ -1369,7 +1371,6 @@ mod tests {
             "2606:4700::1111",
             "8.8.8.8",
             "64:ff9b::808:808",
-            "64:ff9b:1:1234:5678:9abc:808:808",
             "64:ff9b:2::a00:2",
         ] {
             assert!(!private_destination(a.parse().unwrap()), "{a}");
