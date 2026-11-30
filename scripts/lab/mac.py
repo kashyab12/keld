@@ -167,18 +167,41 @@ def quiet(lab, st, below=1.5, minutes=15):
                 f'awk "BEGIN{{exit !($l < {below})}}" && break; sleep 10; done; sysctl -n vm.loadavg', check=False)
 
 
-def sim_baseline(lab, st, ns):
+def sim_baseline(lab, st, ns, timeout_s=1800):
     """scripts/baselines/sim_baseline.py (FirstFrame on N Simulators, simbench) on the quiet host."""
     if not ns:
         return ''
     env = 'export MAKO_THREAD_DATA_DIR=$HOME/lab/out SIM_BUILD_DIR=$HOME/lab/out/baselines; '
-    sh(lab, st, env + 'cd ~/lab/src && mkdir -p $SIM_BUILD_DIR/build && scripts/make-firstframe-app.sh $SIM_BUILD_DIR/build >/dev/null '
-                '&& [ -x $SIM_BUILD_DIR/bin/simbench ] || scripts/baselines/simbench/build.sh >/dev/null', stream=True)
-    quiet(lab, st)
-    out = sh(lab, st, env + 'cd ~/lab/src && python3 scripts/baselines/sim_baseline.py ' + ' '.join(ns.split(',')) +
-             ' --settle 60 --load-limit 3 --max-n 16 2>&1 | tail -40', check=False).decode()
+    # simbench: AXe's prebuilt FBSimulatorControl needs a matching Swift; if it doesn't build here, copy a built one to
+    # ~/lab/out/baselines/bin (and add the Frameworks rpath). A failure is reported, not fatal.
+    rc = sh(lab, st, env + 'cd ~/lab/src && mkdir -p $SIM_BUILD_DIR/build && scripts/make-firstframe-app.sh $SIM_BUILD_DIR/build >/dev/null '
+                     '&& { [ -x $SIM_BUILD_DIR/bin/simbench ] || scripts/baselines/simbench/build.sh >/dev/null; }', check=False, stream=True)
+    if rc:
+        return 'sim_baseline.py not run: simbench did not build (see scripts/baselines/simbench/build.sh)'
+    # One sim_baseline.py run per N, each under a hard alarm (perl: macOS has no timeout(1)), so a hang
+    # can't hold the host. Progress goes to ~/lab/out/sim-sweep.log on the Mac as it happens; the sweep
+    # stops at the first N that times out, fails or no longer holds the target. Each N's Simulators are
+    # deleted by sim_baseline.py itself; after a timeout, by the ledger.
+    log = '$HOME/lab/out/sim-sweep.log'
+    out = []
+    for n in [int(v) for v in ns.split(',') if v]:
+        quiet(lab, st)
+        rc = sh(lab, st, env + f'cd ~/lab/src && echo "== N={n} start $(date -u +%FT%TZ)" >> {log}; '
+                f'perl -e \'alarm shift; exec @ARGV\' {timeout_s} python3 scripts/baselines/sim_baseline.py {n} '
+                f'--settle 60 --load-limit 3 --max-n {n} >> {log} 2>&1; rc=$?; echo "== N={n} exit $rc $(date -u +%FT%TZ)" >> {log}; exit $rc',
+                check=False, stream=True)
+        if rc:
+            sh(lab, st, 'for u in $(grep -ohE "[0-9A-F-]{36}" ~/lab/out/baselines/created-simulators.txt 2>/dev/null | sort -u); do '
+                        'xcrun simctl shutdown $u >/dev/null 2>&1; xcrun simctl delete $u >/dev/null 2>&1; done', check=False)
+            out.append(f'N={n}: stopped (exit {rc}{", timed out after " + str(timeout_s) + " s" if rc in (142, 14) else ""})')
+            break
+        last = sh(lab, st, 'f=$(ls -td ~/lab/out/baselines/sim/*/ | head -1)n' + str(n) + '.json; '
+                           'python3 -c "import json,sys;print(json.load(open(sys.argv[1]))[\'holds_target\'])" $f', check=False).decode().strip()
+        out.append(f'N={n}: holds target {last}')
+        if last != 'True':
+            break
     table = sh(lab, st, env + 'cd ~/lab/src && python3 scripts/baselines/sim_table.py 2>&1 | tail -30', check=False).decode()
-    return out + '\n' + table
+    return '\n'.join(out) + '\n' + table
 
 
 def sim_bar(lab, st):
@@ -211,6 +234,7 @@ echo "phone_processes $(pgrep -P $pids | wc -l | tr -d ' ')"
 def bar_mac(lab, o, st):
     import bar_suite
     provision(lab, st)
+    sh(lab, st, 'limactl start sable >/dev/null 2>&1; limactl list | tail -1')
     sha = vm_prepare(lab, st, o)
     lab.log('Sable in the VM first; the Simulator after, on a quiet host')
     bar_suite.push_runner(lab, {**st, 'user': 'ec2-user'}, where='~/lab/bin')
@@ -234,3 +258,14 @@ def bar_mac(lab, o, st):
           f'Sable above ran in a Lima VM (vz, 8 vCPUs, 16 GiB) on this host.', '', '```', sim.strip(), '```', '', '### scripts/baselines/sim_baseline.py (FirstFrame, N Simulators)', '', '```', base.strip()[-6000:], '```', '']
     st = {**st, 'synced': {'sha': sha}}
     return bar_suite.report(lab, 'mac', st, res, extra={'simulator': sim, 'sim_baseline': base, 'markdown': md})
+
+
+def sim_sweep(o, lab):
+    """`lab simsweep`: only the Simulator sweep, each N under a hard timeout; the VM is stopped for it
+    and started again after. Progress: ~/lab/out/sim-sweep.log on the Mac host."""
+    st = lab.load('mac')
+    sh(lab, st, 'limactl stop sable >/dev/null 2>&1', check=False)
+    try:
+        print(sim_baseline(lab, st, o.ns, o.timeout))
+    finally:
+        sh(lab, st, 'limactl start sable >/dev/null 2>&1', check=False)

@@ -1,0 +1,32 @@
+{
+ "mode": "fc-blk",
+ "n": 32,
+ "ready": 32,
+ "results": 32,
+ "mem_mib_per_vm": 1024,
+ "runtime_device": "virtio-blk",
+ "boot_to_first_frame_s_median": 3.25,
+ "app_first_frame_in_guest_s_median": 1.987,
+ "fps_median": 59.0,
+ "frame_ms_p50": 16.86,
+ "frame_ms_p99": 23.35,
+ "tap_ms_p50": 14.11,
+ "tap_ms_p99": 62.35,
+ "guest_app_pss_mb_median": 434.4,
+ "guest_used_mb_median": 380.5,
+ "vmm_pss_mb_median": 666.6,
+ "vmm_rss_mb_median": 668.9,
+ "host_used_mb_0": 1684,
+ "host_used_mb_n": 23574,
+ "host_mb_per_customer": 684.0,
+ "loadavg": [
+  "9.51",
+  "4.35",
+  "2.02"
+ ],
+ "failed": [],
+ "instance_type": "c7g.metal",
+ "usd_per_hour": 2.312,
+ "commit": "4d6a29e9aa0db919fbf7c2bf468b1c03820555b1",
+ "region": "us-east-2"
+}

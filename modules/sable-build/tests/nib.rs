@@ -139,10 +139,37 @@ fn showcase_storyboard_matches_ibtool_layout() {
             "Info.plist",
             "UITabBarController-tbc-00-ctl.nib",
             "UIViewController-dtl-00-vcl.nib",
+            "UIViewController-ref-01-det.nib",
             "ctl-00-vcl-view-ctv-00-viw.nib",
             "dtl-00-vcl-view-dtv-00-viw.nib",
             "lst-00-tvc-view-tbl-00-viw.nib",
+            "stc-00-tvc-view-stt-00-tbl.nib",
         ]
+    );
+    // Static cells: one data source holding sections of rows, cells inline.
+    let settings = decode(&std::fs::read(out.join("stc-00-tvc-view-stt-00-tbl.nib")).unwrap());
+    for c in [
+        "UITableViewDataSource",
+        "UITableViewSection",
+        "UITableViewRow",
+        "UITableViewLabel",
+    ] {
+        assert!(
+            settings.0.contains(&c.to_string()),
+            "{c} missing from the static table nib"
+        );
+    }
+    let raw = std::fs::read(out.join("stc-00-tvc-view-stt-00-tbl.nib")).unwrap();
+    assert!(String::from_utf8_lossy(&raw).contains("staticDataSource"));
+    // Storyboard references: placeholders, resolved through Info.plist.
+    let reference = decode(&std::fs::read(out.join("UIViewController-ref-01-det.nib")).unwrap()).0;
+    assert!(reference.contains(&"UIStoryboardViewControllerPlaceholder".to_string()));
+    let info = std::fs::read(out.join("Info.plist")).unwrap();
+    let info = String::from_utf8_lossy(&info);
+    assert!(
+        info.contains("UIViewControllerIdentifiersToExternalStoryboardReferences")
+            && info.contains("UIReferencedControllerIdentifier")
+            && info.contains("More")
     );
     for n in names(&out).iter().filter(|n| n.ends_with(".nib")) {
         let (classes, _) = decode(&std::fs::read(out.join(n)).unwrap());

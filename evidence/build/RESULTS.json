@@ -358,21 +358,21 @@
   "diff": {
    "fraction": 0.000484
   },
-  "kind": "UIKit storyboards, xib, asset catalog (original)",
+  "kind": "UIKit storyboards, static table cells, storyboard references, xib, asset catalog (original)",
   "license": "MIT (this repository)",
   "linux": {
    "bundle_id": "dev.sable.corpus.StoryboardShowcase",
-   "incremental": 1.82,
+   "incremental": 0.46,
    "ok": true,
-   "seconds": 3.46,
+   "seconds": 1.16,
    "touched": "StoryboardShowcase/AppDelegate.swift",
-   "wall": 11.85746145248413,
+   "wall": 1.5976300239562988,
    "warnings": []
   },
   "linux_launch": {
    "error": null,
    "ok": true,
-   "pid": "51911"
+   "pid": "64243"
   },
   "name": "StoryboardShowcase",
   "noise": 0,
@@ -380,6 +380,23 @@
   "platform": "linux/arm64",
   "rev": null,
   "screens": {
+   "about": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "73308"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "72782"
+    }
+   },
    "controls": {
     "diff": {
      "differing_pixels": 1529,
@@ -388,13 +405,13 @@
     "linux_launch": {
      "error": null,
      "ok": true,
-     "pid": "61154"
+     "pid": "69191"
     },
     "noise": 0.0,
     "xcode_launch": {
      "error": null,
      "ok": true,
-     "pid": "59988"
+     "pid": "68684"
     }
    },
    "detail": {
@@ -405,13 +422,13 @@
     "linux_launch": {
      "error": null,
      "ok": true,
-     "pid": "56755"
+     "pid": "67216"
     },
     "noise": 0.0,
     "xcode_launch": {
      "error": null,
      "ok": true,
-     "pid": "55957"
+     "pid": "66393"
     }
    },
    "list": {
@@ -422,27 +439,118 @@
     "linux_launch": {
      "error": null,
      "ok": true,
-     "pid": "51911"
+     "pid": "64243"
     },
     "noise": 0.0,
     "xcode_launch": {
      "error": null,
      "ok": true,
-     "pid": "49622"
+     "pid": "63623"
+    }
+   },
+   "more": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "75146"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "74678"
+    }
+   },
+   "settings": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "71215"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "70584"
     }
    }
   },
   "source": "corpus/StoryboardShowcase",
   "xcode": {
-   "incremental": 11.47,
+   "incremental": 1.99,
    "ok": true,
-   "seconds": 21.691438913345337,
+   "seconds": 5.848771810531616,
    "touched": "StoryboardShowcase/AppDelegate.swift"
   },
   "xcode_launch": {
    "error": null,
    "ok": true,
-   "pid": "49622"
+   "pid": "63623"
+  }
+ },
+ "SwiftDataTemplate@linux/arm64": {
+  "diff": {
+   "fraction": 0.0
+  },
+  "kind": "Xcode SwiftUI template with SwiftData storage (@Model, @Query)",
+  "license": "Xcode template output",
+  "linux": {
+   "bundle_id": "dev.sable.corpus.SwiftDataTemplate",
+   "incremental": 2.75,
+   "ok": true,
+   "seconds": 51.15,
+   "touched": "SwiftDataTemplate/ContentView.swift",
+   "wall": 57.47187566757202,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "28693"
+  },
+  "name": "SwiftDataTemplate",
+  "noise": 0,
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": null,
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "28693"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "27205"
+    }
+   }
+  },
+  "source": "corpus/SwiftDataTemplate",
+  "xcode": {
+   "incremental": 6.02,
+   "ok": true,
+   "seconds": 17.619688034057617,
+   "touched": "SwiftDataTemplate/ContentView.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "27205"
   }
  },
  "SwiftUITemplate@linux/amd64": {

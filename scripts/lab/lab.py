@@ -6,6 +6,9 @@ and correctness number. One command per action:
   lab up graviton --clean                      a box with its own data volume that never held a
                                                macOS file (runtime, apps, agent, device-type
                                                plists only); --clean works with every command
+  lab up graviton --name N ...                 a separate box `graviton-N` (its own tags and state) on
+                                               a clone of the newest data-volume snapshot, deleted with
+                                               the box; --name works with sync, bar, ssh and down too
   lab up mac                                   the EC2 Mac dedicated host (allocated once, kept)
   lab sync TARGET [--ref REF] [--apple]        push a commit (default main) and build it there;
                                                --apple also pushes the runtime, SDK and apps
@@ -55,11 +58,15 @@ MACHO = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xfe\x
 TARGETS = {
     'graviton': {'arch': 'arm64', 'type': 'c8g.4xlarge', 'volume': 'data-arm64'},
     'x86': {'arch': 'x86_64', 'type': 'c7i.4xlarge', 'volume': 'data-x86_64'},
+    # a second arm64 box (bare metal: KVM for microVM experiments), its volume restored from data-arm64's snapshot
+    'metal': {'arch': 'arm64', 'type': 'c8g.metal-48xl', 'volume': 'data-arm64-b', 'snapshot_from': 'data-arm64'},
     # Boxes that never hold a macOS file: their own data volume, never made from a
     # snapshot, gets the runtime, the apps, the agent and device-type plists only
     # (docs/libsystem.md: Sable needs nothing else from Apple).
     'graviton-clean': {'arch': 'arm64', 'type': 'c8g.4xlarge', 'volume': 'data-arm64-clean', 'clean': True},
     'x86-clean': {'arch': 'x86_64', 'type': 'c7i.4xlarge', 'volume': 'data-x86_64-clean', 'clean': True},
+    # the smallest arm64 bare metal (KVM) for microVM runs, clean like the others
+    'metal-clean': {'arch': 'arm64', 'type': 'c7g.metal', 'volume': 'data-arm64-metal-clean', 'clean': True, 'snapshot_from': 'data-arm64-clean'},
 }
 LINUX = list(TARGETS)
 # Mac types in order of preference. The person accepted about $16-37/day;
@@ -70,9 +77,20 @@ DATA_GIB = 150
 
 # On-demand $/hour (us-east-2 Linux; Mac: dedicated host, 24 h minimum). `lab status`
 # prints these; refresh from the Pricing API with `lab prices`.
-PRICE = {'c8g.4xlarge': 0.638, 'c8g.8xlarge': 1.276, 'c8g.16xlarge': 2.552, 'c8g.24xlarge': 3.829, 'c8g.48xlarge': 7.657,
+PRICE = {'c7g.metal': 2.312, 'c8g.metal-24xl': 3.829, 'c8g.metal-48xl': 7.657, 'c8g.4xlarge': 0.638, 'c8g.8xlarge': 1.276, 'c8g.16xlarge': 2.552, 'c8g.24xlarge': 3.829, 'c8g.48xlarge': 7.657,
          'c7i.4xlarge': 0.714, 'c7i.8xlarge': 1.428, 'c7i.16xlarge': 2.856, 'c7i.24xlarge': 4.284,
          'mac2-m2pro.metal': 1.56, 'mac-m4.metal': 1.23, 'mac2-m2.metal': 0.878, 'mac2.metal': 0.65, 'mac-m4pro.metal': 1.97}
+
+
+def kind(box):
+    """The TARGETS entry a box is: `graviton`, `graviton-clean`, or a named box
+    `graviton-NAME` / `graviton-clean-NAME` -> the longest matching key."""
+    keys = [k for k in TARGETS if box == k or box.startswith(k + '-')]
+    return max(keys, key=len) if keys else box
+
+
+def named(box):
+    return box not in TARGETS
 
 
 def log(*a):
@@ -214,15 +232,23 @@ touch /run/lab-ready
 def data_volume(target):
     """The target's cached data volume (runtime, SDK, apps, toolchain, build cache): reuse it,
     or make it from the newest lab snapshot, or make it empty. Encrypted, tagged, kept."""
-    role = TARGETS[target]['volume']
+    base = TARGETS[kind(target)]['volume']
+    # a named box never shares the live cached volume: it gets its own clone of the newest snapshot
+    role = 'data-' + target if named(target) else base
     vols = aws('ec2', 'describe-volumes', '--filters', 'Name=tag:Owner,Values=' + OWNER, 'Name=tag:KeldLab,Values=' + role)['Volumes']
     vols = [v for v in vols if v['State'] in ('available', 'in-use', 'creating')]
     if vols:
         return vols[0]
-    snaps = aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
-                'Name=tag:KeldLab,Values=' + role, 'Name=status,Values=completed')['Snapshots']
-    if TARGETS[target].get('clean'):
-        snaps = []  # a clean volume starts empty, whatever was snapshotted
+    spec = TARGETS[kind(target)]
+    snaps = []
+    for r in [base] + ([spec['snapshot_from']] if spec.get('snapshot_from') else []):
+        snaps = snaps or aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
+                             'Name=tag:KeldLab,Values=' + r, 'Name=status,Values=completed')['Snapshots']
+    source_clean = any(v.get('clean') for v in TARGETS.values() if v['volume'] == spec.get('snapshot_from'))
+    if spec.get('clean') and not source_clean:
+        snaps = []  # a clean volume starts empty, or from a clean volume's snapshot, never from one that held macOS files
+    elif named(target) and not snaps:
+        sys.exit(f'no completed {base} snapshot to clone for {target}: run `lab snapshot {kind(target)}` first')
     args = ['ec2', 'create-volume', '--availability-zone', AZ, '--volume-type', 'gp3', '--iops', '6000', '--throughput', '500',
             '--encrypted', '--tag-specifications', tagspec(['volume'], role)]
     if snaps:
@@ -238,7 +264,7 @@ def data_volume(target):
 
 
 def up_linux(target, o):
-    spec = TARGETS[target]
+    spec = TARGETS[kind(target)]
     itype = o.type or spec['type']
     minutes = int(o.hours * 60)
     if minutes > 8 * 60:
@@ -281,10 +307,16 @@ def up_linux(target, o):
         if vol.get('Attachments'):
             sys.exit(f'data volume {vol["VolumeId"]} is attached elsewhere: {vol["Attachments"]}')
         aws('ec2', 'attach-volume', '--volume-id', vol['VolumeId'], '--instance-id', inst['InstanceId'], '--device', '/dev/sdf')
+        if named(target):
+            # the clone goes with the box, whether `lab down` or the hard timer terminates it
+            run(['aws', '--region', REGION, 'ec2', 'wait', 'volume-in-use', '--volume-ids', vol['VolumeId']])
+            aws('ec2', 'modify-instance-attribute', '--instance-id', inst['InstanceId'], '--block-device-mappings',
+                json.dumps([{'DeviceName': '/dev/sdf', 'Ebs': {'DeleteOnTermination': True}}]))
+            st['volume_deleted_with_box'] = True
         cur = aws('ec2', 'describe-instances', '--instance-ids', inst['InstanceId'])['Reservations'][0]['Instances'][0]
         st['address'] = cur['PublicIpAddress']
         save(target, st)
-        wait_ssh(st, 10, 'test -f /run/lab-ready')
+        wait_ssh(st, 30 if 'metal' in itype else 10, 'test -f /run/lab-ready')
         serial = vol['VolumeId'].replace('-', '')
         remote(st, f"""set -e
 dev=/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial}
@@ -311,7 +343,7 @@ def down_linux(target):
         for i in live:
             for b in i.get('BlockDeviceMappings', []):
                 vid = b['Ebs']['VolumeId']
-                if vid == st.get('volume'):
+                if vid == st.get('volume') and not st.get('volume_deleted_with_box'):
                     with contextlib.suppress(Exception):
                         remote(st, 'sync; sudo umount /lab', check=False)
                     aws('ec2', 'detach-volume', '--volume-id', vid)
@@ -319,13 +351,14 @@ def down_linux(target):
         run(['aws', '--region', REGION, 'ec2', 'wait', 'instance-terminated', '--instance-ids', *ids])
         st['terminated_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         save(target, st)
-        log(f'{target}: terminated {" ".join(ids)}; data volume {st.get("volume")} kept')
+        log(f'{target}: terminated {" ".join(ids)}; data volume {st.get("volume")} '
+            + ('deleted with it' if st.get('volume_deleted_with_box') else 'kept'))
 
 
 def snapshot(target):
     """Snapshot the data volume (encrypted, tagged) so another AZ or a lost volume restores fast."""
     st = load(target)
-    role = TARGETS[target]['volume']
+    role = TARGETS[kind(target)]['volume']
     s = aws('ec2', 'create-snapshot', '--volume-id', st['volume'], '--description', 'keld lab ' + role,
             '--tag-specifications', tagspec(['snapshot'], role))
     log(f'snapshot {s["SnapshotId"]} of {st["volume"]} started')
@@ -514,7 +547,7 @@ def push_apple(target, st, o):
     for p in s['devicetypes']:
         rsync_to(st, p, '/lab/apple/devicetypes/', 'device type ' + Path(p).name, exclude=DEVICETYPE_EXCLUDE)
     if getattr(o, 'host_libs', False):
-        if TARGETS[target].get('clean'):
+        if TARGETS[kind(target)].get('clean'):
             sys.exit(f'{target} is a clean box: it never gets the macOS host libraries')
         remote(st, 'mkdir -p /lab/apple/hostlib')
         for p in s['hostlib']:
@@ -556,20 +589,20 @@ def main():
     sub = p.add_subparsers(dest='op', required=True)
     u = sub.add_parser('up')
     u.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
-    u.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    u.add_argument('target', choices=['graviton', 'x86', 'metal', 'mac'])
     u.add_argument('--type')
     u.add_argument('--hours', type=float, default=3)
     u.add_argument('--retries', type=int, default=6, help='Mac capacity rounds, 5 minutes apart')
     s = sub.add_parser('sync')
     s.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
-    s.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    s.add_argument('target', choices=['graviton', 'x86', 'metal', 'mac'])
     s.add_argument('--ref', default='main')
     s.add_argument('--apple', action='store_true')
     s.add_argument('--force', action='store_true')
     s.add_argument('--host-libs', action='store_true', help='with --apple: also the Mac\'s libsystem dylibs (comparisons only)')
     b = sub.add_parser('bar')
     b.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
-    b.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    b.add_argument('target', choices=['graviton', 'x86', 'metal', 'mac'])
     b.add_argument('--n', default='1,4,16,32,64')
     b.add_argument('--quick', action='store_true')
     b.add_argument('--ref', default='main', help='mac: the commit built in the VM')
@@ -580,33 +613,37 @@ def main():
     v.add_argument('--seconds', type=int, default=20)
     x = sub.add_parser('ssh')
     x.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
-    x.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    x.add_argument('target', choices=['graviton', 'x86', 'metal', 'mac'])
     x.add_argument('cmd', nargs=argparse.REMAINDER)
     d = sub.add_parser('down')
     d.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
-    d.add_argument('target', choices=['graviton', 'x86', 'mac', 'all'])
+    d.add_argument('target', choices=['graviton', 'x86', 'metal', 'mac', 'all'])
     d.add_argument('--release-mac-host', action='store_true', help='only when the person or the Apex says so')
     sub.add_parser('status')
     sn = sub.add_parser('snapshot')
     sn.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
-    sn.add_argument('target', choices=['graviton', 'x86'])
+    sn.add_argument('target', choices=['graviton', 'x86', 'metal'])
+    ss = sub.add_parser('simsweep', help='mac: the Simulator sweep alone, each N under a hard timeout')
+    ss.add_argument('--ns', default='1,2,4,6,8,10,12,14,16')
+    ss.add_argument('--timeout', type=int, default=1800, help='seconds per N')
     ap_ = sub.add_parser('apps')
     ap_.add_argument('--ref', default='main')
     ap_.add_argument('--target', choices=LINUX, help='copy to this box only (default: every Linux box that is up)')
     ap_.add_argument('--no-build', action='store_true', help='copy what the Mac host built last')
     for sp in (u, s, b, x, d, sn):
-        sp.add_argument('--name', help='a box of your own: its own state, volume and tags (TARGET[-clean]-NAME)')
+        sp.add_argument('--name', help='Linux targets: a separate box TARGET-NAME with its own tags, state and cloned data volume')
     o = p.parse_args()
+    # `lab ssh graviton --name N cmd`: the command is argparse.REMAINDER, which swallows --name
+    if o.op == 'ssh' and o.cmd[:1] == ['--name'] and len(o.cmd) > 1:
+        o.name, o.cmd = o.cmd[1], o.cmd[2:]
     if getattr(o, 'clean', False):
         if o.target not in ('graviton', 'x86'):
             sys.exit('--clean is for the Linux targets (graviton, x86)')
         o.target += '-clean'
     if getattr(o, 'name', None):
-        if o.target not in TARGETS:
-            sys.exit('--name is for the Linux targets (graviton, x86)')
-        base = TARGETS[o.target]
-        o.target += '-' + o.name
-        TARGETS[o.target] = dict(base, volume=base['volume'] + '-' + o.name)
+        if o.target in ('mac', 'all') or not o.name.replace('_', '').isalnum():
+            sys.exit('--name takes letters, digits and _ and works only with graviton or x86')
+        o.target = f'{o.target}-{o.name}'
     if o.op == 'up':
         up_mac(o) if o.target == 'mac' else up_linux(o.target, o)
     elif o.op == 'sync':
@@ -628,6 +665,10 @@ def main():
                 down_linux(t)
         if o.target == 'all':
             down_mac(o)
+    elif o.op == 'simsweep':
+        sys.path.insert(0, str(Path(__file__).parent))
+        import mac
+        mac.sim_sweep(o, sys.modules[__name__])
     elif o.op in ('bar', 'video', 'apps'):
         import importlib
         sys.path.insert(0, str(Path(__file__).parent))

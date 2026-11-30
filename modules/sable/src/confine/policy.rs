@@ -114,7 +114,7 @@ pub fn policy(role: Role, network: Network) -> Policy {
     allow(&mut v, "munmap");
     allow(&mut v, "mremap"); // realloc of large buffers; keeps protection
     allow(&mut v, "madvise"); // thread stacks, Darwin madvise
-    allow(&mut v, "mincore"); // runtime prefetch: which pages are resident
+    allow(&mut v, "mincore"); // darwin::prefetch: which of our own file pages are resident
     allow(&mut v, "brk"); // malloc
     // Files: Landlock decides which paths.
     allow(&mut v, "openat");

@@ -1,0 +1,330 @@
+{
+ "meta": {
+  "target": "mac",
+  "instance_type": "mac-m4.metal",
+  "usd_per_hour": 1.23,
+  "region": "us-east-2",
+  "commit": "ae4a67d",
+  "measured_at": "2026-11-30T07:19:17+00:00"
+ },
+ "extra": {
+  "simulator_sweep": {
+   "1": {
+    "n": 1,
+    "holds_target": true,
+    "fps": 61.8,
+    "change_fps": 28.1,
+    "tap_p50": 6.0,
+    "tap_p99": 8.0,
+    "missed": 0,
+    "boot_s": 18.4,
+    "mem_gb": 12.6,
+    "load": 70
+   },
+   "2": {
+    "n": 2,
+    "holds_target": true,
+    "fps": 62.3,
+    "change_fps": 30.3,
+    "tap_p50": 3.0,
+    "tap_p99": 4.9,
+    "missed": 2,
+    "boot_s": 27.5,
+    "mem_gb": 15.1,
+    "load": 431
+   },
+   "4": {
+    "n": 4,
+    "holds_target": true,
+    "fps": 67.6,
+    "change_fps": 30.6,
+    "tap_p50": 3.2,
+    "tap_p99": 12.9,
+    "missed": 1,
+    "boot_s": 58.0,
+    "mem_gb": 17.5,
+    "load": 337
+   },
+   "6": {
+    "n": 6,
+    "holds_target": true,
+    "fps": 70.6,
+    "change_fps": 30.6,
+    "tap_p50": 4.8,
+    "tap_p99": 43.5,
+    "missed": 0,
+    "boot_s": 59.0,
+    "mem_gb": 19.2,
+    "load": 147
+   },
+   "8": {
+    "n": 8,
+    "holds_target": true,
+    "fps": 76.1,
+    "change_fps": 25.6,
+    "tap_p50": 3.0,
+    "tap_p99": 410.1,
+    "missed": 23,
+    "boot_s": 87.5,
+    "mem_gb": 19.6,
+    "load": 362
+   },
+   "10": {
+    "n": 10,
+    "holds_target": true,
+    "fps": 84.8,
+    "change_fps": 21.6,
+    "tap_p50": 3.5,
+    "tap_p99": 7.9,
+    "missed": 0,
+    "boot_s": 115.1,
+    "mem_gb": 19.2,
+    "load": 999
+   }
+  },
+  "markdown": [
+   "## The real Simulator on the same Mac (scripts/baselines/sim_baseline.py, FirstFrame)",
+   "",
+   "Apple M4 (4P+6E cores), 24 GB, macOS 26.7.3, Xcode 27.2, iOS 27.2 (24B8117). Sable's VM stopped first. Each N: fresh iPhone 17 Pro Simulators booted headless, FirstFrame installed and tapped at 120 taps/s (throughput) and 8/s (latency) through simbench. Stopped after N=10 to free the host (it was still holding the target; N=12 was booting). One booted phone: 297 processes, 13.6 GB footprint, app RSS 141 MB.",
+   "",
+   "| N | holds 30 fps | presented fps (median) | colour changes/s (median) | tap \u2192 frame p50 / p99 (ms), missed | boot per phone (median) | host memory used while running | load at measure |",
+   "|---|---|---|---|---|---|---|---|",
+   "| 1 | yes | 61.8 | 28.1 | 6.0 / 8.0, 0 | 18.4 s | 12.6 GB of 24 | 70 |",
+   "| 2 | yes | 62.3 | 30.3 | 3.0 / 4.9, 2 | 27.5 s | 15.1 GB of 24 | 431 |",
+   "| 4 | yes | 67.6 | 30.6 | 3.2 / 12.9, 1 | 58.0 s | 17.5 GB of 24 | 337 |",
+   "| 6 | yes | 70.6 | 30.6 | 4.8 / 43.5, 0 | 59.0 s | 19.2 GB of 24 | 147 |",
+   "| 8 | yes | 76.1 | 25.6 | 3.0 / 410.1, 23 | 87.5 s | 19.6 GB of 24 | 362 |",
+   "| 10 | yes | 84.8 | 21.6 | 3.5 / 7.9, 0 | 115.1 s | 19.2 GB of 24 | 999 |",
+   "",
+   "Simulator cold start is the phone boot: 18 s for one phone, 115 s per phone when 10 boot together. Sable in the VM on the same Mac reaches a first frame in 0.25-2.5 s (tables above). The apps differ (FirstFrame on the Simulator, SandboxDemo/UIKitTemplate under Sable): the Simulator side reuses Fin baselines2's FirstFrame harness; a SandboxDemo sweep on the Simulator is still to do.",
+   ""
+  ]
+ },
+ "result": {
+  "host": {
+   "uname": "6.8.0-147-generic",
+   "machine": "aarch64",
+   "cpus": 8,
+   "mem_gb": 15.6,
+   "loadavg_start": [
+    "0.26",
+    "0.11",
+    "0.04"
+   ],
+   "page_size": 4096,
+   "runtime": "24B8117",
+   "cpu": "Apple M4 (Lima VM, vz, 8 vCPUs, 16 GiB); macOS host libraries",
+   "loadavg_end": [
+    "1.55",
+    "0.70",
+    "0.28"
+   ]
+  },
+  "device": "iPhone 18 Pro",
+  "density_animation": "small",
+  "apps": [
+   {
+    "app": "SandboxDemo",
+    "cold_launch_s": {
+     "runs": [
+      0.637,
+      0.526,
+      0.631
+     ],
+     "median": 0.631
+    },
+    "warm_launch_s": {
+     "runs": [
+      0.349,
+      0.359,
+      0.352,
+      0.363,
+      0.352
+     ],
+     "median": 0.352,
+     "best": 0.349
+    },
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2373
+     ],
+     "identical_pct": 99.7794,
+     "within8_pct": 99.8744,
+     "mean_abs": 0.0347
+    },
+    "idle_cpu_pct": 5.6,
+    "memory": {
+     "rss_mb": 353.5,
+     "pss_mb": 352.1,
+     "uss_mb": 352.0,
+     "private_dirty_mb": 48.9
+    },
+    "tap_to_frame_ms": {
+     "n": 40,
+     "p50": 7.3,
+     "p99": 58.7,
+     "max": 58.7
+    },
+    "fps_continuous": {
+     "fps": 30.5,
+     "input_rate_hz": 30,
+     "cpu_pct": 60.0
+    },
+    "fps_animation_small": {
+     "fps": 52.6,
+     "cpu_pct": 12.1
+    },
+    "fps_animation_full": {
+     "fps": 57.9,
+     "cpu_pct": 47.6
+    }
+   },
+   {
+    "app": "UIKitTemplate",
+    "cold_launch_s": {
+     "runs": [
+      0.375,
+      0.365,
+      0.367
+     ],
+     "median": 0.367
+    },
+    "warm_launch_s": {
+     "runs": [
+      0.239,
+      0.238,
+      0.241,
+      0.241,
+      0.24
+     ],
+     "median": 0.24,
+     "best": 0.238
+    },
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2622
+     ],
+     "identical_pct": 100.0,
+     "within8_pct": 100.0,
+     "mean_abs": 0.0
+    },
+    "idle_cpu_pct": 5.2,
+    "memory": {
+     "rss_mb": 251.2,
+     "pss_mb": 249.7,
+     "uss_mb": 249.6,
+     "private_dirty_mb": 25.3
+    },
+    "fps_animation_small": {
+     "fps": 52.6,
+     "cpu_pct": 8.0
+    },
+    "fps_animation_full": {
+     "fps": 56.9,
+     "cpu_pct": 45.7
+    }
+   }
+  ],
+  "density": {
+   "app": "SandboxDemo",
+   "rows": [
+    {
+     "n": 1,
+     "launched": 1,
+     "all_first_frames_s": 0.4,
+     "launch_s_median": 0.389,
+     "fps_median": 58.8,
+     "fps_min": 58.8,
+     "tap_ms_p50": 7.2,
+     "tap_ms_p99": 13.4,
+     "cpu_pct_per_app": 52.1,
+     "pss_mb_median": 378.4,
+     "uss_mb_median": 378.3,
+     "pss_mb_total": 378.4,
+     "mem_available_drop_mb": 79.8,
+     "loadavg": [
+      "0.53",
+      "0.28",
+      "0.11"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 2,
+     "launched": 2,
+     "all_first_frames_s": 0.39,
+     "launch_s_median": 0.368,
+     "fps_median": 57.3,
+     "fps_min": 57.2,
+     "tap_ms_p50": 9.3,
+     "tap_ms_p99": 162.9,
+     "cpu_pct_per_app": 43.4,
+     "pss_mb_median": 225.8,
+     "uss_mb_median": 73.30000000000001,
+     "pss_mb_total": 451.6,
+     "mem_available_drop_mb": 191.4,
+     "loadavg": [
+      "1.09",
+      "0.42",
+      "0.16"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 4,
+     "launched": 4,
+     "all_first_frames_s": 0.45,
+     "launch_s_median": 0.428,
+     "fps_median": 58.9,
+     "fps_min": 58.8,
+     "tap_ms_p50": 6.2,
+     "tap_ms_p99": 16.7,
+     "cpu_pct_per_app": 34.8,
+     "pss_mb_median": 150.7,
+     "uss_mb_median": 74.05,
+     "pss_mb_total": 602.9,
+     "mem_available_drop_mb": 382.9,
+     "loadavg": [
+      "1.42",
+      "0.54",
+      "0.21"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 8,
+     "launched": 8,
+     "all_first_frames_s": 0.6,
+     "launch_s_median": 0.574,
+     "fps_median": 59.3,
+     "fps_min": 59.0,
+     "tap_ms_p50": 5.4,
+     "tap_ms_p99": 39.3,
+     "cpu_pct_per_app": 22.0,
+     "pss_mb_median": 111.4,
+     "uss_mb_median": 72.94999999999999,
+     "pss_mb_total": 890.7,
+     "mem_available_drop_mb": 782.6,
+     "loadavg": [
+      "1.79",
+      "0.68",
+      "0.26"
+     ],
+     "crashed": []
+    }
+   ],
+   "max_n_30fps": 8,
+   "max_n_60fps": 8
+  }
+ }
+}

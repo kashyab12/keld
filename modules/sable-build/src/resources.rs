@@ -691,7 +691,7 @@ fn normalize_sets(catalog: &Path, warnings: &mut Vec<String>) -> Result<(), ApiE
         .into_iter()
         .filter(|f| fsutil::file_name(f) == "Contents.json")
         .filter_map(|f| f.parent().map(Path::to_path_buf))
-        .filter(|d| matches!(fsutil::ext(d).as_str(), "colorset" | "imageset"))
+        .filter(|d| matches!(fsutil::ext(d).as_str(), "colorset" | "imageset" | "dataset"))
         .collect();
     for set in sets {
         let file = set.join("Contents.json");
@@ -699,10 +699,10 @@ fn normalize_sets(catalog: &Path, warnings: &mut Vec<String>) -> Result<(), ApiE
         let Ok(mut j) = Json::parse(&text) else {
             continue;
         };
-        let key = if fsutil::ext(&set) == "colorset" {
-            "colors"
-        } else {
-            "images"
+        let key = match fsutil::ext(&set).as_str() {
+            "colorset" => "colors",
+            "dataset" => "data",
+            _ => "images",
         };
         let entries = j
             .get(key)
