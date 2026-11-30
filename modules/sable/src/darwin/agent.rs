@@ -2,7 +2,9 @@
 //! renders the app's key window on the CPU and hands the pixels over, and
 //! asks for input events, with `svc #0x80` and x16 = BASE + call.
 //!
-//!   BASE+0 present(pixels, width, height, stride) -> frame number
+//!   BASE+0 present(pixels, width, height, stride, x, y, w, h) -> frame number;
+//!          (x, y, w, h) is the region that changed since the last frame, in
+//!          pixels (w = 0: the whole frame)
 //!   BASE+1 wait_event(record32*) -> kind (1 began, 2 ended, 3 quit, 0 no input)
 //!   BASE+2 log(cstring)
 //!
@@ -52,14 +54,28 @@ static INPUT: Mutex<Input> = Mutex::new(Input {
     sequence: 0,
 });
 
-fn present(ptr: u64, w: u64, h: u64, stride: u64) -> Ret {
+fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
     if w == 0 || h == 0 || w > 16384 || h > 16384 || stride < w * 4 {
         return Ret::Raw(u64::MAX);
     }
-    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-    for row in 0..h {
-        pixels.extend_from_slice(rd_bytes(ptr + row * stride, (w * 4) as usize));
-    }
+    // changed rows; the whole frame when no region is given
+    let (y0, y1) = if dirty[2] == 0 || dirty[3] == 0 {
+        (0, h)
+    } else {
+        (dirty[1].min(h), (dirty[1] + dirty[3]).min(h))
+    };
+    // tightly packed frames are used in place; others are packed first
+    let packed: Vec<u8>;
+    let pixels: &[u8] = if stride == w * 4 {
+        rd_bytes(ptr, (w * h * 4) as usize)
+    } else {
+        let mut v = Vec::with_capacity((w * h * 4) as usize);
+        for row in 0..h {
+            v.extend_from_slice(rd_bytes(ptr + row * stride, (w * 4) as usize));
+        }
+        packed = v;
+        &packed
+    };
     let opts = OPTIONS.lock().unwrap();
     let opts = opts.as_ref();
     let mut st = STATE.lock().unwrap();
@@ -92,14 +108,14 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64) -> Ret {
             ));
             return Ret::Raw(u64::MAX);
         }
-        if let Err(e) = ring.present(n, &pixels) {
+        if let Err(e) = ring.present_rows(n, pixels, y0, y1) {
             log(&format!("agent: present: {e}"));
             return Ret::Raw(u64::MAX);
         }
     } else if let Some(dir) = opts.and_then(|o| o.frames.clone()) {
         let _ = std::fs::create_dir_all(&dir);
         let stem = format!("{dir}/{n:04}");
-        let ok = std::fs::write(format!("{stem}.bgra"), &pixels).is_ok()
+        let ok = std::fs::write(format!("{stem}.bgra"), pixels).is_ok()
             && std::fs::write(format!("{stem}.txt"), format!("{w} {h}\n")).is_ok();
         if !ok {
             return Ret::Raw(u64::MAX);
@@ -169,10 +185,10 @@ fn wait_event(rec: u64, frame: &Frame) -> Ret {
 }
 
 pub fn call(n: u64, frame: &mut Frame) -> Ret {
-    let a: [u64; 4] = std::array::from_fn(|i| frame.x(i));
+    let a: [u64; 8] = std::array::from_fn(|i| frame.x(i));
     super::note("agent", n as i64, true);
     match n {
-        0 => present(a[0], a[1], a[2], a[3]),
+        0 => present(a[0], a[1], a[2], a[3], [a[4], a[5], a[6], a[7]]),
         1 => wait_event(a[0], frame),
         2 => {
             log(&format!("agent: {}", read_cstr(a[0])));
