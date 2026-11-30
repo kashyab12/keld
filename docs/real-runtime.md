@@ -99,6 +99,7 @@ Environment:
 | `SABLE_WATCHDOG=N` | after N s, every guest thread prints where it is (guest PC, or the call it is blocked in) |
 | `SABLE_INVENTORY=f.tsv` | write the call inventory on exit |
 | `SABLE_EXIT_AFTER=N` | stop after N s (for apps), status 124 |
+| `SABLE_KSTATS=N` | every N s, log guest memory by VM tag (mapped/resident), Mach ports by kind with queued messages, kqueues and stranded workloops; `SABLE_KSTATS_DISPATCH=1` adds the commonest `dc_func` in libdispatch's continuation heap (for leaks) |
 | `SABLE_TIMING=1` | launch milestones on stderr, `[timing] +N ms NAME (cpu N ms)`: entering dyld_sim, before initializers, main, first frame |
 | `SABLE_PROFILE=FILE` | sample every thread's CPU at 1 kHz until the first frame (or exit) and write the samples with guest stacks; `scripts/sim-profile.py ROOT FILE [--callers FN]` summarizes them |
 | `SABLE_ZYGOTE_PIDFILE=F` | with `--zygote`: write the pid of the process running the app (the forked child) to F |
@@ -197,19 +198,52 @@ guest code with XNU's register and stack layout. `workq_kernreturn` keeps a
 pool: requests wake parked threads or create new ones (up to 64), and
 THREAD_RETURN parks a thread inside its own signal handler until there is
 work, then re-enters `_pthread_wqthread` with WQ_FLAG_THREAD_REUSE.
+WQOPS_QUEUE_REQTHREADS brings up as many threads as asked (the count is the
+third argument): libdispatch asks a root queue again only once every thread
+it asked for has arrived (`dgq_pending`), so fewer starve that queue for good.
+REQTHREADS2 threads carry WQ_FLAG_THREAD_COOPERATIVE (Swift's cooperative
+pool).
 
 libdispatch on this runtime requires the kevent workqueue and workloops, so
 `kq.rs` implements both. It handles kevent, kevent64 and kevent_qos for
 EVFILT_USER, MACHPORT, TIMER, READ and WRITE (others register but never fire).
 Knotes on the workqueue kqueue are delivered to workqueue threads in the
 kevent list XNU puts below the `pthread_t`. There is at most one event-manager
-thread at a time. `kevent_id` workloops get a servicer thread carrying the
-thread request and ready knotes (the workloop id sits before the list). Each
-workloop has one servicer at a time and is redriven while its thread request
-stays. NOTE_WL_SYNC_WAIT blocks until the matching SYNC_WAKE. Mach ports are
-reported as `MACH_RCV_TOO_LARGE` with size and identity, and libdispatch then
-receives the message itself. A host service thread watches timers, fds and
-queues.
+thread at a time. Mach ports are reported as `MACH_RCV_TOO_LARGE` with size
+and identity, and libdispatch then receives the message itself. A host service
+thread watches timers, fds and queues.
+
+`kevent_id` workloops follow XNU's kqworkloop (bsd/kern/kern_event.c, read for
+its semantics):
+
+- One thread-request knote per workloop. Attaching or touching it activates it,
+  delivering it consumes that (EV_CLEAR). Every workloop change is first
+  checked against the queue's state word (`ext[ADDR]`, `ext[MASK]`,
+  `ext[VALUE]`); a stale one changes nothing and reports ESTALE, unless
+  NOTE_WL_IGNORE_ESTALE hides it.
+- An owner: the thread holding the queue's drain lock outside a servicer (a
+  `dispatch_sync` owner, or `dispatch_resume` taking the lock).
+  NOTE_WL_DISCOVER_OWNER names it from the lock word; NOTE_WL_END_OWNERSHIP
+  from the owner ends it, even on a stale change. No servicer is brought up
+  while a workloop has an owner. libdispatch counts on that when it takes a
+  queue off its workloop (clears DISPATCH_QUEUE_ENQUEUED) before deleting the
+  thread request. Delivering the request in that window is libdispatch's
+  "BUG IN LIBDISPATCH: Invalid wlh state".
+- One servicer at a time. The workqueue thread that takes the item processes
+  the workloop just before it enters the guest: it checks for an owner, takes
+  the thread request and the ready knotes, and binds. The servicer stays bound
+  until WQOPS_THREAD_WORKLOOP_RETURN, also while it sync-waits. Its deferred
+  changes that fail (a stale ASYNC_LEAVE) come back to it as EV_ERROR events
+  carrying the state the kernel read, and it runs again with them.
+- Sync knotes per waiter thread. NOTE_WL_SYNC_WAIT blocks until the knote is
+  woken or deleted. A wake before its wait is kept, SYNC_END deletes it, and a
+  missing knote is ENOENT.
+
+A thread request handed out for a queue that is not enqueued is logged ("kq:
+workloop ... gets a thread request but its queue is not enqueued"), like
+XNU's KEVENT_PANIC_ON_NON_ENQUEUED_PROCESS. `tests/kernel.rs` stresses all of
+this with `fixtures/sim/stress/wlstress.c` and `wqstress.c`, and soaks an
+animating app for flat memory (`SABLE_SOAK_SECS=600`).
 
 ulock (`os_unfair_lock`, `dispatch_once`) maps onto futexes. psynch mutexes
 and condition variables (recursive and error-checking mutexes,

@@ -10,7 +10,7 @@
 #     libraries (/usr/lib/system/libsystem_{kernel,platform,pthread}.dylib,
 #     mounted only for this comparison);
 #  4. build Sable and run tests/real_runtime.rs, tests/sandbox.rs (exploit
-#     tests) and tests/zygote.rs (the fork
+#     tests), tests/kernel.rs (kqueue/workqueue stress) and tests/zygote.rs (the fork
 #     server: tools, per-launch identity, and the apps rendering the same first
 #     frame with and without it) in linux/arm64 Docker (native, no Rosetta)
 #     with no macOS file in the container: the simulator runtime is mounted
@@ -108,6 +108,11 @@ xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -
   modules/sable/fixtures/escape.c -o "$WORK/zbin/escape_tool"
 xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O2 \
   modules/sable/fixtures/sim/bench/trapbench.c -o "$WORK/zbin/trapbench"
+# kernel stress tools (tests/kernel.rs): checked by property
+for src in modules/sable/fixtures/sim/stress/*.c; do
+  xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 \
+    "$src" -o "$WORK/zbin/$(basename "$src" .c)"
+done
 
 # tools whose output is not deterministic (checked by property, not against
 # the Simulator): fixtures/sim/zygote
@@ -176,7 +181,7 @@ fi
 
 # 4. Sable natively on linux/arm64, its own host libraries, no macOS files
 sim_docker -e SABLE_REQUIRE_NO_MACOS=1 "$IMAGE" \
-  sh -c 'uname -m && cargo test --release --no-fail-fast -p sable --test real_runtime --test zygote --test sandbox '"$([ "$APPS" = 1 ] && echo --test real_input)"' -- --nocapture --test-threads 1' || status=1
+  sh -c 'uname -m && cargo test --release --no-fail-fast -p sable --test real_runtime --test zygote --test sandbox --test kernel '"$([ "$APPS" = 1 ] && echo --test real_input)"' -- --nocapture --test-threads 1' || status=1
 
 echo "work dir: $WORK"
 exit $status

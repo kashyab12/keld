@@ -477,7 +477,7 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         530 => Ret::Err(45), // kqueue_workloop_ctl (bound-thread workloops): unsupported
         360 | 361 | 366 | 367 | 368 | 515 | 516 | 544 | 301 | 302 | 303 | 304 | 305 | 312 | 478
         | 443 => thread::bsd(n, a, frame),
-        372 => ok(unsafe { sys::gettid() } as u64),
+        372 => ok(super::cur(|t| t.linux_tid) as u64),
         381 => mac_syscall(a),
         380 | 386 | 390 => Ret::Err(78),
         136 => lx(nr::MKDIRAT, [AT_FDCWD_LINUX, a[0], a[1], 0, 0, 0]),

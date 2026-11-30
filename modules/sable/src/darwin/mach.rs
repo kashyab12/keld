@@ -135,6 +135,43 @@ impl Port {
     }
 }
 
+/// For SABLE_KSTATS: ports by kind, with queued messages and bytes.
+pub fn port_kinds() -> String {
+    with(|s| {
+        let mut by: std::collections::BTreeMap<&'static str, (u64, u64, u64)> = Default::default();
+        for p in s.ports.values() {
+            let k = match &p.kind {
+                Kind::Task => "task",
+                Kind::Host => "host",
+                Kind::Thread(_) => "thread",
+                Kind::Receive => "receive",
+                Kind::PortSet(_) => "set",
+                Kind::Semaphore(_) => "sema",
+                Kind::Timer => "timer",
+                Kind::Voucher => "voucher",
+                Kind::Clock => "clock",
+                Kind::Bootstrap => "bootstrap",
+                Kind::Service(_) => "service",
+                Kind::Sink(_) => "sink",
+                Kind::SinkPeer(_) => "sinkpeer",
+                Kind::DeadName => "dead",
+            };
+            let e = by.entry(k).or_default();
+            e.0 += 1;
+            e.1 += p.queue.len() as u64;
+            e.2 += p.queue.iter().map(|m| m.len() as u64).sum::<u64>();
+        }
+        let mut out = format!("ports {}", s.ports.len());
+        for (k, (n, q, b)) in by {
+            out += &format!(" {k}={n}");
+            if q > 0 {
+                out += &format!("(q{q}/{b}B)");
+            }
+        }
+        out
+    })
+}
+
 impl Space {
     pub fn alloc(&mut self, kind: Kind) -> u32 {
         let name = (self.next << 8) | 3;
@@ -645,6 +682,12 @@ fn timer_thread() {
         t.remove(&(deadline, seq));
         drop(t);
         let fired = with(|s| match s.ports.get_mut(&name) {
+            // XNU sends an mk_timer's expiry from one preallocated message:
+            // while that is still queued, a later expiry adds nothing.
+            // Queuing one per expiry piled up 60 a second on timers whose
+            // owner reads them less often (a leak, and a backlog of stale
+            // wakeups).
+            Some(p) if p.timer_gen == tgen && !p.queue.is_empty() => false,
             Some(p) if p.timer_gen == tgen => {
                 // like XNU's timer ports (queue limit 1): no second expiry
                 // message while one is still pending
@@ -951,7 +994,8 @@ fn fix_descriptors(m: &mut [u8]) {
                 if size > 0 {
                     OOL_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     OOL_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-                    if let Ok(na) = mem::map_anon(None, size, 3, mem::PAGE, 0) {
+                    if let Ok(na) = mem::map_anon(None, size, 3, mem::PAGE, super::kstats::TAG_OOL)
+                    {
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 addr as *const u8,
@@ -1298,7 +1342,14 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
                 v
             });
             let bytes: Vec<u8> = ports.iter().flat_map(|p| p.to_le_bytes()).collect();
-            let addr = mem::map_anon(None, bytes.len().max(4) as u64, 3, mem::PAGE, 0).unwrap_or(0);
+            let addr = mem::map_anon(
+                None,
+                bytes.len().max(4) as u64,
+                3,
+                mem::PAGE,
+                super::kstats::TAG_REPLY,
+            )
+            .unwrap_or(0);
             wr_bytes(addr, &bytes);
             let mut r = vec![0u8; 24];
             r[0..4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
@@ -1436,7 +1487,13 @@ fn vm_remap(m: &[u8]) -> Vec<u8> {
     } else {
         mem::PAGE
     };
-    let dst = match mem::map_anon(if anywhere { None } else { Some(want) }, size, 3, align, 0) {
+    let dst = match mem::map_anon(
+        if anywhere { None } else { Some(want) },
+        size,
+        3,
+        align,
+        super::kstats::TAG_REMAP,
+    ) {
         Ok(a) => a,
         Err(_) => return reply_with(KERN_NO_SPACE, &[0u8; 16]),
     };
@@ -1583,7 +1640,7 @@ fn thread_info_bytes(flavor: u32, info: &mut [u8]) -> (u32, usize) {
     match flavor {
         4 => {
             // THREAD_IDENTIFIER_INFO: thread_id, thread_handle, dispatch_qaddr
-            let tid = unsafe { sys::gettid() } as u64;
+            let tid = super::cur(|t| t.linux_tid) as u64;
             if info.len() >= 8 {
                 info[0..8].copy_from_slice(&tid.to_le_bytes());
             }
