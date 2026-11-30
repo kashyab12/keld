@@ -223,6 +223,7 @@ fn compile_catalogs(c: &Context, catalogs: &[PathBuf], out: &mut Outcome) -> Res
     }
     normalize_sets(&merged, &mut out.warnings)?;
     rasterize_pdfs(&merged, c.verbose, &mut out.warnings)?;
+    convert_heic(&merged, c.verbose)?;
     if let Some(accent) = &c.accent_color
         && catalog_has_named(catalogs, accent, "colorset")
     {
@@ -547,6 +548,66 @@ fn stage_app_icon(src: &Path, dst: &Path, warnings: &mut Vec<String>) -> Result<
 /// actool rasterises PDF images for iOS at build time; AssetKit does not read
 /// PDFs, so each PDF in an image set becomes @1x/@2x/@3x PNGs (at the PDF's
 /// page size in points) with poppler's `pdftocairo` before AssetKit runs.
+/// HEIC/HEIF images in image sets, decoded to PNG (AssetKit reads PNG, JPEG,
+/// SVG and, via rasterize_pdfs, PDF). Needs `heif-convert` (libheif).
+fn convert_heic(catalog: &Path, verbose: bool) -> Result<(), ApiError> {
+    use sabled::json::Json;
+    for f in fsutil::walk_files(catalog)
+        .into_iter()
+        .filter(|f| fsutil::file_name(f) == "Contents.json")
+    {
+        let set = f.parent().unwrap_or(catalog).to_path_buf();
+        if fsutil::ext(&set) != "imageset" {
+            continue;
+        }
+        let text = fsutil::read_text(&f)?;
+        let lower = text.to_ascii_lowercase();
+        if !lower.contains(".heic") && !lower.contains(".heif") {
+            continue;
+        }
+        let tool = fsutil::which("heif-convert").ok_or_else(|| {
+            ApiError::new(
+                412,
+                "no_heif_convert",
+                format!(
+                    "{} uses a HEIC image; converting it needs heif-convert (libheif) on PATH (the sable-build image has it)",
+                    set.display()
+                ),
+            )
+        })?;
+        let Ok(mut j) = Json::parse(&text) else {
+            continue;
+        };
+        let mut images = Vec::new();
+        for mut img in j
+            .get("images")
+            .map(|i| i.as_array().to_vec())
+            .unwrap_or_default()
+        {
+            if let Some(file) = img.str("filename").map(str::to_string)
+                && matches!(
+                    fsutil::ext(Path::new(&file)).to_ascii_lowercase().as_str(),
+                    "heic" | "heif"
+                )
+            {
+                let png = format!("{}.png", fsutil::stem(Path::new(&file)));
+                fsutil::Tool::new(&tool, "HEIC decoder (heif-convert)")
+                    .arg(set.join(&file))
+                    .arg(set.join(&png))
+                    .run(verbose)?;
+                img = img.set("filename", png.as_str());
+            }
+            images.push(img);
+        }
+        if let Json::Obj(m) = &mut j {
+            m.insert("images".into(), Json::Arr(images));
+        }
+        fsutil::remove(&f)?;
+        fsutil::write(&f, j.pretty())?;
+    }
+    Ok(())
+}
+
 fn rasterize_pdfs(
     catalog: &Path,
     verbose: bool,
@@ -764,6 +825,12 @@ fn normalize_sets(catalog: &Path, warnings: &mut Vec<String>) -> Result<(), ApiE
                         set.display()
                     )),
                 }
+                continue;
+            }
+            // An entry without a colour (Xcode's empty AccentColor template)
+            // compiles to nothing, as actool leaves it out.
+            if key == "colors" && e.get("color").is_none() {
+                changed = true;
                 continue;
             }
             kept.push(e);

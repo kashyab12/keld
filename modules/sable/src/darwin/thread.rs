@@ -872,6 +872,21 @@ fn psynch_cvwait(a: &[u64; 8]) -> Ret {
 const FUTEX_WAIT_PRIVATE: u64 = 128;
 const FUTEX_WAKE_PRIVATE: u64 = 129;
 
+/// Waiters per ulock address: adds `delta` and returns the new count.
+fn ulock_waiters(addr: u64, delta: i32) -> u32 {
+    use std::collections::HashMap;
+    static WAITERS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+    let mut g = WAITERS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    let c = m.entry(addr).or_insert(0);
+    *c = (*c as i64 + delta as i64).max(0) as u32;
+    let n = *c;
+    if n == 0 {
+        m.remove(&addr);
+    }
+    n
+}
+
 fn ulock_wait(n: u64, a: &[u64; 8]) -> Ret {
     // ulock_wait(op, addr, value, timeout_us) / ulock_wait2(op, addr, value, timeout_ns, value2)
     let (op, addr, value) = (a[0], a[1], a[2]);
@@ -886,12 +901,18 @@ fn ulock_wait(n: u64, a: &[u64; 8]) -> Ret {
     } else {
         ts.as_ptr() as u64
     };
+    // XNU returns the number of other threads still waiting on the address
+    // (os_unfair_lock keeps its waiters bit by it); libdispatch on iOS 26
+    // treats anything but 0 as an error where only one thread can wait (a
+    // thread's own event, while it dispatch_syncs onto the main queue)
+    ulock_waiters(addr, 1);
     let r = sys::call(
         sys::nr::FUTEX,
         [addr, FUTEX_WAIT_PRIVATE, value & 0xffff_ffff, tsp, 0, 0],
     );
+    let others = ulock_waiters(addr, -1);
     let res = match r {
-        Ok(_) => Ok(1), // woken; there may be more waiters
+        Ok(_) => Ok(others as u64),
         Err(11) => Ok(0),
         Err(110) => Err(60),
         Err(4) => Err(4),

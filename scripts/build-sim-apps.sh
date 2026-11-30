@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the milestone-2 apps for the iOS Simulator (arm64) into $1 (default:
 # a temp dir): InputLab (an original single-screen input test app),
+# FlowLab (an original app with one screen per common UIKit flow),
 # Forecast (an original SwiftUI app that is broken on purpose: its Info.plist
 # lacks the ForecastServer key it needs, for diagnosis tests),
 # UIKitTemplate (Xcode's iOS App template, UIKit + storyboards,
@@ -32,6 +33,13 @@ xcrun --sdk iphonesimulator swiftc -target $T -sdk "$SDK" -O -parse-as-library -
   modules/sable/fixtures/sim/apps/InputLab/InputLab.swift -o "$L/InputLab"
 cp modules/sable/fixtures/sim/apps/InputLab/Info.plist "$L/Info.plist"
 codesign -s - -f "$L" >/dev/null
+
+W=$OUT/FlowLab.app
+rm -rf "$W"; mkdir -p "$W"
+xcrun --sdk iphonesimulator swiftc -target $T -sdk "$SDK" -O -parse-as-library -module-name FlowLab \
+  modules/sable/fixtures/sim/apps/FlowLab/FlowLab.swift -o "$W/FlowLab"
+cp modules/sable/fixtures/sim/apps/FlowLab/Info.plist "$W/Info.plist"
+codesign -s - -f "$W" >/dev/null
 
 F=$OUT/Forecast.app
 rm -rf "$F"; mkdir -p "$F"

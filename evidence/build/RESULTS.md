@@ -18,6 +18,7 @@ Linux timings come from linux/arm64 Docker on this Mac (Apple silicon, 14 cores,
 | SwiftDataTemplate | Xcode SwiftUI template with SwiftData storage (@Model, @Query) | linux/arm64 | 22.7s | 5.1s | 6.5s | 0.8s | yes | launch | 0.000% | 0.000% | PASS |
 | SwiftUITemplate | Xcode SwiftUI template | linux/amd64 | 53.0s | 75.8s | 4.7s | 12.6s | yes | launch | 0.000% | 0.000% | PASS |
 | SwiftUITemplate | Xcode SwiftUI template | linux/arm64 | 74.5s | 220.6s | 23.2s | 1.0s | yes | launch | 0.000% | 0.000% | PASS |
+| SymbolShowcase | SwiftUI, custom SF Symbols (.symbolset) at several sizes and weights (original) | linux/arm64 | 20.0s | 5.3s | 5.3s | 1.0s | yes | launch | 0.004% | 0.000% | PASS |
 | UIKitTemplate | Xcode UIKit storyboard template | linux/amd64 | 23.3s | 15.2s | 6.9s | 8.2s | yes | launch | 0.000% | 0.000% | PASS |
 | UIKitTemplate | Xcode UIKit storyboard template | linux/arm64 | 23.0s | 1.8s | 4.1s | 0.6s | yes | launch | 0.000% | 0.000% | PASS |
 | Zeitgeist | SwiftUI, 4 SPM packages, widgets | linux/arm64 | 91.5s | 30.2s | 25.4s | 15.6s | yes | launch | 7.163% | 8.067% | PASS |
@@ -36,6 +37,7 @@ Screenshots (Xcode, sable build, diff with differing pixels in red) are in `shot
 | StoryboardShowcase | corpus/StoryboardShowcase |  | MIT (this repository) |  |
 | SwiftDataTemplate | corpus/SwiftDataTemplate |  | Xcode template output |  |
 | SwiftUITemplate | corpus/SwiftUITemplate |  | Xcode template output |  |
+| SymbolShowcase | corpus/SymbolShowcase |  | MIT (this repository) |  |
 | UIKitTemplate | corpus/UIKitTemplate |  | Xcode template output |  |
 | Zeitgeist | https://github.com/daneden/Zeitgeist | 89011a960825 | Apache-2.0 | Animated background and icon: two launches of the Xcode build differ as much. Its two extensions need classes generated from an Intent definition (intentbuilderc), so sable leaves them out with a warning; the app itself matches. app extension SelectWidgetAccountIntent was NOT built and is not embedded. app extension ZeitgeistWidgetsExtension was NOT built and is not embedded. |
 | iOSSampleApp | https://github.com/igorkulman/iOSSampleApp | 75e0d38706e5 | MIT | The app has no UIScene lifecycle; iOS 27 UIKit traps at launch for such apps, in the Xcode build and the sable build alike. |

@@ -1,11 +1,20 @@
 diff --git a/Package.swift b/Package.swift
-index 1a033e2..5785f56 100644
+index 1a033e2..8db4a5d 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -3,6 +3,10 @@
+@@ -3,6 +3,19 @@
  import PackageDescription
  
  let macroTargets: [Target] = [
++    .target(
++        name: "FoundationMacros",
++        dependencies: [
++            "OpenAppleMacrosBase",
++            .product(name: "SwiftDiagnostics", package: "swift-syntax"),
++            .product(name: "SwiftSyntaxBuilder", package: "swift-syntax"),
++        ],
++        swiftSettings: [.define("FOUNDATION_FRAMEWORK")]
++    ),
 +    .target(
 +        name: "AppIntentsMacros",
 +        dependencies: ["OpenAppleMacrosBase"],
@@ -13,7 +22,7 @@ index 1a033e2..5785f56 100644
      .target(
          name: "FoundationModelsMacros",
          dependencies: [
-@@ -14,6 +18,10 @@ let macroTargets: [Target] = [
+@@ -14,6 +27,10 @@ let macroTargets: [Target] = [
          name: "PreviewsMacros",
          dependencies: ["OpenAppleMacrosBase"],
      ),
@@ -328,15 +337,35 @@ index 0000000..418ec5b
 +        _UnionValueMacro.self,
 +    ]
 +}
+diff --git a/Sources/FoundationMacros/Macros.swift b/Sources/FoundationMacros/Macros.swift
+new file mode 100644
+index 0000000..d88dce5
+--- /dev/null
++++ b/Sources/FoundationMacros/Macros.swift
+@@ -0,0 +1,13 @@
++import OpenAppleMacrosBase
++
++// swift-foundation's macros (Sources/FoundationMacros/PredicateMacro.swift and
++// BundleMacro.swift, Apache-2.0), copied in at the toolchain's tag when the
++// server is built and compiled with FOUNDATION_FRAMEWORK, so expansions name
++// `Foundation` as in Apple's SDK rather than Linux's FoundationEssentials.
++package var all: [Macro.Type] {
++    [
++        PredicateMacro.self,
++        ExpressionMacro.self,
++        BundleMacro.self,
++    ]
++}
 diff --git a/Sources/OpenAppleMacrosKit/Generated/All.swift b/Sources/OpenAppleMacrosKit/Generated/All.swift
-index 09e5b3c..3bf2098 100644
+index 09e5b3c..5422d97 100644
 --- a/Sources/OpenAppleMacrosKit/Generated/All.swift
 +++ b/Sources/OpenAppleMacrosKit/Generated/All.swift
-@@ -1,17 +1,23 @@
+@@ -1,17 +1,26 @@
  // Generated with `make umbrella`. Do not modify manually.
  
  import OpenAppleMacrosBase
 +import AppIntentsMacros
++import FoundationMacros
  import FoundationModelsMacros
  import PreviewsMacros
 +import SwiftDataMacros
@@ -344,6 +373,7 @@ index 09e5b3c..3bf2098 100644
  
  var allMacros: [[any Macro.Type]] { [
 +    AppIntentsMacros.all,
++    FoundationMacros.all,
      FoundationModelsMacros.all,
      PreviewsMacros.all,
 +    SwiftDataMacros.all,
@@ -351,6 +381,7 @@ index 09e5b3c..3bf2098 100644
  ] }
  var allModules: [String] { [
 +    "AppIntentsMacros",
++    "FoundationMacros",
      "FoundationModelsMacros",
      "PreviewsMacros",
 +    "SwiftDataMacros",
@@ -380,10 +411,10 @@ index 0000000..3961fa7
 +}
 diff --git a/Sources/SwiftDataMacros/ModelMacro.swift b/Sources/SwiftDataMacros/ModelMacro.swift
 new file mode 100644
-index 0000000..22c1076
+index 0000000..a341840
 --- /dev/null
 +++ b/Sources/SwiftDataMacros/ModelMacro.swift
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,431 @@
 +import OpenAppleMacrosBase
 +
 +// SwiftData's @Model and its helpers, expanding to what Apple's SwiftDataMacros
@@ -511,6 +542,9 @@ index 0000000..22c1076
 +        }
 +        let type = cls.name.trimmedDescription
 +        let isFinal = cls.modifiers.contains { $0.name.tokenKind == .keyword(.final) }
++        // public and package models expose the protocol requirements at their level.
++        let access = cls.modifiers.contains { $0.name.tokenKind == .keyword(.public) } ? "public "
++            : cls.modifiers.contains { $0.name.tokenKind == .keyword(.package) } ? "package " : ""
 +        let props = persistedProperties(of: cls)
 +        let entries = props.map { p in
 +            "    SwiftData.Schema.PropertyMetadata(name: \"\(p.name)\", keypath: \\\(type).\(p.name), defaultValue: \(p.initializer ?? "nil"), metadata: \(p.metadata ?? "nil"))"
@@ -519,7 +553,7 @@ index 0000000..22c1076
 +        let schema: String
 +        if others.isEmpty {
 +            schema = """
-+            class var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {
++            \(access)class var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {
 +              return [
 +            \(entries.joined(separator: ",\n"))
 +              ]
@@ -535,7 +569,7 @@ index 0000000..22c1076
 +                """
 +            }
 +            schema = """
-+            class var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {
++            \(access)class var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {
 +              let storedProperties = [
 +            \(entries.joined(separator: ",\n"))
 +              ]
@@ -563,7 +597,7 @@ index 0000000..22c1076
 +            """,
 +            "\(raw: schema)",
 +            """
-+            \(raw: isFinal ? "" : "required ")init(backingData: any SwiftData.BackingData<\(raw: type)>) {
++            \(raw: isFinal ? "" : "required ")\(raw: access)init(backingData: any SwiftData.BackingData<\(raw: type)>) {
 +            \(raw: inits.joined(separator: "\n"))
 +              self.persistentBackingData = backingData
 +            }

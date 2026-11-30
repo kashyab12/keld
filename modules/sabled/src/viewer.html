@@ -25,6 +25,8 @@
   #bform input, #bform select { background: #1e1e24; color: #ddd; border: 1px solid #34343c; border-radius: 6px; padding: 4px 8px; font: inherit; }
   #blog { max-height: 220px; overflow: auto; background: #0e0e11; color: #aaa; padding: 8px; font: 11px/1.4 ui-monospace, monospace; white-space: pre-wrap; margin: 8px 0 0; }
   #blog:empty { display: none; }
+  #alog { max-height: 220px; overflow: auto; background: #0e0e11; color: #cfc; padding: 8px; font: 11px/1.4 ui-monospace, monospace; white-space: pre-wrap; margin: 8px 0 0; }
+  #alog:empty { display: none; }
   #bresult { margin-top: 8px; }
   #bresult.bad { color: #ff8a80; } #bresult.good { color: #9be39b; }
   #bresult li.warning { color: #e6c07b; } #bresult code { color: #fff; }
@@ -43,6 +45,7 @@
   </form>
   <pre id="blog"></pre>
   <div id="bresult"></div>
+  <pre id="alog"></pre>
 </div>
 <main id="phones"></main>
 <script>
@@ -206,14 +209,55 @@ function setupRunProject(onDone) {
       devices.map(d => `<option value="${d.id}">${d.name} (${(d.device && d.device.name) || d.runtime})</option>`).join('');
   };
   const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  const alog = document.getElementById('alog');
+  let shown = null, appStream = null, busy = false;
+  // Stream a reader into an element, line by line, keeping it scrolled down.
+  async function pump(resp, el) {
+    const reader = resp.body.getReader(), dec = new TextDecoder();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      el.textContent += dec.decode(value, { stream: true });
+      if (el.textContent.length > 200000) el.textContent = el.textContent.slice(-150000);
+      el.scrollTop = el.scrollHeight;
+    }
+  }
+  // One build job: its live log, then its result; then the app's own log.
+  async function showJob(id) {
+    shown = id;
+    panel.hidden = false;
+    log.textContent = ''; result.innerHTML = ''; result.className = '';
+    if (appStream) { appStream.abort(); appStream = null; }
+    const resp = await fetch(`/v1/builds/${id}/log?follow=1`, { headers: auth });
+    await pump(resp, log);
+    const st = await (await fetch(`/v1/builds/${id}`, { headers: auth })).json();
+    if (st.state === 'failed') {
+      const err = (st.error && st.error.error) || {};
+      const diags = (st.diagnostics || []).map(d =>
+        `<li class="${d.severity}"><code>${esc(d.file)}${d.line ? ':' + d.line : ''}${d.column ? ':' + d.column : ''}</code> ${d.severity}: ${esc(d.message)}</li>`).join('');
+      result.className = 'bad';
+      result.innerHTML = `<b>Build failed</b>${diags ? `<ul>${diags}</ul>` : `<pre>${esc((err.message || '').slice(0, 2000))}</pre>`}<div class="hint">${esc(err.hint || '')}</div>`;
+      return;
+    }
+    const p = st.product || {}, dev = (st.run && st.run.device) || {};
+    result.className = 'good';
+    result.textContent = `${p.bundle_id} built in ${p.seconds}s and running on ${dev.name || 'a phone'}` + ((p.warnings || []).length ? ` (${p.warnings.length} warnings)` : '');
+    onDone();
+    if (dev.id) {
+      alog.textContent = '';
+      appStream = new AbortController();
+      fetch(`/v1/devices/${dev.id}/logs?tail=50&follow=1`, { headers: auth, signal: appStream.signal })
+        .then(r => pump(r, alog)).catch(() => {});
+    }
+  }
   form.onsubmit = async e => {
     e.preventDefault();
     const body = { path: form.path.value.trim() };
     if (form.scheme.value.trim()) body.scheme = form.scheme.value.trim();
     if (form.phone.value) body.phone = form.phone.value;
     localStorage.setItem('sablePath', body.path);
-    log.textContent = ''; result.innerHTML = ''; result.className = '';
     form.querySelector('button').disabled = true;
+    busy = true;
     try {
       const r = await fetch('/v1/builds', { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth }, body: JSON.stringify(body) });
       const job = await r.json();
@@ -222,31 +266,22 @@ function setupRunProject(onDone) {
         result.innerHTML = `<b>${esc(job.error.message)}</b><div class="hint">${esc(job.error.hint || '')}</div>`;
         return;
       }
-      const resp = await fetch(`/v1/builds/${job.id}/log?follow=1`, { headers: auth });
-      const reader = resp.body.getReader(), dec = new TextDecoder();
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        log.textContent += dec.decode(value, { stream: true });
-        log.scrollTop = log.scrollHeight;
-      }
-      const st = await (await fetch(`/v1/builds/${job.id}`, { headers: auth })).json();
-      if (st.state === 'failed') {
-        const err = (st.error && st.error.error) || {};
-        const diags = (st.diagnostics || []).map(d =>
-          `<li class="${d.severity}"><code>${esc(d.file)}${d.line ? ':' + d.line : ''}${d.column ? ':' + d.column : ''}</code> ${d.severity}: ${esc(d.message)}</li>`).join('');
-        result.className = 'bad';
-        result.innerHTML = `<b>Build failed</b>${diags ? `<ul>${diags}</ul>` : `<pre>${esc((err.message || '').slice(0, 2000))}</pre>`}<div class="hint">${esc(err.hint || '')}</div>`;
-      } else {
-        const p = st.product || {}, dev = (st.run && st.run.device) || {};
-        result.className = 'good';
-        result.textContent = `${p.bundle_id} built in ${p.seconds}s and running on ${dev.name || 'a phone'}` + ((p.warnings || []).length ? ` (${p.warnings.length} warnings)` : '');
-        onDone();
-      }
+      await showJob(job.id);
     } finally {
+      busy = false;
       form.querySelector('button').disabled = false;
     }
   };
+  // Builds started elsewhere (`sable build --watch`, MCP, other clients): follow the newest.
+  setInterval(async () => {
+    if (busy) return;
+    try {
+      const jobs = await (await fetch('/v1/builds', { headers: auth })).json();
+      if (!Array.isArray(jobs) || !jobs.length) return;
+      const newest = jobs.reduce((a, b) => ((b.started || 0) > (a.started || 0) ? b : a));
+      if (newest.id !== shown) { busy = true; try { await showJob(newest.id); } finally { busy = false; } }
+    } catch (e) {}
+  }, 1500);
 }
 setupRunProject(render);
 </script>

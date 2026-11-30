@@ -111,6 +111,35 @@ fn requirement(req: &Json) -> Result<String, ApiError> {
 /// Local package directories with the products their manifests declare
 /// (a light scan of `.library(name: "X"` in Package.swift).
 fn declared_products(dir: &Path) -> Vec<String> {
+    let mut out = scanned_products(dir);
+    // Products the manifest computes (names built in Swift) are not in its
+    // text; SwiftPM evaluates the manifest and lists them.
+    if let Ok(o) = std::process::Command::new("swift")
+        .args(["package", "--package-path"])
+        .arg(dir)
+        .arg("dump-package")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        && let Ok(j) = Json::parse(&String::from_utf8_lossy(&o.stdout))
+    {
+        for p in j
+            .get("products")
+            .map(|p| p.as_array().to_vec())
+            .unwrap_or_default()
+        {
+            if let Some(n) = p.str("name")
+                && !out.iter().any(|x| x == n)
+            {
+                out.push(n.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Library product names written literally in a package manifest.
+fn scanned_products(dir: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(dir.join("Package.swift")).unwrap_or_default();
     let mut out = Vec::new();
     let mut rest = text.as_str();
@@ -204,11 +233,55 @@ fn swift_build_args(env: &Env, scratch: &Path, whole_module: bool) -> Vec<String
         .plugin_flags()
         .into_iter()
         .chain(crate::prebuild::flags(env.module_cache))
+        // Dynamic library products SwiftPM links itself: with upstream
+        // ld64.lld, found first through -B (clang would otherwise take the
+        // toolchain's own lld beside it, which refuses Apple platforms; an
+        // absolute -use-ld path loses clang's Darwin linker arguments).
+        .chain([
+            "-use-ld=lld".to_string(),
+            "-Xclang-linker".to_string(),
+            format!(
+                "-B{}",
+                env.tc.ld64.parent().unwrap_or(Path::new("/")).display()
+            ),
+            // ...and with the SDK store's clang resources, so clang links its
+            // iOS-simulator runtime (__isPlatformVersionAtLeast and friends).
+            "-Xclang-linker".to_string(),
+            "-resource-dir".to_string(),
+            "-Xclang-linker".to_string(),
+            env.sdk.clang_resource.display().to_string(),
+        ])
     {
         a.push("-Xswiftc".into());
         a.push(f);
     }
     a
+}
+
+/// pkg-config files for the libraries the iOS SDK ships (libxml2, sqlite3,
+/// zlib), so system-library targets compile against the SDK.
+fn sdk_pkg_config(env: &Env) -> Result<PathBuf, ApiError> {
+    let dir = env.derived.join("SourcePackages/pkgconfig");
+    fsutil::mkdirs(&dir)?;
+    let inc = env.sdk.sdk.join("usr/include");
+    for (name, lib, sub, version) in [
+        ("libxml-2.0", "xml2", "libxml2", "2.9.13"),
+        ("sqlite3", "sqlite3", "", "3.43.2"),
+        ("zlib", "z", "", "1.2.12"),
+    ] {
+        let cflags = if sub.is_empty() {
+            format!("-I{}", inc.display())
+        } else {
+            format!("-I{}", inc.join(sub).display())
+        };
+        fsutil::write_if_changed(
+            &dir.join(format!("{name}.pc")),
+            format!(
+                "Name: {name}\nDescription: {name} from the iOS SDK\nVersion: {version}\nCflags: {cflags}\nLibs: -l{lib}\n"
+            ),
+        )?;
+    }
+    Ok(dir)
 }
 
 fn swift_build(env: &Env, package: &Path, args: Vec<String>) -> Result<(), ApiError> {
@@ -235,7 +308,14 @@ fn swift_build(env: &Env, package: &Path, args: Vec<String>) -> Result<(), ApiEr
     } else {
         PathBuf::from("swift")
     };
+    let pc = sdk_pkg_config(env)?;
     Tool::new(&swift, "Swift package build")
+        // Manifests are evaluated on this Linux host, so `#if os(Linux)`
+        // system-library targets ask pkg-config; answer with the SDK's
+        // libraries, never the host's.
+        .env("PKG_CONFIG_LIBDIR", &pc)
+        // SwiftPM reads .pc files itself, PKG_CONFIG_PATH first.
+        .env("PKG_CONFIG_PATH", &pc)
         .args(args)
         .arg("--package-path")
         .arg(package)
@@ -286,6 +366,18 @@ fn harvest_flags(args: &[String]) -> (Vec<String>, Vec<String>) {
                 continue;
             }
             "-Xcc" => {
+                // `-Xcc -I -Xcc DIR` (SwiftPM's form for C targets' include dirs).
+                if matches!(next.as_deref(), Some("-I" | "-F"))
+                    && args.get(i + 2).map(String::as_str) == Some("-Xcc")
+                    && let Some(dir) = args.get(i + 3)
+                {
+                    let flag = format!("{}{dir}", next.as_deref().unwrap_or("-I"));
+                    swift.push("-Xcc".into());
+                    swift.push(flag.clone());
+                    cc.push(flag);
+                    i += 4;
+                    continue;
+                }
                 if let Some(n) = next {
                     let keep = n.starts_with("-fmodule-map-file=")
                         || n.starts_with("-I")
@@ -420,6 +512,63 @@ pub fn clean(derived: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The generated wrapper package that depends on the project's package
+/// products (and the project's Package.resolved, so versions match Xcode's).
+fn write_wrapper(
+    env: &Env,
+    wrapper: &Path,
+    input: &Input,
+    deps: &BTreeMap<String, String>,
+    products: &[(String, String)],
+) -> Result<(), ApiError> {
+    let manifest = format!(
+        "// swift-tools-version: 5.9\n// Generated by sable build: the Swift package products this project uses.\nimport PackageDescription\n\nlet package = Package(\n    name: \"SableDeps\",\n    platforms: [.iOS({})],\n    dependencies: [\n        {}\n    ],\n    targets: [\n        .target(name: \"SableDeps\", dependencies: [\n            {}\n        ], path: \"Sources\")\n    ]\n)\n",
+        swift_string(env.deployment_target),
+        deps.values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",\n        "),
+        products
+            .iter()
+            .map(|(p, i)| format!(
+                ".product(name: {}, package: {})",
+                swift_string(p),
+                swift_string(i)
+            ))
+            .collect::<Vec<_>>()
+            .join(",\n            ")
+    );
+    fsutil::write_if_changed(&wrapper.join("Package.swift"), manifest)?;
+    fsutil::write_if_changed(
+        &wrapper.join("Sources/SableDeps.swift"),
+        "// Generated by sable build.\n",
+    )?;
+    if let Some(resolved) = package_resolved(input) {
+        let target = wrapper.join("Package.resolved");
+        if !target.is_file() || fsutil::newest_mtime(&resolved) > fsutil::newest_mtime(&target) {
+            std::fs::copy(&resolved, &target).map_err(fsutil::io(&resolved))?;
+        }
+    }
+    Ok(())
+}
+
+/// `swift package resolve` for the wrapper (fetches the packages).
+fn swift_resolve(env: &Env, wrapper: &Path, scratch: &Path) -> Result<(), ApiError> {
+    let swift = if env.tc.swift.is_file() {
+        env.tc.swift.clone()
+    } else {
+        PathBuf::from("swift")
+    };
+    Tool::new(&swift, "Swift package resolve")
+        .args(["package", "--package-path"])
+        .arg(wrapper)
+        .arg("--scratch-path")
+        .arg(scratch)
+        .arg("resolve")
+        .run(env.log.verbose)
+        .map(|_| ())
+}
+
 pub fn build_for_xcode(
     env: &Env,
     projects: &[Project],
@@ -449,6 +598,9 @@ pub fn build_for_xcode(
     // Each wanted product → (package dependency line, identity).
     let mut deps: BTreeMap<String, String> = BTreeMap::new();
     let mut products: Vec<(String, String)> = Vec::new();
+    // Products named without a package and found in no local package: Xcode
+    // looks them up in every package of the project; so do we, after resolving.
+    let mut unresolved: Vec<String> = Vec::new();
     for (_, pp) in wanted {
         if pp.plugin {
             out.warnings.push(format!(
@@ -490,9 +642,18 @@ pub fn build_for_xcode(
                 ),
             ),
             None => {
-                let found = locals.iter().find(|d| declared_products(d).contains(&pp.product)).ok_or_else(|| {
-                    fail(format!("package product {} is not provided by any package reference in the project", pp.product))
-                })?;
+                let Some(found) = locals
+                    .iter()
+                    .find(|d| scanned_products(d).contains(&pp.product))
+                    .or_else(|| {
+                        locals
+                            .iter()
+                            .find(|d| declared_products(d).contains(&pp.product))
+                    })
+                else {
+                    unresolved.push(pp.product.clone());
+                    continue;
+                };
                 (
                     fsutil::file_name(found),
                     format!(
@@ -505,42 +666,48 @@ pub fn build_for_xcode(
         deps.insert(ident.clone(), line);
         products.push((pp.product.clone(), ident));
     }
+    let root = env.derived.join("SourcePackages");
+    let wrapper = root.join("SableDeps");
+    let scratch = root.join("build");
+    if !unresolved.is_empty() {
+        for r in refs.values() {
+            if let PackageRef::Remote {
+                url,
+                requirement: req,
+                ..
+            } = r
+            {
+                deps.entry(identity(url)).or_insert(format!(
+                    ".package(url: {}, {})",
+                    swift_string(url),
+                    requirement(req)?
+                ));
+            }
+        }
+        write_wrapper(env, &wrapper, input, &deps, &products)?;
+        swift_resolve(env, &wrapper, &scratch)?;
+        let checkouts: Vec<PathBuf> = std::fs::read_dir(scratch.join("checkouts"))
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        for product in unresolved {
+            let dir = checkouts
+                .iter()
+                .find(|d| scanned_products(d).contains(&product))
+                .or_else(|| checkouts.iter().find(|d| declared_products(d).contains(&product)))
+                .ok_or_else(|| {
+                    fail(format!(
+                        "package product {product} is not provided by any package of the project (local or remote)"
+                    ))
+                })?;
+            products.push((product, identity(&fsutil::file_name(dir))));
+        }
+    }
     products.sort();
     products.dedup();
     if products.is_empty() {
         return Ok(out);
     }
-    let root = env.derived.join("SourcePackages");
-    let wrapper = root.join("SableDeps");
-    let scratch = root.join("build");
-    let manifest = format!(
-        "// swift-tools-version: 5.9\n// Generated by sable build: the Swift package products this project uses.\nimport PackageDescription\n\nlet package = Package(\n    name: \"SableDeps\",\n    platforms: [.iOS({})],\n    dependencies: [\n        {}\n    ],\n    targets: [\n        .target(name: \"SableDeps\", dependencies: [\n            {}\n        ], path: \"Sources\")\n    ]\n)\n",
-        swift_string(env.deployment_target),
-        deps.values()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(",\n        "),
-        products
-            .iter()
-            .map(|(p, i)| format!(
-                ".product(name: {}, package: {})",
-                swift_string(p),
-                swift_string(i)
-            ))
-            .collect::<Vec<_>>()
-            .join(",\n            ")
-    );
-    fsutil::write_if_changed(&wrapper.join("Package.swift"), manifest)?;
-    fsutil::write_if_changed(
-        &wrapper.join("Sources/SableDeps.swift"),
-        "// Generated by sable build.\n",
-    )?;
-    if let Some(resolved) = package_resolved(input) {
-        let target = wrapper.join("Package.resolved");
-        if !target.is_file() || fsutil::newest_mtime(&resolved) > fsutil::newest_mtime(&target) {
-            std::fs::copy(&resolved, &target).map_err(fsutil::io(&resolved))?;
-        }
-    }
+    write_wrapper(env, &wrapper, input, &deps, &products)?;
     env.log.step(format!(
         "  Swift packages: {} package(s), products {}",
         deps.len(),
