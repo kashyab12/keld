@@ -2923,10 +2923,7 @@ impl<'d> Compiler<'d> {
             .ok_or_else(|| format!("<{}> is not a supported view controller", vc.name))?;
         if matches!(
             vc.name.as_str(),
-            "splitViewController"
-                | "pageViewController"
-                | "avPlayerViewController"
-                | "hostingController"
+            "pageViewController" | "avPlayerViewController" | "hostingController"
         ) {
             return Err(format!("<{}> scenes are not supported yet", vc.name));
         }
@@ -3172,6 +3169,82 @@ impl<'d> Compiler<'d> {
             if yes(vc, "toolbarHidden") || vc.keyed("toolbar", "toolbar").is_none() {
                 nib.a.boolean(id, "UIToolbarShown", false);
             }
+        } else if base == "UISplitViewController" {
+            // Columns in UIKit's order whatever the segues' order: primary
+            // (master), supplementary, secondary (detail).
+            let mut kids = Vec::new();
+            for column in [
+                "masterViewController",
+                "supplementaryViewController",
+                "detailViewController",
+            ] {
+                for (relname, child) in &children {
+                    if relname == column {
+                        kids.push(self.encode_vc(
+                            nib,
+                            child,
+                            Some(id),
+                            names,
+                            rel,
+                            view_nibs,
+                            sb_string,
+                        )?);
+                    }
+                }
+            }
+            if let Some(sbid) = vc.attr("storyboardIdentifier") {
+                nib.a.str_key(id, "UIStoryboardIdentifier", sbid);
+            }
+            let arr = nib.a.array("NSMutableArray", &kids);
+            nib.a.obj(id, "UIChildViewControllers", arr);
+            if yes(vc, "extendedLayoutIncludesOpaqueBars")
+                && !nib.a.has(id, "UIKeyExtendedLayoutIncludesOpaqueBars")
+            {
+                nib.a.int(id, "UIKeyExtendedLayoutIncludesOpaqueBars", 1);
+            }
+            let style = if children
+                .iter()
+                .any(|(r, _)| r == "supplementaryViewController")
+            {
+                2
+            } else if yes(vc, "allowDoubleColumnStyle") {
+                1
+            } else {
+                0
+            };
+            nib.a.int(id, "UISplitViewControllerStyle", style);
+            nib.a.int(
+                id,
+                "UISplitViewControllerPrimaryEdge",
+                (vc.attr("primaryEdge") == Some("trailing")) as i64,
+            );
+            nib.a.int(
+                id,
+                "UISplitViewControllerPrimaryBackgroundStyle",
+                (vc.attr("primaryBackgroundStyle") == Some("sidebar")) as i64,
+            );
+            let display = match vc.attr("preferredDisplayMode").unwrap_or("") {
+                "secondaryOnly" | "primaryHidden" => 1,
+                "beside" | "oneBesideSecondary" | "allVisible" => 2,
+                "oneOverSecondary" | "primaryOverlay" => 3,
+                "twoBesideSecondary" => 4,
+                "twoOverSecondary" => 5,
+                "twoDisplaceSecondary" => 6,
+                _ => 0,
+            };
+            nib.a
+                .int(id, "UISplitViewControllerPreferredDisplayMode", display);
+            let behavior = match vc.attr("behavior").unwrap_or("") {
+                "tile" => 1,
+                "overlay" => 2,
+                "displace" => 3,
+                _ => 0,
+            };
+            nib.a
+                .int(id, "UISplitViewControllerPreferredSplitBehavior", behavior);
+            if let Some(p) = parent {
+                nib.a.obj(id, "UIParentViewController", p);
+            }
         } else {
             self.content_vc(nib, id, vc, parent, None, &templates, view_nibs)?;
         }
@@ -3179,6 +3252,11 @@ impl<'d> Compiler<'d> {
             && let Some(p) = parent
         {
             nib.a.obj(id, "UIParentViewController", p);
+        }
+        if let Some(t) = vc.attr("title")
+            && !nib.a.has(id, "UITitle")
+        {
+            nib.a.str_key(id, "UITitle", t);
         }
         if let Some(sbid) = vc.attr("storyboardIdentifier")
             && !nib.a.has(id, "UIStoryboardIdentifier")
