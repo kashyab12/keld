@@ -193,6 +193,72 @@ pub struct SimLaunch<'a> {
     pub launch_root: Option<&'a Path>,
 }
 
+/// The network policy of every phone (the engine's SABLE_NETWORK): this
+/// daemon's SABLE_PHONE_NETWORK, else SABLE_NETWORK if the operator set it,
+/// else "on" (the internet, without the host's private, link-local and
+/// metadata addresses: docs/security.md). off | loopback | on | open.
+pub fn phone_network() -> String {
+    for k in ["SABLE_PHONE_NETWORK", "SABLE_NETWORK"] {
+        if let Ok(v) = std::env::var(k)
+            && matches!(v.as_str(), "off" | "loopback" | "on" | "open")
+        {
+            return v;
+        }
+    }
+    "on".into()
+}
+
+/// The daemon broker for a runtime (`sable sim --broker`, the engine's
+/// darwin/daemons.rs): system daemons such as trustd run once for this
+/// sabled, started on their first lookup and shared by its phones, never by
+/// another sabled's. Its socket is in a directory only this user can enter.
+/// It exits when sabled does (its stdin is a pipe only sabled holds).
+fn daemon_broker(engine_bin: &Path, root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    static BROKERS: std::sync::Mutex<Vec<(PathBuf, PathBuf, std::process::Child)>> =
+        std::sync::Mutex::new(Vec::new());
+    if std::env::var("SABLE_DAEMONS").as_deref() == Ok("off") || root.as_os_str().is_empty() {
+        return None;
+    }
+    let mut g = BROKERS.lock().unwrap();
+    g.retain_mut(|(_, _, c)| matches!(c.try_wait(), Ok(None)));
+    if let Some((_, sock, _)) = g.iter().find(|(r, _, _)| r == root) {
+        return Some(sock.clone());
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&root, &mut h);
+    let dir = crate::store::Paths::from_env()
+        .home
+        .join("daemons")
+        .join(format!("{:016x}", std::hash::Hasher::finish(&h)));
+    std::fs::create_dir_all(dir.join("home")).ok()?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let sock = dir.join("broker.sock");
+    let _ = std::fs::remove_file(&sock);
+    let log = std::fs::File::create(dir.join("broker.log")).ok()?;
+    let child = Command::new(engine_bin)
+        .arg("sim")
+        .arg("--broker")
+        .arg(&sock)
+        .arg("--root")
+        .arg(root)
+        .arg("--home")
+        .arg(dir.join("home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .ok()?;
+    for _ in 0..200 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    g.push((root.to_path_buf(), sock.clone(), child));
+    Some(sock)
+}
+
 fn log_files(log: &Path) -> Result<(Stdio, Stdio), String> {
     let f = std::fs::OpenOptions::new()
         .create(true)
@@ -363,6 +429,10 @@ impl Instance {
         std::fs::create_dir_all(s.cache).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(s.engine_bin);
         cmd.arg("sim");
+        if let Some(sock) = daemon_broker(s.engine_bin, s.root) {
+            cmd.env("SABLE_DAEMON_SOCK", sock);
+        }
+        cmd.env("SABLE_NETWORK", phone_network());
         let mut pid_file = None;
         if let Some(z) = s.zygote {
             // fork this launch from a template parked before the app's
@@ -462,6 +532,10 @@ impl Instance {
             .arg("--zygote")
             .arg(z)
             .arg("--zygote-prewarm");
+        if let Some(sock) = daemon_broker(s.engine_bin, s.root) {
+            cmd.env("SABLE_DAEMON_SOCK", sock);
+        }
+        cmd.env("SABLE_NETWORK", phone_network());
         if let Some(r) = s.launch_root {
             cmd.env("SABLE_SANDBOX_LAUNCH_ROOT", r);
         }
@@ -879,7 +953,7 @@ fn describe_status(status: std::process::ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
         (Some(0), _) => "exit 0".into(),
-        (Some(125), _) => "exit 125: Sable rejected the app".into(),
+        (Some(125), _) => "exit 125: the app could not start".into(),
         (Some(c), _) => format!("exit {c}"),
         (None, Some(s)) => format!("killed by signal {s}"),
         _ => "unknown".into(),
@@ -928,6 +1002,7 @@ pub fn log_diagnosis(path: &Path) -> String {
         "exception",
         "signal ",
         "library not loaded",
+        "symbol not found",
     ];
     let is_key = |l: &str| {
         let low = l.to_ascii_lowercase();
@@ -970,6 +1045,47 @@ pub fn log_diagnosis(path: &Path) -> String {
     out
 }
 
+/// dyld's "Symbol not found" in the latest launch, for a symbol of a system
+/// framework: (symbol, framework). The app calls an API this iOS version
+/// lacks. The framework is dyld's "Expected in" path when the log has it,
+/// else the Swift module in the mangled name; a module the app bundles
+/// itself (`app/Frameworks/NAME.framework`) is not a system framework.
+pub fn missing_symbol(path: &Path, app: &Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let launch = text
+        .rfind("[sabled] launch")
+        .map_or(&text[..], |i| &text[i..]);
+    let i = launch.find("Symbol not found: ")?;
+    let rest = &launch[i + "Symbol not found: ".len()..];
+    let symbol = rest.lines().next()?.trim().to_string();
+    if let Some(e) = rest.find("Expected in:") {
+        let fw = rest[e + "Expected in:".len()..]
+            .lines()
+            .next()?
+            .split_whitespace()
+            .last()?
+            .to_string();
+        // the runtime's own frameworks (Sable logs their host path, under the
+        // runtime root), not one inside an app bundle
+        let system =
+            !fw.contains(".app/") && (fw.contains("/System/Library/") || fw.contains("/usr/lib/"));
+        return system.then(|| (symbol, fw.rsplit('/').next().unwrap_or(&fw).to_string()));
+    }
+    // _$s7SwiftUI...: the module is the first identifier
+    let m = symbol.trim_start_matches('_').strip_prefix("$s")?;
+    let digits: String = m.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let n: usize = digits.parse().ok()?;
+    let module = m.get(digits.len()..digits.len() + n)?.to_string();
+    if app
+        .join("Frameworks")
+        .join(format!("{module}.framework"))
+        .exists()
+    {
+        return None;
+    }
+    Some((symbol, module))
+}
+
 pub fn log_tail(path: &Path, lines: usize) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -988,6 +1104,50 @@ fn phone_cpus() -> String {
         .ok()
         .filter(|v| v.parse::<u32>().is_ok_and(|n| n > 0))
         .unwrap_or_else(|| "1".into())
+}
+
+#[cfg(test)]
+mod missing_symbol_tests {
+    #[test]
+    fn finds_a_system_symbol_dyld_could_not_bind() {
+        let dir = std::env::temp_dir().join(format!("sable-sym-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("app.log");
+        let app = dir.join("X.app");
+        std::fs::write(
+            &log,
+            "[sabled] launch dev.x: /a/X\ndyld[42]: Symbol not found: _$s7SwiftUI4ViewPAAE3fooyyF\n  Referenced from: <0A1B> /a/X.app/X\n  Expected in:     <9C8D> /System/Library/Frameworks/SwiftUI.framework/SwiftUI\n[sabled] dev.x exited: signal 6\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::missing_symbol(&log, &app),
+            Some(("_$s7SwiftUI4ViewPAAE3fooyyF".into(), "SwiftUI".into()))
+        );
+        // the runtime's host path, as Sable's log has it
+        std::fs::write(
+            &log,
+            "[sabled] launch dev.x: /a/X\ndyld[7]: Symbol not found: _$s7SwiftUI4TexuV\n  Expected in:     <BC> /lab/apple/runtime/RuntimeRoot/System/Library/Frameworks/SwiftUI.framework/SwiftUI\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::missing_symbol(&log, &app).map(|x| x.1),
+            Some("SwiftUI".into())
+        );
+        // without "Expected in", the module from the mangled name
+        std::fs::write(
+            &log,
+            "[sabled] launch dev.x: /a/X\ndyld[7]: Symbol not found: _$s7SwiftUI4TexuV4fontyAcA4FontVSgF\n[sabled] dev.x exited: exit 125\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::missing_symbol(&log, &app).map(|x| x.1),
+            Some("SwiftUI".into())
+        );
+        // a framework the app ships itself is the app's problem
+        std::fs::create_dir_all(app.join("Frameworks/SwiftUI.framework")).unwrap();
+        assert_eq!(super::missing_symbol(&log, &app), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
