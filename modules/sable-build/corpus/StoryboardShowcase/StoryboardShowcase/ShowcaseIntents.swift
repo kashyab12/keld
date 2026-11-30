@@ -2,32 +2,12 @@
 //  ShowcaseIntents.swift
 //  StoryboardShowcase
 //
-//  App Intents written with the AppIntents macros (schema, computed and
-//  deferred properties, union values), so the corpus compiles them.
+//  App Intents written with the AppIntents macros (computed and deferred
+//  properties, union values), so the corpus compiles them. (Schema macros
+//  need a complete schema entity, which Xcode's metadata export validates.)
 //
 
 import AppIntents
-
-@available(iOS 18.0, *)
-@AppEntity(schema: .photos.album)
-struct FruitAlbumEntity {
-    static let defaultQuery = FruitAlbumQuery()
-    var id: String
-    var name: String
-    var displayRepresentation: DisplayRepresentation { DisplayRepresentation(title: "\(name)") }
-}
-
-@available(iOS 18.0, *)
-struct FruitAlbumQuery: EntityQuery {
-    func entities(for identifiers: [String]) async throws -> [FruitAlbumEntity] { [] }
-}
-
-@available(iOS 18.0, *)
-@AppIntent(schema: .photos.openAlbum)
-struct OpenFruitAlbumIntent: OpenIntent {
-    var target: FruitAlbumEntity
-    func perform() async throws -> some IntentResult { .result() }
-}
 
 @available(iOS 26.0, *)
 struct FruitEntity: AppEntity {

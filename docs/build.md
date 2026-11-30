@@ -325,7 +325,8 @@ The same patch adds AppIntents' macros: `@AppIntent(schema:)`,
 protocol when it is missing, `@Parameter()` / `@Property` on stored
 properties), `@ComputedProperty`, `@DeferredProperty` and `@UnionValue`;
 their expansions are identical to Xcode 27.2's for the probe types, and
-StoryboardShowcase compiles a file using each of them.
+StoryboardShowcase compiles `@ComputedProperty`, `@DeferredProperty` and
+`@UnionValue` (the schema macros are checked by their expansions only).
 
 Not supported: `@_ModelDelegationIntent` (internal), TipKit and
 StateReporting macros; a project using them fails to compile with the
