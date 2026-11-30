@@ -171,5 +171,8 @@ On the developer Mac (Docker, linux/arm64) at 9f172c1 plus these commits:
 - `cargo test -p sable --test patch_index` (the index finds every site across
   64 MB pieces, and only in a dyld cache's executable mappings).
 
-`scripts/real-runtime.sh` passed on 9f172c1 before these commits. It was
-not rerun on ac1083d.
+- `cargo test -p sable --test dx` (9 passed) and `cargo test -p sabled` (20 passed);
+- `scripts/real-runtime.sh` on 5e2fed3, exit 0: real_runtime (frames and
+  taps against the real Simulator, and apps rendering and taking input
+  through sabled with the fork server), sandbox 5/5 (including
+  `real_workloads_make_no_refused_calls`), zygote 4/4 and real_input.
