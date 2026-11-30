@@ -483,7 +483,10 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         441 => {
             // guarded_open_np(path, guard, guardflags, flags, mode): an open; Sable
             // does not enforce file-descriptor guards
-            lx(nr::OPENAT, [AT_FDCWD_LINUX, a[0], open_flags(a[3]), a[4], 0, 0])
+            lx(
+                nr::OPENAT,
+                [AT_FDCWD_LINUX, a[0], open_flags(a[3]), a[4], 0, 0],
+            )
         }
         37 => {
             if a[1] == 0 {

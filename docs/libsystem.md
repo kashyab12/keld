@@ -65,54 +65,83 @@ table at the end of this file. It reads the runtime in place, on the Mac.
 
 **libsystem_kernel** (`kernel/`)
 
-- About 280 BSD system call stubs and 60 Mach trap stubs come from
-  `syscalls.tab`. A BSD stub does `mov x16, #N; svc #0x80`; a set carry flag
-  branches to `cerror`, which stores the errno and returns -1. A Mach trap stub
-  does `mov x16, #-N; svc #0x80` and returns the `kern_return_t`.
+It exports every symbol the Simulator's libsystem_kernel exports (1,495; the
+SDK's list has eight more that the runtime's library itself lacks, and so does
+Sable's).
+
+- About 560 BSD system call and Mach trap stubs come from `syscalls.tab`. A
+  BSD stub does `mov x16, #N; svc #0x80`; a set carry flag branches to
+  `cerror`, which stores the errno and returns -1. A cancellation point (any
+  stub but the `_nocancel`/`$NOCANCEL` ones) that the kernel interrupted lets
+  libpthread act on a pending cancel. A Mach trap stub does
+  `mov x16, #-N; svc #0x80` and returns the `kern_return_t`.
 - Calls with variadic arguments (`open`, `openat`, `fcntl`, `ioctl`,
-  `sem_open`, ...) are in C, because Darwin arm64 passes variadic arguments on
-  the stack. So are calls with two results (`pipe`, `__fork`, which caches and
-  resets the pid) and calls that take a value by pointer (`sigsuspend`).
+  `sem_open`, `syscall`, ...) are in C or assembly, because Darwin arm64 passes
+  variadic arguments on the stack. So are calls with two results (`pipe`,
+  `__fork`, which caches and resets the pid), calls that take a value by
+  pointer (`sigsuspend`), and the wrappers that check arguments first
+  (`mmap`'s `len == 0` and `MAP_PRIVATE`/`MAP_SHARED` checks, with
+  `MAP_UNIX03` for the kernel's own).
 - `errno` is per thread: TSD slot 1 points at the thread's `err_no`, and the
   process global is used before libpthread sets that up.
-- `mach_msg` uses `mach_msg_trap` and retries on interrupts. The library also
-  has `mach_msg_overwrite`, `mach_msg_destroy` (releases rights and
-  out-of-line memory) and `mach_msg_server_once`. MIG reply ports live in TSD
-  slot 2, special reply ports in slot 8.
-- About 80 MIG client routines (host, task, thread, port, vm, semaphore,
-  clock). The wire format is the public one: header, descriptors, NDR, 4-byte
-  aligned arguments; replies carry a RetCode when simple and NDR only before
-  inline data when complex. Routine numbers are in `src/darwin/names.rs`. The
-  `vm_*` routines are the 64-bit `mach_vm_*` ones.
-- Time comes from the commpage: `mach_absolute_time` is `cntvct_el0` plus the
-  timebase offset, `mach_continuous_time` and `mach_boottime_usec` the same
-  way. The timebase is fetched once.
+- `mach_msg` and every MIG client use `mach_msg2` (trap 47) with XNU's
+  register layout and send kind: `MQ_CALL` for user ports, `KOBJECT_CALL` for
+  kernel objects (XNU kills a process that mixes them up), and XNU's retry
+  rules after `SEND_INTERRUPTED`/`RCV_INTERRUPTED`.
+- 312 MIG client routines are generated (`scripts/libsystem-mig-gen.py`) from
+  `mig.spec`, the request and reply layouts `scripts/libsystem-mig-spec.py`
+  reads from the macOS SDK's MIG headers and checks with a compiled probe
+  (offsets and sizes only). On LP64 the `vm_*` names are the `mach_vm_*`
+  routines; `mach_ports_register`/`lookup` use the kernel's three-port form.
+  Calls that have a trap (`mach_port_allocate`, `mach_vm_allocate`, ...) try
+  it and, for a target it cannot resolve (`MACH_SEND_INVALID_DEST`), send the
+  MIG message, as Apple's do.
+- `mach_error_string` and `mach_error_type` answer from tables generated
+  (`scripts/libsystem-mach-errors.py`) from what the Simulator's library
+  answers across the error space (`conformance/probes/mach_errors.c`).
+- Time comes from the commpage: `mach_absolute_time` (and the approximate and
+  continuous variants) reads the counter the commpage names and adds the
+  offsets, with the kernel trap when the commpage has none.
 - Data: `NDR_record`, `mach_task_self_`, `bootstrap_port`,
   `vm_page_size`/`mask`/`shift` (16 KiB, from the commpage), the kernel page
-  variants, `__syscall_logger`, and `_os_alloc_once_table` (128 `{once, ptr}`
-  slots that clients read inline).
-- Also: libproc (`proc_pidinfo`, `proc_name`, `proc_pidpath`, ... on
-  `proc_info`), posix_spawn attribute objects, `abort_with_reason`/`payload`,
-  `csr_check`, iopolicy, `utimensat` (through `setattrlistat`), the voucher
-  helpers (no vouchers), work intervals and Skywalk channels (unsupported
-  errors), and `mach_error_string`.
+  variants, `__syscall_logger`, `_os_alloc_once_table` (128 `{once, ptr}` slots
+  that clients read inline), `_mach_errors`, `_current_pid`, and a version
+  number and string that name Sable's library, not Apple's.
+- Also: libproc on `proc_info` (the call numbers and flavors, with Apple's
+  buffer-size checks), posix_spawn attribute objects with every getter and
+  setter, the special-port names, `abort_with_reason`/`payload`, iopolicy,
+  `utimensat`/`futimens`, vouchers (through libdispatch's hooks), work
+  intervals, stackshot configurations, SFI, audit, snapshots, `exc_server`,
+  `mach_msg_server*`, Skywalk nexus controllers and attributes (a Simulator app
+  cannot open a channel, so the packet and buflet accessors check their
+  argument and answer neutral values), and the Internet checksums.
 
 **libsystem_platform** (`platform/`)
+
+All 163 of the Simulator's exports.
 
 - `memmove`/`memcpy`/`bcopy`, `memset`/`bzero` are in assembly, with 64-byte
   NEON loops. The other string routines are in C: `strlen` reads a word at a
   time, `memcmp` compares 8 bytes at a time. Then `memset_pattern4/8/16`,
   `fls`/`ffs`, and the `_platform_*` entry points libc uses.
-- `OSAtomic*` (including `TestAndSet` with Apple's bit order and the
-  `OSAtomicEnqueue`/`Dequeue` LIFO, done with a 16-byte exclusive pair),
-  `OSSpinLock`, `os_unfair_lock` (plus recursive and `nospin`), `_os_once`,
-  `_os_alloc_once`, `os_sync_wait_on_address*`. Everything blocks on ulock.
-- `setjmp`/`longjmp`, `_setjmp`/`_longjmp`, `sigsetjmp`/`siglongjmp`, the
-  `_sigtramp` signal trampoline with `__platform_sigaction`, and
-  `sys_icache_invalidate`/`sys_dcache_flush`.
-- `_simple_*`: an async-signal-safe printf (`%s %d %u %x %p %c`, widths,
-  precision, `l`/`ll`/`z`), growable strings, `_simple_getenv`, and simple ASL
-  messages sent to syslogd's socket, if there is one.
+- `OSAtomic*` (including `TestAndSet` with Apple's bit order, the
+  `OSAtomicEnqueue`/`Dequeue` LIFO and the `OSAtomicFifo` queue), `OSSpinLock`,
+  `os_unfair_lock` (plus recursive and `nospin`), `os_lock` with the six lock
+  types, `_os_once`, `_os_alloc_once`, `os_sync_wait_on_address*`,
+  `os_semaphore`. Everything blocks on ulock. Misuse (unlocking a lock another
+  thread holds, resetting an unfinished once) ends the process as Apple's
+  library does: terminated with a libsystem reason.
+- `setjmp`/`longjmp`, `_setjmp`/`_longjmp`, `sigsetjmp`/`siglongjmp` (fp, lr and
+  sp stored XORed with the pointer-munge token), `getcontext`/`setcontext`/
+  `makecontext`/`swapcontext`, the `_sigtramp` signal trampoline with
+  `__platform_sigaction`, `sys_icache_invalidate` (line size from the
+  commpage: XNU does not let user code read `CTR_EL0`), `sys_dcache_flush`,
+  `sys_cache_control`.
+- `_simple_*`: an async-signal-safe printf with the conversions Apple's knows
+  (`%c %s %d %i %u %x %X %o %p %%`, a `0` flag, a width, `l`/`ll`; anything
+  else after `%` prints as itself), growable strings, `_simple_getenv`, and
+  simple ASL messages sent to syslogd's socket, if there is one. The
+  `os_log_simple` helpers (logd's wire format is not used: Sable runs no logd).
 - `os_security_config_get*` and `os_script_config_storage`.
 
 **libsystem_pthread** (`pthread/`)
@@ -140,6 +169,11 @@ table at the end of this file. It reads the runtime in place, on the Mac.
   worker, kevent or workloop function, and hands the events back with
   `WQOPS_THREAD_RETURN`, `THREAD_KEVENT_RETURN` or `THREAD_WORKLOOP_RETURN`.
 - `___chkstk_darwin` probes pages for large frames.
+- All 206 of the Simulator's exports, among them the fork hooks, the
+  introspection TSD accessors (only from a hook, for its thread), the
+  legacy workqueue calls, `sigwait`, and cancellation: `pthread_cancel` marks
+  the thread in the kernel too, condition waits and interrupted system calls
+  are cancellation points, and `pthread_setcancelstate` tells the kernel.
 
 ### ABI notes (what is fixed, and why)
 
@@ -169,34 +203,92 @@ Apple's libpthread and libplatform sources (APSL) were not used.
 
 ### Behaviour that differs from Apple's libraries
 
-The gate (below) shows no difference in what the test programs print or
-draw. Inside, the differences are:
+The conformance tests below measure this. Where Sable's libraries still
+differ from the Simulator's, it is in these ways:
 
 - **Closer to the real Simulator than Apple's under Sable.** The probe fixture
   prints the same as on the real Simulator. Run under Sable with Apple's host
   libraries, it differs in several places, because those libraries rely on
-  kernel data Sable's kernel does not provide:
-  - `qos_class_main` (0 instead of 0x15) and the scheduler priorities (-16..16
-    instead of 15..47, priority 0 instead of 31);
-  - an error-checking mutex's first lock (`EDEADLK`), and `EBUSY` from
-    destroying a locked mutex;
-  - the main thread's id (0).
-- `mach_msg` uses `mach_msg_trap`, where Apple's uses `mach_msg2_trap`. Sable
-  handles both on one path; `mach_msg2_internal` still traps directly.
-- A joinable thread uses a kernel semaphore for join (`semaphore_create`,
-  `wait`, `destroy`).
-- Read-write locks let readers in while a writer waits (no writer
-  preference). `pthread_cond_signal_thread_np` wakes every waiter, which POSIX
-  allows as spurious wakeups.
-- `setjmp` does not mangle the saved registers with the pointer-munge token.
-- kdebug reports disabled (`kdebug_trace` does nothing), and `_os_log_simple`
-  drops its message, as when logd is unreachable.
-- Not implemented (they log and fail): `mach_ports_register`/`lookup`,
-  `pthread_create_suspended_np`. `proc_listpidspath`, `proc_regionfilename`,
-  `fs_snapshot_list` and `proc_list_uptrs` return `ENOTSUP`. `posix_spawn`
-  passes its kernel's error back (Sable has one process), and its file
-  actions are counted but not recorded.
+  kernel data Sable's kernel does not provide (`qos_class_main`, scheduler
+  priorities, an error-checking mutex's first lock, the main thread's id).
+- **Port names.** The libraries allocate their ports (MIG reply ports,
+  semaphores) in a different order, so names such as `mig_get_reply_port()`'s
+  differ (0x603 where Apple's gives 0x403). Nothing may depend on a port name.
+- **Layouts of opaque objects.** `pthread_attr_t`, `pthread_mutexattr_t`,
+  `jmp_buf` and the like hold the same information in Sable's own layout; only
+  the static initializers' signatures and sizes are fixed (the ABI table).
+- **Privileged and unused interfaces.** Personas, coalitions, zone debugging
+  (`mach_zone_*`), Mach eventlinks and a few others need privileges or kernel
+  routines the SDK does not describe; they fail, with error numbers that do
+  not always match Apple's. Skywalk packets and buflets (unreachable without
+  a channel) answer neutral values.
+- **Crash kind on some bad pointers.** Where both libraries fault on a bad
+  pointer, the signal sometimes differs (SIGSEGV where Apple's gives SIGBUS).
+- **JIT write protection.** `pthread_jit_write_protect_np` does nothing:
+  `MAP_JIT` pages are writable and executable under Sable. On real XNU, a
+  JIT that relies on the switch would fault.
+- `pthread_create_suspended_np` is not implemented (it logs and fails), and
+  `posix_spawn` passes its kernel's error back (Sable has one process); its
+  file actions are counted but not recorded.
 - The string and memory routines are simple, not tuned per CPU like Apple's.
+
+## Conformance
+
+`scripts/libsystem-conformance.py` compares Sable's three libraries with
+Apple's on the real Simulator, on a Mac with Xcode: the same test programs run
+in the Simulator with Apple's libraries and with Sable's (signed copies,
+through `SIMCTL_CHILD_DYLD_LIBRARY_PATH`), so both run on XNU and only the
+libraries differ. Two programs (`modules/sable/libsystem/conformance`):
+
+- **generic.c** looks up every export of the SDK's list in the library's own
+  image. A datum is compared by its first bytes. A function is called in a
+  forked child under four argument profiles (all zero, all -1, each argument a
+  pointer to its own zeroed buffer, and the caller's own task, thread, host
+  or pthread first), with 16 integer arguments (8 on the stack, where Darwin
+  passes variadic arguments). Each call reports its result, errno, a hash of
+  what it wrote into the buffers, or the signal that ended it, or a timeout.
+  Apple's and Sable's runs are each made twice; a result that changes between
+  two runs of the same library (pids, addresses, times) is compared by class
+  (0, -1, a positive number, a `kern_return_t`, the errno, the signal).
+  `profiles.txt` names the calls never made (they act on other processes, or
+  are initializers and thread entry points), the functions without a result
+  (x0 is not compared) and the clocks.
+- **semantic.c** gives chosen inputs to the functions where a profile says
+  little, and prints lines that do not depend on addresses or time: the
+  iopolicy table, `mach_error_string` and `mach_error`, `mach_msg_priority`
+  encoding, the special-port tables, `mmap`'s argument checks, the QoS and
+  scheduler-priority encodings, string functions on many lengths and
+  alignments, atomics and queues, locks, setjmp and contexts, `_simple_sprintf`
+  per conversion, and threading: `pthread_once` with 16 threads at once, 8
+  threads contending for a mutex, mutex types and their errors, producers and
+  consumers on a condition variable, timed waits, read-write locks with
+  concurrent readers and writers, TSD destructors that set their key again,
+  cancellation (in a condition wait, with cancellation disabled, in `sleep`),
+  join and detach errors, attributes and their limits, and `sigwait`.
+
+On the lab's EC2 Mac host (mac-m4.metal, Apple M4, macOS 26.7.3, Xcode 27.2,
+iOS 27.2 24B8117, commit 3d64e5b;
+[evidence](../evidence/libsystem/2026-11-30-mac-m4-conformance.md)):
+
+| library | Apple exports | Sable exports | called or read | identical in every profile | not called | in semantic tests | identical there |
+|---|---|---|---|---|---|---|---|
+| libsystem_kernel | 1,495 | 1,495 | 1,464 | 1,297 (89%) | 31 | 49 | 49 |
+| libsystem_platform | 163 | 163 | 162 | 145 (90%) | 1 | 68 | 68 |
+| libsystem_pthread | 206 | 206 | 198 | 175 (88%) | 8 | 75 | 75 |
+
+The semantic program prints 1,899 lines, identical with both libraries. The
+evidence file lists every remaining difference; they fall in the categories
+above.
+
+The tests found, and the libraries now fix: the iopolicy command numbers, the
+`bsdthread_ctl` QoS-override command numbers, the cancel-state constants (and
+cancellation of a thread blocked in a condition wait, which never woke), the
+kernel's three-port `mach_ports_register`, the LP64 `vm_*` routines, poly
+dispositions in MIG requests, `mach_msg_priority_t` and the
+workqueue-priority encodings, `CTR_EL0` (which XNU does not let user code
+read), and many argument checks. Fixing them also made `foundation_tool`,
+which hung on real XNU with Sable's libraries, print what it prints with
+Apple's.
 
 ## Results
 
@@ -258,6 +350,26 @@ own, in its source tree. On commit 4a04bb1 (main plus the lab change),
 `SABLE_REQUIRE_NO_MACOS=1`: the three tools print what the Simulator prints,
 UIKitTemplate's and SandboxDemo's first and tapped frames equal the reference
 byte for byte, the taps reach UIKit, and the fork server gives the same results.
+
+### Real apps and other iOS versions
+
+Under Sable (linux/arm64 Docker on the Mac), with Sable's libraries and, for
+comparison, the Mac's:
+
+| app (from the build corpus) | Sable's libraries | the Mac's libraries |
+|---|---|---|
+| SimpleLogin | renders, and redraws after a tap | aborts at launch (an assertion in SCNetworkReachability) |
+| Hackers | renders (1,296 frames in 100 s), and redraws after a tap | renders (1,279 frames), and redraws after a tap |
+| Zeitgeist | aborts at launch in AttributeGraph | the same abort |
+
+The apps reached three kernel calls Sable did not have; it now does:
+`fchown` (a change to the owner and group a file already has succeeds,
+anything else is `EPERM`), `guarded_open_np` (an open; guards are not
+enforced) and `host_statistics`.
+
+`foundation_tool`, `runloop_tool` and `libsystem_probe` print exactly what the
+iOS 27.2 Simulator prints under every runtime the Mac has: iOS 26.5 (23F73),
+27.0 (24A434), 27.1 (24A94425) and 27.2 (24B8117 and 24B91016s).
 
 ## Inventory
 
