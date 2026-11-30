@@ -832,6 +832,13 @@ quarter of a warm launch's CPU, the same on the real Simulator;
 AttributeGraph layout; QuartzCore's CPU rasterizer), and on a cold start
 dyld_sim's own O(N²) loader lookups, which only a template amortises.
 
+In the Linux VM on the lab's EC2 Mac host (Apple M4, 8 vCPU), the same
+build: cold from a dropped page cache 0.36 s (UIKitTemplate) and 0.50 s
+(SandboxDemo), warm through the fork server 0.045 s and 0.117 s, and every
+SandboxDemo copy up at N=1, 2, 8 and 16 with 42–52 MB USS each (lab's
+earlier "1 of 2 launched, 377 MB" there was the crash fixed above and the
+survivor's N=1 figure). Details in the same evidence file.
+
 The earlier numbers from the shared developer Mac (load average 30–660)
 are superseded by these.
 

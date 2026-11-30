@@ -68,3 +68,35 @@ byte-identical first frames with and without the fork server. All passed.
   Mach ports (about 430 failed diagnosticd lookups per launch).
 - 0aec7fc, 84ad31e, d85d592: cold-start prefetch of the ranges and files the
   first launch touched, read from 8 threads.
+
+## The Linux VM on the EC2 Mac host (same day)
+
+Lima VM `sable` (vz, 8 vCPU, 16 GiB, Ubuntu 24.04, 4 KiB pages) on the lab's
+mac-m4.metal host (Apple M4), lent by fin:lab with the Simulator stopped and
+no other work on the host. Sable at 1d91433 built in the VM into
+/lab/ztarget. iOS runtime 24B8117, iPhone 18 Pro, the lab's agent.
+
+Launch to first frame (7 runs, median, min–max). No prefetch list was
+recorded here (the benchmark stops each app right after its first frame), so
+the cold rows read from the VM's disk without it:
+
+| | UIKitTemplate | SandboxDemo | bar |
+|---|---|---|---|
+| plain, page cache dropped | 0.361 s (0.356–0.365) | 0.501 s (0.499–0.521) | < 1 s |
+| through the fork server, no template, page cache dropped | 0.362 s (0.340–0.367) | 0.508 s (0.506–0.513) | < 1 s |
+| plain, runtime in the page cache | 0.203 s (0.200–0.209) | 0.308 s (0.300–0.312) | |
+| warm: forked from a parked template | 0.045 s (0.044–0.047) | 0.117 s (0.116–0.118) | < 300 ms |
+
+SandboxDemo, N copies launched together (memory after 10 s idle):
+
+| N | launched (plain / fork) | launch median (plain / fork) | PSS / USS per copy, plain (MB) | PSS / USS per copy, fork (MB) | PSS total (plain / fork, MB) |
+|---|---|---|---|---|---|
+| 1 | 1 / 1 | 0.31 / 0.16 s | 346.6 / 346.6 | 331.2 / 311.8 | 347 / 356 |
+| 2 | 2 / 2 | 0.33 / 0.17 s | 200.2 / 53.6 | 189.7 / 52.1 | 400 / 398 |
+| 8 | 8 / 8 | 0.55 / 0.26 s | 83.5 / 44.4 | 80.5 / 42.2 | 669 / 653 |
+| 16 | 16 / 16 | 1.05 / 0.55 s | 63.7 / 44.2 | 61.3 / 42.0 | 1020 / 990 |
+
+No crashes. Lab's earlier report on this VM (7197815, before these fixes)
+had 1 of 2 copies launched at N=2 and 376.7 MB "USS per copy": the one
+survivor's N=1 figure. The second copy had died in libdispatch's
+"Invalid wlh state" trap, fixed here.
