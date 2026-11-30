@@ -25,6 +25,30 @@ fn psub(s: u32) -> &'static [u8] {
 
 impl Tr<'_> {
     pub(super) fn int_native(&mut self, w: u32) -> bool {
+        if w & 0x9f20_fc00 == 0x0e20_4400
+            && (w >> 22) & 3 == 2
+            && std::is_x86_feature_detected!("avx2")
+        {
+            return self.shl_reg(w); // SSHL/USHL .2s/.4s
+        }
+        if w & 0x9f20_f400 == 0x0e20_6400 {
+            return self.minmax(w);
+        }
+        if w & 0xbf20_fc00 == 0x2e20_b400 && (w >> 22) & 3 == 1 {
+            return self.sqrdmulh(w, None);
+        }
+        if w & 0xbfc0_f400 == 0x0f40_d000 {
+            // SQRDMULH (by element) .4h/.8h: index H:L:M, Vm 0-15
+            let idx = (w >> 11) & 1 | ((w >> 21) & 1) << 1;
+            let idx = (idx & 1) << 2 | (idx >> 1) << 1 | (w >> 20) & 1;
+            return self.sqrdmulh(w, Some(idx));
+        }
+        if w & 0xbfe0_8400 == 0x2e00_0000 {
+            return self.ext(w);
+        }
+        if w & 0xbf3f_fc00 == 0x0e20_0800 {
+            return self.rev64(w);
+        }
         if w & 0x9f20_fc00 == 0x0e20_9400 {
             return self.mla(w);
         }
@@ -88,6 +112,158 @@ impl Tr<'_> {
         let op = [0x71, 0x72, 0x73][s as usize - 1];
         self.a
             .sse_imm(P66, &[op], ext, Rm::Reg(x), sh.min(255) as u8);
+    }
+
+    /// VEX.128.66.0F38.W0 op: x = vvvv op rm (all xmm 0-7).
+    fn vex38(&mut self, op: u8, x: u8, vvvv: u8, rm: u8) {
+        self.a.bytes(&[
+            0xc4,
+            0xe2,
+            ((!vvvv & 15) << 3) | 0x01,
+            op,
+            0xc0 | (x << 3) | rm,
+        ]);
+    }
+
+    /// SSHL/USHL by register (.2s/.4s): the signed low byte of each Vm lane
+    /// shifts left, or right when negative; counts past the width give 0
+    /// (or the sign for SSHL), as VPSLLVD/VPSRLVD/VPSRAVD do.
+    fn shl_reg(&mut self, w: u32) -> bool {
+        let q = w & (1 << 30) != 0;
+        let u = w & (1 << 29) != 0;
+        let (d, n, m) = (w & 31, (w >> 5) & 31, (w >> 16) & 31);
+        const X3: u8 = 3;
+        const X4: u8 = 4;
+        const X5: u8 = 5;
+        self.vld(X0, n);
+        self.vld(X1, m);
+        self.pshift(X1, 2, 6, 24);
+        self.pshift(X1, 2, 4, 24); // X1 = signed shift
+        self.a.sse(P66, &[0xef], X3, Rm::Reg(X3));
+        self.a.sse(P66, &[0xfa], X3, Rm::Reg(X1)); // X3 = -shift
+        self.vex38(0x47, X2, X0, X1); // left
+        self.vex38(if u { 0x45 } else { 0x46 }, X4, X0, X3); // right
+        self.a.sse(P66, &[0xef], X5, Rm::Reg(X5));
+        self.a.sse(P66, &[0x66], X5, Rm::Reg(X1)); // X5 = shift < 0
+        self.a.sse(P66, &[0xdb], X4, Rm::Reg(X5));
+        self.a.sse(P66, &[0xdf], X5, Rm::Reg(X2)); // ~mask & left
+        self.a.sse(P66, &[0xeb], X4, Rm::Reg(X5));
+        self.vst(d, X4, q);
+        true
+    }
+
+    /// SMAX/UMAX/SMIN/UMIN (vector), 8/16/32-bit lanes.
+    fn minmax(&mut self, w: u32) -> bool {
+        let q = w & (1 << 30) != 0;
+        let u = w & (1 << 29) != 0;
+        let s = (w >> 22) & 3;
+        let min = (w >> 11) & 1 == 1;
+        let (d, n, m) = (w & 31, (w >> 5) & 31, (w >> 16) & 31);
+        let op: &[u8] = match (min, u, s) {
+            (false, false, 0) => &[0x38, 0x3c],
+            (false, false, 1) => &[0xee],
+            (false, false, 2) => &[0x38, 0x3d],
+            (false, true, 0) => &[0xde],
+            (false, true, 1) => &[0x38, 0x3e],
+            (false, true, 2) => &[0x38, 0x3f],
+            (true, false, 0) => &[0x38, 0x38],
+            (true, false, 1) => &[0xea],
+            (true, false, 2) => &[0x38, 0x39],
+            (true, true, 0) => &[0xda],
+            (true, true, 1) => &[0x38, 0x3a],
+            (true, true, 2) => &[0x38, 0x3b],
+            _ => return false,
+        };
+        self.vld(X0, n);
+        self.a.sse(P66, op, X0, Rm::Mem(vreg(m)));
+        self.vst(d, X0, q);
+        true
+    }
+
+    /// SQRDMULH .4h/.8h (vector or by element): PMULHRSW is (a*b + 2^14) >> 15,
+    /// the same value; it wraps only for -32768 * -32768, where Arm saturates
+    /// and sets QC, so a 0x8000 lane takes the helper.
+    fn sqrdmulh(&mut self, w: u32, elem: Option<u32>) -> bool {
+        let q = w & (1 << 30) != 0;
+        let (d, n) = (w & 31, (w >> 5) & 31);
+        self.with_slow(|t| {
+            if q {
+                t.vld(X0, n);
+            } else {
+                t.a.movq_load(X0, vreg(n));
+            }
+            match elem {
+                None => {
+                    let m = (w >> 16) & 31;
+                    if q {
+                        t.vld(X1, m);
+                    } else {
+                        t.a.movq_load(X1, vreg(m));
+                    }
+                }
+                Some(i) => {
+                    let m = (w >> 16) & 15;
+                    t.a.movzx16_rm(RAX, Rm::Mem(vlane(m, 2 * i)));
+                    t.a.movd_xr(X1, RAX);
+                    t.a.sse_imm(Some(0xf2), &[0x70], X1, Rm::Reg(X1), 0); // PSHUFLW
+                    t.a.sse(P66, &[0x6c], X1, Rm::Reg(X1)); // PUNPCKLQDQ
+                }
+            }
+            t.a.sse(P66, &[0x38, 0x0b], X0, Rm::Reg(X1)); // PMULHRSW
+            t.vconst(X2, 0x8000_8000_8000_8000, 0x8000_8000_8000_8000);
+            t.a.sse(P66, &[0x75], X2, Rm::Reg(X0)); // PCMPEQW
+            t.a.sse(P66, &[0xd7], RAX, Rm::Reg(X2));
+            t.a.test_rr(false, RAX, RAX);
+            let j = t.a.jcc32(cc::NE);
+            t.vst(d, X0, q);
+            vec![j]
+        });
+        true
+    }
+
+    /// EXT: bytes imm4.. of Vm:Vn.
+    fn ext(&mut self, w: u32) -> bool {
+        let q = w & (1 << 30) != 0;
+        let imm4 = (w >> 11) & 15;
+        let (d, n, m) = (w & 31, (w >> 5) & 31, (w >> 16) & 31);
+        if !q && imm4 >= 8 {
+            return false;
+        }
+        if q {
+            self.vld(X0, m);
+            self.a
+                .sse_imm(P66, &[0x3a, 0x0f], X0, Rm::Mem(vreg(n)), imm4 as u8); // PALIGNR
+        } else {
+            self.a.movq_load(X0, vreg(n));
+            self.a.movq_load(X1, vreg(m));
+            self.a.sse(P66, &[0x6c], X0, Rm::Reg(X1)); // n_lo | m_lo << 64
+            self.a.sse_imm(P66, &[0x73], 3, Rm::Reg(X0), imm4 as u8); // PSRLDQ
+        }
+        self.vst(d, X0, q);
+        true
+    }
+
+    /// REV64: reverse the elements within each doubleword.
+    fn rev64(&mut self, w: u32) -> bool {
+        let q = w & (1 << 30) != 0;
+        let s = (w >> 22) & 3;
+        let (d, n) = (w & 31, (w >> 5) & 31);
+        if s == 3 {
+            return false;
+        }
+        let eb = 1usize << s;
+        let mut mask = [0u8; 16];
+        for (i, b) in mask.iter_mut().enumerate() {
+            let (dw, off) = (i / 8, i % 8);
+            let (e, k) = (off / eb, off % eb);
+            *b = (dw * 8 + (8 / eb - 1 - e) * eb + k) as u8;
+        }
+        let half = |h: usize| u64::from_le_bytes(mask[h * 8..h * 8 + 8].try_into().unwrap());
+        self.vld(X0, n);
+        self.vconst(X1, half(0), half(1));
+        self.a.pshufb(X0, Rm::Reg(X1));
+        self.vst(d, X0, q);
+        true
     }
 
     fn mla(&mut self, w: u32) -> bool {

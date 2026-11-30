@@ -2018,11 +2018,66 @@ impl Tr<'_> {
             self.single(w);
             return;
         }
+        if w & 0xbf00_0000 == 0x0d00_0000 && self.simd_lane(w) {
+            return;
+        }
         if w & 0xbf00_0000 == 0x0c00_0000 || w & 0xbf00_0000 == 0x0d00_0000 {
-            self.helper(); // AdvSIMD structure loads/stores
+            self.helper(); // other AdvSIMD structure loads/stores
             return;
         }
         self.helper();
+    }
+
+    /// LD1/ST1 (single structure, one register): one lane, no offset or
+    /// post-indexed by the element size or a register.
+    fn simd_lane(&mut self, w: u32) -> bool {
+        let q = (w >> 30) & 1;
+        let load = w & (1 << 22) != 0;
+        let post = w & (1 << 23) != 0;
+        let rm = ((w >> 16) & 31) as u8;
+        let opcode = (w >> 13) & 7;
+        let s = (w >> 12) & 1;
+        let size = (w >> 10) & 3;
+        let rn = ((w >> 5) & 31) as u8;
+        let rt = w & 31;
+        if w & (1 << 21) != 0 || (!post && rm != 0) {
+            return false;
+        }
+        let (esz, idx) = match opcode {
+            0 => (0, q << 3 | s << 2 | size),
+            2 if size & 1 == 0 => (1, q << 2 | s << 1 | size >> 1),
+            4 if size == 0 => (2, q << 1 | s),
+            4 if size == 1 && s == 0 => (3, q),
+            _ => return false,
+        };
+        let lane = Mem::base(RBP, OFF_V + 16 * rt as i32 + (idx << esz) as i32);
+        let base = self.base_reg(rn, R11);
+        let b = if post {
+            if base != R11 {
+                self.a.mov_rr(true, R11, base);
+            }
+            R11
+        } else {
+            base
+        };
+        let m = self.gmem(b, 0);
+        let (from, to) = if load { (m, lane) } else { (lane, m) };
+        self.load_sized(RAX, from, esz);
+        match esz {
+            0 => self.a.mov8_mr(to, RAX),
+            1 => self.a.mov16_mr(to, RAX),
+            _ => self.a.mov_mr(esz == 3, to, RAX),
+        }
+        if post {
+            if rm == 31 {
+                self.a.lea(true, R11, Mem::base(R11, 1 << esz));
+            } else {
+                self.get(RAX, rm, false, true);
+                self.a.alu_rr(Alu::Add, true, R11, RAX);
+            }
+            self.put(R11, rn, true, true);
+        }
+        true
     }
 
     /// Integer load of 1<<size bytes from `m` into guest `rt`.

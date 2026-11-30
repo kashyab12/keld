@@ -26,6 +26,21 @@ fn vlane(n: u32, byte: u32) -> Mem {
 
 impl Tr<'_> {
     pub(super) fn fpv_native(&mut self, w: u32) -> bool {
+        if w & 0x7f20_fc00 == 0x1e20_0000 && (w >> 22) & 3 <= 1 && self.fp_int(w) {
+            return true;
+        }
+        if w & 0x7f3f_0000 == 0x1e18_0000 && (w >> 22) & 3 <= 1 {
+            return self.fcvtzs_fixed(w);
+        }
+        if w & 0xff20_0c00 == 0x1e20_0800 && (w >> 22) & 3 <= 1 && matches!((w >> 12) & 15, 4..=7) {
+            return self.fminmax_scalar(w);
+        }
+        if w & 0xffe0_fc00 == 0x5e00_0400 {
+            return self.dup_scalar(w);
+        }
+        if w & 0xffbe_fc00 == 0x7e30_d800 {
+            return self.faddp_scalar(w);
+        }
         if w & 0x9f20_0400 == 0x0e20_0400 {
             let opc = (w >> 11) & 31;
             return match (opc, w & (1 << 29) != 0) {
@@ -73,6 +88,214 @@ impl Tr<'_> {
             (false, true) => (15, 4),
             (false, false) => (3, 2),
         }
+    }
+
+    /// PSRLD (/2) or PSLLD (/6) by an immediate.
+    fn pshift_d(&mut self, x: u8, ext: u8, sh: u8) {
+        self.a.sse_imm(P66, &[0x72], ext, Rm::Reg(x), sh);
+    }
+
+    /// UCVTF, FCVTZU, and FCVTN/P/M (S and U) between W/X and S/D. Every
+    /// float->int form checks the input's range on its bits first, so x86
+    /// never raises a flag Arm would not (out of range goes to the helper).
+    fn fp_int(&mut self, w: u32) -> bool {
+        let sf = w >> 31 != 0;
+        let double = (w >> 22) & 1 == 1;
+        let rmode = (w >> 19) & 3;
+        let opc = (w >> 16) & 7;
+        let (d, n) = (w & 31, (w >> 5) & 31);
+        let pf = if double { PF2 } else { PF3 };
+        if opc == 3 && rmode == 0 {
+            // UCVTF: a 32-bit source is exact as a signed 64-bit one; a 64-bit
+            // source with the top bit set takes the helper
+            self.with_slow(|t| {
+                t.get(RAX, n as u8, false, sf);
+                let mut j = vec![];
+                if sf {
+                    t.a.test_rr(true, RAX, RAX);
+                    j.push(t.a.jcc32(cc::S));
+                }
+                t.a.sse(P66, &[0xef], X0, Rm::Reg(X0));
+                t.a.sse_w(pf, &[0x2a], X0, Rm::Reg(RAX));
+                t.a.movdqu_store(vreg(d), X0);
+                j
+            });
+            return true;
+        }
+        if opc > 1 || (opc == 0 && rmode == 3) {
+            return false; // FCVTZS: fp_native; FCVTA*, FMOV, SCVTF elsewhere
+        }
+        let unsigned = opc == 1;
+        // limits on the magnitude's high word: (single bits, double high 32)
+        let (lim_s, lim_d) = match (unsigned, sf, rmode == 3) {
+            (true, false, true) => (0x4f80_0000u32, 0x41f0_0000u32), // < 2^32
+            (true, false, false) => (0x4f80_0000, 0x41e0_0000),      // < 2^31 (ties to 2^32)
+            (_, true, true) | (false, true, false) => (0x5f00_0000, 0x43d0_0000), // < 2^62/2^63
+            (true, true, false) => (0x5f00_0000, 0x43d0_0000),
+            (false, false, _) => (0x4f00_0000, 0x41d0_0000), // < 2^31 / 2^30
+        };
+        let lim = if double { lim_d } else { lim_s };
+        self.with_slow(|t| {
+            // ECX = sign and high bits of the input
+            if double {
+                t.a.mov_rm(true, RCX, vreg(n));
+                t.a.shift_ri(Shift::Shr, true, RCX, 32);
+            } else {
+                t.a.mov_rm(false, RCX, vreg(n));
+            }
+            let mut j = vec![];
+            if unsigned {
+                // negative: only (-1, -0] when truncating, else the helper
+                t.a.test_rr(false, RCX, RCX);
+                let pos = t.a.jcc8(cc::NS);
+                t.a.alu_ri(Alu::And, false, RCX, 0x7fff_ffff);
+                t.a.alu_ri(
+                    Alu::Cmp,
+                    false,
+                    RCX,
+                    if double { 0x3ff0_0000 } else { 0x3f80_0000 },
+                );
+                if rmode == 3 {
+                    j.push(t.a.jcc32(cc::AE));
+                    t.a.alu_rr(Alu::Xor, false, RCX, RCX); // passes the limit check
+                } else {
+                    j.push(t.a.jmp32());
+                }
+                let here = t.a.len();
+                t.a.patch8(pos, here);
+            } else {
+                t.a.alu_ri(Alu::And, false, RCX, 0x7fff_ffff);
+            }
+            t.a.alu_ri(Alu::Cmp, false, RCX, lim as i32);
+            j.push(t.a.jcc32(cc::AE));
+            if rmode == 3 {
+                t.a.sse_w(pf, &[0x2c], RAX, Rm::Mem(vreg(n))); // CVTTSx2SI r64
+            } else {
+                // ROUNDSS/SD to the mode (raises inexact like Arm), then exact
+                let mode = match rmode {
+                    0 => 0,
+                    1 => 2,
+                    _ => 1,
+                };
+                t.a.sse_imm(
+                    P66,
+                    &[0x3a, if double { 0x0b } else { 0x0a }],
+                    X0,
+                    Rm::Mem(vreg(n)),
+                    mode,
+                );
+                t.a.sse_w(pf, &[0x2c], RAX, Rm::Reg(X0));
+            }
+            t.put(RAX, d as u8, false, sf);
+            j
+        });
+        true
+    }
+
+    /// FCVTZS (scalar, fixed-point) to W/X: x * 2^fbits is exact, so with
+    /// |x| < 2^(31 or 63 - fbits) checked first it converts like FCVTZS.
+    fn fcvtzs_fixed(&mut self, w: u32) -> bool {
+        let sf = w >> 31 != 0;
+        let double = (w >> 22) & 1 == 1;
+        let scale = (w >> 10) & 63;
+        let (d, n) = (w & 31, (w >> 5) & 31);
+        if !sf && scale < 32 {
+            return false;
+        }
+        let fbits = 64 - scale;
+        let width = if sf { 63 } else { 31 };
+        if fbits >= width {
+            return false;
+        }
+        let e = width - fbits; // limit 2^e
+        let (lim, pf) = if double {
+            ((1023 + e) << 20, PF2)
+        } else {
+            ((127 + e) << 23, PF3)
+        };
+        self.with_slow(|t| {
+            if double {
+                t.a.mov_rm(true, RCX, vreg(n));
+                t.a.shift_ri(Shift::Shr, true, RCX, 32);
+            } else {
+                t.a.mov_rm(false, RCX, vreg(n));
+            }
+            t.a.alu_ri(Alu::And, false, RCX, 0x7fff_ffff);
+            t.a.alu_ri(Alu::Cmp, false, RCX, lim as i32);
+            let j = t.a.jcc32(cc::AE);
+            t.sload(X0, n, double);
+            if double {
+                t.a.mov_ri(RAX, u64::from(1023 + fbits) << 52);
+                t.a.movq_xr(X1, RAX);
+            } else {
+                t.a.mov_ri(RAX, u64::from(127 + fbits) << 23);
+                t.a.movd_xr(X1, RAX);
+            }
+            t.a.sse(pf, &[0x59], X0, Rm::Reg(X1)); // exact
+            t.a.sse_w(pf, &[0x2c], RAX, Rm::Reg(X0));
+            t.put(RAX, d as u8, false, sf);
+            vec![j]
+        });
+        true
+    }
+
+    /// FMAX/FMIN/FMAXNM/FMINNM (scalar): any NaN takes the helper; MINSS in
+    /// both orders combined (OR for min, AND for max) gives Arm's signed zeros.
+    fn fminmax_scalar(&mut self, w: u32) -> bool {
+        let double = (w >> 22) & 1 == 1;
+        let max = (w >> 12) & 1 == 0;
+        let (d, n, m) = (w & 31, (w >> 5) & 31, (w >> 16) & 31);
+        let pf = if double { PF2 } else { PF3 };
+        let op = if max { 0x5f } else { 0x5d };
+        self.with_slow(|t| {
+            t.sload(X0, n, double);
+            t.sload(X1, m, double);
+            t.a.sse(if double { P66 } else { None }, &[0x2e], X0, Rm::Reg(X1)); // UCOMIS
+            let j = t.a.jcc32(cc::P);
+            t.a.sse(P66, &[0x6f], X2, Rm::Reg(X0));
+            t.a.sse(pf, &[op], X2, Rm::Reg(X1));
+            t.a.sse(pf, &[op], X1, Rm::Reg(X0));
+            t.a.sse(P66, &[if max { 0xdb } else { 0xeb }], X2, Rm::Reg(X1));
+            t.a.movdqu_store(vreg(d), X2);
+            vec![j]
+        });
+        true
+    }
+
+    /// DUP (scalar, element) / MOV Vd, Vn.T[i].
+    fn dup_scalar(&mut self, w: u32) -> bool {
+        let imm5 = (w >> 16) & 31;
+        let size = imm5.trailing_zeros();
+        if size > 3 {
+            return false;
+        }
+        let (d, n) = (w & 31, (w >> 5) & 31);
+        let idx = imm5 >> (size + 1);
+        self.load_sized(RAX, vlane(n, idx << size), size);
+        self.a.mov_mr(true, vreg(d), RAX);
+        self.a.mov_mi32(true, vlane(d, 8), 0);
+        true
+    }
+
+    /// FADDP (scalar): Vn[0] + Vn[1].
+    fn faddp_scalar(&mut self, w: u32) -> bool {
+        let double = (w >> 22) & 1 == 1;
+        let (d, n) = (w & 31, (w >> 5) & 31);
+        let pf = if double { PF2 } else { PF3 };
+        self.with_slow(|t| {
+            if double {
+                t.a.movq_load(X0, vreg(n));
+                t.a.movq_load(X1, vlane(n, 8));
+            } else {
+                t.a.movd_load(X0, vreg(n));
+                t.a.movd_load(X1, vlane(n, 4));
+            }
+            t.a.sse(pf, &[0x58], X0, Rm::Reg(X1));
+            let j = t.nan_check_scalar(X0, double);
+            t.a.movdqu_store(vreg(d), X0);
+            vec![j]
+        });
+        true
     }
 
     fn fmla_vec(&mut self, w: u32) -> bool {
@@ -263,6 +486,41 @@ impl Tr<'_> {
                     t.vstore(d, X0, q);
                     j
                 });
+                true
+            }
+            (0x0f, _, true) => {
+                // FABS (U=0) / FNEG (U=1): sign bit only, NaNs unchanged
+                let bit = if double {
+                    1u64 << 63
+                } else {
+                    0x8000_0000_8000_0000
+                };
+                self.vin(X0, n, q);
+                self.a.mov_ri(RAX, if u { bit } else { !bit });
+                self.a.movq_xr(X1, RAX);
+                self.a.sse(P66, &[0x6c], X1, Rm::Reg(X1)); // PUNPCKLQDQ
+                self.a
+                    .sse(P66, &[if u { 0xef } else { 0xdb }], X0, Rm::Reg(X1));
+                self.vstore(d, X0, q);
+                true
+            }
+            (0x1d, _, false) if !double => {
+                // SCVTF / UCVTF .2s/.4s: exact operands, one rounding (FPCR mode)
+                self.vin(X0, n, q);
+                if u {
+                    self.a.sse(P66, &[0x6f], X1, Rm::Reg(X0));
+                    self.pshift_d(X1, 2, 16); // hi 16 bits
+                    self.pshift_d(X0, 6, 16);
+                    self.pshift_d(X0, 2, 16); // lo 16 bits
+                    self.a.sse(None, &[0x5b], X0, Rm::Reg(X0));
+                    self.a.sse(None, &[0x5b], X1, Rm::Reg(X1));
+                    self.bcast32(X2, 0x4780_0000); // 65536.0
+                    self.a.sse(None, &[0x59], X1, Rm::Reg(X2)); // exact
+                    self.a.sse(None, &[0x58], X0, Rm::Reg(X1));
+                } else {
+                    self.a.sse(None, &[0x5b], X0, Rm::Reg(X0)); // CVTDQ2PS
+                }
+                self.vstore(d, X0, q);
                 true
             }
             (0x1b, _, true) if !double => {

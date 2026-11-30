@@ -318,6 +318,56 @@ def special_cases(rng, out):
         c = out[-1]
         c['v'] = [fpv(double) for _ in range(32)]
         c['fpcr'] = rng.randrange(4) << 22 if rng.randrange(3) == 0 else 0
+    # Second batch (translate/fpv_native.rs, int_native.rs): scalar FP<->int
+    # conversions, FMIN/FMAX(NM), DUP, FADDP, FABS/FNEG, [SU]CVTF vector,
+    # [SU]SHL by register, [SU]MIN/MAX, SQRDMULH, EXT, REV64.
+    d_more = [0x41f0000000000000, 0x41efffffffffffff, 0x41dfffffffc00000, 0x4004000000000000, 0xc004000000000000,
+              0x3fe0000000000000, 0xbfe0000000000000, 0xbfefffffffffffff, 0x43dfffffffffffff, 0x43e0000000000000]
+
+    def fpv2(double):
+        if double:
+            return sum((rng.choice(d_more) if rng.randrange(3) == 0 else lane64()) << (64 * i) for i in range(2))
+        return fpv(False)
+
+    def shifts():
+        return sum(((rng.randrange(-40, 41) & 0xff) | rng.getrandbits(24) << 8) << (32 * i) for i in range(4))
+
+    def halves():
+        return sum(rng.choice([0x8000, 0x7fff, 0x8001, 0xffff, rng.getrandbits(16)]) << (16 * i) for i in range(8))
+    more = []
+    for _ in range(40):
+        q, u, sf, ty = rng.randrange(2), rng.randrange(2), rng.randrange(2), rng.randrange(2)
+        more.append((regs(0x1e230000 | sf << 31 | ty << 22, False), 'fp', ty))  # UCVTF
+        scale = rng.randrange(1, 64) if sf else rng.randrange(32, 64)
+        more.append((regs(0x1e180000 | sf << 31 | ty << 22 | scale << 10, False), 'fp', ty))  # FCVTZS fixed
+        for rmode in range(4):
+            for opc in (0, 1):
+                more.append((regs(0x1e200000 | sf << 31 | ty << 22 | rmode << 19 | opc << 16, False), 'fp', ty))
+        for op in (4, 5, 6, 7):
+            more.append((regs(0x1e200800 | ty << 22 | op << 12), 'fp', ty))
+        imm5 = rng.choice([1, 3, 5, 7, 2, 6, 10, 14, 4, 12, 8, 24])
+        more.append((regs(0x5e000400 | imm5 << 16, False), 'fp', 0))
+        more.append((regs(0x7e30d800 | ty << 22, False), 'fp', ty))
+        sz = ty if q else 0
+        more.append((regs(0x0ea0f800 | q << 30 | u << 29 | sz << 22, False), 'fp', sz))
+        more.append((regs(0x0e21d800 | q << 30 | u << 29, False), 'fp', 0))
+        more.append((regs(0x0ea04400 | q << 30 | u << 29), 'shift', 0))
+        for mn in (0, 1):
+            more.append((regs(0x0e206400 | q << 30 | u << 29 | rng.randrange(3) << 22 | mn << 11), 'int', 0))
+        more.append((regs(0x2e60b400 | q << 30), 'half', 0))
+        more.append((0x0f40d000 | q << 30 | rng.randrange(2) << 11 | rng.randrange(2) << 21 | rng.randrange(16) << 16 | r5() | r5() << 5, 'half', 0))
+        more.append((regs(0x2e000000 | q << 30 | rng.randrange(16 if q else 8) << 11), 'int', 0))
+        more.append((regs(0x0e200800 | q << 30 | rng.randrange(3) << 22, False), 'int', 0))
+    for w, vk, ty in more:
+        add([w], 'simd_more_native')
+        c = out[-1]
+        if vk == 'fp':
+            c['v'] = [fpv2(ty == 1) for _ in range(32)]
+            c['fpcr'] = rng.randrange(4) << 22 if rng.randrange(3) == 0 else 0
+        elif vk == 'shift':
+            c['v'] = [shifts() for _ in range(32)]
+        elif vk == 'half':
+            c['v'] = [halves() for _ in range(32)]
     for _ in range(100):
         rt = rng.choice([0, 1, 5, 20, 29, 30])
         add([0xd50b7420 | rt], 'dc_zva')
