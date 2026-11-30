@@ -12,7 +12,7 @@ import bar_remote as B
 
 secs = float(os.environ.get('LAB_SECONDS', '30'))
 A = '/lab/apple'
-a = types.SimpleNamespace(sable='/lab/bin/sable', root=f'{A}/runtime/RuntimeRoot', hostlib=f'{A}/hostlib', agent=f'{A}/agent/libSableAgent.dylib',
+a = types.SimpleNamespace(sable='/lab/bin/sable', root=f'{A}/runtime/RuntimeRoot', hostlib=None, agent=f'{A}/agent/libSableAgent.dylib',
                           device_type=f'{A}/devicetypes/iPhone 18 Pro.simdevicetype', cache='/lab/cache', exit_after=3600, launch_timeout=180)
 os.makedirs('/tmp/w', exist_ok=True)
 x = B.App(a, f'{A}/apps/SandboxDemo.app', '/tmp/w', 'g', {'SIMCTL_CHILD_SABLE_AGENT_TEST_ANIMATION': 'small'})

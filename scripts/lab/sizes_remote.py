@@ -49,7 +49,8 @@ def main():
     ap.add_argument('--sable', default='/lab/target/release/sable')
     ap.add_argument('--apple', default='/lab/apple')
     a = ap.parse_args()
-    a.root, a.hostlib = f'{a.apple}/runtime/RuntimeRoot', f'{a.apple}/hostlib'
+    a.root = f'{a.apple}/runtime/RuntimeRoot'
+    a.hostlib = None  # Sable's own libsystem (docs/libsystem.md)
     a.agent, a.device_type = f'{a.apple}/agent/libSableAgent.dylib', f'{a.apple}/devicetypes/iPhone 18 Pro.simdevicetype'
     a.cache, a.exit_after, a.launch_timeout = '/lab/cache', 3600, 120
     vcpus = os.cpu_count()
