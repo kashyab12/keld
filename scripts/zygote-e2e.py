@@ -95,6 +95,8 @@ class Daemon:
                     continue
                 if b"--zygote-serve" in argv and self.home.encode() in argv:
                     os.kill(int(p), 9)
+        if self.a.daemon_log:
+            print(open(os.path.join(self.home, "daemon.err")).read(), flush=True)
         shutil.rmtree(self.home, ignore_errors=True)
 
 
@@ -225,6 +227,7 @@ def main():
     ap.add_argument("--settle", type=float, default=10)
     ap.add_argument("--prewarm-wait", type=float, default=3)
     ap.add_argument("--modes", default="zygote,plain")
+    ap.add_argument("--daemon-log", action="store_true", help="print each daemon's stderr when it stops")
     a = ap.parse_args()
     out = {}
     for m in a.modes.split(","):
