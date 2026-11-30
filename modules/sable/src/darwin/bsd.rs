@@ -195,7 +195,8 @@ pub fn getcwd_into(buf: u64, size: u64) -> Result<(), i32> {
 }
 
 pub fn realpath_into(path: u64, out: u64) -> Result<(), i32> {
-    let p = std::ffi::CString::new(read_cstr(path)).map_err(|_| 22)?;
+    let path = read_cstr(path);
+    let p = std::ffi::CString::new(guest_file_path(&path).unwrap_or(path)).map_err(|_| 22)?;
     let mut tmp = vec![0u8; 4096];
     let r = unsafe { sys::realpath(p.as_ptr(), tmp.as_mut_ptr() as *mut std::ffi::c_char) };
     if r.is_null() {
@@ -254,13 +255,23 @@ pub fn syscall(n: u64, frame: &mut Frame) -> Ret {
     r
 }
 
-/// Paths to the host libraries dyld_sim loads from /usr/lib/system go to
-/// Sable's own (see hostlibs).
-fn host_lib_path(p: u64) -> Option<u64> {
+/// Resolve absolute paths used by guest frameworks. CoreFoundation, for
+/// example, looks up its localization bundle by its system path.
+fn guest_file_path(path: &str) -> Option<String> {
+    super::hostlibs::redirect(path).or_else(|| {
+        if path != "/System" && !path.starts_with("/System/") {
+            return None;
+        }
+        let root = super::CONFIG.get()?.root.trim_end_matches('/');
+        Some(format!("{root}{path}"))
+    })
+}
+
+fn redirected_path(p: u64) -> Option<u64> {
     if p == 0 {
         return None;
     }
-    let full = super::hostlibs::redirect(&read_cstr(p))? + "\0";
+    let full = guest_file_path(&read_cstr(p))? + "\0";
     thread_local! { static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
     Some(BUF.with(|b| {
         let mut b = b.borrow_mut();
@@ -299,13 +310,13 @@ fn absent_not_denied(n: u64, a: &[u64; 8], r: Ret) -> Ret {
 pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
     let mut a = *a;
     match n {
-        5 | 398 | 33 | 338 | 340 | 58 => {
-            if let Some(p) = host_lib_path(a[0]) {
+        5 | 398 | 33 | 338 | 340 | 58 | 220 => {
+            if let Some(p) = redirected_path(a[0]) {
                 a[0] = p;
             }
         }
-        463 | 464 | 466 | 469 | 470 | 473 => {
-            if let Some(p) = host_lib_path(a[1]) {
+        463 | 464 | 466 | 469 | 470 | 473 | 476 => {
+            if let Some(p) = redirected_path(a[1]) {
                 a[1] = p;
             }
         }
@@ -434,7 +445,18 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             wr_bytes(a[1], &[0u8; 144]);
             ok(0)
         }
-        153 | 414 => lx(nr::PREAD64, [a[0], a[1], a[2], a[3], 0, 0]),
+        153 | 414 => {
+            let r = lx(nr::PREAD64, [a[0], a[1], a[2], a[3], 0, 0]);
+            // a view service's executable reads as a bundle (mem.rs)
+            if let Ret::Ok(n) = r
+                && a[3] < 16
+                && n >= 16 - a[3]
+                && mem::fd_path(a[0] as i32).is_some_and(|p| mem::is_in_process_service(&p))
+            {
+                mem::bundle_header(a[1], a[3], n);
+            }
+            r
+        }
         154 | 415 => lx(nr::PWRITE64, [a[0], a[1], a[2], a[3], 0, 0]),
         120 | 411 => lx(nr::READV, [a[0], a[1], a[2], 0, 0, 0]),
         121 | 412 => lx(nr::WRITEV, [a[0], a[1], a[2], 0, 0, 0]),

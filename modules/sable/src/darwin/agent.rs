@@ -15,6 +15,8 @@
 //!   BASE+5 display(width_px, height_px, scale * 1000): the screen the app
 //!          runs on (from its device type), for input bounds
 //!
+//!   BASE+6 unsupported_service(kind): 1 for documents, 2 for photos, 3 for Copy.
+//!
 //! Frames go to the shared-memory frame ring (`--frame-ring`/`--frame-notify`,
 //! ui::FrameRing, sized to the app's real screen) or, without a ring, to
 //! `--frames DIR` as NNNN.bgra files. Pixels are BGRA8, premultiplied,
@@ -23,7 +25,7 @@
 use super::trap::Frame;
 use super::{Ret, log, rd_bytes, read_cstr, wr_bytes};
 use crate::ui::{Event, FrameRing};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::sync::Mutex;
 
 pub const BASE: u64 = 0x0AB2_0000;
@@ -319,6 +321,28 @@ pub fn call(n: u64, frame: &mut Frame) -> Ret {
         5 => {
             if a[0] > 0 && a[1] > 0 && a[2] > 0 {
                 *DISPLAY.lock().unwrap() = Some((a[0] as f64, a[1] as f64, a[2] as f64 / 1000.0));
+            }
+            Ret::Raw(0)
+        }
+        6 => {
+            let (service, reason) = match a[0] {
+                1 => (
+                    "document_picker",
+                    "file selection requires a separate picker process",
+                ),
+                2 => (
+                    "photo_picker",
+                    "the photo library requires a separate picker process",
+                ),
+                3 => (
+                    "pasteboard_copy",
+                    "Copy requires this phone's pasteboard service",
+                ),
+                _ => return Ret::Raw(u64::MAX),
+            };
+            log(&format!("not_supported: {service}: {reason}"));
+            if let Some(ring) = STATE.lock().unwrap().ring.as_mut() {
+                let _ = writeln!(ring.notify, "not_supported {service}");
             }
             Ret::Raw(0)
         }

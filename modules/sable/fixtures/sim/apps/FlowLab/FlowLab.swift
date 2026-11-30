@@ -7,6 +7,8 @@
 // under Sable and on the real Simulator and the two runs compare line by line
 // and pixel by pixel.
 import UIKit
+import PhotosUI
+import UniformTypeIdentifiers
 
 func flow(_ s: String) {
     print("flow: \(s)")
@@ -23,6 +25,12 @@ func at(_ name: String, _ v: UIView) {
 class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         flow("launched")
+        if let path = UserDefaults.standard.string(forKey: "dlopenTest") {
+            // how long a framework takes to dlopen in this process (soft-linking cost)
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let h = dlopen(path, RTLD_NOW)
+            flow("dlopen \((path as NSString).lastPathComponent) \(h != nil) \(Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)) ms")
+        }
         flow("locale \(Locale.current.identifier) firstWeekday \(Calendar.current.firstWeekday) languages \(Locale.preferredLanguages.prefix(1))")
         return true
     }
@@ -48,6 +56,9 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         case "color": root = ColorViewController()
         case "keyboard": root = KeyboardViewController()
         case "scrolltop": root = ScrollTopViewController()
+        case "share", "share-custom": root = ShareViewController()
+        case "photo", "document": root = FilePickerViewController()
+        case "color-delegate": root = ColorDelegateViewController()
         default: root = ListViewController()
         }
         flow("flow \(name)")
@@ -442,6 +453,63 @@ class KeyboardViewController: UIViewController, UITextFieldDelegate {
         t.resignFirstResponder()
         return true
     }
+}
+
+// MARK: share sheet
+
+class FlowActivity: UIActivity {
+    override var activityType: UIActivity.ActivityType? { UIActivity.ActivityType("dev.sable.FlowLab.inspect") }
+    override var activityTitle: String? { "Inspect items" }
+    override func canPerform(withActivityItems items: [Any]) -> Bool { items.contains { $0 is URL } }
+    override func prepare(withActivityItems items: [Any]) { flow("custom received \(items.count) items") }
+    override func perform() { activityDidFinish(true) }
+}
+
+class ShareViewController: ButtonViewController {
+    override var buttonTitle: String { "Share" }
+    override func go() {
+        let custom = UserDefaults.standard.string(forKey: "flow") == "share-custom"
+        let sheet = UIActivityViewController(
+            activityItems: ["Hello from FlowLab", URL(string: "https://example.com/flowlab")!],
+            applicationActivities: custom ? [FlowActivity()] : nil)
+        sheet.popoverPresentationController?.sourceView = button
+        sheet.completionWithItemsHandler = { type, completed, items, error in
+            flow("share completed \(completed) \(type?.rawValue ?? "none") returned \(items?.count ?? 0) error \(error?.localizedDescription ?? "none")")
+            if completed && type == .copyToPasteboard {
+                let board = UIPasteboard.general
+                flow("pasteboard strings \(board.strings ?? []) urls \(board.urls?.map(\.absoluteString) ?? [])")
+            }
+        }
+        present(sheet, animated: true) { flow("share presented") }
+    }
+}
+
+class FilePickerViewController: ButtonViewController {
+    override func go() {
+        let picker: UIViewController
+        if UserDefaults.standard.string(forKey: "flow") == "photo" {
+            picker = PHPickerViewController(configuration: PHPickerConfiguration())
+        } else {
+            picker = UIDocumentPickerViewController(forOpeningContentTypes: [.text])
+        }
+        present(picker, animated: true) { flow("file picker presented") }
+    }
+}
+
+class ColorDelegateViewController: ButtonViewController, UIColorPickerViewControllerDelegate {
+    override func go() {
+        let picker = UIColorPickerViewController()
+        picker.delegate = self
+        picker.selectedColor = .systemRed
+        picker.supportsAlpha = false
+        present(picker, animated: true) { flow("picker presented") }
+    }
+    func colorPickerViewController(_ picker: UIColorPickerViewController, didSelect color: UIColor, continuously: Bool) {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        flow(String(format: "selected %.2f %.2f %.2f continuous %@", r, g, b, String(continuously)))
+    }
+    func colorPickerViewControllerDidFinish(_ picker: UIColorPickerViewController) { flow("picker finished") }
 }
 
 // MARK: scroll to top

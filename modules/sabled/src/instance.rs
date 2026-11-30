@@ -86,8 +86,25 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+/// Operations the in-process view services can decline while handling input.
+pub const VIEW_SERVICE_LIMITS: &[(&str, &str)] = &[
+    (
+        "document_picker",
+        "file selection requires a separate picker process",
+    ),
+    (
+        "photo_picker",
+        "the photo library requires a separate picker process",
+    ),
+    (
+        "pasteboard_copy",
+        "Copy requires this phone's pasteboard service",
+    ),
+];
+
 #[derive(Default)]
 struct Progress {
+    refused: Option<(Instant, &'static str, &'static str)>,
     frames: u64,
     exited: Option<String>,
     /// Bumped on every touch event (for overlays that follow fingers).
@@ -358,6 +375,15 @@ impl Instance {
                     let Ok(line) = line else { break };
                     if line == "exit" {
                         break;
+                    }
+                    if let Some(name) = line.strip_prefix("not_supported ")
+                        && let Some(&(service, reason)) =
+                            VIEW_SERVICE_LIMITS.iter().find(|(key, _)| *key == name)
+                    {
+                        reader.progress.lock().unwrap().refused =
+                            Some((Instant::now(), service, reason));
+                        reader.changed.notify_all();
+                        continue;
                     }
                     if let Some(n) = line.split(' ').next().and_then(|n| n.parse::<u64>().ok()) {
                         let _ = reader.open_ring();
@@ -664,6 +690,15 @@ impl Instance {
     pub fn arrived_after(&self, n: u64) -> Option<Instant> {
         let p = self.progress.lock().unwrap();
         p.arrived.iter().find(|(m, _)| *m > n).map(|(_, t)| *t)
+    }
+
+    pub fn service_refused_since(&self, start: Instant) -> Option<(&'static str, &'static str)> {
+        self.progress
+            .lock()
+            .unwrap()
+            .refused
+            .filter(|(time, _, _)| *time >= start)
+            .map(|(_, service, reason)| (service, reason))
     }
 
     pub fn frames(&self) -> u64 {

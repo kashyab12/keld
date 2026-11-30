@@ -275,6 +275,44 @@ pub fn fd_path(fd: i32) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// View services Sable runs inside the app (agent: service hosts): their
+/// executables load into the app as bundles. dyld refuses to dlopen a main
+/// executable, so the Mach-O header's filetype reads MH_BUNDLE in memory
+/// (header reads and mappings of offset 0); the file is not changed.
+const COLOR_PICKER: &str = "Applications/ColorPickerUIService.app/ColorPickerUIService";
+
+pub fn is_in_process_service(path: &str) -> bool {
+    if !path.ends_with(COLOR_PICKER) {
+        return false;
+    }
+    static SERVICE_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> =
+        std::sync::OnceLock::new();
+    SERVICE_PATH
+        .get_or_init(|| {
+            let root = &super::CONFIG.get()?.root;
+            std::fs::canonicalize(std::path::Path::new(root).join(COLOR_PICKER)).ok()
+        })
+        .as_deref()
+        == Some(std::path::Path::new(path))
+}
+
+/// dyld reads the file type with pread and maps the header privately.
+pub fn bundle_header(buf: u64, off: u64, len: u64) {
+    const FILETYPE: u64 = 12;
+    if off > FILETYPE || len < FILETYPE + 4 - off {
+        return;
+    }
+    unsafe {
+        if off == 0 && std::ptr::read_unaligned(buf as *const u32) != 0xfeed_facf {
+            return;
+        }
+        let p = (buf + (FILETYPE - off)) as *mut u32;
+        if std::ptr::read_unaligned(p) == 2 {
+            std::ptr::write_unaligned(p, 8);
+        }
+    }
+}
+
 /// Map a file range. Executable mappings are mapped writable first, patched,
 /// then given their final protection.
 pub fn map_file(
@@ -292,12 +330,14 @@ pub fn map_file(
         None => space.reserve(round_up(len, PAGE), PAGE).ok_or(12)?,
     };
     let exec = prot & sys::PROT_EXEC != 0;
-    let first = if exec {
+    let path = fd_path(fd);
+    let header = off == 0 && len >= 16 && path.as_deref().is_some_and(is_in_process_service);
+    let first = if exec || header {
         sys::PROT_READ | sys::PROT_WRITE
     } else {
         host_prot(prot)
     };
-    let flags = if shared && !exec {
+    let flags = if shared && !exec && !header {
         sys::MAP_SHARED
     } else {
         sys::MAP_PRIVATE
@@ -315,10 +355,18 @@ pub fn map_file(
     if p == sys::MAP_FAILED {
         return Err(sys::errno());
     }
-    let path = fd_path(fd);
+    if header {
+        bundle_header(addr, 0, len);
+    }
     if exec {
         patch_exec(addr, len, path.as_deref(), off);
-        unsafe { sys::mprotect(addr as *mut c_void, maplen as usize, host_prot(prot)) };
+    }
+    if (exec || header)
+        && unsafe { sys::mprotect(addr as *mut c_void, maplen as usize, host_prot(prot)) } != 0
+    {
+        let error = sys::errno();
+        unsafe { sys::munmap(addr as *mut c_void, maplen as usize) };
+        return Err(error);
     }
     space.record(
         addr,
