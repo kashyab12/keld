@@ -347,6 +347,8 @@ pub struct FrameRing {
     pub sha_every: u32,
     pub width: u64,
     pub height: u64,
+    /// Dirty row ranges [y0, y1) of the last `slots` frames (present_rows).
+    pub recent_rows: std::collections::VecDeque<(u64, u64)>,
 }
 pub const RING_HEADER: u64 = 4096;
 impl FrameRing {
@@ -386,7 +388,48 @@ impl FrameRing {
             sha_every,
             width,
             height,
+            recent_rows: std::collections::VecDeque::new(),
         })
+    }
+    /// Publish frame `n` (1-based) of which only rows [y0, y1) changed since
+    /// frame n-1. `frame` is the whole current frame (width * 4 * height
+    /// bytes). The slot was last written `slots` frames ago, so the rows
+    /// changed in any frame since then are rewritten (one write); the other
+    /// rows in the slot are already current.
+    pub fn present_rows(&mut self, n: u32, frame: &[u8], y0: u64, y1: u64) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let (y0, y1) = (y0.min(self.height), y1.min(self.height));
+        self.recent_rows.push_back((y0, y1));
+        while self.recent_rows.len() > self.slots as usize {
+            self.recent_rows.pop_front();
+        }
+        // until every slot has been written once, write whole frames
+        let (lo, hi) = if (n as u64) <= self.slots as u64 {
+            (0, self.height)
+        } else {
+            self.recent_rows
+                .iter()
+                .filter(|r| r.1 > r.0)
+                .fold((u64::MAX, 0), |a, r| (a.0.min(r.0), a.1.max(r.1)))
+        };
+        let slot = (n - 1) % self.slots;
+        let row = self.width * 4;
+        let err = |e: std::io::Error| e.to_string();
+        if hi > lo {
+            let at = RING_HEADER + slot as u64 * row * self.height + lo * row;
+            self.file
+                .write_all_at(&frame[(lo * row) as usize..(hi * row) as usize], at)
+                .map_err(err)?;
+        }
+        self.file
+            .write_all_at(&(n as u64).to_le_bytes(), 64 + 8 * slot as u64)
+            .map_err(err)?;
+        let mut line = format!("{n} {slot}");
+        if self.sha_every != 0 && n.is_multiple_of(self.sha_every) {
+            line = format!("{line} {}", hex(&sha256(frame)));
+        }
+        line.push('\n');
+        self.notify.write_all(line.as_bytes()).map_err(err)
     }
     /// Publish frame `n` (1-based); `pixels` is exactly width * 4 * height bytes.
     pub fn present(&mut self, n: u32, pixels: &[u8]) -> Result<()> {

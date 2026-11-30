@@ -14,6 +14,7 @@
 # local Docker. Nothing is copied into the repository or to another machine.
 #
 # usage: scripts/real-runtime.sh [--update] [--device UDID]
+#   without --device, a temporary device is created and deleted afterwards
 set -eu
 cd "$(dirname "$0")/.."
 REPO=$PWD
@@ -33,16 +34,26 @@ IMAGE=${SABLE_DEV_IMAGE:-sable-arm-dev:latest}
 WORK=${SABLE_SIM_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/sable-sim.XXXXXX")}
 mkdir -p "$WORK/bin" "$WORK/hostlib" "$WORK/cache" "$WORK/target"
 
-# A booted iOS device and its runtime root.
+# A Simulator device of our own (unless --device names one): created here on
+# the newest iOS runtime and deleted on exit, so other users' devices are never
+# borrowed.
 if [ -z "$DEVICE" ]; then
-  DEVICE=$(xcrun simctl list devices booted -j | python3 -c '
+  RT=$(xcrun simctl list runtimes -j | python3 -c '
 import json, sys
-for rt, ds in json.load(sys.stdin)["devices"].items():
-    for d in ds:
-        if d["state"] == "Booted" and "iOS" in rt:
-            print(d["udid"]); raise SystemExit')
+rts = [r for r in json.load(sys.stdin)["runtimes"] if r.get("isAvailable") and r["platform"] == "iOS"]
+print(max(rts, key=lambda r: [int(x) for x in r["version"].split(".")])["identifier"] if rts else "")')
+  [ -n "$RT" ] || { echo "no available iOS Simulator runtime (install one in Xcode)" >&2; exit 1; }
+  DTYPE=$(xcrun simctl list runtimes -j | python3 -c '
+import json, sys
+r = next(r for r in json.load(sys.stdin)["runtimes"] if r["identifier"] == sys.argv[1])
+ts = [t for t in r.get("supportedDeviceTypes", []) if t.get("productFamily") == "iPhone"]
+print(ts[-1]["identifier"] if ts else "")' "$RT")
+  [ -n "$DTYPE" ] || { echo "runtime $RT supports no iPhone device type" >&2; exit 1; }
+  DEVICE=$(xcrun simctl create "sable-real-runtime-$$" "$DTYPE" "$RT")
+  trap 'xcrun simctl shutdown "$DEVICE" >/dev/null 2>&1; xcrun simctl delete "$DEVICE" >/dev/null 2>&1' EXIT INT TERM
+  xcrun simctl boot "$DEVICE"
+  echo "created Simulator device $DEVICE ($DTYPE, $RT); it is deleted on exit"
 fi
-[ -n "$DEVICE" ] || { echo "no booted iOS Simulator device (boot one, or pass --device)" >&2; exit 1; }
 ROOT=$(xcrun simctl list devices -j | python3 -c '
 import json, sys
 dev = sys.argv[1]
