@@ -430,6 +430,11 @@ pub fn main(args: &[String]) -> i32 {
     unsafe {
         sys::mallopt(-3 /* M_MMAP_THRESHOLD */, 4 << 20)
     };
+    // and few arenas: each new host thread would otherwise get its own,
+    // which stays (with what it touched) after the thread is gone
+    unsafe {
+        sys::mallopt(-8 /* M_ARENA_MAX */, 2)
+    };
     let mut root = std::env::var("SABLE_SIM_ROOT").unwrap_or_default();
     let mut trace = std::env::var("SABLE_TRACE").is_ok_and(|v| v == "1");
     let mut agent_lib: Option<String> = None;

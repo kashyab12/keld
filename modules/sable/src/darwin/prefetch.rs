@@ -206,7 +206,24 @@ pub fn start(root: &str, build: &str, exe: &str) {
         let (jobs, next, done, bytes) = (jobs.clone(), next.clone(), done.clone(), bytes.clone());
         let p0_done = p0_done.clone();
         super::thread::spawn_host("prefetch", move || {
-            let mut buf = vec![0u8; chunk];
+            // the buffer from mmap, not this short-lived thread's own malloc arena
+            let raw = unsafe {
+                sys::mmap(
+                    std::ptr::null_mut(),
+                    chunk,
+                    sys::PROT_READ | sys::PROT_WRITE,
+                    sys::MAP_PRIVATE | sys::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if raw == sys::MAP_FAILED {
+                let mut g = RUNNING.lock().unwrap();
+                *g -= 1;
+                DONE_CV.notify_all();
+                return;
+            }
+            let buf: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(raw as *mut u8, chunk) };
             let mut open: Option<(std::sync::Arc<str>, std::fs::File)> = None;
             loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -262,6 +279,7 @@ pub fn start(root: &str, build: &str, exe: &str) {
                     p0_done.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             }
+            unsafe { sys::munmap(raw, chunk) };
             let last = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == threads;
             {
                 let mut g = RUNNING.lock().unwrap();
