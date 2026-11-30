@@ -86,6 +86,8 @@ static id cls(const char *name) {
 // whenever an initializer returns a different (cached) object.
 #define INIT(...) ((id __attribute__((ns_returns_retained)) (*)(id __attribute__((ns_consumed)), SEL, ##__VA_ARGS__))objc_msgSend)
 
+static NSString *const sable_main_display_name = @"LCD";
+
 static id sable_display_configuration_build(double pw, double ph, double scale);
 static id sable_display_configuration(double pw, double ph, double scale) {
     static id cfg;
@@ -141,11 +143,11 @@ static id sable_display_configuration_build(double pw, double ph, double scale) 
     id main = nil;
     if (ident && [configurationClass instancesRespondToSelector:full27])
         main = INIT(id, id, id, id, unsigned, BOOL, long, id, id, id, BOOL, BOOL, long, CGSize, CGSize, CGRect, CGRect, id, double, id, long)(
-            [configurationClass alloc], full27, ident, nil, @"LCD", @"primary", 1, NO, 0, mode, mode, [NSSet set], NO, NO, 0,
+            [configurationClass alloc], full27, ident, nil, sable_main_display_name, @"primary", 1, NO, 0, mode, mode, [NSSet set], NO, NO, 0,
             CGSizeMake(0.9, 0.9), CGSizeMake(pw, ph), native, bounds, nil, 0.0, nil, 0);
     else if (ident && [configurationClass instancesRespondToSelector:full26])
         main = INIT(id, id, id, id, unsigned, BOOL, long, id, id, id, BOOL, BOOL, long, CGSize, CGSize, CGRect, CGRect, double, id, long)(
-            [configurationClass alloc], full26, ident, nil, @"LCD", @"primary", 1, NO, 0, mode, mode, [NSSet set], NO, NO, 0,
+            [configurationClass alloc], full26, ident, nil, sable_main_display_name, @"primary", 1, NO, 0, mode, mode, [NSSet set], NO, NO, 0,
             CGSizeMake(0.9, 0.9), CGSizeMake(pw, ph), native, bounds, 0.0, nil, 0);
     else if (ident)
         sable_log(@"probe: no known FBSDisplayConfiguration initializer; using the builder's configuration");
@@ -632,7 +634,8 @@ static id sable_link_nil(id self, SEL _cmd) { return nil; }
 static Class sable_display_class;
 // The placeholder display answers CADisplay's API itself (its instance has no
 // render-server display behind it): the refresh rate and frame rates are the
-// device's, bounds the screen's, the id 1, and everything else zero, NO or
+// device's, the display ID is 1, and motion effects use its name to encode
+// the BacklightServices display reference. Other values default to zero, NO or
 // nil, by return type.
 // CADisplay's "rates" are frame durations in seconds
 static double sable_disp_rate(id self, SEL _cmd) { return 1.0 / env_double("SABLE_REFRESH_RATE", 60); }
@@ -641,6 +644,7 @@ static double sable_disp_scale(id self, SEL _cmd) { return env_double("SABLE_SCR
 static unsigned long sable_disp_point_scale(id self, SEL _cmd) { return (unsigned long)env_double("SABLE_SCREEN_SCALE", 3); }
 static long sable_disp_fps(id self, SEL _cmd) { return (long)env_double("SABLE_REFRESH_RATE", 60); }
 static unsigned sable_disp_id(id self, SEL _cmd) { return 1; }
+static NSString *sable_disp_name(id self, SEL _cmd) { return sable_main_display_name; }
 static long sable_disp_zero(id self, SEL _cmd, ...) { return 0; }
 static double sable_disp_zero_d(id self, SEL _cmd, ...) { return 0; }
 static id sable_disp_nil(id self, SEL _cmd, ...) { return nil; }
@@ -670,6 +674,7 @@ static void sable_display_answers(Class cls) {
         else if (!strcmp(name, "pointScale")) imp = (IMP)sable_disp_point_scale;
         else if (strstr(name, "FramesPerSecond")) imp = (IMP)sable_disp_fps;
         else if (!strcmp(name, "displayId")) imp = (IMP)sable_disp_id;
+        else if (!strcmp(name, "name")) imp = (IMP)sable_disp_name;
         else if (strchr("BcCsSiIlLqQ", ret[0]) && ret[1] == 0) imp = (IMP)sable_disp_zero;
         else if ((ret[0] == 'd' || ret[0] == 'f') && ret[1] == 0) imp = (IMP)sable_disp_zero_d;
         else if (ret[0] == '@' || ret[0] == '#' || ret[0] == '*' || ret[0] == '^') imp = (IMP)sable_disp_nil;
