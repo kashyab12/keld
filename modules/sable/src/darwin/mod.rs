@@ -23,6 +23,7 @@
 pub mod agent;
 pub mod bsd;
 pub mod commpage;
+pub mod dyldcache;
 pub mod helpers;
 pub mod hostlibs;
 pub mod kq;

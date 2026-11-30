@@ -960,6 +960,13 @@ fn receive(buf: u64, rcv_size: u32, name: u32, timeout_ns: Option<u64>, opts: u6
                         trailer[20 + i * 4..24 + i * 4].copy_from_slice(&v.to_le_bytes());
                     }
                 }
+                if tsize >= 60 {
+                    // MACH_RCV_TRAILER_CTX: the receiving port's context.
+                    // libdispatch on iOS 26 finds an async reply's bookkeeping
+                    // there (the guard it set on the reply port).
+                    let ctx = s.ports.get(&port).map_or(0, |p| p.context);
+                    trailer[52..60].copy_from_slice(&ctx.to_le_bytes());
+                }
                 wr_bytes(buf + m.len() as u64, &trailer);
                 return 0;
             }

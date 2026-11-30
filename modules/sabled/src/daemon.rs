@@ -608,7 +608,7 @@ impl Daemon {
         device_type: Option<&str>,
     ) -> Result<Json, ApiError> {
         let sel = runtime_sel.unwrap_or(PROFILE_RUNTIME);
-        let rt = runtime::resolve(&self.paths, sel).ok_or_else(|| {
+        let rt = runtime::resolve_for(&self.paths, sel, device_type).ok_or_else(|| {
             let names: Vec<String> = runtime::list(&self.paths)
                 .iter()
                 .map(runtime::display_name)
@@ -1057,6 +1057,10 @@ impl Daemon {
                     engine_bin: &engine_bin,
                     root: Path::new(rt.str("root").unwrap_or("")),
                     host_libs: Path::new(rt.str("host_libs").unwrap_or("")),
+                    dyld_cache: rt
+                        .str("dyld_cache")
+                        .filter(|d| !d.is_empty())
+                        .map(Path::new),
                     cache: &rdir.join("cache"),
                     home: &dir.join("data"),
                     executable: &app.executable,
@@ -1475,7 +1479,7 @@ impl Daemon {
         runtime_sel: Option<&str>,
     ) -> Option<String> {
         let rt = runtime_sel
-            .and_then(|r| runtime::resolve(&self.paths, r))
+            .and_then(|r| runtime::resolve_for(&self.paths, r, device_type))
             .and_then(|r| r.str("id").map(str::to_string));
         if runtime_sel.is_some() && rt.is_none() {
             return None;
@@ -2261,6 +2265,7 @@ fn route(
                 ),
                 reference: b.bool("reference").unwrap_or(false),
                 host_libs: b.str("host_libs").map(PathBuf::from),
+                dyld_cache: b.str("dyld_cache").map(PathBuf::from),
                 accept_license: b.bool("accept_apple_license").unwrap_or(false),
                 with_apps: b.bool("with_apps").unwrap_or(false),
                 agent: b.str("agent").map(PathBuf::from),
