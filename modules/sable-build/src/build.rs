@@ -1642,10 +1642,18 @@ fn build_target(
         .cloned()
         .collect();
     let base = project.dir.clone();
-    let header_paths: Vec<PathBuf> = search_paths(&s, "HEADER_SEARCH_PATHS", &base)
+    let mut header_paths: Vec<PathBuf> = search_paths(&s, "HEADER_SEARCH_PATHS", &base)
         .into_iter()
         .chain(search_paths(&s, "USER_HEADER_SEARCH_PATHS", &base))
         .collect();
+    // Xcode's header map: the project's headers by bare name.
+    if s.get("USE_HEADERMAP") != "NO" {
+        for d in project.header_dirs() {
+            if !header_paths.contains(&d) {
+                header_paths.push(d);
+            }
+        }
+    }
     let fw_paths: Vec<PathBuf> = std::iter::once(products.clone())
         .chain(search_paths(&s, "FRAMEWORK_SEARCH_PATHS", &base))
         .collect();
