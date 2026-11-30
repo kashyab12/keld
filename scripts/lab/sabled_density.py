@@ -14,7 +14,7 @@ settling, each phone gets touch began/ended (POST /touch, no waiting) twice a
 second at the + button while presented frames are counted from
 GET /v1/devices at the start and end of the window. Prints one JSON line per
 N: phones up, fps median / p5 / min, host CPU, PSS/USS per app, template
-memory, host memory added per app. The largest N at 60 fps needs 90% of
+memory. The largest N at 60 fps needs 90% of
 phones up and the median phone at 98% of 60 (58.8 fps), as bar_remote.py
 counts it. Tap-to-frame latency is not measured here (the tap route waits
 for the screen to settle, which an animating app never does).
@@ -34,19 +34,6 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 TAP = (251, 449)  # SandboxDemo's + button (bar_remote.APPS)
-
-
-def meminfo():
-    d = {}
-    for line in open('/proc/meminfo'):
-        k, v = line.split(':')
-        d[k] = int(v.split()[0])
-    return d
-
-
-def used_mb():
-    m = meminfo()
-    return (m['MemTotal'] - m['MemAvailable']) / 1024
 
 
 def cpu_times():
@@ -147,7 +134,6 @@ def run(a, n):
     if a.plain:
         env['SABLE_ZYGOTE'] = '0'
     time.sleep(3)
-    base_mb = used_mb()
     d = Daemon(a, env)
     try:
         rt = d.http('POST', '/v1/runtimes/import', {
@@ -206,7 +192,6 @@ def run(a, n):
         mem = [m for m in (smaps((p.get('app') or {}).get('pid')) for p in running) if m]
         tm = [m for m in (smaps(p) for p in templates(d.home)) if m]
         up = sum(1 for f in fps if f > 1)
-        added = used_mb() - base_mb
         row = {
             'n': n, 'launch_failed': len(failed), 'running': len(running), 'up': up, 'all_up_s': round(all_up, 1),
             'fps_median': round(statistics.median(fps), 1), 'fps_p5': pct(fps, 0.05), 'fps_min': round(min(fps), 1),
@@ -214,7 +199,6 @@ def run(a, n):
             'pss_mb_median': round(statistics.median(m['pss'] for m in mem), 1) if mem else None,
             'uss_mb_median': round(statistics.median(m['uss'] for m in mem), 1) if mem else None,
             'templates': [{k: round(v, 1) for k, v in m.items()} for m in tm],
-            'host_mb_added_per_app': round(added / max(1, len(running)), 1),
             'meets_60': up >= 0.9 * n and statistics.median(fps) >= 58.8,
             'failures': list(failed.values())[:3],
         }
