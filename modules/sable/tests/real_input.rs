@@ -1,0 +1,366 @@
+//! Real iOS runtime through sabled, end to end: Apple's runtime imported by
+//! reference with Sable's agent, SandboxDemo and InputLab launched with
+//! `sable run`, screenshots, taps, streaming, typing, swipes, long press,
+//! pinch and buttons, checked against the app's own frames and logs.
+//!
+//! Needs Linux arm64 and files that never enter the repository (as
+//! tests/real_runtime.rs): SABLE_SIM_ROOT (RuntimeRoot), SABLE_SIM_HOST_LIBS,
+//! SABLE_SIM_AGENT (scripts/build-sim-agent.sh), SABLE_SIM_DEVICE_TYPE
+//! (an iPhone .simdevicetype) and SABLE_SIM_APPS (scripts/build-sim-apps.sh
+//! output: SandboxDemo.app, InputLab.app). Skipped without them, unless
+//! SABLE_REQUIRE_SIM=1.
+#![cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use sabled::http;
+use sabled::json::Json;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_sable");
+
+struct Env {
+    root: String,
+    host_libs: String,
+    agent: String,
+    device_type: String,
+    apps: PathBuf,
+}
+
+fn env() -> Option<Env> {
+    let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let e = (|| {
+        Some(Env {
+            root: get("SABLE_SIM_ROOT")?,
+            host_libs: get("SABLE_SIM_HOST_LIBS")?,
+            agent: get("SABLE_SIM_AGENT")?,
+            device_type: get("SABLE_SIM_DEVICE_TYPE")?,
+            apps: get("SABLE_SIM_APPS")?.into(),
+        })
+    })();
+    if e.is_none() {
+        assert!(
+            std::env::var("SABLE_REQUIRE_SIM").as_deref() != Ok("1"),
+            "SABLE_REQUIRE_SIM=1 but SABLE_SIM_ROOT/HOST_LIBS/AGENT/DEVICE_TYPE/APPS are not all set"
+        );
+        eprintln!("real runtime not available: skipped");
+    }
+    e
+}
+
+struct Daemon {
+    child: Child,
+    addr: String,
+    home: PathBuf,
+}
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = http::request(
+            &self.addr,
+            "POST",
+            "/v1/shutdown",
+            "",
+            &[],
+            None,
+            Some(Duration::from_secs(10)),
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn start() -> Daemon {
+    let home = std::env::temp_dir().join(format!("sable-real-input-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let child = Command::new(BIN)
+        .args(["daemon", "--listen", "127.0.0.1:0"])
+        .env("SABLE_HOME", &home)
+        .env("SABLE_QUIET", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut d = Daemon {
+        child,
+        addr: String::new(),
+        home,
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while d.addr.is_empty() {
+        if let Ok(t) = std::fs::read_to_string(d.home.join("sabled.json"))
+            && let Ok(v) = Json::parse(&t)
+        {
+            d.addr = v.str("addr").unwrap().to_string();
+        }
+        assert!(Instant::now() < deadline, "daemon did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    d
+}
+
+fn call(d: &Daemon, method: &str, path: &str, body: Option<Json>) -> (u16, Json) {
+    let b = body.map(|b| b.to_string()).unwrap_or_default();
+    let r = http::request(
+        &d.addr,
+        method,
+        path,
+        "application/json",
+        b.as_bytes(),
+        None,
+        Some(Duration::from_secs(300)),
+    )
+    .unwrap();
+    let status = r.status;
+    let bytes = r.body().unwrap();
+    (
+        status,
+        Json::parse(&String::from_utf8_lossy(&bytes)).unwrap_or(Json::Null),
+    )
+}
+
+fn ok(d: &Daemon, method: &str, path: &str, body: Option<Json>) -> Json {
+    let (s, v) = call(d, method, path, body);
+    assert!(s < 300, "{method} {path}: {s} {}", v.pretty());
+    v
+}
+
+fn raw_screen(d: &Daemon, dev: &str) -> Vec<u8> {
+    let r = http::request(
+        &d.addr,
+        "GET",
+        &format!("/v1/devices/{dev}/screenshot?format=raw"),
+        "",
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.headers.get("x-sable-width").map(String::as_str),
+        Some("402")
+    );
+    assert_eq!(
+        r.headers.get("x-sable-height").map(String::as_str),
+        Some("874")
+    );
+    r.body().unwrap()
+}
+
+fn logs(d: &Daemon, dev: &str) -> String {
+    let r = http::request(
+        &d.addr,
+        "GET",
+        &format!("/v1/devices/{dev}/logs?tail=400"),
+        "",
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    String::from_utf8_lossy(&r.body().unwrap()).into_owned()
+}
+
+/// Wait until the app's log has `needle` (input is delivered asynchronously).
+fn wait_log(d: &Daemon, dev: &str, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !logs(d, dev).contains(needle) {
+        assert!(
+            Instant::now() < deadline,
+            "no {needle:?} in the app log:\n{}",
+            logs(d, dev)
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn real_runtime_apps_render_and_take_input_through_sabled() {
+    let Some(e) = env() else { return };
+    let d = start();
+    let rt = ok(
+        &d,
+        "POST",
+        "/v1/runtimes/import",
+        Some(
+            Json::obj()
+                .set("path", e.root.as_str())
+                .set("reference", true)
+                .set("host_libs", e.host_libs.as_str())
+                .set("agent", e.agent.as_str())
+                .set("device_type", e.device_type.as_str())
+                .set("accept_apple_license", true),
+        ),
+    );
+    assert_eq!(rt.bool("ready"), Some(true), "{}", rt.pretty());
+    let rid = rt.str("id").unwrap().to_string();
+    let dev = ok(
+        &d,
+        "POST",
+        "/v1/devices",
+        Some(Json::obj().set("name", "ios").set("runtime", rid.as_str())),
+    )
+    .str("id")
+    .unwrap()
+    .to_string();
+    let caps = ok(&d, "GET", &format!("/v1/devices/{dev}"), None)
+        .get("capabilities")
+        .unwrap()
+        .clone();
+    for op in [
+        "screenshot",
+        "stream",
+        "tap",
+        "long_press",
+        "swipe",
+        "pinch",
+        "type_text",
+        "press_key",
+        "press_button",
+    ] {
+        assert_eq!(
+            caps.get(op).unwrap().bool("supported"),
+            Some(true),
+            "{op}: {}",
+            caps.pretty()
+        );
+    }
+
+    // SandboxDemo: first frame, a tap on "+", the counter changes on screen.
+    let run = ok(
+        &d,
+        "POST",
+        "/v1/run",
+        Some(
+            Json::obj()
+                .set("path", e.apps.join("SandboxDemo.app").display().to_string())
+                .set("device", dev.as_str()),
+        ),
+    );
+    assert!(
+        run.get("launch").unwrap().num("frames").unwrap() >= 1.0,
+        "{}",
+        run.pretty()
+    );
+    let before = raw_screen(&d, &dev);
+    let tap = ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/tap"),
+        Some(Json::obj().set("x", 251).set("y", 449)),
+    );
+    assert!(
+        tap.num("frames_presented").unwrap() >= 1.0,
+        "{}",
+        tap.pretty()
+    );
+    let after = raw_screen(&d, &dev);
+    assert_ne!(before, after, "the tap on + changed nothing on screen");
+    let r = http::request(
+        &d.addr,
+        "GET",
+        &format!("/v1/devices/{dev}/stream?frames=1"),
+        "",
+        &[],
+        None,
+        Some(Duration::from_secs(30)),
+    )
+    .unwrap();
+    assert!(
+        r.body()
+            .unwrap()
+            .starts_with(b"--sableframe\r\nContent-Type: image/jpeg")
+    );
+
+    // InputLab: typing, return, a drag, long press, pinch, buttons.
+    ok(
+        &d,
+        "POST",
+        "/v1/run",
+        Some(
+            Json::obj()
+                .set("path", e.apps.join("InputLab.app").display().to_string())
+                .set("device", dev.as_str()),
+        ),
+    );
+    let blank = raw_screen(&d, &dev);
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/tap"),
+        Some(Json::obj().set("x", 201).set("y", 128)),
+    );
+    wait_log(&d, &dev, "lab: editing began");
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/type"),
+        Some(Json::obj().set("text", "Hi Sable!")),
+    );
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/key"),
+        Some(Json::obj().set("key", "return")),
+    );
+    wait_log(&d, &dev, "lab: return Hi Sable!");
+    assert_ne!(raw_screen(&d, &dev), blank, "typed text is not on screen");
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/swipe"),
+        Some(
+            Json::obj()
+                .set("start_x", 201)
+                .set("start_y", 524)
+                .set("end_x", 281)
+                .set("end_y", 624)
+                .set("duration_ms", 500),
+        ),
+    );
+    wait_log(&d, &dev, "lab: pan ended");
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/long_press"),
+        Some(
+            Json::obj()
+                .set("x", 271)
+                .set("y", 614)
+                .set("duration_ms", 900),
+        ),
+    );
+    wait_log(&d, &dev, "lab: long press");
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/pinch"),
+        Some(Json::obj().set("x", 271).set("y", 614).set("scale", 1.6)),
+    );
+    wait_log(&d, &dev, "lab: pinch ended");
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/button"),
+        Some(Json::obj().set("button", "home")),
+    );
+    wait_log(&d, &dev, "lab: scene background");
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/button"),
+        Some(Json::obj().set("button", "lock")),
+    );
+    wait_log(&d, &dev, "lab: scene foreground");
+
+    // Not faked: volume and rotation are refused with the reason.
+    for (op, body) in [
+        ("button", Json::obj().set("button", "volume_up")),
+        ("rotate", Json::obj().set("orientation", "landscape_left")),
+    ] {
+        let (s, v) = call(&d, "POST", &format!("/v1/devices/{dev}/{op}"), Some(body));
+        assert_eq!(s, 501, "{op}: {}", v.pretty());
+    }
+}
