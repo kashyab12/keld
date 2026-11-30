@@ -223,8 +223,8 @@ runtime anyway.
 
 | App | What it uses | `sable build` | Under Sable (through sabled) |
 |---|---|---|---|
-| Mlem (Lemmy) | SwiftUI, async/await, networking | no: local Swift package references are not resolved ("package product Theming is not provided by any package reference") | Xcode build: crashes at launch (SIGSEGV in libdispatch's `_dispatch_source_invoke`: a workloop drained on a pthread root-queue thread reads `DISPATCH_WLH_ANON` as a workloop). The Simulator shows the Lemmy feed |
-| IceCubes (Mastodon), `98098b9c4b59` | SwiftUI, SwiftData, async/await, networking | yes, with its example xcconfig | The Linux-built app opens Add Account on Apple’s iOS 27.2 Simulator. On Graviton with app groups, it reaches Core Data, then exits before frame 1 at the same libdispatch instruction as Mlem. |
+| Mlem (Lemmy) | SwiftUI, async/await, networking | no: local Swift package references are not resolved ("package product Theming is not provided by any package reference") | The Xcode build loads lemmy.world’s Local feed as a guest, including post text and images, on both Sable and the Simulator. |
+| IceCubes (Mastodon), `98098b9c4b59` | SwiftUI, SwiftData, async/await, networking | yes, with its example xcconfig | Add Account loads suggested servers on Sable and the Simulator. On Graviton, entering `mastodon.social` loads its instance details. Dismissing the sheet opens Trending, where tapping a post opens the conversation and its replies. [Instance details](../evidence/app-readiness/icecubes-instance.png) |
 | NetNewsWire | UIKit, SQLite, networking | no: local Swift package references | Xcode's package resolution hung (Sparkle); not run |
 | Swiftfin (Jellyfin) | SwiftUI, Combine, networking | no: local Swift package references | pending |
 | Pocket Casts | UIKit and SwiftUI, Core Data, networking | no: local Swift package references | pending |
