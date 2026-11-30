@@ -631,6 +631,9 @@ fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
     if size == 0 {
         return KERN_INVALID_ARGUMENT;
     }
+    // WebKit allocates purgable buffers, writes them, then sends read-only views.
+    const VM_FLAGS_PURGABLE: u32 = 2;
+    let shared = flags & VM_FLAGS_PURGABLE != 0 && !super::zygote::before_app_fork();
     let size = mem::round_up(size, mem::PAGE);
     if anywhere {
         let align = if mask > 0 {
@@ -638,7 +641,7 @@ fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
         } else {
             mem::PAGE
         };
-        match mem::map_anon(None, size, 3, align, tag) {
+        match mem::map_anon_with_backing(None, size, 3, align, tag, shared) {
             Ok(a) => {
                 wr64(addrp, a);
                 KERN_SUCCESS
@@ -658,7 +661,7 @@ fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
                 return KERN_NO_SPACE;
             }
         }
-        match mem::map_anon(Some(at), size, 3, 0, tag) {
+        match mem::map_anon_with_backing(Some(at), size, 3, 0, tag, shared) {
             Ok(_) => KERN_SUCCESS,
             Err(_) => KERN_NO_SPACE,
         }
@@ -1741,9 +1744,9 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             if m.len() != 68 || u32_at(m, 24) != 1 || m[39] != 0 || u32_at(m, 28) != 0 {
                 return Some(reply_simple(KERN_INVALID_ARGUMENT));
             }
-            match mem::MemoryEntry::snapshot(u64_at(m, 56), u64_at(m, 48), u32_at(m, 64)) {
+            match mem::MemoryEntry::create(u64_at(m, 56), u64_at(m, 48), u32_at(m, 64)) {
                 Ok(entry) => {
-                    let size = entry.bytes.len() as u64;
+                    let size = entry.size();
                     let name = with(|s| {
                         let n = s.alloc(Kind::MemoryEntry);
                         let p = s.ports.get_mut(&n).unwrap();
@@ -1801,9 +1804,12 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
                         .filter(|p| p.srefs > 0)
                         .and_then(|p| p.entry.clone())
                 });
+                const RETURN_DATA_ADDR: u32 = 0x10_0000;
                 match entry {
                     None => reply_simple(KERN_INVALID_RIGHT),
-                    Some(_) if flags & 0x00ff_ffff != 1 => reply_simple(KERN_NOT_SUPPORTED),
+                    Some(_) if (flags & 0x00ff_ffff) & !RETURN_DATA_ADDR != 1 => {
+                        reply_simple(KERN_NOT_SUPPORTED)
+                    }
                     Some(e) => match e.map(
                         u64_at(m, 76),
                         size,
@@ -1812,7 +1818,14 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
                         u32_at(m, 88),
                         u32_at(m, 92),
                     ) {
-                        Ok(a) => reply_with(0, &a.to_le_bytes()),
+                        Ok(base) => {
+                            let offset = if flags & RETURN_DATA_ADDR != 0 {
+                                e.data_offset()
+                            } else {
+                                0
+                            };
+                            reply_with(0, &(base + offset).to_le_bytes())
+                        }
                         Err(kr) => reply_simple(kr),
                     },
                 }

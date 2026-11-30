@@ -108,6 +108,11 @@ pub fn serving() -> bool {
     SERVE.lock().unwrap().is_some()
 }
 
+/// Shared anonymous mappings created by the template would connect later children.
+pub fn before_app_fork() -> bool {
+    serving() && CONN.load(Ordering::SeqCst) < 0
+}
+
 /// Send `data` and file descriptors in one message.
 fn send_fds(fd: i32, data: &[u8], fds: &[i32]) -> std::io::Result<()> {
     let mut iov = IoVec {

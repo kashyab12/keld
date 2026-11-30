@@ -12,6 +12,13 @@ pub const PAGE: u64 = 0x4000; // Darwin arm64 page size
 pub const ARENA_START: u64 = 0x10_0000_0000; // above the shared region (0x1_8000_0000..0x2_8000_0000) and the commpage
 pub const ARENA_END: u64 = 0x7f00_0000_0000;
 
+#[derive(Clone, Copy, Debug)]
+pub enum PageBacking {
+    Other,
+    PrivateFile,
+    Shared,
+}
+
 #[derive(Clone, Debug)]
 pub struct Region {
     pub len: u64,
@@ -19,6 +26,7 @@ pub struct Region {
     pub max_prot: i32,
     pub path: Option<String>,
     pub file_off: u64,
+    pub backing: PageBacking,
     pub tag: u32,
 }
 
@@ -36,35 +44,52 @@ pub static SPACE: Mutex<Space> = Mutex::new(Space {
 /// EFAULT instead of faulting. (Not process_vm_readv: the sandbox's seccomp
 /// filter refuses it, since it could name another process.)
 pub fn safe_read(addr: u64, buf: &mut [u8]) -> bool {
-    let mut p = [0i32; 2];
-    if unsafe {
-        sys::raw(
-            sys::nr::PIPE2,
-            [p.as_mut_ptr() as u64, 0o2000000, 0, 0, 0, 0],
-        )
-    } != 0
-    {
-        return false;
+    read_prefix(addr, buf) == Ok(buf.len())
+}
+
+/// Read up to the first inaccessible host page. A regular file mapping can
+/// end in a partial Darwin page, with fewer file-backed pages on Linux.
+fn read_prefix(addr: u64, buf: &mut [u8]) -> Result<usize, i32> {
+    let mut pipe = [0i32; 2];
+    sys::call(
+        sys::nr::PIPE2,
+        [pipe.as_mut_ptr() as u64, 0o2000000, 0, 0, 0, 0],
+    )?;
+    let result = (|| {
+        let mut copied = 0;
+        for chunk in buf.chunks_mut(4096) {
+            let len = chunk.len() as u64;
+            match sys::call(
+                sys::nr::WRITE,
+                [
+                    pipe[1] as u64,
+                    addr.wrapping_add(copied as u64),
+                    len,
+                    0,
+                    0,
+                    0,
+                ],
+            ) {
+                Err(14) => break, // EFAULT
+                Ok(n) if n == len => (),
+                Err(e) => return Err(e),
+                Ok(_) => return Err(5), // short atomic pipe write
+            }
+            let n = sys::call(
+                sys::nr::READ,
+                [pipe[0] as u64, chunk.as_mut_ptr() as u64, len, 0, 0, 0],
+            )?;
+            if n != len {
+                return Err(5);
+            }
+            copied += chunk.len();
+        }
+        Ok(copied)
+    })();
+    for fd in pipe {
+        let _ = sys::call(sys::nr::CLOSE, [fd as u64, 0, 0, 0, 0, 0]);
     }
-    // PIPE_BUF keeps each write atomic and below pipe capacity.
-    let mut at = addr;
-    let ok = buf.chunks_mut(4096).all(|chunk| {
-        let len = chunk.len() as u64;
-        let wrote = unsafe { sys::raw(sys::nr::WRITE, [p[1] as u64, at, len, 0, 0, 0]) };
-        at = at.wrapping_add(len);
-        wrote == len as i64
-            && unsafe {
-                sys::raw(
-                    sys::nr::READ,
-                    [p[0] as u64, chunk.as_mut_ptr() as u64, len, 0, 0, 0],
-                )
-            } == len as i64
-    });
-    unsafe {
-        sys::raw(sys::nr::CLOSE, [p[0] as u64, 0, 0, 0, 0, 0]);
-        sys::raw(sys::nr::CLOSE, [p[1] as u64, 0, 0, 0, 0, 0]);
-    }
-    ok
+    result
 }
 
 pub fn round_up(v: u64, a: u64) -> u64 {
@@ -206,6 +231,22 @@ impl Space {
 
 /// Map anonymous zeroed memory. `fixed` replaces whatever is there.
 pub fn map_anon(addr: Option<u64>, len: u64, prot: i32, align: u64, tag: u32) -> Result<u64, i32> {
+    map_anon_with_backing(addr, len, prot, align, tag, false)
+}
+
+pub fn map_anon_with_backing(
+    addr: Option<u64>,
+    len: u64,
+    prot: i32,
+    align: u64,
+    tag: u32,
+    shared: bool,
+) -> Result<u64, i32> {
+    let mode = if shared {
+        sys::MAP_SHARED
+    } else {
+        sys::MAP_PRIVATE
+    };
     let len = round_up(len, PAGE);
     let mut space = SPACE.lock().unwrap();
     let addr = match addr {
@@ -221,7 +262,7 @@ pub fn map_anon(addr: Option<u64>, len: u64, prot: i32, align: u64, tag: u32) ->
             addr as *mut c_void,
             len as usize,
             host_prot(prot),
-            sys::MAP_PRIVATE | sys::MAP_ANON | sys::MAP_FIXED | sys::MAP_NORESERVE,
+            mode | sys::MAP_ANON | sys::MAP_FIXED | sys::MAP_NORESERVE,
             -1,
             0,
         )
@@ -238,6 +279,11 @@ pub fn map_anon(addr: Option<u64>, len: u64, prot: i32, align: u64, tag: u32) ->
             max_prot: 7,
             path: None,
             file_off: 0,
+            backing: if shared {
+                PageBacking::Shared
+            } else {
+                PageBacking::Other
+            },
             tag,
         },
     );
@@ -257,25 +303,42 @@ static SHARED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 pub fn alias(src: u64, dst: Option<u64>, len: u64, align: u64, prot: i32) -> Result<u64, i32> {
     let len = round_up(len, PAGE);
     let end = src.checked_add(len).ok_or(22)?;
-    let max_prot = {
+    let (max_prot, backing) = {
         let space = SPACE.lock().unwrap();
-        space
-            .overlapping(src, end)
-            .iter()
-            .filter_map(|k| {
-                let r = &space.regions[k];
-                (*k + r.len > src).then_some(r.max_prot)
-            })
-            .fold(7, |a, b| a & b)
+        let regions = space.overlapping(src, end);
+        let source = space.find(src).filter(|(k, r)| end <= k + r.len);
+        let mut ceiling = 7;
+        for k in regions {
+            let r = &space.regions[&k];
+            if k + r.len > src {
+                ceiling &= r.max_prot;
+                // Moving multiple objects onto new pages would break existing aliases.
+                if source.is_none() && !matches!(r.backing, PageBacking::Other) {
+                    return Err(22);
+                }
+            }
+        }
+        let pages = source.map_or(PageBacking::Other, |(_, r)| r.backing);
+        (ceiling, pages)
     };
     if prot & !max_prot != 0 {
         return Err(13);
     }
-    let already = SHARED
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|&(a, l)| src >= a && src + len <= a + l);
+    let already = match backing {
+        PageBacking::Shared => true,
+        PageBacking::PrivateFile if prot == sys::PROT_READ => {
+            // Use the same promotion as a named entry, including the final
+            // partial file page. The source keeps the object after this call.
+            MemoryEntry::share_readonly(src, len, false).map_err(|_| 12)?;
+            true
+        }
+        PageBacking::PrivateFile => false,
+        PageBacking::Other => SHARED
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(a, l)| src >= a && end <= a + l),
+    };
     if !already {
         let tmp = unsafe {
             sys::mmap(
@@ -296,6 +359,25 @@ pub fn alias(src: u64, dst: Option<u64>, len: u64, align: u64, prot: i32) -> Res
         let _ = protect(src, len, prot);
         SHARED.lock().unwrap().push((src, len));
     }
+    let dest_pages = if matches!(backing, PageBacking::Other) {
+        PageBacking::Other
+    } else {
+        if !already {
+            let mut space = SPACE.lock().unwrap();
+            if let Some((k, r)) = space.find(src) {
+                space.record(
+                    src,
+                    len,
+                    Region {
+                        backing: PageBacking::Shared,
+                        file_off: r.file_off + (src - k),
+                        ..r
+                    },
+                );
+            }
+        }
+        PageBacking::Shared
+    };
     let dst = match dst {
         Some(d) => d,
         None => SPACE.lock().unwrap().reserve(len, align).ok_or(12)?,
@@ -312,6 +394,7 @@ pub fn alias(src: u64, dst: Option<u64>, len: u64, align: u64, prot: i32) -> Res
             max_prot,
             path: None,
             file_off: 0,
+            backing: dest_pages,
             tag: super::kstats::TAG_REMAP,
         },
     );
@@ -376,7 +459,14 @@ pub fn map_file(
     fd: i32,
     off: u64,
 ) -> Result<u64, i32> {
-    let maplen = round_up(len, 0x1000);
+    let mut stat = [0; 128];
+    let private_file = addr.is_none()
+        && !shared
+        && prot == sys::PROT_READ
+        && sys::stat_generic(sys::nr::FSTAT, [fd as u64, 0, 0, 0, 0, 0], &mut stat).is_ok()
+        && u32::from_ne_bytes(stat[16..20].try_into().unwrap()) & 0o170000 == 0o100000;
+    // A share of the last guest page must include any file data past len.
+    let maplen = round_up(len, if private_file { PAGE } else { 0x1000 });
     let mut space = SPACE.lock().unwrap();
     let addr = match addr {
         Some(a) => a,
@@ -430,32 +520,92 @@ pub fn map_file(
             max_prot: 7,
             path,
             file_off: off,
+            backing: if private_file && !header {
+                PageBacking::PrivateFile
+            } else {
+                PageBacking::Other
+            },
             tag: 0,
         },
     );
     Ok(addr)
 }
 
-/// MAP_MEM_VM_COPY captures the source at creation. The port can travel
-/// independently of that mapping or its task. Read-only mappings and private
-/// copies can therefore use the same immutable bytes across the bridge.
+/// Immutable copies can be sent as bytes over the bridge. A live share
+/// retains a Linux mapping independently of the source address and the port.
 #[derive(Clone)]
 pub struct MemoryEntry {
-    pub bytes: Arc<[u8]>,
+    backing: EntryBacking,
     pub protection: u32,
+    data_offset: u64,
+}
+
+#[derive(Clone)]
+enum EntryBacking {
+    Copy(Arc<[u8]>),
+    Share(Arc<SharedMapping>),
+}
+
+struct SharedMapping {
+    addr: u64,
+    len: u64,
+}
+
+impl Drop for SharedMapping {
+    fn drop(&mut self) {
+        unsafe { sys::munmap(self.addr as *mut c_void, self.len as usize) };
+    }
 }
 
 // Leave space for the Mach message in the bridge's 256 MiB frame.
 pub const MAX_ENTRY_SIZE: usize = 128 << 20;
 
 impl MemoryEntry {
-    pub fn snapshot(addr: u64, size: u64, permission: u32) -> Result<Self, u32> {
+    pub fn from_copy(bytes: Arc<[u8]>, protection: u32) -> Self {
+        Self {
+            backing: EntryBacking::Copy(bytes),
+            protection,
+            data_offset: 0,
+        }
+    }
+
+    pub fn copy_bytes(&self) -> Option<&Arc<[u8]>> {
+        match &self.backing {
+            EntryBacking::Copy(bytes) => Some(bytes),
+            EntryBacking::Share(_) => None,
+        }
+    }
+
+    fn page_len(&self) -> u64 {
+        match &self.backing {
+            EntryBacking::Copy(bytes) => bytes.len() as u64,
+            EntryBacking::Share(mapping) => mapping.len,
+        }
+    }
+
+    pub fn data_offset(&self) -> u64 {
+        self.data_offset
+    }
+
+    pub fn size(&self) -> u64 {
+        self.page_len() - self.data_offset
+    }
+
+    pub fn create(addr: u64, size: u64, permission: u32) -> Result<Self, u32> {
         use super::mach::{
             KERN_INVALID_ADDRESS, KERN_INVALID_ARGUMENT, KERN_NOT_SUPPORTED,
             KERN_PROTECTION_FAILURE,
         };
         const VM_COPY: u32 = 0x20_0000;
         const PROT_MASK: u32 = 0x40;
+        const VM_SHARE: u32 = 0x40_0000;
+        const USE_DATA_ADDR: u32 = 0x10_0000;
+        if permission & VM_SHARE != 0 {
+            if permission & !(VM_SHARE | USE_DATA_ADDR | PROT_MASK) != 1 {
+                return Err(KERN_NOT_SUPPORTED);
+            }
+            return Self::share_readonly(addr, size, permission & USE_DATA_ADDR != 0);
+        }
         if permission & VM_COPY == 0 || permission & !(VM_COPY | PROT_MASK | 3) != 0 {
             return Err(KERN_NOT_SUPPORTED);
         }
@@ -487,9 +637,96 @@ impl MemoryEntry {
         if !safe_read(start, &mut bytes) {
             return Err(KERN_INVALID_ADDRESS);
         }
+        Ok(Self::from_copy(bytes.into(), prot))
+    }
+
+    /// Retain a shared object independently of its producer. A private file
+    /// range can be promoted while its source is read-only. A purgable VM
+    /// allocation already has shared pages, including while the source is writable.
+    fn share_readonly(addr: u64, size: u64, preserve_offset: bool) -> Result<Self, u32> {
+        use super::mach::{
+            KERN_INVALID_ADDRESS, KERN_INVALID_ARGUMENT, KERN_NO_SPACE, KERN_NOT_SUPPORTED,
+        };
+        let start = addr & !(PAGE - 1);
+        let offset = addr - start;
+        let end = addr
+            .checked_add(size)
+            .and_then(|v| v.checked_add(PAGE - 1))
+            .ok_or(KERN_INVALID_ARGUMENT)?
+            & !(PAGE - 1);
+        let len = end - start;
+        if size == 0 || len > MAX_ENTRY_SIZE as u64 {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        let mut space = SPACE.lock().unwrap();
+        let (base, region) = space.find(start).ok_or(KERN_INVALID_ADDRESS)?;
+        if region.prot & sys::PROT_READ == 0
+            || end > base + region.len
+            || super::zygote::before_app_fork()
+        {
+            return Err(KERN_NOT_SUPPORTED);
+        }
+        let mapping = match region.backing {
+            PageBacking::Other => return Err(KERN_NOT_SUPPORTED),
+            PageBacking::Shared => {
+                let anchor = sys::call(sys::nr::MREMAP, [start, 0, len, 1, 0, 0])
+                    .map_err(|_| KERN_NO_SPACE)?;
+                let mapping = SharedMapping { addr: anchor, len };
+                if unsafe { sys::mprotect(anchor as *mut c_void, len as usize, sys::PROT_READ) }
+                    != 0
+                {
+                    return Err(KERN_NO_SPACE);
+                }
+                mapping
+            }
+            PageBacking::PrivateFile => {
+                if region.prot != sys::PROT_READ {
+                    return Err(KERN_NOT_SUPPORTED);
+                }
+                let ptr = unsafe {
+                    sys::mmap(
+                        std::ptr::null_mut(),
+                        len as usize,
+                        3,
+                        sys::MAP_SHARED | sys::MAP_ANON,
+                        -1,
+                        0,
+                    )
+                };
+                if ptr == sys::MAP_FAILED {
+                    return Err(KERN_NO_SPACE);
+                }
+                let mapping = SharedMapping {
+                    addr: ptr as u64,
+                    len,
+                };
+                // The rest of the final guest page is zero-filled.
+                let buf = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len as usize) };
+                let copied = read_prefix(start, buf).map_err(|_| KERN_INVALID_ADDRESS)?;
+                if round_up(copied as u64, PAGE) != len {
+                    return Err(KERN_INVALID_ADDRESS);
+                }
+                if unsafe { sys::mprotect(ptr, len as usize, sys::PROT_READ) } != 0 {
+                    return Err(KERN_NO_SPACE);
+                }
+                sys::call(sys::nr::MREMAP, [mapping.addr, 0, len, 3, start, 0])
+                    .map_err(|_| KERN_NO_SPACE)?;
+                space.record(
+                    start,
+                    len,
+                    Region {
+                        backing: PageBacking::Shared,
+                        file_off: region.file_off + (start - base),
+                        ..region
+                    },
+                );
+                mapping
+            }
+        };
         Ok(Self {
-            bytes: bytes.into(),
-            protection: prot,
+            backing: EntryBacking::Share(Arc::new(mapping)),
+            protection: 1,
+            data_offset: if preserve_offset { offset } else { 0 },
         })
     }
 
@@ -527,27 +764,53 @@ impl MemoryEntry {
             // Writable shared views need a common backing across processes.
             return Err(KERN_NOT_SUPPORTED);
         }
-        let len = size.checked_add(PAGE - 1).ok_or(KERN_INVALID_ARGUMENT)? & !(PAGE - 1);
+        let len = size
+            .checked_add(self.data_offset)
+            .and_then(|n| n.checked_add(PAGE - 1))
+            .ok_or(KERN_INVALID_ARGUMENT)?
+            & !(PAGE - 1);
         let align = mask
             .checked_add(1)
             .filter(|a| a.is_power_of_two() && *a <= ARENA_END)
             .ok_or(KERN_INVALID_ARGUMENT)?;
-        if len == 0
+        if size == 0
             || !off.is_multiple_of(PAGE)
-            || off
-                .checked_add(len)
-                .is_none_or(|e| e > self.bytes.len() as u64)
+            || off.checked_add(len).is_none_or(|e| e > self.page_len())
         {
             return Err(KERN_INVALID_ARGUMENT);
         }
         let mut space = SPACE.lock().unwrap();
         let addr = space.reserve(len, align).ok_or(KERN_NO_SPACE)?;
         let ptr = addr as *mut c_void;
-        if unsafe { sys::mprotect(ptr, len as usize, 3) } != 0 {
-            unsafe { sys::munmap(ptr, len as usize) };
-            return Err(KERN_NO_SPACE);
+        let live_view = matches!(self.backing, EntryBacking::Share(_)) && !copy;
+        match &self.backing {
+            EntryBacking::Share(mapping) if live_view => {
+                if sys::call(sys::nr::MREMAP, [mapping.addr + off, 0, len, 3, addr, 0]).is_err() {
+                    unsafe { sys::munmap(ptr, len as usize) };
+                    return Err(KERN_NO_SPACE);
+                }
+            }
+            backing => {
+                if unsafe { sys::mprotect(ptr, len as usize, 3) } != 0 {
+                    unsafe { sys::munmap(ptr, len as usize) };
+                    return Err(KERN_NO_SPACE);
+                }
+                match backing {
+                    EntryBacking::Copy(b) => {
+                        super::wr_bytes(addr, &b[off as usize..(off + len) as usize])
+                    }
+                    EntryBacking::Share(m) => {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len as usize)
+                        };
+                        if !safe_read(m.addr + off, dst) {
+                            unsafe { sys::munmap(ptr, len as usize) };
+                            return Err(super::mach::KERN_INVALID_ADDRESS);
+                        }
+                    }
+                }
+            }
         }
-        super::wr_bytes(addr, &self.bytes[off as usize..(off + len) as usize]);
         if unsafe { sys::mprotect(ptr, len as usize, cur as i32) } != 0 {
             unsafe { sys::munmap(ptr, len as usize) };
             return Err(KERN_PROTECTION_FAILURE);
@@ -561,6 +824,11 @@ impl MemoryEntry {
                 max_prot: max as i32,
                 path: None,
                 file_off: 0,
+                backing: if live_view {
+                    PageBacking::Shared
+                } else {
+                    PageBacking::Other
+                },
                 tag: 0,
             },
         );
