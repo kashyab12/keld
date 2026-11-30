@@ -66,6 +66,42 @@ pub struct Port {
     pub timer_gen: u64,
 }
 
+pub static OOL_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static OOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// SABLE_MACH_STATS: ports, queued messages and bytes, and the deepest queues.
+pub fn stats() -> String {
+    with(|s| {
+        let mut q: Vec<(usize, usize, u32, String)> = s
+            .ports
+            .iter()
+            .filter(|(_, p)| !p.queue.is_empty())
+            .map(|(n, p)| {
+                (
+                    p.queue.len(),
+                    p.queue.iter().map(|m| m.len()).sum(),
+                    *n,
+                    format!("{:?}", std::mem::discriminant(&p.kind)),
+                )
+            })
+            .collect();
+        q.sort_by_key(|x| std::cmp::Reverse(x.0));
+        let (msgs, bytes) = q.iter().fold((0, 0), |a, x| (a.0 + x.0, a.1 + x.1));
+        let top: Vec<String> = q
+            .iter()
+            .take(5)
+            .map(|(c, b, n, k)| format!("{n:#x}:{c} msgs/{b} B {k}"))
+            .collect();
+        format!(
+            "mach: {} ports, {msgs} queued messages ({bytes} B); OOL copies {} ({} B); deepest {}",
+            s.ports.len(),
+            OOL_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            OOL_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+            top.join(", ")
+        )
+    })
+}
+
 pub struct Space {
     pub ports: HashMap<u32, Port>,
     next: u32,
@@ -159,6 +195,15 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         10 => {
             // mach_vm_allocate(target, *addr, size, flags)
             kr(vm_allocate(a[1], a[2], a[3] as u32, 0))
+        }
+        11 => {
+            // mach_vm_purgable_control(task, addr, control, *state): Sable keeps
+            // no purgeable memory, so nothing is ever volatile or purged; get and
+            // set report "non-volatile" (VM_PURGABLE_NONVOLATILE = 0).
+            if a[3] != 0 {
+                wr32(a[3], 0);
+            }
+            kr(KERN_SUCCESS)
         }
         12 => {
             if a[2] != 0 {
@@ -609,11 +654,14 @@ fn timer_thread() {
         drop(t);
         let fired = with(|s| match s.ports.get_mut(&name) {
             Some(p) if p.timer_gen == tgen => {
-                let mut m = vec![0u8; 48];
-                m[0..4].copy_from_slice(&0u32.to_le_bytes());
-                m[4..8].copy_from_slice(&48u32.to_le_bytes());
-                m[12..16].copy_from_slice(&name.to_le_bytes());
-                p.queue.push_back(m);
+                // like XNU's timer ports (queue limit 1): no second expiry
+                // message while one is still pending
+                if p.queue.is_empty() {
+                    let mut m = vec![0u8; 48];
+                    m[4..8].copy_from_slice(&48u32.to_le_bytes());
+                    m[12..16].copy_from_slice(&name.to_le_bytes());
+                    p.queue.push_back(m);
+                }
                 true
             }
             _ => false,
@@ -909,6 +957,8 @@ fn fix_descriptors(m: &mut [u8]) {
                 let dealloc = m[o + 8] != 0;
                 // copy into fresh memory for the receiver
                 if size > 0 {
+                    OOL_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    OOL_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
                     if let Ok(na) = mem::map_anon(None, size, 3, mem::PAGE, 0) {
                         unsafe {
                             std::ptr::copy_nonoverlapping(
@@ -1149,6 +1199,16 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
                 Kind::Receive
             };
             reply_with(0, &new_port(kind).to_le_bytes())
+        }
+        3215 => {
+            // mach_port_extract_right(task, name, msgt_name) -> the right, moved
+            // to the caller: within one task the same name, with the
+            // disposition the caller asked for as the receiver sees it
+            let (name, msgt) = (u32_at(m, b), u32_at(m, b + 4));
+            let mut r = reply_port(name, received_disposition(msgt) as u8);
+            r.extend(NDR);
+            r.extend(received_disposition(msgt).to_le_bytes());
+            r
         }
         3226 => {
             let (member, set) = (u32_at(m, b), u32_at(m, b + 4));

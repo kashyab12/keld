@@ -78,11 +78,31 @@ fn simulator_binaries_match_the_real_simulator() {
     }
 }
 
-/// (app, tap point in points, whether the tap changes the picture)
+/// (app, tap point in points on an iPhone 18 Pro (402x874), whether the tap
+/// changes the picture). Both apps lay out from the centre, so the point is
+/// moved with the device type's screen (`tap_on`).
 const APPS: &[(&str, (f64, f64), bool)] = &[
     ("UIKitTemplate", (200.0, 400.0), false),
     ("SandboxDemo", (251.0, 449.0), true), // the "+" button: the counter goes 0 -> 1
 ];
+
+/// A tap point from the 402x874 reference screen to the device type's main
+/// display (capabilities.plist), keeping its offset from the middle across and
+/// its fraction of the height down.
+fn tap_on(dtype: &Path, (x, y): (f64, f64)) -> (f64, f64) {
+    let caps = std::fs::read(dtype.join("Contents/Resources/capabilities.plist"))
+        .ok()
+        .and_then(|b| sabled::plist::parse(&b).ok());
+    let screen = caps.as_ref().and_then(|c| {
+        let d = c.get("capabilities")?.get("displays")?.as_array().first()?;
+        let s = d.num("scale")?;
+        Some((d.num("width")? / s, d.num("height")? / s))
+    });
+    match screen {
+        Some((w, h)) => ((w / 2.0 + (x - 201.0)).round(), (y * h / 874.0).round()),
+        None => (x, y),
+    }
+}
 
 #[test]
 fn apps_render_the_same_frames_and_take_taps() {
@@ -113,7 +133,7 @@ fn apps_render_the_same_frames_and_take_taps() {
             &dtype,
             &agent,
             &apps.join(format!("{app}.app/{app}")),
-            tap,
+            tap_on(&dtype, tap),
         );
         assert!(
             run.log.contains("event type=0 phase=0") && run.log.contains("phase=3"),
@@ -211,6 +231,12 @@ fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64))
             })
             .unwrap_or(0)
     };
+    // the guest's last words, for a failure message (qualify-report.py symbolizes them)
+    let tail = || {
+        let text = std::fs::read_to_string(dir.join("stderr")).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(60)..].join("\n")
+    };
     let settle = |after: usize, child: &mut std::process::Child| {
         let start = Instant::now();
         let (mut n, mut changed) = (count(), Instant::now());
@@ -225,10 +251,18 @@ fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64))
                 return n;
             }
             if let Ok(Some(st)) = child.try_wait() {
-                panic!("{} exited ({st}) with {n} frames", exe.display());
+                panic!(
+                    "{} exited ({st}) with {n} frames; stderr:\n{}",
+                    exe.display(),
+                    tail()
+                );
             }
         }
-        panic!("{}: no settled frame after {after} frames", exe.display());
+        panic!(
+            "{}: no settled frame after {after} frames; stderr:\n{}",
+            exe.display(),
+            tail()
+        );
     };
     let n1 = settle(0, &mut child);
     let mut input = input.join().unwrap().expect("open the input FIFO");

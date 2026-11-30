@@ -7,6 +7,7 @@
 //!   the first frame is presented or the process exits: `G pc` for guest
 //!   code, `K x16 pc` for time spent in a Sable call made from guest pc,
 //!   `H` for host-only threads. `scripts/sim-profile.py` turns it into a table.
+//!   `SABLE_PROFILE_AFTER_LAUNCH=1` samples from the first frame to exit instead.
 
 use super::sys;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -133,18 +134,38 @@ pub fn sample(pc: u64, call: Option<(u64, u64)>, guest: bool, fp: u64, stack: (u
     };
     SAMPLES[i * W].store(a, Ordering::Relaxed);
     SAMPLES[i * W + 1].store(b, Ordering::Relaxed);
+    // a thread from bsdthread_create knows only its stack top: bound the
+    // walk to 8 MB below it, and only ever walk up the stack (a frame
+    // pointer of 0, or one that goes down, ends the chain)
+    let lo = if stack.0 == 0 {
+        stack.1.saturating_sub(8 << 20)
+    } else {
+        stack.0
+    };
     let mut fp = fp;
     for k in 2..W {
         let mut ret = 0;
-        if fp >= stack.0 && fp + 16 <= stack.1 && fp.is_multiple_of(8) {
+        if fp != 0 && fp >= lo && fp + 16 <= stack.1 && fp.is_multiple_of(8) {
             ret = unsafe { *((fp + 8) as *const u64) };
-            fp = unsafe { *(fp as *const u64) };
+            let next = unsafe { *(fp as *const u64) };
+            fp = if next > fp { next } else { 0 };
         }
         SAMPLES[i * W + k].store(ret, Ordering::Relaxed);
     }
 }
 
 /// Write the samples so far (once).
+/// At the first frame: write the launch profile, or with
+/// `SABLE_PROFILE_AFTER_LAUNCH=1` drop the launch samples and keep sampling
+/// until exit (for where a running app's time goes).
+pub fn first_frame() {
+    if std::env::var("SABLE_PROFILE_AFTER_LAUNCH").is_ok_and(|v| v == "1") {
+        NEXT.store(0, Ordering::Relaxed);
+    } else {
+        dump("first frame");
+    }
+}
+
 pub fn dump(why: &str) {
     if !PROFILING.load(Ordering::Relaxed) || DUMPED.swap(true, Ordering::SeqCst) {
         return;
