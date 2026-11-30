@@ -296,7 +296,20 @@ mod runtime {
         std::sync::atomic::AtomicBool::new(false);
     pub(crate) static HELPER_COUNTS: std::sync::Mutex<Option<HashMap<u32, u64>>> =
         std::sync::Mutex::new(None);
+    static STAT_TRANSLATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static STAT_INVAL_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static STAT_INVAL_BLOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     pub fn helper_report() {
+        if HELPER_STATS.load(std::sync::atomic::Ordering::Relaxed) {
+            use std::sync::atomic::Ordering::Relaxed;
+            eprintln!(
+                "xjit: translated {} blocks; invalidation calls {}, blocks invalidated {}",
+                STAT_TRANSLATED.load(Relaxed),
+                STAT_INVAL_CALLS.load(Relaxed),
+                STAT_INVAL_BLOCKS.load(Relaxed)
+            );
+        }
         if let Some(m) = HELPER_COUNTS.lock().unwrap().as_ref() {
             let mut v: Vec<_> = m.iter().collect();
             v.sort_by_key(|(_, c)| std::cmp::Reverse(**c));
@@ -553,6 +566,8 @@ mod runtime {
     struct Inner {
         cache: CodeCache,
         blocks: HashMap<u64, (usize, bool)>,
+        /// Guest PC -> instruction count of each live block (range queries).
+        by_pc: std::collections::BTreeMap<u64, usize>,
         /// By code offset: host-PC -> guest-PC maps and guest extents.
         infos: std::collections::BTreeMap<usize, BlockInfo>,
         entry: usize,
@@ -624,6 +639,7 @@ mod runtime {
                     cache,
                     blocks: HashMap::new(),
                     infos: std::collections::BTreeMap::new(),
+                    by_pc: std::collections::BTreeMap::new(),
                     entry,
                     exit,
                     tramp_end: entry + entry_code.len(),
@@ -778,20 +794,24 @@ mod runtime {
         /// block translated from it is redirected to its dead stub, which
         /// re-enters the dispatcher for a fresh translation.
         pub fn invalidate(&self, start: u64, len: u64) {
+            STAT_INVAL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut inner = self.inner.lock().unwrap();
             let end = start.saturating_add(len);
+            // Blocks are at most max_block instructions (+ superblock calls
+            // continue, but never past max_block words): look back that far.
+            let back = 4 * (self.opts.max_block as u64 + 1);
             let dead: Vec<u64> = inner
-                .blocks
-                .keys()
-                .copied()
-                .filter(|&pc| {
-                    let at = inner.blocks[&pc].0;
-                    let n = inner.infos.get(&at).map_or(1, |b| b.guest_len) as u64;
-                    pc < end && pc + 4 * n > start
-                })
+                .by_pc
+                .range(start.saturating_sub(back)..end)
+                .filter(|&(&pc, &n)| pc + 4 * n as u64 > start)
+                .map(|(&pc, _)| pc)
                 .collect();
             if dead.is_empty() {
                 return;
+            }
+            STAT_INVAL_BLOCKS.fetch_add(dead.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            for pc in &dead {
+                inner.by_pc.remove(pc);
             }
             for pc in dead {
                 let (at, _) = inner.blocks.remove(&pc).unwrap();
@@ -819,6 +839,7 @@ mod runtime {
             let mut inner = self.inner.lock().unwrap();
             inner.blocks.clear();
             inner.infos.clear();
+            inner.by_pc.clear();
             // Code space is not reused: emulators of x86 (Rosetta) may not see
             // writes through the RW alias to code they already ran.
             let _ = inner.tramp_end;
@@ -863,6 +884,8 @@ mod runtime {
                 let _ = std::fs::write(path, &code);
             }
             inner.blocks.insert(pc, (at, block.reads_flags));
+            inner.by_pc.insert(pc, block.guest_len);
+            STAT_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             inner.infos.insert(
                 at,
                 BlockInfo {
