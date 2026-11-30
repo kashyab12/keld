@@ -17,10 +17,16 @@
 
 extern int __unix_conforming;
 
+/* Worker threads write their line here; the main thread prints it once the
+ * worker is joined or has signalled, so the output order is fixed. */
+static char worker_line[256];
+static dispatch_semaphore_t worker_done;
+
 static void *thread_qos(void *arg) {
   (void)arg;
   qos_class_t q = qos_class_self();
-  printf("thread: main=%d qos=0x%x stack=%zu\n", pthread_main_np(), q, pthread_get_stacksize_np(pthread_self()));
+  snprintf(worker_line, sizeof(worker_line), "thread: main=%d qos=0x%x stack=%zu\n", pthread_main_np(), q,
+           pthread_get_stacksize_np(pthread_self()));
   return (void *)42;
 }
 
@@ -28,9 +34,10 @@ static void *thread_named(void *arg) {
   pthread_setname_np("probe.named");
   char name[64] = {0};
   pthread_getname_np(pthread_self(), name, sizeof(name));
-  printf("name: %s long=%d\n", name,
-         pthread_setname_np("0123456789012345678901234567890123456789012345678901234567890123456789"));
-  return arg;
+  snprintf(worker_line, sizeof(worker_line), "name: %s long=%d\n", name,
+           pthread_setname_np("0123456789012345678901234567890123456789012345678901234567890123456789"));
+  if (arg) dispatch_semaphore_signal((__bridge dispatch_semaphore_t)arg);
+  return NULL;
 }
 
 static int dtor_calls;
@@ -78,18 +85,24 @@ int main(void) {
     pthread_t t;
     void *ret = NULL;
     pthread_create(&t, NULL, thread_qos, NULL);
-    printf("join: %d ret=%ld self-join=%d\n", pthread_join(t, &ret), (long)ret, pthread_join(pthread_self(), NULL));
+    int jn = pthread_join(t, &ret);
+    fputs(worker_line, stdout);
+    printf("join: %d ret=%ld self-join=%d\n", jn, (long)ret, pthread_join(pthread_self(), NULL));
     pthread_attr_set_qos_class_np(&a, QOS_CLASS_UTILITY, -3);
     pthread_attr_get_qos_class_np(&a, &aq, &arel);
     printf("attr-qos: 0x%x %d\n", aq, arel);
     pthread_attr_setstacksize(&a, 1024 * 1024);
     pthread_create(&t, &a, thread_qos, NULL);
     pthread_join(t, NULL);
+    fputs(worker_line, stdout);
     pthread_create(&t, NULL, thread_named, NULL);
     pthread_join(t, NULL);
+    fputs(worker_line, stdout);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    pthread_create(&t, &a, thread_named, NULL);
-    usleep(100000);
+    worker_done = dispatch_semaphore_create(0);
+    pthread_create(&t, &a, thread_named, (__bridge void *)worker_done);
+    dispatch_semaphore_wait(worker_done, DISPATCH_TIME_FOREVER);
+    fputs(worker_line, stdout);
 
     pthread_key_t k1, k2;
     pthread_key_create(&k1, dtor);
