@@ -114,34 +114,21 @@ pub fn compile_catalog(
     let cat =
         Json::parse(&text).map_err(|e| ApiError::invalid(format!("{}: {e}", src.display())))?;
     let table = fsutil::stem(src);
-    let source = cat
-        .str("sourceLanguage")
-        .unwrap_or(development_region)
-        .to_string();
+    let source = cat.str("sourceLanguage").unwrap_or(development_region);
     let mut strings: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut dicts: BTreeMap<String, BTreeMap<String, Plist>> = BTreeMap::new();
     let Some(Json::Obj(entries)) = cat.get("strings") else {
         return Ok(0);
     };
     for (key, entry) in entries {
-        if entry.bool("shouldTranslate") == Some(false) && entry.get("localizations").is_none() {
-            strings
-                .entry(source.clone())
-                .or_default()
-                .insert(key.clone(), key.clone());
+        let Some(Json::Obj(locs)) = entry.get("localizations") else {
             continue;
-        }
-        let locs = match entry.get("localizations") {
-            Some(Json::Obj(m)) => m.clone(),
-            _ => BTreeMap::new(),
         };
-        if !locs.contains_key(&source) {
-            strings
-                .entry(source.clone())
-                .or_default()
-                .insert(key.clone(), key.clone());
-        }
-        for (lang, loc) in &locs {
+        for (lang, loc) in locs {
+            // Untranslated source keys use the caller's fallback at lookup time.
+            if lang == source && loc.get("stringUnit").and_then(|u| u.str("state")) == Some("new") {
+                continue;
+            }
             let value = if let Some(Json::Obj(devices)) =
                 loc.get("variations").and_then(|v| v.get("device"))
             {
@@ -214,6 +201,7 @@ mod tests {
         let src = dir.join("Localizable.xcstrings");
         std::fs::write(&src, r#"{"sourceLanguage":"en","version":"1.0","strings":{
           "Hello":{"localizations":{"fr":{"stringUnit":{"state":"translated","value":"Bonjour"}}}},
+          "Draft":{"localizations":{"en":{"stringUnit":{"state":"new","value":"Draft"}}}},
           "Account":{"localizations":{"en":{"variations":{"device":{
             "other":{"stringUnit":{"value":"On My Device"}},
             "iphone":{"stringUnit":{"value":"On My iPhone"}},
@@ -224,7 +212,8 @@ mod tests {
         let out = dir.join("App.app");
         assert_eq!(super::compile_catalog(&src, &out, "en").unwrap(), 3);
         let en = std::fs::read_to_string(out.join("en.lproj/Localizable.strings")).unwrap();
-        assert!(en.contains("\"Hello\" = \"Hello\";"));
+        assert!(!en.contains("Hello"));
+        assert!(!en.contains("Draft"));
         let fr = std::fs::read_to_string(out.join("fr.lproj/Localizable.strings")).unwrap();
         assert!(fr.contains("Bonjour"));
         let dict = std::fs::read_to_string(out.join("en.lproj/Localizable.stringsdict")).unwrap();
