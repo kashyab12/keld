@@ -488,7 +488,26 @@ pub fn run_app_typed(
 
 /// `run_app_json` plus `sable run`'s output and exit status.
 pub fn run_app(app: &Path, device: Option<&str>, engine: Option<&str>, json: bool) -> i32 {
-    match run_app_json(&Paths::from_env(), app, device, engine) {
+    run_app_on(app, device, engine, None, None, json)
+}
+
+/// `run_app` on a device type and runtime: reuses a matching phone or makes one.
+pub fn run_app_on(
+    app: &Path,
+    device: Option<&str>,
+    engine: Option<&str>,
+    device_type: Option<&str>,
+    runtime: Option<&str>,
+    json: bool,
+) -> i32 {
+    match run_app_typed(
+        &Paths::from_env(),
+        app,
+        device,
+        engine,
+        device_type,
+        runtime,
+    ) {
         Ok((v, addr)) => {
             if json {
                 println!("{}", v.pretty());

@@ -12,7 +12,7 @@ const BUILD_PROPS: &str = r#""path": {"type": "string", "description": "Project 
 pub fn tools() -> Vec<Json> {
     let text = format!(
         r#"[{{"name": "build", "description": "Build an iOS app project (SwiftPM package, .xcodeproj or .xcworkspace) on this host into a signed iOS Simulator .app (arm64). Returns the .app path, bundle id, build time and warnings; on failure, the compiler's errors.", "inputSchema": {{"type": "object", "properties": {{{BUILD_PROPS}}}}}}},
-{{"name": "build_and_run", "description": "Build the project like `build`, then install and launch the app on a phone and return a screenshot. Use this to go from source to a running app in one step.", "inputSchema": {{"type": "object", "properties": {{{BUILD_PROPS}, "phone": {{"type": "string", "description": "Device id or name. Optional when only one phone exists or is booted."}}, "engine": {{"type": "string", "enum": ["interp", "jit", "native"]}}, "screenshot": {{"type": "boolean", "description": "Return a screenshot after launch (default true)."}}, "format": {{"type": "string", "enum": ["png", "jpeg"]}}}}}}}}]"#
+{{"name": "build_and_run", "description": "Build the project like `build`, then install and launch the app on a phone and return a screenshot. Use this to go from source to a running app in one step.", "inputSchema": {{"type": "object", "properties": {{{BUILD_PROPS}, "phone": {{"type": "string", "description": "Device id or name. Default: a phone on the imported iOS runtime of the SDK's version (made if needed)."}}, "device": {{"type": "string", "description": "Device type, e.g. iPhone 17 Pro."}}, "ios": {{"type": "string", "description": "iOS version or runtime id, e.g. 27.2."}}, "engine": {{"type": "string", "enum": ["interp", "jit", "native"]}}, "screenshot": {{"type": "boolean", "description": "Return a screenshot after launch (default true)."}}, "format": {{"type": "string", "enum": ["png", "jpeg"]}}}}}}}}]"#
     );
     match Json::parse(&text) {
         Ok(Json::Arr(a)) => a,
@@ -41,7 +41,20 @@ pub fn call(d: &Arc<Daemon>, name: &str, args: &Json) -> Option<Result<Vec<Json>
         })()),
         "build_and_run" => Some((|| {
             let product = build::build(&Paths::from_env(), &request(args))?;
-            let run = d.run(&product.app, args.str("phone"), args.str("engine"))?;
+            let phone = args.str("phone");
+            let ios = args.str("ios").map(str::to_string).or_else(|| {
+                phone
+                    .is_none()
+                    .then(|| build::runtime_for(&Paths::from_env(), &product.sdk))
+                    .flatten()
+            });
+            let run = d.run_on(
+                &product.app,
+                phone,
+                args.str("engine"),
+                args.str("device"),
+                ios.as_deref(),
+            )?;
             let id = run
                 .get("device")
                 .and_then(|x| x.str("id"))

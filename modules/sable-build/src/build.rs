@@ -42,6 +42,27 @@ pub struct Request {
     pub quiet: bool,
 }
 
+/// The iOS runtime a built app runs on when the caller names no phone: an
+/// imported runtime of the SDK's version, else the newest imported one.
+/// The built-in sable-profile runtime runs only apps written against Sable's
+/// UIKit subset, never an app built from an Xcode project or package.
+pub fn runtime_for(paths: &Paths, sdk_id: &str) -> Option<String> {
+    let want = sdk_id.split('-').nth(1).unwrap_or("");
+    let key = |v: &str| -> Vec<u32> { v.split('.').map(|x| x.parse().unwrap_or(0)).collect() };
+    let real: Vec<Json> = sabled::runtime::list(paths)
+        .into_iter()
+        .filter(|r| r.str("kind") != Some("profile") && r.bool("ready") == Some(true))
+        .collect();
+    let pick = real
+        .iter()
+        .find(|r| r.str("version") == Some(want))
+        .or_else(|| {
+            real.iter()
+                .max_by_key(|r| key(r.str("version").unwrap_or("")))
+        })?;
+    pick.str("version").map(str::to_string)
+}
+
 #[derive(Clone, Debug)]
 pub struct Product {
     pub app: PathBuf,

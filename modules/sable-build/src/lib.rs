@@ -52,7 +52,7 @@ Build (iOS Simulator apps from SwiftPM packages, .xcodeproj and .xcworkspace):
   sable build [PATH]         build the project at PATH (default .) into a signed .app
       [--scheme S] [--target T] [--configuration Debug|Release] [--sdk ID]
       [-o|--output DIR] [--derived-data DIR] [--clean] [-j N] [--skip-scripts] [-v]
-      [--run [-d DEVICE] [--engine E]]   then install and launch it on Sable
+      [--run [-d PHONE] [--type T] [--ios V] [--engine E]]  then install and launch it on Sable
       [--simulator [UDID]]               (macOS) then run it on Apple's Simulator
   sable ibtool --compile OUT [--module M] IN.storyboard|IN.xib|IN.xcdatamodeld
                              compile one Interface Builder file or Core Data model
@@ -200,6 +200,8 @@ fn build_cli(raw: &[String]) -> Result<i32, Fail> {
             "-d",
             "--device",
             "--engine",
+            "--type",
+            "--ios",
         ],
         &[
             "--run",
@@ -270,10 +272,18 @@ fn build_cli(raw: &[String]) -> Result<i32, Fail> {
         if !json {
             println!("{}", product.summary());
         }
-        return Ok(sabled::cli::run_app(
+        let device = a.value(&["-d", "--device"]);
+        let ios = match a.value(&["--ios"]) {
+            Some(v) => Some(v.to_string()),
+            None if device.is_none() => build::runtime_for(&Paths::from_env(), &product.sdk),
+            None => None,
+        };
+        return Ok(sabled::cli::run_app_on(
             &product.app,
-            a.value(&["-d", "--device"]),
+            device,
             a.value(&["--engine"]),
+            a.value(&["--type"]),
+            ios.as_deref(),
             json,
         ));
     }
