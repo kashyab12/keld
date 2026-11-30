@@ -311,11 +311,14 @@ fn apply_workloop(kq: &mut Kq, c: &Kev) -> (i32, Option<u64>) {
     }
     if c.fflags & NOTE_WL_SYNC_WAKE != 0 {
         // wake the waiter whose ident this is (or pre-wake it)
+        // A wake that arrives before its wait (the drainer ran the item first)
+        // is kept until that wait consumes it, even with EV_DELETE: dropping it
+        // left dispatch_async_and_wait blocked for good. A wake nobody waits
+        // for again only makes a later wait on the same ident return early,
+        // and libdispatch rechecks ownership after every wait.
         let st = kq.sync.entry(c.ident).or_default();
         st.woken = true;
-        if del && !st.waiting {
-            kq.sync.remove(&c.ident);
-        }
+        let _ = del;
         return (0, None);
     }
     (0, None)
