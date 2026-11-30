@@ -521,22 +521,6 @@ fn local_path(line: &str) -> Option<PathBuf> {
     ))
 }
 
-/// The folder a project's local packages are mirrored relative to: the
-/// repository's top, else the project's folder.
-fn project_root(input: &Input) -> PathBuf {
-    let p = input.path();
-    let start = if p.is_dir() && !matches!(fsutil::ext(p).as_str(), "xcodeproj" | "xcworkspace") {
-        p.to_path_buf()
-    } else {
-        p.parent().map(Path::to_path_buf).unwrap_or_default()
-    };
-    start
-        .ancestors()
-        .find(|a| a.join(".git").exists())
-        .map(Path::to_path_buf)
-        .unwrap_or(start)
-}
-
 /// The generated wrapper package that depends on the project's package
 /// products (and the project's Package.resolved, so versions match Xcode's).
 fn write_wrapper(
@@ -592,6 +576,34 @@ fn swift_resolve(env: &Env, wrapper: &Path, scratch: &Path) -> Result<(), ApiErr
         .arg("resolve")
         .run(env.log.verbose)
         .map(|_| ())
+}
+
+/// Resolve first so resource discovery sees SwiftPM's remote checkouts too.
+fn prepare_resources(
+    env: &Env,
+    package: &Path,
+    scratch: &Path,
+    locals: &[PathBuf],
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<PathBuf, PathBuf>, ApiError> {
+    swift_resolve(env, package, scratch)?;
+    let checkouts = scratch.join("checkouts");
+    let checkouts: Vec<_> = if checkouts.is_dir() {
+        std::fs::read_dir(&checkouts)
+            .map_err(fsutil::io(&checkouts))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let swift = if env.tc.swift.is_file() {
+        env.tc.swift.as_path()
+    } else {
+        Path::new("swift")
+    };
+    crate::pkgres::apply(swift, env.derived, locals, &checkouts, warnings)
 }
 
 pub fn build_for_xcode(
@@ -768,30 +780,8 @@ pub fn build_for_xcode(
         env.log.step("  Swift packages are up to date");
     } else {
         write_wrapper(env, &wrapper, input, &deps, &products)?;
-        // Xcode's resource rules for packages (pkgres.rs): needs the packages resolved.
-        swift_resolve(env, &wrapper, &scratch)?;
-        let checkouts: Vec<PathBuf> = std::fs::read_dir(scratch.join("checkouts"))
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.is_dir())
-                    .collect()
-            })
-            .unwrap_or_default();
         let local_paths: Vec<PathBuf> = deps.values().filter_map(|l| local_path(l)).collect();
-        let swift = if env.tc.swift.is_file() {
-            env.tc.swift.clone()
-        } else {
-            PathBuf::from("swift")
-        };
-        let mirrors = crate::pkgres::apply(
-            &swift,
-            env.derived,
-            &project_root(input),
-            &local_paths,
-            &checkouts,
-            &mut out.warnings,
-        )?;
+        let mirrors = prepare_resources(env, &wrapper, &scratch, &local_paths, &mut out.warnings)?;
         if !mirrors.is_empty() {
             let mirrored: BTreeMap<String, String> = deps
                 .iter()
@@ -1026,7 +1016,15 @@ pub fn build_package_app(
         let mut args = swift_build_args(&env, &scratch, false);
         args.push("--target".into());
         args.push(exe.clone());
-        swift_build(&env, dir, args)?;
+        let dir = std::fs::canonicalize(dir).map_err(fsutil::io(dir))?;
+        let mirrors = prepare_resources(
+            &env,
+            &dir,
+            &scratch,
+            std::slice::from_ref(&dir),
+            &mut warnings,
+        )?;
+        swift_build(&env, mirrors.get(&dir).unwrap_or(&dir), args)?;
         let mut out = Outputs::default();
         collect_outputs(&env, &scratch, &[], &mut out)?;
         compile_bundles(&env, &mut out)?;

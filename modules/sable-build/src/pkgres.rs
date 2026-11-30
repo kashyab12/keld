@@ -229,12 +229,12 @@ fn patched_manifest(original: &str, found: &[Found]) -> Option<String> {
 }
 
 /// Mirror `src` into `dst` as a tree of symlinks; the manifest is written separately.
-fn mirror(src: &Path, dst: &Path) -> Result<(), ApiError> {
+fn mirror(src: &Path, dst: &Path, derived: &Path) -> Result<(), ApiError> {
     fsutil::mkdirs(dst)?;
     let mut want: BTreeSet<String> = BTreeSet::new();
     for e in std::fs::read_dir(src).map_err(fsutil::io(src))?.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if name == ".build" || name == ".git" || name == ".swiftpm" {
+        if name == ".build" || name == ".git" || name == ".swiftpm" || e.path() == derived {
             continue;
         }
         want.insert(name.clone());
@@ -246,7 +246,7 @@ fn mirror(src: &Path, dst: &Path) -> Result<(), ApiError> {
             if d.is_symlink() {
                 fsutil::remove(&d)?;
             }
-            mirror(&s, &d)?;
+            mirror(&s, &d, derived)?;
         } else if std::fs::read_link(&d).ok().as_deref() != Some(s.as_path()) {
             fsutil::remove(&d)?;
             std::os::unix::fs::symlink(&s, &d).map_err(fsutil::io(&d))?;
@@ -270,7 +270,6 @@ fn mirror(src: &Path, dst: &Path) -> Result<(), ApiError> {
 pub fn apply(
     swift: &Path,
     derived: &Path,
-    root: &Path,
     locals: &[PathBuf],
     checkouts: &[PathBuf],
     warnings: &mut Vec<String>,
@@ -335,19 +334,15 @@ pub fn apply(
         return Ok(map);
     }
     let overlay = derived.join("SourcePackages/overlay");
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // Keep relative dependencies (including siblings of a standalone package)
+    // at the same paths relative to one another. Preserve each package's basename.
+    let derived = std::fs::canonicalize(derived).map_err(fsutil::io(derived))?;
     for d in &all_locals {
-        let Ok(rel) = d.strip_prefix(&root) else {
-            if needs.contains_key(d) {
-                warnings.push(format!(
-                    "{}: outside the project's folder, so the resources Xcode would bundle without a declaration were not added",
-                    d.display()
-                ));
-            }
-            continue;
-        };
+        let rel = d.strip_prefix("/").map_err(|_| {
+            ApiError::invalid(format!("package path is not absolute: {}", d.display()))
+        })?;
         let m = overlay.join(rel);
-        mirror(d, &m)?;
+        mirror(d, &m, &derived)?;
         let original = fsutil::read_text(&d.join("Package.swift"))?;
         let text = match needs.get(d) {
             Some(found) => match patched_manifest(&original, found) {
