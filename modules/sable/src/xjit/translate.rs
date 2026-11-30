@@ -255,7 +255,18 @@ fn helper_class(w: u32) -> u32 {
             } else if w & 0x3b00_0000 == 0x1800_0000 {
                 128 // literal
             } else if w & 0x3a00_0000 == 0x2800_0000 {
-                256 // pairs
+                // pairs: 256 x (load, post | offset | pre) / store ..., 32-bit
+                let load = w & (1 << 22) != 0;
+                let mode = (w >> 23) & 3;
+                if w >> 31 == 0 {
+                    1 << 15
+                } else {
+                    256 << (if load { 0 } else { 3 } + match mode {
+                        1 => 0,
+                        3 => 2,
+                        _ => 1,
+                    })
+                }
             } else if w & 0x3b00_0000 == 0x3900_0000 {
                 512 // unsigned immediate
             } else if w & (1 << 21) == 0 {
