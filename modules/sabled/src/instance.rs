@@ -107,6 +107,8 @@ pub const VIEW_SERVICE_LIMITS: &[(&str, &str)] = &[
 
 #[derive(Default)]
 struct Progress {
+    input_receipts: bool,
+    pending: std::collections::HashMap<u32, bool>,
     refused: Option<(Instant, &'static str, &'static str)>,
     frames: u64,
     exited: Option<String>,
@@ -151,7 +153,6 @@ pub struct Instance {
     events: Mutex<u64>,
     /// Set when sabled stops the app (terminate, relaunch, shutdown).
     stopping: std::sync::atomic::AtomicBool,
-    landscape: std::sync::atomic::AtomicBool,
     touches: Mutex<Touches>,
     /// Set when the app last used the CPU without presenting frames.
     pub warning: Mutex<Option<String>>,
@@ -167,6 +168,34 @@ struct Ring {
     height: usize,
     stride: usize,
     slots: u64,
+}
+
+impl Ring {
+    fn tag(&self, slot: u64) -> std::io::Result<u64> {
+        let mut bytes = [0; 8];
+        self.file.read_exact_at(&mut bytes, 64 + 8 * slot)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn geometry(&self, slot: u64) -> std::io::Result<(usize, usize, usize, u32)> {
+        let mut dims = [0; 8];
+        self.file.read_exact_at(&mut dims, 1024 + 8 * slot)?;
+        let w = u32::from_le_bytes(dims[..4].try_into().unwrap()) as usize;
+        let h = u32::from_le_bytes(dims[4..].try_into().unwrap()) as usize;
+        let (w, h, stride) = if w > 0 && h > 0 && w * h == self.width * self.height {
+            (w, h, w * 4)
+        } else {
+            (self.width, self.height, self.stride)
+        };
+        let mut bytes = [0; 4];
+        self.file.read_exact_at(&mut bytes, 1536 + 4 * slot)?;
+        let orientation = match u32::from_le_bytes(bytes) {
+            o @ (3 | 4) if w > h => o,
+            2 if h > w => 2,
+            _ => 1,
+        };
+        Ok((w, h, stride, orientation))
+    }
 }
 
 pub struct ProfileLaunch<'a> {
@@ -366,7 +395,6 @@ impl Instance {
             changed: Condvar::new(),
             events: Mutex::new(0),
             stopping: std::sync::atomic::AtomicBool::new(false),
-            landscape: std::sync::atomic::AtomicBool::new(false),
             touches: Mutex::new(Touches::default()),
             warning: Mutex::new(None),
             quiet_actions: std::sync::atomic::AtomicU32::new(0),
@@ -384,6 +412,20 @@ impl Instance {
                     let Ok(line) = line else { break };
                     if line == "exit" {
                         break;
+                    }
+                    if line == "input_receipts" {
+                        reader.progress.lock().unwrap().input_receipts = true;
+                        continue;
+                    }
+                    if let Some(id) = line
+                        .strip_prefix("input_complete ")
+                        .and_then(|v| v.parse::<u32>().ok())
+                    {
+                        if let Some(done) = reader.progress.lock().unwrap().pending.get_mut(&id) {
+                            *done = true;
+                            reader.changed.notify_all();
+                        }
+                        continue;
                     }
                     if let Some(name) = line.strip_prefix("not_supported ")
                         && let Some(&(service, reason)) =
@@ -713,14 +755,19 @@ impl Instance {
     pub fn frames(&self) -> u64 {
         self.progress.lock().unwrap().frames
     }
-    /// Whether the phone was last turned to landscape (`rotate`): input
-    /// points are then the turned screen's.
-    pub fn landscape(&self) -> bool {
-        self.landscape.load(std::sync::atomic::Ordering::Relaxed)
-    }
-    pub fn set_landscape(&self, on: bool) {
-        self.landscape
-            .store(on, std::sync::atomic::Ordering::Relaxed)
+    /// Orientation from a published slot, including on a late rotate after timeout.
+    pub fn frame_orientation(&self) -> Option<u32> {
+        let ring = self.open_ring()?;
+        for _ in 0..8 {
+            let n = self.frames();
+            let slot = n.checked_sub(1)? % ring.slots;
+            let tag = ring.tag(slot).ok()?;
+            let (_, _, _, orientation) = ring.geometry(slot).ok()?;
+            if tag >= n && ring.tag(slot).ok()? == tag {
+                return Some(orientation);
+            }
+        }
+        None
     }
     pub fn exited(&self) -> Option<String> {
         self.progress.lock().unwrap().exited.clone()
@@ -760,39 +807,14 @@ impl Instance {
             }
             let slot = (n - 1) % ring.slots;
             let size = ring.stride * ring.height;
-            let header_at = 64 + 8 * slot;
-            let mut tag = [0u8; 8];
-            ring.file
-                .read_exact_at(&mut tag, header_at)
-                .map_err(|e| e.to_string())?;
-            let before = u64::from_le_bytes(tag);
+            let before = ring.tag(slot).map_err(|e| e.to_string())?;
             let mut raw = vec![0u8; size];
             ring.file
                 .read_exact_at(&mut raw, RING_HEADER + slot * size as u64)
                 .map_err(|e| e.to_string())?;
-            ring.file
-                .read_exact_at(&mut tag, header_at)
-                .map_err(|e| e.to_string())?;
-            // the slot's own size (a rotated screen swaps width and height)
-            let mut dims = [0u8; 8];
-            ring.file
-                .read_exact_at(&mut dims, 1024 + 8 * slot)
-                .map_err(|e| e.to_string())?;
-            let mut orient = [0u8; 4];
-            ring.file
-                .read_exact_at(&mut orient, 1536 + 4 * slot)
-                .map_err(|e| e.to_string())?;
-            let (sw, sh) = (
-                u32::from_le_bytes(dims[..4].try_into().unwrap()) as usize,
-                u32::from_le_bytes(dims[4..].try_into().unwrap()) as usize,
-            );
-            let (width, height, stride) = if sw > 0 && sh > 0 && sw * sh == ring.width * ring.height
-            {
-                (sw, sh, sw * 4)
-            } else {
-                (ring.width, ring.height, ring.stride)
-            };
-            if before == u64::from_le_bytes(tag) && before >= n {
+            let (width, height, stride, orientation) =
+                ring.geometry(slot).map_err(|e| e.to_string())?;
+            if before >= n && before == ring.tag(slot).map_err(|e| e.to_string())? {
                 let bgra = if stride == width * 4 {
                     raw
                 } else {
@@ -805,10 +827,7 @@ impl Instance {
                     width,
                     height,
                     scale: self.scale,
-                    orientation: match u32::from_le_bytes(orient) {
-                        o @ (3 | 4) if width > height => o,
-                        _ => 1,
-                    },
+                    orientation,
                     bgra,
                 });
             }
@@ -940,25 +959,51 @@ impl Instance {
     }
 
     /// Send JSON-lines input events.
-    pub fn send_events(&self, lines: &[String]) -> Result<(), String> {
+    pub fn send_event(&self, line: &str, confirm: bool) -> Result<Option<u32>, String> {
         let input = self
             .input
             .as_ref()
             .ok_or("this app takes no input events")?;
-        if let Some(status) = self.exited() {
+        let mut fifo = input.lock().unwrap();
+        let mut events = self.events.lock().unwrap();
+        let mut p = self.progress.lock().unwrap();
+        if let Some(status) = &p.exited {
             return Err(format!("the app is not running ({status})"));
         }
-        let mut f = input.lock().unwrap();
-        for line in lines {
-            f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-            f.write_all(b"\n").map_err(|e| e.to_string())?;
+        let id = if confirm && p.input_receipts {
+            let id = u32::try_from(*events + 1).map_err(|_| "input sequence exhausted")?;
+            p.pending.insert(id, false);
+            Some(id)
+        } else {
+            None
+        };
+        drop(p);
+        let data = match id {
+            Some(id) => format!("{{\"receipt\":{id},{}\n", &line[1..]),
+            None => format!("{line}\n"),
+        };
+        if let Err(e) = fifo.write_all(data.as_bytes()) {
+            if let Some(id) = id {
+                self.progress.lock().unwrap().pending.remove(&id);
+            }
+            return Err(e.to_string());
         }
-        *self.events.lock().unwrap() += lines.len() as u64;
-        drop(f);
-        for line in lines {
-            self.note_touch(line);
-        }
-        Ok(())
+        *events += 1;
+        drop(events);
+        drop(fifo);
+        self.note_touch(line);
+        Ok(id)
+    }
+
+    pub fn wait_input_complete(&self, id: u32, timeout: Duration) -> bool {
+        let p = self.progress.lock().unwrap();
+        let (mut p, _) = self
+            .changed
+            .wait_timeout_while(p, timeout, |p| {
+                p.exited.is_none() && p.pending.get(&id) == Some(&false)
+            })
+            .unwrap();
+        p.pending.remove(&id) == Some(true)
     }
 
     /// Ask the app to quit (profile: the quit event; otherwise SIGTERM), then

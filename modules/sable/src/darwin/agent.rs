@@ -47,11 +47,13 @@ pub static OPTIONS: Mutex<Option<Options>> = Mutex::new(None);
 struct State {
     ring: Option<FrameRing>,
     presented: u32,
+    receipts: bool,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     ring: None,
     presented: 0,
+    receipts: false,
 });
 
 /// Input is read on the agent's input thread, which blocks in wait_event;
@@ -122,7 +124,12 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
                 }
             };
             match FrameRing::create_sized(&path, f, opts.map_or(4, |o| o.slots.max(1)), 0, w, h) {
-                Ok(r) => st.ring = Some(r),
+                Ok(mut r) => {
+                    if st.receipts {
+                        let _ = writeln!(r.notify, "input_receipts");
+                    }
+                    st.ring = Some(r);
+                }
                 Err(e) => {
                     log(&format!("agent: frame ring: {e}"));
                     return Ret::Raw(u64::MAX);
@@ -140,6 +147,7 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
         // a frame wider than tall is the app in landscape: which way the device turned
         ring.orientation = match ORIENTATION.load(std::sync::atomic::Ordering::Relaxed) {
             o @ (3 | 4) if w > h => o,
+            2 if w < h => 2,
             _ => 1,
         };
         if let Err(e) = ring.present_rect(n, pixels, x0, x1, y0, y1) {
@@ -282,14 +290,18 @@ fn wait_input(rec: u64, cap: u64) -> Ret {
             return Ret::Raw(3);
         }
         let (w, h) = screen_points();
-        match input::parse(&line, w, h) {
-            Ok(ev) => {
+        match input::parse_with_receipt(&line, w, h) {
+            Ok((ev, receipt)) => {
                 if let Input::Orientation(o) = ev {
-                    LANDSCAPE.store(o >= 3, std::sync::atomic::Ordering::Relaxed);
-                    ORIENTATION.store(o, std::sync::atomic::Ordering::Relaxed);
+                    if !STATE.lock().unwrap().receipts {
+                        LANDSCAPE.store(o >= 3, std::sync::atomic::Ordering::Relaxed);
+                        ORIENTATION.store(o, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 st.sequence += 1;
-                wr_bytes(rec, &ev.record(st.sequence));
+                let mut record = ev.record(st.sequence);
+                record[100..104].copy_from_slice(&receipt.to_le_bytes());
+                wr_bytes(rec, &record);
                 crate::trace!("agent: input {ev:?}");
                 return Ret::Raw(ev.kind() as u64);
             }
@@ -329,8 +341,21 @@ pub fn call(n: u64, frame: &mut Frame) -> Ret {
         3 => wait_input(a[0], a[1]),
         5 => {
             if a[0] > 0 && a[1] > 0 && a[2] > 0 {
+                STATE.lock().unwrap().receipts = a[3] == 1;
                 *DISPLAY.lock().unwrap() = Some((a[0] as f64, a[1] as f64, a[2] as f64 / 1000.0));
             }
+            Ret::Raw(0)
+        }
+        7 => {
+            // Sent on the main thread after input dispatch and a render opportunity.
+            if let Some(ring) = STATE.lock().unwrap().ring.as_mut() {
+                let _ = writeln!(ring.notify, "input_complete {}", a[0] as u32);
+            }
+            Ret::Raw(0)
+        }
+        8 => {
+            LANDSCAPE.store(matches!(a[0], 3 | 4), std::sync::atomic::Ordering::Relaxed);
+            ORIENTATION.store(a[0] as u32, std::sync::atomic::Ordering::Relaxed);
             Ret::Raw(0)
         }
         6 => {

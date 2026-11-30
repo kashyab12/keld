@@ -2470,11 +2470,11 @@ static void sable_test_animation(UIWindow *win) {
 // buffer turns landscape too: width and height swap, the same bytes, and the
 // display's root and host layers take the landscape size. Frames are what
 // the Simulator's screenshots show: the app upright.
-static _Atomic long sable_wanted_orientation = 1;
+static long sable_published_orientation = 1;
 static long sable_drawn_orientation = 1;
 static BOOL sable_is_landscape(long o) { return o == 3 || o == 4; }
-static void sable_apply_orientation(double scale) {
-    long o = sable_wanted_orientation;
+static void sable_apply_orientation(double scale, UIInterfaceOrientation o) {
+    if (o == UIInterfaceOrientationUnknown) return;
     if (o == sable_drawn_orientation) return;
     BOOL land = sable_is_landscape(o), was = sable_is_landscape(sable_drawn_orientation);
     sable_drawn_orientation = o;
@@ -2510,13 +2510,14 @@ static void sable_render(void) {
     if (!win) return;
     sable_glass_sync();
     double scale = sable_device().scale;
-    if (sable_ctx) sable_apply_orientation(scale);
+    if (sable_ctx) sable_apply_orientation(scale, win.windowScene.interfaceOrientation);
+    BOOL turned = sable_drawn_orientation != sable_published_orientation;
     sable_status_bar_update(win);
     if (!sable_ctx) {
         sable_w = (size_t)sable_device().pw;
         sable_h = (size_t)sable_device().ph;
         // tell Sable the screen, for input bounds (points)
-        sable_call(5, (long)sable_w, (long)sable_h, (long)(scale * 1000), 0); // display()
+        sable_call(5, (long)sable_w, (long)sable_h, (long)(scale * 1000), 1); // display(); supports input receipts
         sable_stride = sable_w * 4;
         sable_pixels = calloc(sable_stride * sable_h, 1);
         sable_last = calloc(sable_stride * sable_h, 1);
@@ -2537,7 +2538,7 @@ static void sable_render(void) {
             // at most one frame per display refresh (grid slot)
             double now = CACurrentMediaTime();
             BOOL input = sable_input_arrived > sable_last_frame && now - sable_last_frame >= sable_input_min_gap;
-            if (sable_frames && !input && sable_grid_slot(now) <= sable_grid_slot(sable_last_frame)) {
+            if (sable_frames && !turned && !input && sable_grid_slot(now) <= sable_grid_slot(sable_last_frame)) {
                 sable_next_frame = sable_grid_tick(sable_grid_slot(sable_last_frame) + 1);
                 sable_schedule_next_frame();
                 return;
@@ -2565,12 +2566,16 @@ static void sable_render(void) {
                     win_frames = 0;
                 }
             }
-            if (CGRectIsEmpty(dirty) && sable_frames) {
+            if (CGRectIsEmpty(dirty) && sable_frames && !turned) {
                 sable_schedule_next_frame();
                 return;
             }
             CGRect px = CGRectIntegral(dirty);
             sable_schedule_next_frame();
+            if (turned) {
+                sable_call(8, sable_drawn_orientation, 0, 0, 0);
+                sable_published_orientation = sable_drawn_orientation;
+            }
             long n = sable_frames ? sable_call8(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)sable_stride, (long)px.origin.x,
                                                 (long)px.origin.y, (long)px.size.width, (long)px.size.height)
                                   : sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)sable_stride);
@@ -2610,7 +2615,7 @@ static void sable_render(void) {
     static unsigned long skipped;
     {
         unsigned long seed = sable_commit_seed();
-        if (sable_frames && seed == last_seed && !getenv("SABLE_AGENT_ALWAYS_RENDER")) {
+        if (sable_frames && !turned && seed == last_seed && !getenv("SABLE_AGENT_ALWAYS_RENDER")) {
             skipped++;
             return;
         }
@@ -2643,10 +2648,14 @@ static void sable_render(void) {
     [CATransaction commit];
     last_seed = sable_commit_seed(); // after our own (empty) commit
     CGContextRestoreGState(sable_ctx);
-    BOOL same = sable_frames && !memcmp(sable_pixels, sable_last, sable_stride * sable_h);
+    BOOL same = sable_frames && !turned && !memcmp(sable_pixels, sable_last, sable_stride * sable_h);
     render_s += CACurrentMediaTime() - t0;
     if (same) return;
     memcpy(sable_last, sable_pixels, sable_stride * sable_h);
+    if (turned) {
+        sable_call(8, sable_drawn_orientation, 0, 0, 0);
+        sable_published_orientation = sable_drawn_orientation;
+    }
     long n = sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)sable_stride);
     sable_frames++;
     if (sable_frames == 1) {
@@ -2680,11 +2689,17 @@ static void sable_dump_display(UIWindow *w) {
                MSG(double)(provider, sel_registerName("homeAffordanceOverlayAllowance")), w.screen == UIScreen.mainScreen]);
 }
 
+// Main-thread receipts wait for the render pass after UIKit handles the event.
+static NSMutableArray<NSNumber *> *sable_render_receipts;
 static void sable_start_frames(void) {
     // after CoreAnimation's own commit observer (order 2000000)
     CFRunLoopObserverRef o = CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopBeforeWaiting, true, 2000100,
         ^(CFRunLoopObserverRef obs, CFRunLoopActivity act) {
-            @autoreleasepool { sable_render(); }
+            @autoreleasepool {
+                sable_render();
+                for (NSNumber *receipt in sable_render_receipts) sable_call(7, receipt.unsignedIntValue, 0, 0, 0);
+                [sable_render_receipts removeAllObjects];
+            }
         });
     CFRunLoopAddObserver(CFRunLoopGetMain(), o, kCFRunLoopCommonModes);
 }
@@ -2929,7 +2944,6 @@ static void sable_set_orientation(uint32_t code) {
     long o = code == 1 ? 1 : code == 2 ? 2 : code == 3 ? 3 : 4;
     // FrontBoard scene frames are in the display's space: only the
     // orientation changes, and UIKit turns its window and screen
-    sable_wanted_orientation = o;
     if (sable_update_scene(^(id s) {
             MSG(void, long)(s, sel_registerName("setInterfaceOrientation:"), o);
         }))
@@ -2950,7 +2964,7 @@ static void sable_set_orientation(uint32_t code) {
 struct sable_input {
     uint32_t kind, sequence, phase, count;
     double x[5], y[5];
-    uint32_t code, flags;
+    uint32_t code, receipt;
     uint64_t reserved[3];
 };
 _Static_assert(sizeof(struct sable_input) == 128, "input record is 128 bytes");
@@ -2961,16 +2975,55 @@ _Static_assert(sizeof(struct sable_input) == 128, "input record is 128 bytes");
 // from its update cycle; under Sable that cycle can stop ticking (a text field
 // with a blinking caret, scroll deceleration), which would leave the change
 // unrendered until some later event.
-static void sable_after_input(void) {
-    static atomic_flag pending = ATOMIC_FLAG_INIT;
-    if (atomic_flag_test_and_set(&pending)) return;
+// Called on the main thread. Coalesce rapid events into the same commit.
+static void sable_after_input(uint32_t receipt) {
+    static BOOL pending;
+    static NSMutableArray<NSNumber *> *handled;
+    if (receipt) {
+        if (getenv("SABLE_AGENT_TRACE_INPUT")) sable_log([NSString stringWithFormat:@"handled input receipt %u at %.6f", receipt, CACurrentMediaTime()]);
+        if (!handled) handled = [NSMutableArray array];
+        [handled addObject:@(receipt)];
+    }
+    if (pending) return;
+    pending = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        atomic_flag_clear(&pending);
+        pending = NO;
         @autoreleasepool {
             [sable_key_window() layoutIfNeeded];
             [CATransaction flush];
+            if (handled.count) {
+                if (!sable_render_receipts) sable_render_receipts = [NSMutableArray array];
+                [sable_render_receipts addObjectsFromArray:handled];
+                [handled removeAllObjects];
+            }
         }
         sable_request_frame();
+    });
+}
+
+// _enqueueHIDEvent: returns before UIKit delivers the touch. Match the tagged
+// report's original HID timestamp in sendEvent:, including for a tap on blank
+// space, where there may never be a changed frame.
+static NSMutableDictionary<NSNumber *, NSNumber *> *sable_touch_receipts;
+static void sable_track_touch(uint64_t when, uint32_t receipt) {
+    if (!sable_touch_receipts) {
+        sable_touch_receipts = [NSMutableDictionary dictionary];
+        Method m = class_getInstanceMethod(UIApplication.class, @selector(sendEvent:));
+        static void (*send)(UIApplication *, SEL, UIEvent *);
+        send = (void (*)(UIApplication *, SEL, UIEvent *))method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^(UIApplication *app, UIEvent *event) {
+            NSNumber *stamp = sable_touch_receipts.count ? @(llround(event.timestamp * 1e6)) : nil;
+            NSNumber *done = stamp ? sable_touch_receipts[stamp] : nil;
+            if (done) [sable_touch_receipts removeObjectForKey:stamp];
+            send(app, @selector(sendEvent:), event);
+            if (done) sable_after_input(done.unsignedIntValue);
+        }));
+    }
+    NSNumber *stamp = @(llround(sable_ticks_ms(when) * 1000));
+    sable_touch_receipts[stamp] = @(receipt);
+    // A backgrounded view may never receive its event.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [sable_touch_receipts removeObjectForKey:stamp];
     });
 }
 
@@ -2978,14 +3031,16 @@ static void sable_dispatch_input(struct sable_input ev) {
     if (!ev.reserved[0]) ev.reserved[0] = mach_absolute_time();
     sable_input_arrived = CACurrentMediaTime(); // the render path may answer it off the frame grid
     if (getenv("SABLE_AGENT_TRACE_INPUT")) sable_log([NSString stringWithFormat:@"input kind %u phase %u at %.4f", ev.kind, ev.phase, (double)sable_input_arrived]);
-    if (getenv("SABLE_AGENT_HOST")) sable_after_input();
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (ev.kind == 1 && ev.receipt) sable_track_touch(ev.reserved[0], ev.receipt);
         switch (ev.kind) {
         case 1: sable_inject_touches(ev.reserved[0], (int)ev.phase, (int)ev.count, ev.x, ev.y); break;
         case 4: sable_inject_key(ev.reserved[0], ev.code, ev.phase != 0); break;
         case 6: sable_press_button(ev.code, ev.phase != 0); break;
         case 7: sable_set_orientation(ev.code); break;
         }
+        if (getenv("SABLE_AGENT_HOST") && !(ev.kind == 1 && ev.receipt))
+            sable_after_input(ev.receipt);
     });
 }
 

@@ -8,7 +8,7 @@ and `modules/sabled/src/daemon.rs` (timing for each API call).
 ## Protocol
 
 sabled writes JSON lines to the app's `--input` FIFO. Sable parses them
-strictly (`input::parse`: one flat object, at most 512 bytes, coordinates
+strictly (`input::parse_with_receipt`: one flat object, at most 512 bytes, coordinates
 inside the screen in points). The agent's `wait_input` call (`x16 =
 0x0AB20003`) then receives each event as a 128-byte record:
 
@@ -23,6 +23,13 @@ inside the screen in points). The agent's `wait_input` call (`x16 =
 
 Older agents use `wait_event` (`0x0AB20001`, touch began/ended only), which
 still works.
+
+For a settling action, sabled tags the final event with a positive 32-bit
+`receipt` when the agent advertises `input_receipts` on the frame notify
+FIFO. A touch is acknowledged after UIKit dispatches that timestamped event
+and the agent runs its post-input render pass. The notify line is
+`input_complete ID`, including when the pixels are unchanged. Older agents
+cannot confirm delivery and their actions return `settled: false`.
 
 ## Delivery
 

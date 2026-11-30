@@ -1427,7 +1427,10 @@ impl Daemon {
         let (_, record) = self.device_kind(id)?;
         let mut sc = self.screen_of(&record);
         // turned to landscape: points are the turned screen's
-        if self.running(id).is_some_and(|a| a.landscape()) {
+        if self
+            .running(id)
+            .is_some_and(|a| matches!(a.frame_orientation(), Some(3 | 4)))
+        {
             std::mem::swap(&mut sc.width, &mut sc.height);
         }
         if !(x.is_finite()
@@ -1474,7 +1477,7 @@ impl Daemon {
     /// presents when pixels change, so there the call waits until the screen
     /// has been still for 0.4 s (at most 5 s).
     fn input(&self, app: &Instance, lines: Vec<(String, Duration)>) -> Result<Json, ApiError> {
-        self.input_with(app, lines, true)
+        self.input_with(app, lines, true, None)
     }
 
     fn input_with(
@@ -1482,17 +1485,26 @@ impl Daemon {
         app: &Instance,
         lines: Vec<(String, Duration)>,
         settle: bool,
+        orientation: Option<(u32, &str)>,
     ) -> Result<Json, ApiError> {
         let before = app.frames();
         let (cpu0, t0) = (app.cpu_seconds(), std::time::Instant::now());
-        for (line, pause) in &lines {
-            app.send_events(std::slice::from_ref(line))
+        let real = app.backend != "profile";
+        let mut receipt = None;
+        for (i, (line, pause)) in lines.iter().enumerate() {
+            receipt = app
+                .send_event(line, real && settle && i + 1 == lines.len())
                 .map_err(|e| ApiError::new(409, "no_app", e))?;
             if !pause.is_zero() {
                 std::thread::sleep(*pause);
             }
         }
-        let (after, settled) = if !settle {
+        let deadline = std::time::Instant::now() + INPUT_TIMEOUT;
+        let confirmed = receipt.is_some_and(|id| app.wait_input_complete(id, INPUT_TIMEOUT));
+        let delivery_timeout = receipt.is_some() && !confirmed;
+        let (after, settled) = if delivery_timeout {
+            (app.frames(), false)
+        } else if !settle {
             // only the first frame after touch-down
             (app.wait_frames(before + 1, Duration::from_secs(2)), false)
         } else if app.backend == "profile" {
@@ -1510,7 +1522,7 @@ impl Daemon {
             loop {
                 let n = app.wait_frames(seen + 1, quiet);
                 if n == seen || app.exited().is_some() {
-                    break (n, true);
+                    break (n, confirmed);
                 }
                 seen = n;
                 if std::time::Instant::now() > deadline {
@@ -1518,17 +1530,6 @@ impl Daemon {
                 }
             }
         };
-        if let Some(status) = app.exited() {
-            return Err(ApiError::app_failed(format!(
-                "the app exited while handling input ({status}).\n{}",
-                instance::log_diagnosis(&app.log)
-            ))
-            .hint(if app.backend == "profile" {
-                "read `sable logs` (MCP: get_logs) for the whole log"
-            } else {
-                REAL_APP_FAILED_HINT
-            }));
-        }
         // Busy without drawing: the app's main thread may be stuck. Some work
         // is slow but finishes (the first focus of a text field loads the
         // keyboard machinery), so give it 3 s more before warning.
@@ -1539,6 +1540,7 @@ impl Daemon {
         let mut busy = busy_since(cpu0, t0);
         let mut after = after;
         if settle
+            && receipt.is_none()
             && app.backend != "profile"
             && after == before
             && busy > 0.8
@@ -1562,12 +1564,40 @@ impl Daemon {
                 busy = busy_since(c1, t1);
             }
         }
+        if let Some((target, name)) = orientation {
+            loop {
+                after = app.frames();
+                if app.exited().is_some() {
+                    break;
+                }
+                if !delivery_timeout && app.frame_orientation() == Some(target) {
+                    break;
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(ApiError::new(504, "orientation_timeout", format!(
+                        "the app did not confirm a {name} frame before the deadline (last frame {after})"
+                    )).hint("Check the current screenshot and app logs. The submitted rotation may still finish."));
+                }
+                app.wait_frames(after + 1, left);
+            }
+        }
+        if let Some(status) = app.exited() {
+            return Err(ApiError::app_failed(format!(
+                "the app exited while handling input ({status}).\n{}",
+                instance::log_diagnosis(&app.log)
+            ))
+            .hint(if app.backend == "profile" {
+                "read `sable logs` (MCP: get_logs) for the whole log"
+            } else {
+                REAL_APP_FAILED_HINT
+            }));
+        }
         use std::sync::atomic::Ordering::Relaxed;
-        let real = app.backend != "profile";
         if let Some((service, reason)) = app.service_refused_since(t0) {
             return Err(ApiError::not_supported(format!("{service}: {reason}")));
         }
-        let quiet = if real && after == before {
+        let quiet = if real && !delivery_timeout && after == before {
             app.quiet_actions.fetch_add(1, Relaxed) + 1
         } else {
             app.quiet_actions.store(0, Relaxed);
@@ -1577,7 +1607,14 @@ impl Daemon {
             "Relaunch the app (`sable app launch {}`, MCP launch_app) to recover; `sable logs` shows what it last did.",
             app.bundle_id
         );
-        let warning = if quiet == 0 {
+        let warning = if delivery_timeout {
+            Some("Input was queued, but the app did not confirm handling it before the deadline. It can still take effect.".into())
+        } else if real && settle && receipt.is_none() {
+            Some(
+                "This runtime agent cannot confirm input delivery. Check the returned frame."
+                    .into(),
+            )
+        } else if quiet == 0 || (confirmed && !lines.iter().any(|(l, _)| l.contains("\"key\""))) {
             None
         } else if busy > 0.8 {
             Some(format!(
@@ -1637,6 +1674,7 @@ impl Daemon {
                 (Self::touch("ended", x, y), Duration::ZERO),
             ],
             settle,
+            None,
         )
     }
 
@@ -1822,23 +1860,18 @@ impl Daemon {
             ));
         }
         let line = format!("{{\"type\":\"orientation\",\"orientation\":\"{orientation}\"}}");
-        let landscape = orientation.starts_with("landscape");
-        app.set_landscape(landscape);
-        let out = self.input(&app, vec![(line, Duration::ZERO)])?;
-        // UIKit lays the app out again before the turned frame: on a busy
-        // host that can come after the input's quiet spell. The action's
-        // screenshot shows the turned app, so wait for a frame of that shape.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline && app.exited().is_none() {
-            match app.latest_frame() {
-                Ok(f) if (f.width > f.height) == landscape => break,
-                _ => {
-                    let n = app.frames();
-                    app.wait_frames(n + 1, Duration::from_millis(100));
-                }
-            }
-        }
-        Ok(out)
+        let target = match orientation {
+            "portrait" => 1,
+            "portrait_upside_down" => 2,
+            "landscape_left" => 3,
+            _ => 4,
+        };
+        self.input_with(
+            &app,
+            vec![(line, Duration::ZERO)],
+            true,
+            Some((target, orientation)),
+        )
     }
 
     /// A phone of this device type and runtime, if one exists (booted first).
@@ -1923,7 +1956,7 @@ impl Daemon {
         } else {
             Self::touches(phase, &points)
         };
-        app.send_events(&[line])
+        app.send_event(&line, false)
             .map_err(|e| ApiError::new(409, "no_app", e))?;
         Ok(Json::obj().set("sent", phase))
     }
