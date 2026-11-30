@@ -233,9 +233,10 @@ fn swift_build_args(env: &Env, scratch: &Path, whole_module: bool) -> Vec<String
         .plugin_flags()
         .into_iter()
         .chain(crate::prebuild::flags(env.module_cache))
-        // Dynamic library products SwiftPM links itself: with the Darwin
-        // ld64.lld on PATH (darwin-bin), not the host's ld.
-        .chain(["-use-ld=lld".to_string()])
+        // Dynamic library products SwiftPM links itself: with upstream
+        // ld64.lld by absolute path (clang would otherwise take the
+        // toolchain's own lld next to it, which refuses Apple platforms).
+        .chain([format!("-use-ld={}", env.tc.ld64.display())])
     {
         a.push("-Xswiftc".into());
         a.push(f);
@@ -351,6 +352,18 @@ fn harvest_flags(args: &[String]) -> (Vec<String>, Vec<String>) {
                 continue;
             }
             "-Xcc" => {
+                // `-Xcc -I -Xcc DIR` (SwiftPM's form for C targets' include dirs).
+                if matches!(next.as_deref(), Some("-I" | "-F"))
+                    && args.get(i + 2).map(String::as_str) == Some("-Xcc")
+                    && let Some(dir) = args.get(i + 3)
+                {
+                    let flag = format!("{}{dir}", next.as_deref().unwrap_or("-I"));
+                    swift.push("-Xcc".into());
+                    swift.push(flag.clone());
+                    cc.push(flag);
+                    i += 4;
+                    continue;
+                }
                 if let Some(n) = next {
                     let keep = n.starts_with("-fmodule-map-file=")
                         || n.starts_with("-I")
