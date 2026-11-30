@@ -89,10 +89,17 @@ fn one_million_cycles_keep_host_rss_flat() {
             peak < before + 1024 * 1024 + 8 * 1024 * 1024,
             "{name}: {before} -> {peak}"
         );
-        // Within the run itself: max and min differ by less than 1 MiB once warm.
+        // Within the run itself: once warm, the peak of the later half grows by
+        // less than 1 MiB over the peak of the earlier half. Compare peaks, not
+        // min..max: the host may reclaim or compress pages mid-run (macOS under
+        // memory pressure), which lowers the minimum without any leak.
         let warm = &samples[samples.len().min(2)..];
-        if let (Some(lo), Some(hi)) = (warm.iter().min(), warm.iter().max()) {
-            assert!(hi - lo < 1024 * 1024, "{name}: {lo} .. {hi}");
+        let (early, late) = warm.split_at(warm.len() / 2);
+        if let (Some(&e), Some(&l)) = (early.iter().max(), late.iter().max()) {
+            assert!(
+                l.saturating_sub(e) < 1024 * 1024,
+                "{name}: early peak {e}, late peak {l}"
+            );
         }
     }
 }

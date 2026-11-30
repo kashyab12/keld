@@ -13,14 +13,14 @@ use std::sync::Arc;
 const PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const PHONE: &str = r#""phone": {"type": "string", "description": "Device id or name. Optional when only one phone exists or is booted."}"#;
-const SHOT: &str = r#""screenshot": {"type": "boolean", "description": "Return a fresh screenshot after the action (default true)."}, "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Screenshot format (default png)."}"#;
+const SHOT: &str = r#""screenshot": {"type": "boolean", "description": "Return a fresh screenshot after the action (default true)."}, "format": {"type": "string", "enum": ["png", "jpeg"], "description": "Screenshot format (default png)."}, "frame": {"type": "boolean", "description": "Draw the phone's device frame around the screenshot."}, "touches": {"type": "boolean", "description": "Draw the last gesture's touch circles on it."}"#;
 
 fn tools() -> Json {
     let text = format!(
         r#"[
- {{"name": "list_devices", "description": "What you can start: the runtimes on this host (the built-in sable-profile and any imported iOS runtime), their screen size in points, whether they are ready, and which actions each supports.", "inputSchema": {{"type": "object", "properties": {{}}}}}},
+ {{"name": "list_devices", "description": "What you can start: the runtimes on this host (the built-in sable-profile and any imported iOS runtime), their screen size in points, whether they are ready, and which actions each supports; plus device_types: every iPhone and iPad type imported from Xcode (screen, cutout, home button, the iOS versions it runs). Pass a type name and an iOS version to start_phone.", "inputSchema": {{"type": "object", "properties": {{}}}}}},
  {{"name": "list_phones", "description": "Phones (device instances) on this host: id, name, state, runtime, screen in points, the running app and its frame count, and per-action capabilities.", "inputSchema": {{"type": "object", "properties": {{}}}}}},
- {{"name": "start_phone", "description": "Turn a phone on and wait until it is ready, creating it if needed. Without arguments: the only phone, or a new one on the built-in sable-profile runtime.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "runtime": {{"type": "string", "description": "Runtime id from list_devices (default sable-profile)."}}, "engine": {{"type": "string", "enum": ["interp", "jit", "native"], "description": "CPU engine (default: the fastest this host supports)."}}}}}}}},
+ {{"name": "start_phone", "description": "Turn a phone on and wait until it is ready. {{device, ios}} picks the device type and iOS runtime (\"iPhone 17 Pro\", \"27.2\"; list_devices lists them) and reuses a matching phone or makes one. Without arguments: the only phone, or a new one on the built-in sable-profile runtime.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "device": {{"type": "string", "description": "Device type, e.g. iPhone 17 Pro."}}, "ios": {{"type": "string", "description": "iOS version or runtime name, e.g. 27.2."}}, "runtime": {{"type": "string", "description": "Runtime id (alternative to ios)."}}, "engine": {{"type": "string", "enum": ["interp", "jit", "native"]}}}}}}}},
  {{"name": "stop_phone", "description": "Turn a phone off (its running app is terminated).", "inputSchema": {{"type": "object", "properties": {{{PHONE}}}}}}},
  {{"name": "delete_phone", "description": "Delete a phone and everything installed on it.", "inputSchema": {{"type": "object", "properties": {{"phone": {{"type": "string", "description": "Device id or name (required: deleting is never implicit)."}}}}, "required": ["phone"]}}}},
  {{"name": "install_app", "description": "Install a simulator build: a path on the Sable host to an .app directory, or a .zip/.ipa containing one. Returns its bundle_id.", "inputSchema": {{"type": "object", "properties": {{"path": {{"type": "string"}}, {PHONE}}}, "required": ["path"]}}}},
@@ -28,7 +28,7 @@ fn tools() -> Json {
  {{"name": "launch_app", "description": "Launch an installed app (replacing the running one) and wait for its first frame.", "inputSchema": {{"type": "object", "properties": {{"bundle_id": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["bundle_id"]}}}},
  {{"name": "terminate_app", "description": "Quit the running app.", "inputSchema": {{"type": "object", "properties": {{"bundle_id": {{"type": "string"}}, {PHONE}}}}}}},
  {{"name": "uninstall_app", "description": "Remove an installed app.", "inputSchema": {{"type": "object", "properties": {{"bundle_id": {{"type": "string"}}, {PHONE}}}, "required": ["bundle_id"]}}}},
- {{"name": "screenshot", "description": "The screen as an image, in iOS points: the coordinates the touch tools take. Origin top-left.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "format": {{"type": "string", "enum": ["png", "jpeg"]}}}}}}}},
+ {{"name": "screenshot", "description": "The screen as an image, in iOS points: the coordinates the touch tools take. Origin top-left. frame: true draws the device around it; touches: true marks the last gesture.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "format": {{"type": "string", "enum": ["png", "jpeg"]}}, "frame": {{"type": "boolean"}}, "touches": {{"type": "boolean"}}, "scale": {{"type": "number", "description": "Image pixels per point (default 1)."}}}}}}}},
  {{"name": "tap", "description": "Tap at (x, y) in points. Returns a fresh screenshot unless screenshot is false.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y"]}}}},
  {{"name": "long_press", "description": "Touch down at (x, y) in points, hold for duration_ms (default 800), release.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y"]}}}},
  {{"name": "swipe", "description": "Drag one finger from (start_x, start_y) to (end_x, end_y) in points over duration_ms (default 300), then lift after a short hold (no fling momentum).", "inputSchema": {{"type": "object", "properties": {{"start_x": {{"type": "number"}}, "start_y": {{"type": "number"}}, "end_x": {{"type": "number"}}, "end_y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["start_x", "start_y", "end_x", "end_y"]}}}},
@@ -207,9 +207,23 @@ pub fn text_item(text: &str) -> Json {
 pub fn shot(d: &Daemon, id: &str, args: &Json) -> Result<Vec<Json>, ApiError> {
     let frame = d.screenshot(id)?;
     let format = args.str("format").unwrap_or("png");
-    let (bytes, mime) = daemon::encode(&frame, format, 80)?;
+    let look = daemon::Look::parse(None, Some(args))?;
+    let spec = d.spec_for(id)?;
+    let touches = d
+        .running(id)
+        .map(|a| a.recent_touches())
+        .unwrap_or_default();
+    let (bytes, mime, p) = daemon::encode_look(&spec, &frame, look, &touches, format, 80)?;
+    let mut meta = daemon::frame_meta(&frame);
+    if look.frame {
+        meta = meta
+            .set("image_width", p.w)
+            .set("image_height", p.h)
+            .set("screen_in_image", Json::obj().set("x", p.screen.0).set("y", p.screen.1).set("width", p.screen.2).set("height", p.screen.3))
+            .set("note", "framed image: subtract screen_in_image x/y (and divide by the image scale) to get tap coordinates");
+    }
     Ok(vec![
-        text_item(&daemon::frame_meta(&frame).to_string()),
+        text_item(&meta.to_string()),
         Json::obj()
             .set("type", "image")
             .set("data", codec::base64(&bytes))
@@ -261,22 +275,51 @@ fn call(d: &Arc<Daemon>, name: &str, args: &Json) -> Result<Vec<Json>, ApiError>
                     r.set("capabilities", daemon::capabilities(&kind, agent))
                 })
                 .collect();
+            let types: Vec<Json> = crate::devicetype::list(&d.paths)
+                .iter()
+                .map(crate::devicetype::json)
+                .collect();
             text(
                 Json::obj()
                     .set("runtimes", rts)
-                    .set("host", crate::store::host_json()),
+                    .set("device_types", types)
+                    .set("host", crate::store::host_json())
+                    .set("hint", "start_phone {device: \"iPhone 17 Pro\", ios: \"27.2\"} starts one; device types need an imported iOS runtime"),
             )
         }
         "list_phones" => text(d.list_devices()),
         "start_phone" => {
-            let id = match d.resolve(phone) {
-                Ok(id) => id,
-                Err(e) if e.code == "not_found" => d
-                    .create_device(phone, args.str("runtime"), args.str("engine"))?
-                    .str("id")
-                    .unwrap_or("")
-                    .to_string(),
-                Err(e) => return Err(e),
+            // {device, ios} as iphone-sandbox has it: reuse a phone of that
+            // type and runtime, or make one.
+            let runtime_sel = args.str("ios").or(args.str("runtime"));
+            let device = args.str("device");
+            let id = match (phone, device.is_some() || runtime_sel.is_some()) {
+                (Some(p), _) => match d.resolve(Some(p)) {
+                    Ok(id) => id,
+                    Err(e) if e.code == "not_found" => d
+                        .create_device_typed(Some(p), runtime_sel, args.str("engine"), device)?
+                        .str("id")
+                        .unwrap_or("")
+                        .to_string(),
+                    Err(e) => return Err(e),
+                },
+                (None, true) => match d.find_device(device, runtime_sel) {
+                    Some(id) => id,
+                    None => d
+                        .create_device_typed(None, runtime_sel, args.str("engine"), device)?
+                        .str("id")
+                        .unwrap_or("")
+                        .to_string(),
+                },
+                (None, false) => match d.resolve(None) {
+                    Ok(id) => id,
+                    Err(e) if e.code == "not_found" => d
+                        .create_device(None, None, args.str("engine"))?
+                        .str("id")
+                        .unwrap_or("")
+                        .to_string(),
+                    Err(e) => return Err(e),
+                },
             };
             text(d.boot(&id)?)
         }

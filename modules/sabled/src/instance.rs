@@ -64,7 +64,22 @@ pub struct Frame {
 struct Progress {
     frames: u64,
     exited: Option<String>,
+    /// Bumped on every touch event (for overlays that follow fingers).
+    touch_seq: u64,
 }
+
+/// Fingers as Sable sent them, for drawing touches (screen points).
+#[derive(Default)]
+struct Touches {
+    active: Vec<(f64, f64)>,
+    /// The last gesture: its final points and path.
+    last: Vec<(f64, f64)>,
+    trail: Vec<(f64, f64)>,
+    ended: Option<Instant>,
+}
+
+/// How long a lifted finger's circle fades out in live video.
+const TOUCH_FADE: Duration = Duration::from_millis(300);
 
 pub struct Instance {
     pub bundle_id: String,
@@ -85,6 +100,7 @@ pub struct Instance {
     events: Mutex<u64>,
     /// Set when sabled stops the app (terminate, relaunch, shutdown).
     stopping: std::sync::atomic::AtomicBool,
+    touches: Mutex<Touches>,
 }
 
 /// An open frame ring and its geometry (ui::FrameRing's header).
@@ -216,6 +232,7 @@ impl Instance {
             changed: Condvar::new(),
             events: Mutex::new(0),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            touches: Mutex::new(Touches::default()),
         });
         let sentinel = match &notify {
             Some(n) => Some(n.try_clone().map_err(|e| e.to_string())?),
@@ -327,9 +344,13 @@ impl Instance {
             ch = Some(c);
         }
         cmd.arg(s.executable)
-            .env("SABLE_SIM_HOST_LIBS", s.host_libs)
             .env("SABLE_SIM_CACHE", s.cache)
             .env("SABLE_SIM_HOME", s.home);
+        if !s.host_libs.as_os_str().is_empty() {
+            cmd.env("SABLE_SIM_HOST_LIBS", s.host_libs);
+        } else {
+            cmd.env_remove("SABLE_SIM_HOST_LIBS");
+        }
         if let Some(d) = s.dyld_cache {
             cmd.env("SABLE_SIM_DYLD_CACHE", d);
         }
@@ -497,6 +518,119 @@ impl Instance {
         Err("frame ring kept changing while reading".into())
     }
 
+    /// Track a touch line (ours: "touch" with phase and x/y or touches).
+    fn note_touch(&self, line: &str) {
+        let Ok(v) = crate::json::Json::parse(line) else {
+            return;
+        };
+        if v.str("type") != Some("touch") {
+            return;
+        }
+        let points: Vec<(f64, f64)> = match (v.get("touches"), v.num("x"), v.num("y")) {
+            (Some(t), _, _) => t
+                .as_array()
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        p.as_array().first()?.as_f64()?,
+                        p.as_array().get(1)?.as_f64()?,
+                    ))
+                })
+                .collect(),
+            (None, Some(x), Some(y)) => vec![(x, y)],
+            _ => return,
+        };
+        let mut t = self.touches.lock().unwrap();
+        match v.str("phase") {
+            Some("began") => {
+                t.trail.clear();
+                t.active = points.clone();
+                t.ended = None;
+            }
+            Some("moved") => t.active = points.clone(),
+            _ => {
+                t.active.clear();
+                t.ended = Some(Instant::now());
+            }
+        }
+        if t.trail.len() < 400 {
+            t.trail.push(points[0]);
+        }
+        t.last = points;
+        drop(t);
+        let mut p = self.progress.lock().unwrap();
+        p.touch_seq += 1;
+        self.changed.notify_all();
+    }
+
+    /// Fingers to draw in live video now: down ones, and lifted ones fading.
+    pub fn live_touches(&self) -> Vec<crate::frame::Touch> {
+        let t = self.touches.lock().unwrap();
+        if !t.active.is_empty() {
+            return t
+                .active
+                .iter()
+                .map(|&(x, y)| crate::frame::Touch { x, y, alpha: 1.0 })
+                .collect();
+        }
+        match t.ended {
+            Some(e) if e.elapsed() < TOUCH_FADE => {
+                let a = 1.0 - e.elapsed().as_secs_f64() / TOUCH_FADE.as_secs_f64();
+                t.last
+                    .iter()
+                    .map(|&(x, y)| crate::frame::Touch { x, y, alpha: a })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The most recent gesture, for a still screenshot: where its fingers
+    /// ended, plus a faint trail for drags.
+    pub fn recent_touches(&self) -> Vec<crate::frame::Touch> {
+        let t = self.touches.lock().unwrap();
+        let mut v: Vec<crate::frame::Touch> = Vec::new();
+        if t.trail.len() > 2 {
+            let step = (t.trail.len() / 24).max(1);
+            v.extend(
+                t.trail
+                    .iter()
+                    .step_by(step)
+                    .map(|&(x, y)| crate::frame::Touch { x, y, alpha: 0.25 }),
+            );
+        }
+        let now: &Vec<(f64, f64)> = if t.active.is_empty() {
+            &t.last
+        } else {
+            &t.active
+        };
+        v.extend(
+            now.iter()
+                .map(|&(x, y)| crate::frame::Touch { x, y, alpha: 1.0 }),
+        );
+        v
+    }
+
+    /// Whether a lifted finger is still fading (live video keeps drawing).
+    pub fn touches_animating(&self) -> bool {
+        let t = self.touches.lock().unwrap();
+        !t.active.is_empty() || t.ended.is_some_and(|e| e.elapsed() < TOUCH_FADE)
+    }
+
+    /// Wait until a new frame or touch event, or `timeout`. Returns (frames, touch_seq).
+    pub fn wait_change(&self, frames: u64, touch_seq: u64, timeout: Duration) -> (u64, u64) {
+        let deadline = Instant::now() + timeout;
+        let mut p = self.progress.lock().unwrap();
+        while p.frames <= frames && p.touch_seq <= touch_seq && p.exited.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            p = self.changed.wait_timeout(p, deadline - now).unwrap().0;
+        }
+        (p.frames, p.touch_seq)
+    }
+
     /// Send JSON-lines input events.
     pub fn send_events(&self, lines: &[String]) -> Result<(), String> {
         let input = self
@@ -512,6 +646,10 @@ impl Instance {
             f.write_all(b"\n").map_err(|e| e.to_string())?;
         }
         *self.events.lock().unwrap() += lines.len() as u64;
+        drop(f);
+        for line in lines {
+            self.note_touch(line);
+        }
         Ok(())
     }
 

@@ -25,6 +25,7 @@ pub mod bsd;
 pub mod commpage;
 pub mod dyldcache;
 pub mod helpers;
+pub mod hostlibs;
 pub mod kq;
 pub mod launchd;
 pub mod loader;

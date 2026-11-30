@@ -1,0 +1,183 @@
+/* libsystem_kernel: errno, initialization, exported data, time. */
+#include "sable_libsystem.h"
+
+/* ---- errno ---- */
+
+static int main_errno;
+
+/* The thread's errno lives in its pthread (TSD slot 1 points at it); before
+ * libpthread sets that up, and on threads it did not create, the process
+ * global is used. */
+EXPORT int *__error(void) {
+  int *p = (int *)tsd_get(TSD_ERRNO);
+  return p ? p : &main_errno;
+}
+
+/* Syscall stubs branch here when the carry flag reports an error. */
+HIDDEN long __sable_cerror(long e) {
+  *__error() = (int)e;
+  return -1;
+}
+HIDDEN long __sable_cerror_nocancel(long e) { return __sable_cerror(e); }
+
+/* ---- data the runtime reads directly ---- */
+
+EXPORT const NDR_record_t NDR_record = {0, 0, 0, 0, 1, 0, 0, 0};
+EXPORT mach_port_t mach_task_self_ = 0;
+EXPORT mach_port_t bootstrap_port = 0;
+EXPORT vm_size_t vm_page_size = PAGE16K;
+EXPORT vm_size_t vm_page_mask = PAGE16K - 1;
+EXPORT int vm_page_shift = 14;
+EXPORT vm_size_t vm_kernel_page_size = PAGE16K;
+EXPORT vm_size_t vm_kernel_page_mask = PAGE16K - 1;
+EXPORT int vm_kernel_page_shift = 14;
+/* libmalloc's stack logging hook, called on every system call when set */
+EXPORT void *__syscall_logger = 0;
+
+/* os_alloc_once slots (os/alloc_once_private.h): {once, ptr} per key; the
+ * inline fast path in client libraries reads them directly. */
+struct alloc_once_slot { long once; void *ptr; };
+EXPORT struct alloc_once_slot _os_alloc_once_table[128];
+
+/* ---- initialization (called first by libSystem's initializer) ---- */
+
+kern_return_t task_get_special_port(mach_port_t, int, mach_port_t *);
+
+EXPORT void __libkernel_init(const void *funcs, const char *envp[],
+                             const char *apple[], const void *vars) {
+  (void)funcs; (void)envp; (void)apple; (void)vars;
+  mach_task_self_ = (mach_port_t)trap(TRAP_task_self, 0);
+  unsigned shift = *(volatile uint8_t *)COMMPAGE_USER_PAGE_SHIFT_64;
+  if (shift >= 12 && shift <= 16) {
+    vm_page_shift = (int)shift;
+    vm_page_size = 1ul << shift;
+    vm_page_mask = vm_page_size - 1;
+  }
+  shift = *(volatile uint8_t *)COMMPAGE_KERNEL_PAGE_SHIFT;
+  if (shift >= 12 && shift <= 16) {
+    vm_kernel_page_shift = (int)shift;
+    vm_kernel_page_size = 1ul << shift;
+    vm_kernel_page_mask = vm_kernel_page_size - 1;
+  }
+}
+EXPORT void __libkernel_init_late(const void *funcs) { (void)funcs; }
+EXPORT void __libkernel_init_after_boot_tasks(const void *funcs) { (void)funcs; }
+EXPORT void __libkernel_voucher_init(void *hooks) { (void)hooks; }
+
+/* After fork the child has a new task port and no reply port. */
+EXPORT void _mach_fork_child(void) {
+  mach_task_self_ = (mach_port_t)trap(TRAP_task_self, 0);
+  tsd_set(TSD_MIG_REPLY, 0);
+  (void)task_get_special_port(mach_task_self_, 4, &bootstrap_port);
+}
+
+EXPORT mach_port_t mach_host_self(void) { return (mach_port_t)trap(TRAP_host_self, 0); }
+EXPORT mach_port_t mach_thread_self(void) { return (mach_port_t)trap(TRAP_thread_self, 0); }
+EXPORT mach_port_t mach_task_self(void) { return mach_task_self_; }
+
+/* ---- process id, cached until fork ---- */
+
+/* named like Apple's: Sable's fork server (darwin/zygote.rs) finds it by
+ * name and clears it in each forked launch */
+HIDDEN volatile pid_t _current_pid;
+pid_t __getpid(void);
+EXPORT pid_t getpid(void) {
+  pid_t p = _current_pid;
+  if (likely(p > 0)) return p;
+  p = __getpid();
+  if (p > 0) _current_pid = p;
+  return p;
+}
+/* pid_t __fork(void): x1 is 1 in the child */
+EXPORT pid_t __fork(void) {
+  struct sys_ret r = sys0(2);
+  if (r.err) {
+    errno = r.err;
+    return -1;
+  }
+  if (r.v1) {
+    _current_pid = 0;
+    return 0;
+  }
+  return (pid_t)r.v;
+}
+
+/* ---- time ---- */
+
+/* the timebase never changes: ask the kernel once */
+struct timebase { uint32_t numer, denom; };
+static struct timebase timebase;
+EXPORT kern_return_t mach_timebase_info(struct timebase *tb) {
+  if (unlikely(!timebase.denom)) {
+    struct timebase t;
+    kern_return_t kr = trap(89, &t);
+    if (kr) return kr;
+    timebase = t;
+  }
+  *tb = timebase;
+  return KERN_SUCCESS;
+}
+
+static inline uint64_t cntvct(void) {
+  uint64_t v;
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+
+EXPORT uint64_t mach_absolute_time(void) {
+  return cntvct() + *(volatile uint64_t *)COMMPAGE_TIMEBASE_OFFSET;
+}
+EXPORT uint64_t mach_approximate_time(void) { return mach_absolute_time(); }
+EXPORT uint64_t mach_continuous_time(void) {
+  return cntvct() + *(volatile uint64_t *)COMMPAGE_CONT_TIMEBASE;
+}
+EXPORT uint64_t mach_continuous_approximate_time(void) { return mach_continuous_time(); }
+EXPORT uint64_t mach_boottime_usec(void) { return *(volatile uint64_t *)COMMPAGE_BOOTTIME_USEC; }
+
+int __gettimeofday(struct timeval *, void *);
+EXPORT kern_return_t mach_get_times(uint64_t *absolute, uint64_t *continuous,
+                                    struct timespec *tp) {
+  if (absolute) *absolute = mach_absolute_time();
+  if (continuous) *continuous = mach_continuous_time();
+  if (tp) {
+    struct timeval tv;
+    if (__gettimeofday(&tv, NULL) != 0) return KERN_FAILURE;
+    tp->tv_sec = tv.tv_sec;
+    tp->tv_nsec = (long)tv.tv_usec * 1000;
+  }
+  return KERN_SUCCESS;
+}
+
+/* The commpage has no gettimeofday data here; callers fall back to the
+ * system call when this reports failure. */
+EXPORT int __commpage_gettimeofday(struct timeval *tv) { (void)tv; return 1; }
+
+EXPORT uint64_t _get_cpu_capabilities(void) {
+  return *(volatile uint64_t *)COMMPAGE_CPU_CAPABILITIES64;
+}
+
+/* No kdebug tracing under Sable: everything reports disabled. */
+EXPORT bool kdebug_is_enabled(uint32_t code) { (void)code; return false; }
+EXPORT int kdebug_trace(uint32_t code, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+  (void)code; (void)a; (void)b; (void)c; (void)d;
+  return 0;
+}
+EXPORT uint64_t kdebug_trace_string(uint32_t code, uint64_t id, const char *s) {
+  (void)code; (void)id; (void)s;
+  return 0;
+}
+EXPORT int kdebug_using_continuous_time(void) { return 0; }
+
+/* ---- reporting calls this library does not implement ---- */
+
+int write(int, const void *, size_t);
+EXPORT void __sable_unimplemented(const char *name) {
+  static const char pre[] = "sable libsystem: ";
+  static const char post[] = " is not implemented\n";
+  char buf[160];
+  size_t n = 0;
+  for (size_t i = 0; pre[i]; i++) buf[n++] = pre[i];
+  for (size_t i = 0; name[i] && n < sizeof(buf) - sizeof(post); i++) buf[n++] = name[i];
+  for (size_t i = 0; post[i]; i++) buf[n++] = post[i];
+  sys3(SYS_write, 2, buf, n);
+}

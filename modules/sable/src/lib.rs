@@ -15,5 +15,6 @@ pub mod native;
 pub mod objc;
 pub mod tls;
 pub mod ui;
+pub mod xjit;
 
 pub type Result<T> = std::result::Result<T, String>;

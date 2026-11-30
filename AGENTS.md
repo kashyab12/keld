@@ -19,6 +19,9 @@ take `--json` for machine-readable output.
 Loop:
 
 1. `start_phone` (CLI: `sable device create` / `boot`; `sable run APP` does steps 1-3).
+   With an imported runtime, `start_phone {device: "iPhone 17 Pro", ios: "27.2"}`
+   picks the model and version; `list_devices` lists both (CLI:
+   `sable device create NAME --type 'iPhone 17 Pro' --runtime 'iOS 27.2'`).
 2. `install_app {path}`: a path *on the Sable host* to an `.app`, or a `.zip`/`.ipa` holding one. Note the returned `bundle_id`.
 3. `launch_app {bundle_id}`: returns after the first frame, with a screenshot.
 4. Look, act, look: `tap`, `long_press`, `swipe`, `pinch`, `type_text`, `press_key` and `press_button` return a fresh screenshot. Use `screenshot` when you need one without acting. Tap a text field before `type_text`.
@@ -29,6 +32,12 @@ Conventions:
 - **Points.** Screenshots are 1 pixel per point, origin top-left. Pass the
   pixel coordinates you see straight to `tap`. The profile screen is 390x844;
   a real-runtime phone is 402x874 (iPhone 18 Pro).
+- **Framed images.** `frame: true` (CLI `--frame`) draws the phone around a
+  screenshot and `touches: true` (`--touches`) marks the last gesture. A
+  framed image is bigger than the screen: subtract `screen_in_image` x/y
+  (HTTP header `X-Sable-Screen-Rect`) before tapping. Plain screenshots stay
+  1:1 with points. The viewer at `/` and `/dashboard` show phones live in
+  their frames.
 - **One app per phone.** Launching replaces the running app. A launch that is
   refused before it starts (`app_failed` with "Nothing was started") leaves
   the running app alone.

@@ -329,7 +329,7 @@ pub fn linked_libraries(executable: &Path) -> Vec<String> {
 
 fn real_runtime_advice() -> &'static str {
     if crate::store::sim_backend_available() {
-        "This host (Linux arm64) can run Apple's runtime: copy the iOS .simruntime and /usr/lib/system/libsystem_{kernel,platform,pthread}.dylib from a Mac, then `sable runtime import RUNTIME --host-libs DIR --accept-apple-license`, `sable device create ios --runtime ID` and `sable run APP -d ios`. Apps reach their run loop there but do not render yet."
+        "This host (Linux arm64) can run Apple's runtime: copy the iOS .simruntime from a Mac (or an Xcode .xip), then `sable runtime import RUNTIME --accept-apple-license`, `sable device create ios --runtime ID` and `sable run APP -d ios`. Apps reach their run loop there but do not render yet."
     } else {
         "Apple's runtime runs only on Linux arm64 hosts, so on this host only Sable's UIKit subset is available."
     }
@@ -454,27 +454,57 @@ impl Daemon {
 
     /// This device's screen in points and its render scale.
     pub fn screen_of(&self, record: &Json) -> Screen {
-        if self.runtime_kind(record) == "profile" {
-            return Screen {
-                width: PROFILE_WIDTH as f64,
-                height: PROFILE_HEIGHT as f64,
-                scale: 1,
-            };
-        }
-        let rt = self
-            .device_runtime(record)
-            .and_then(|r| r.get("screen").cloned())
-            .unwrap_or_else(Json::obj);
-        let (w, h, s) = (
-            rt.num("width_px").unwrap_or(1206.0),
-            rt.num("height_px").unwrap_or(2622.0),
-            rt.num("scale").unwrap_or(3.0).max(1.0),
-        );
-        let scale = record.num("scale").map(|v| v.clamp(1.0, 3.0)).unwrap_or(s) as u32;
+        let spec = self.spec_of(record);
+        let scale = record
+            .num("scale")
+            .map(|v| v.clamp(1.0, 3.0))
+            .unwrap_or(spec.scale) as u32;
         Screen {
-            width: w / s,
-            height: h / s,
+            width: spec.width,
+            height: spec.height,
             scale,
+        }
+    }
+
+    /// This device's type, if it has one.
+    fn type_of(&self, record: &Json) -> Option<crate::devicetype::DeviceType> {
+        let name = record.str("device_type").map(str::to_string).or_else(|| {
+            self.device_runtime(record)?
+                .str("default_device_type")
+                .map(str::to_string)
+        })?;
+        crate::devicetype::find(&self.paths, &name)
+    }
+
+    /// What this device looks like (screen, corners, cutout), for its frame.
+    pub fn spec_of(&self, record: &Json) -> crate::frame::DeviceSpec {
+        if self.runtime_kind(record) == "profile" {
+            return crate::frame::DeviceSpec::generic(
+                "Sable profile",
+                PROFILE_WIDTH as f64,
+                PROFILE_HEIGHT as f64,
+                40.0,
+            );
+        }
+        match self.type_of(record) {
+            Some(t) => t.spec,
+            None => {
+                // a runtime imported before device types: its recorded screen
+                let rt = self
+                    .device_runtime(record)
+                    .and_then(|r| r.get("screen").cloned())
+                    .unwrap_or_else(Json::obj);
+                let s = rt.num("scale").unwrap_or(3.0).max(1.0);
+                let mut d = crate::frame::DeviceSpec::generic(
+                    "iPhone",
+                    rt.num("width_px").unwrap_or(1206.0) / s,
+                    rt.num("height_px").unwrap_or(2622.0) / s,
+                    62.0,
+                );
+                d.scale = s;
+                d.cutout = crate::frame::Cutout::DynamicIsland;
+                d
+            }
         }
     }
 
@@ -485,6 +515,12 @@ impl Daemon {
             .set("state", if d.booted { "booted" } else { "shutdown" })
             .set("backend", kind.as_str())
             .set("screen", self.screen_of(&d.record).json())
+            .set("device", self.spec_of(&d.record).json())
+            .set(
+                "runtime_name",
+                self.device_runtime(&d.record)
+                    .map(|r| runtime::display_name(&r)),
+            )
             .set("capabilities", self.caps_for(&d.record));
         if let Some(app) = &d.app {
             let exited = app.exited();
@@ -559,10 +595,58 @@ impl Daemon {
         runtime_id: Option<&str>,
         engine: Option<&str>,
     ) -> Result<Json, ApiError> {
-        let runtime_id = runtime_id.unwrap_or(PROFILE_RUNTIME);
-        let rt = runtime::get(&self.paths, runtime_id).ok_or_else(|| {
-            ApiError::not_found(format!("no runtime {runtime_id} (sable runtime ls)"))
+        self.create_device_typed(name, runtime_id, engine, None)
+    }
+
+    /// Create a device on a runtime (id, "iOS 27.2" or "27.2") with a device
+    /// type ("iPhone 17 Pro"; default: the runtime's).
+    pub fn create_device_typed(
+        &self,
+        name: Option<&str>,
+        runtime_sel: Option<&str>,
+        engine: Option<&str>,
+        device_type: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        let sel = runtime_sel.unwrap_or(PROFILE_RUNTIME);
+        let rt = runtime::resolve_for(&self.paths, sel, device_type).ok_or_else(|| {
+            let names: Vec<String> = runtime::list(&self.paths)
+                .iter()
+                .map(runtime::display_name)
+                .collect();
+            ApiError::not_found(format!("no runtime {sel:?}"))
+                .hint(format!("runtimes: {}", names.join(", ")))
         })?;
+        let runtime_id = rt.str("id").unwrap_or(PROFILE_RUNTIME).to_string();
+        let runtime_id = runtime_id.as_str();
+        let type_name = if rt.str("kind") == Some("profile") {
+            if device_type.is_some() {
+                return Err(ApiError::invalid(
+                    "the sable-profile runtime has one fixed 390x844 screen; device types need an imported iOS runtime",
+                ));
+            }
+            None
+        } else {
+            let want = device_type
+                .or(rt.str("default_device_type"))
+                .unwrap_or("iPhone 18 Pro");
+            let t = crate::devicetype::find(&self.paths, want).ok_or_else(|| {
+                ApiError::not_found(format!("no device type {want:?}")).hint("`sable devicetype ls` lists them; import more with `sable devicetype import DIR`")
+            })?;
+            let version = rt.str("version").unwrap_or("");
+            if !crate::devicetype::supports(&t, version) {
+                let ok: Vec<String> = crate::devicetype::list(&self.paths)
+                    .into_iter()
+                    .filter(|x| crate::devicetype::supports(x, version))
+                    .map(|x| x.name)
+                    .take(12)
+                    .collect();
+                return Err(
+                    ApiError::invalid(format!("{} does not run iOS {version}", t.name))
+                        .hint(format!("device types for iOS {version}: {}", ok.join(", "))),
+                );
+            }
+            Some(t.name)
+        };
         let engine = engine.unwrap_or(store::default_engine());
         if !store::ENGINES.contains(&engine) {
             return Err(ApiError::invalid("engine must be interp, jit or native"));
@@ -609,6 +693,7 @@ impl Daemon {
             .set("id", id.as_str())
             .set("name", name.as_str())
             .set("runtime", runtime_id)
+            .set("device_type", type_name)
             .set("engine", engine)
             .set("created_at", store::now_unix());
         store::write_json(&dir.join("device.json"), &record).map_err(ApiError::internal)?;
@@ -826,7 +911,7 @@ impl Daemon {
         Ok(Json::obj().set("uninstalled", app.bundle_id))
     }
 
-    fn running(&self, id: &str) -> Option<Arc<Instance>> {
+    pub fn running(&self, id: &str) -> Option<Arc<Instance>> {
         let devices = self.devices.lock().unwrap();
         devices.get(id)?.app.clone()
     }
@@ -933,7 +1018,22 @@ impl Daemon {
             let rdir = self.paths.runtimes().join(rid);
             let screen = self.screen_of(&record);
             let agent_path = rt.str("agent").map(PathBuf::from);
-            let device_type = rt.str("device_type").map(PathBuf::from);
+            let dtype = self.type_of(&record);
+            let device_type = dtype
+                .as_ref()
+                .map(|t| t.dir.clone())
+                .or_else(|| rt.str("device_type").map(PathBuf::from));
+            let type_env: Vec<(String, String)> = dtype
+                .as_ref()
+                .map(|t| {
+                    crate::devicetype::agent_env(t)
+                        .into_iter()
+                        .flat_map(|(k, v)| {
+                            [(format!("SIMCTL_CHILD_{k}"), v.clone()), (k.to_string(), v)]
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let ring_path = if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
                 PathBuf::from(format!(
                     "/dev/shm/sable-{id}-{seq}-{}.ring",
@@ -965,7 +1065,7 @@ impl Daemon {
                     home: &dir.join("data"),
                     executable: &app.executable,
                     log: &log,
-                    env: Vec::new(),
+                    env: type_env,
                     agent,
                 },
             )
@@ -1372,6 +1472,93 @@ impl Daemon {
         self.input(&app, vec![(line, Duration::ZERO)])
     }
 
+    /// A phone of this device type and runtime, if one exists (booted first).
+    pub fn find_device(
+        &self,
+        device_type: Option<&str>,
+        runtime_sel: Option<&str>,
+    ) -> Option<String> {
+        let rt = runtime_sel
+            .and_then(|r| runtime::resolve_for(&self.paths, r, device_type))
+            .and_then(|r| r.str("id").map(str::to_string));
+        if runtime_sel.is_some() && rt.is_none() {
+            return None;
+        }
+        let devices = self.devices.lock().unwrap();
+        let mut matches: Vec<(&String, &Device)> = devices
+            .iter()
+            .filter(|(_, d)| {
+                rt.as_deref()
+                    .is_none_or(|r| d.record.str("runtime") == Some(r))
+            })
+            .filter(|(_, d)| {
+                device_type.is_none_or(|t| {
+                    let have = d.record.str("device_type").map(str::to_string).or_else(|| {
+                        self.device_runtime(&d.record)
+                            .and_then(|r| r.str("default_device_type").map(str::to_string))
+                    });
+                    have.is_some_and(|h| h.eq_ignore_ascii_case(t))
+                })
+            })
+            .collect();
+        matches.sort_by_key(|(_, d)| !d.booted);
+        matches.first().map(|(id, _)| (*id).clone())
+    }
+
+    /// The device-frame spec for a device.
+    pub fn spec_for(&self, id: &str) -> Result<crate::frame::DeviceSpec, ApiError> {
+        let (_, record) = self.device_kind(id)?;
+        Ok(self.spec_of(&record))
+    }
+
+    /// One raw touch event (the viewer's mouse): {"phase", "x", "y"} or
+    /// {"phase", "touches": [[x, y], ...]}. Moves and several fingers need
+    /// the swipe/pinch capability.
+    pub fn raw_touch(&self, id: &str, b: &Json) -> Result<Json, ApiError> {
+        let phase = b.str("phase").unwrap_or("");
+        if !matches!(phase, "began" | "moved" | "ended" | "cancelled") {
+            return Err(ApiError::invalid(
+                "phase must be began, moved, ended or cancelled",
+            ));
+        }
+        let points: Vec<(f64, f64)> = match (b.get("touches"), b.num("x"), b.num("y")) {
+            (Some(t), _, _) => t
+                .as_array()
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        p.as_array().first()?.as_f64()?,
+                        p.as_array().get(1)?.as_f64()?,
+                    ))
+                })
+                .collect(),
+            (None, Some(x), Some(y)) => vec![(x, y)],
+            _ => return Err(ApiError::invalid("send x and y, or touches: [[x, y], ...]")),
+        };
+        if points.is_empty() || points.len() > 5 {
+            return Err(ApiError::invalid("1 to 5 touches"));
+        }
+        let op = if points.len() > 1 {
+            "pinch"
+        } else if phase == "moved" {
+            "swipe"
+        } else {
+            "tap"
+        };
+        let app = self.live(id, op)?;
+        for &(x, y) in &points {
+            self.check_point(id, x, y)?;
+        }
+        let line = if points.len() == 1 {
+            Self::touch(phase, points[0].0, points[0].1)
+        } else {
+            Self::touches(phase, &points)
+        };
+        app.send_events(&[line])
+            .map_err(|e| ApiError::new(409, "no_app", e))?;
+        Ok(Json::obj().set("sent", phase))
+    }
+
     /// Fail with not_supported when this device's runtime cannot do `op`.
     pub fn require_op(&self, id: &str, op: &str) -> Result<(), ApiError> {
         let (_, record) = self.device_kind(id)?;
@@ -1421,23 +1608,39 @@ impl Daemon {
         device: Option<&str>,
         engine: Option<&str>,
     ) -> Result<Json, ApiError> {
+        self.run_on(path, device, engine, None, None)
+    }
+
+    /// `sable run` with a device type and runtime: reuse a matching phone or make one.
+    pub fn run_on(
+        &self,
+        path: &Path,
+        device: Option<&str>,
+        engine: Option<&str>,
+        device_type: Option<&str>,
+        runtime_sel: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        let typed = device_type.is_some() || runtime_sel.is_some();
+        let make = |name: Option<&str>| -> Result<String, ApiError> {
+            Ok(self
+                .create_device_typed(name, runtime_sel, engine, device_type)?
+                .str("id")
+                .unwrap_or("")
+                .to_string())
+        };
         let id = match device {
             Some(sel) => match self.resolve(Some(sel)) {
                 Ok(id) => id,
-                Err(e) if e.code == "not_found" => self
-                    .create_device(Some(sel), None, engine)?
-                    .str("id")
-                    .unwrap_or("")
-                    .to_string(),
+                Err(e) if e.code == "not_found" => make(Some(sel))?,
                 Err(e) => return Err(e),
+            },
+            None if typed => match self.find_device(device_type, runtime_sel) {
+                Some(id) => id,
+                None => make(None)?,
             },
             None => match self.resolve(None) {
                 Ok(id) => id,
-                Err(e) if e.code == "not_found" => self
-                    .create_device(None, None, engine)?
-                    .str("id")
-                    .unwrap_or("")
-                    .to_string(),
+                Err(e) if e.code == "not_found" => make(None)?,
                 Err(e) => return Err(e),
             },
         };
@@ -1511,6 +1714,163 @@ pub fn encode(
                 .hint("png is exact; jpeg is smaller; raw is BGRA8 bytes, 4 per pixel, row by row"),
         ),
     }
+}
+
+/// How an image of the screen should look: inside the device frame or bare,
+/// with touch circles or not, at `k` pixels per point.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Look {
+    pub frame: bool,
+    pub touches: bool,
+    pub k: f64,
+    /// Background behind a framed JPEG (which has no transparency), RGB.
+    pub bg: [u8; 3],
+}
+
+impl Look {
+    /// From `frame=1&touches=1&scale=K` (query) or `{"frame":true,...}` (body).
+    pub fn parse(req: Option<&Request>, body: Option<&Json>) -> Result<Look, ApiError> {
+        let flag = |k: &str| {
+            body.and_then(|b| b.bool(k)).unwrap_or(false)
+                || req.is_some_and(|r| matches!(r.q(k), Some("1" | "true")))
+        };
+        let k = body
+            .and_then(|b| b.num("scale"))
+            .or_else(|| req.and_then(|r| r.q("scale")).and_then(|v| v.parse().ok()))
+            .unwrap_or(1.0);
+        if !(0.25..=3.0).contains(&k) {
+            return Err(ApiError::invalid(
+                "scale (image pixels per point) must be 0.25..3",
+            ));
+        }
+        let bg = body
+            .and_then(|b| b.str("bg"))
+            .or_else(|| req.and_then(|r| r.q("bg")))
+            .and_then(|h| {
+                let h = h.trim_start_matches('#');
+                (h.len() == 6)
+                    .then(|| u32::from_str_radix(h, 16).ok())
+                    .flatten()
+            })
+            .map(|v| [(v >> 16) as u8, (v >> 8) as u8, v as u8])
+            .unwrap_or([0x16, 0x16, 0x1a]);
+        Ok(Look {
+            frame: flag("frame"),
+            touches: flag("touches"),
+            k,
+            bg,
+        })
+    }
+    fn plain(&self) -> bool {
+        !self.frame && !self.touches && self.k == 1.0
+    }
+}
+
+/// A rendered image and where the screen sits in it (pixels).
+pub struct Picture {
+    pub bgra: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+    pub screen: (f64, f64, f64, f64),
+}
+
+/// Render the screen as `look` asks: framed or bare, touches or not.
+pub fn render(
+    spec: &crate::frame::DeviceSpec,
+    frame: &Frame,
+    look: Look,
+    touches: &[crate::frame::Touch],
+) -> Picture {
+    let touches = if look.touches { touches } else { &[] };
+    if look.frame {
+        let (bgra, w, h, l) = crate::frame::compose(
+            spec,
+            &frame.bgra,
+            frame.width,
+            frame.height,
+            touches,
+            look.k,
+        );
+        return Picture {
+            bgra,
+            w,
+            h,
+            screen: (
+                l.screen_x * look.k,
+                l.screen_y * look.k,
+                spec.width * look.k,
+                spec.height * look.k,
+            ),
+        };
+    }
+    let (pw, ph) = (
+        frame.width as f64 / frame.scale as f64,
+        frame.height as f64 / frame.scale as f64,
+    );
+    let mut c = crate::frame::Canvas::new(pw, ph, look.k);
+    c.image(
+        &frame.bgra,
+        frame.width,
+        frame.height,
+        crate::frame::RRect(0.0, 0.0, pw, ph, 0.0),
+    );
+    crate::frame::draw_touches(&mut c, touches, 0.0, 0.0);
+    Picture {
+        w: c.w,
+        h: c.h,
+        bgra: c.px,
+        screen: (0.0, 0.0, pw * look.k, ph * look.k),
+    }
+}
+
+/// Encode a screenshot: the plain case keeps the exact points image.
+pub fn encode_look(
+    spec: &crate::frame::DeviceSpec,
+    frame: &Frame,
+    look: Look,
+    touches: &[crate::frame::Touch],
+    format: &str,
+    quality: u8,
+) -> Result<(Vec<u8>, &'static str, Picture), ApiError> {
+    if look.plain() {
+        let (bytes, mime) = encode(frame, format, quality)?;
+        let (w, h) = (frame.width / frame.scale, frame.height / frame.scale);
+        return Ok((
+            bytes,
+            mime,
+            Picture {
+                bgra: Vec::new(),
+                w,
+                h,
+                screen: (0.0, 0.0, w as f64, h as f64),
+            },
+        ));
+    }
+    let p = render(spec, frame, look, touches);
+    let (bytes, mime) = match format {
+        "png" => (codec::png_from_bgra(&p.bgra, p.w, p.h), "image/png"),
+        "jpeg" | "jpg" => {
+            // JPEG has no alpha: flatten the (premultiplied) image onto bg
+            let mut flat = p.bgra.clone();
+            for px in flat.as_chunks_mut::<4>().0 {
+                let a = 255 - px[3] as u32;
+                for (c, bgc) in [(0usize, look.bg[2]), (1, look.bg[1]), (2, look.bg[0])] {
+                    px[c] = (px[c] as u32 + bgc as u32 * a / 255).min(255) as u8;
+                }
+                px[3] = 255;
+            }
+            (
+                codec::jpeg_from_bgra(&flat, p.w, p.h, quality),
+                "image/jpeg",
+            )
+        }
+        _ => {
+            return Err(ApiError::invalid(
+                "framed or touch screenshots are png or jpeg",
+            ));
+        }
+    };
+    Ok((bytes, mime, p))
 }
 
 pub fn frame_meta(frame: &Frame) -> Json {
@@ -1808,11 +2168,19 @@ fn with_screenshot(
     if want {
         let frame = d.screenshot(id)?;
         let format = body.str("format").or(req.q("format")).unwrap_or("png");
-        let (bytes, mime) = encode(&frame, format, 80)?;
+        let look = Look::parse(Some(req), Some(body))?;
+        let spec = d.spec_for(id)?;
+        let touches = d
+            .running(id)
+            .map(|a| a.recent_touches())
+            .unwrap_or_default();
+        let (bytes, mime, p) = encode_look(&spec, &frame, look, &touches, format, 80)?;
         out = out.set(
             "screenshot",
             frame_meta(&frame)
                 .set("mime", mime)
+                .set("image_width", p.w)
+                .set("image_height", p.h)
                 .set("data", codec::base64(&bytes)),
         );
     }
@@ -1858,6 +2226,35 @@ fn route(
             }
         }
         ("GET", ["v1", "runtimes"]) => ok(Json::Arr(runtime::list(&d.paths))),
+        ("GET", ["dashboard"]) => Ok(Some(Reply::Bytes(
+            "text/html; charset=utf-8",
+            DASHBOARD.as_bytes().to_vec(),
+            vec![],
+        ))),
+        ("GET", ["v1", "devicetypes"]) => ok(Json::Arr(
+            crate::devicetype::list(&d.paths)
+                .iter()
+                .map(crate::devicetype::json)
+                .collect(),
+        )),
+        ("POST", ["v1", "devicetypes", "import"]) => {
+            local_paths(req)?;
+            let b = body_json(req)?;
+            let path = b
+                .str("path")
+                .ok_or_else(|| ApiError::invalid("path is required"))?;
+            let names = crate::devicetype::import(&d.paths, Path::new(path))?;
+            ok(Json::obj().set("imported", names))
+        }
+        ("GET", ["v1", "devicetypes", name, "frame.svg"]) => {
+            let t = crate::devicetype::find(&d.paths, name)
+                .ok_or_else(|| ApiError::not_found(format!("no device type {name:?}")))?;
+            Ok(Some(Reply::Bytes(
+                "image/svg+xml",
+                crate::frame::svg(&t.spec, None).into_bytes(),
+                vec![],
+            )))
+        }
         ("POST", ["v1", "runtimes", "import"]) => {
             local_paths(req)?;
             let b = body_json(req)?;
@@ -1880,7 +2277,12 @@ fn route(
         ("GET", ["v1", "devices"]) => ok(d.list_devices()),
         ("POST", ["v1", "devices"]) => {
             let b = body_json(req)?;
-            let dev = d.create_device(b.str("name"), b.str("runtime"), b.str("engine"))?;
+            let dev = d.create_device_typed(
+                b.str("name"),
+                b.str("runtime"),
+                b.str("engine"),
+                b.str("type").or(b.str("device_type")),
+            )?;
             let dev = match b.num("scale") {
                 Some(sc) => d.set_device_scale(dev.str("id").unwrap_or(""), sc)?,
                 None => dev,
@@ -1893,7 +2295,13 @@ fn route(
             let path = b
                 .str("path")
                 .ok_or_else(|| ApiError::invalid("path is required"))?;
-            ok(d.run(Path::new(path), b.str("device"), b.str("engine"))?)
+            ok(d.run_on(
+                Path::new(path),
+                b.str("device"),
+                b.str("engine"),
+                b.str("type"),
+                b.str("runtime"),
+            )?)
         }
         (_, ["v1", "devices", sel, rest @ ..]) => {
             let id = d.resolve(Some(sel))?;
@@ -1973,26 +2381,75 @@ fn route(
                 ("POST", ["open_url"]) => ok(d.unsupported(id, "open_url")?),
                 ("GET", ["screenshot"]) => {
                     let frame = d.screenshot(id)?;
+                    let look = Look::parse(Some(req), None)?;
+                    let spec = d.spec_for(id)?;
+                    let touches = d
+                        .running(id)
+                        .map(|a| a.recent_touches())
+                        .unwrap_or_default();
                     let format = req.q("format").unwrap_or("png");
                     if format == "json" {
-                        let (bytes, mime) = encode(&frame, "png", 80)?;
+                        let (bytes, mime, p) =
+                            encode_look(&spec, &frame, look, &touches, "png", 80)?;
                         return ok(frame_meta(&frame)
                             .set("mime", mime)
+                            .set("image_width", p.w)
+                            .set("image_height", p.h)
                             .set("data", codec::base64(&bytes)));
                     }
                     let quality = req.q("quality").and_then(|q| q.parse().ok()).unwrap_or(80);
-                    let (bytes, mime) = encode(&frame, format, quality)?;
+                    let (bytes, mime, p) =
+                        encode_look(&spec, &frame, look, &touches, format, quality)?;
                     let headers = vec![
                         ("X-Sable-Frame", frame.number.to_string()),
                         ("X-Sable-Width", (frame.width / frame.scale).to_string()),
                         ("X-Sable-Height", (frame.height / frame.scale).to_string()),
                         ("X-Sable-Units", "points".to_string()),
+                        (
+                            "X-Sable-Screen-Rect",
+                            format!(
+                                "{} {} {} {}",
+                                p.screen.0, p.screen.1, p.screen.2, p.screen.3
+                            ),
+                        ),
                     ];
                     Ok(Some(Reply::Bytes(mime, bytes, headers)))
                 }
+                ("GET", ["frame"]) => {
+                    let spec = d.spec_for(id)?;
+                    let l = crate::frame::layout(&spec);
+                    ok(Json::obj()
+                        .set("device", spec.json())
+                        .set("width", l.width)
+                        .set("height", l.height)
+                        .set(
+                            "screen",
+                            Json::obj()
+                                .set("x", l.screen_x)
+                                .set("y", l.screen_y)
+                                .set("width", spec.width)
+                                .set("height", spec.height)
+                                .set("radius", l.screen_radius),
+                        )
+                        .set("units", "points"))
+                }
+                ("GET", ["frame.svg"]) => {
+                    let spec = d.spec_for(id)?;
+                    Ok(Some(Reply::Bytes(
+                        "image/svg+xml",
+                        crate::frame::svg(&spec, None).into_bytes(),
+                        vec![],
+                    )))
+                }
+                ("POST", ["touch"]) => {
+                    let b = body_json(req)?;
+                    ok(d.raw_touch(id, &b)?)
+                }
                 ("GET", ["stream"]) => {
                     let app = d.live(id, "stream")?;
-                    stream_mjpeg(&app, req, stream);
+                    let look = Look::parse(Some(req), None)?;
+                    let spec = d.spec_for(id)?;
+                    stream_mjpeg(&app, &spec, look, req, stream);
                     Ok(None)
                 }
                 ("GET", ["ws"]) => {
@@ -2032,7 +2489,62 @@ fn route(
     }
 }
 
-fn stream_mjpeg(app: &Instance, req: &Request, stream: &mut TcpStream) {
+/// Encoded images of the screen whenever it changes: a new app frame, or
+/// (with touches drawn) a finger moving or a lifted finger's circle fading.
+/// `emit` returns false to stop.
+fn live_images(
+    app: &Instance,
+    spec: &crate::frame::DeviceSpec,
+    look: Look,
+    (format, quality): (&str, u8),
+    fps: f64,
+    stop: &dyn Fn() -> bool,
+    emit: &mut dyn FnMut(Vec<u8>, u64) -> bool,
+) {
+    let (mut last_frame, mut last_seq) = (0u64, 0u64);
+    let mut was_animating = false;
+    let tick = Duration::from_secs_f64(1.0 / fps);
+    while !stop() {
+        let animating = look.touches && app.touches_animating();
+        let timeout = if animating || was_animating {
+            tick
+        } else {
+            Duration::from_millis(500)
+        };
+        let (f, s) = app.wait_change(last_frame, last_seq, timeout);
+        if app.exited().is_some() && f <= last_frame {
+            break;
+        }
+        let changed =
+            f > last_frame || (look.touches && (s > last_seq || animating || was_animating));
+        was_animating = animating;
+        last_seq = s;
+        if !changed {
+            continue;
+        }
+        let Ok(frame) = app.latest_frame() else {
+            continue;
+        };
+        last_frame = frame.number.max(f);
+        let Ok((bytes, _, _)) =
+            encode_look(spec, &frame, look, &app.live_touches(), format, quality)
+        else {
+            break;
+        };
+        if !emit(bytes, frame.number) {
+            break;
+        }
+        std::thread::sleep(tick);
+    }
+}
+
+fn stream_mjpeg(
+    app: &Instance,
+    spec: &crate::frame::DeviceSpec,
+    look: Look,
+    req: &Request,
+    stream: &mut TcpStream,
+) {
     let quality = req.q("quality").and_then(|q| q.parse().ok()).unwrap_or(70);
     let limit: u64 = req
         .q("frames")
@@ -2052,36 +2564,27 @@ fn stream_mjpeg(app: &Instance, req: &Request, stream: &mut TcpStream) {
     {
         return;
     }
-    let mut last = 0;
-    let mut sent = 0;
-    while sent < limit {
-        let n = app.wait_frames(last + 1, Duration::from_secs(5));
-        if app.exited().is_some() && n <= last {
-            break;
-        }
-        if n <= last {
-            continue;
-        }
-        let Ok(frame) = app.latest_frame() else { break };
-        last = frame.number;
-        let Ok((jpeg, _)) = encode(&frame, "jpeg", quality) else {
-            break;
-        };
-        let head = format!(
-            "--sableframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Sable-Frame: {}\r\n\r\n",
-            jpeg.len(),
-            frame.number
-        );
-        if stream.write_all(head.as_bytes()).is_err()
-            || stream.write_all(&jpeg).is_err()
-            || stream.write_all(b"\r\n").is_err()
-            || stream.flush().is_err()
-        {
-            break;
-        }
-        sent += 1;
-        std::thread::sleep(Duration::from_secs_f64(1.0 / fps));
-    }
+    let mut sent = 0u64;
+    live_images(
+        app,
+        spec,
+        look,
+        ("jpeg", quality),
+        fps,
+        &|| false,
+        &mut |jpeg, n| {
+            let head = format!(
+                "--sableframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Sable-Frame: {n}\r\n\r\n",
+                jpeg.len()
+            );
+            let ok = stream.write_all(head.as_bytes()).is_ok()
+                && stream.write_all(&jpeg).is_ok()
+                && stream.write_all(b"\r\n").is_ok()
+                && stream.flush().is_ok();
+            sent += 1;
+            ok && sent < limit
+        },
+    );
 }
 
 fn follow_logs(path: &Path, initial: &str, stream: &mut TcpStream) {
@@ -2215,33 +2718,32 @@ fn websocket(
             closed.store(true, std::sync::atomic::Ordering::SeqCst);
         });
     }
-    let mut last = 0;
-    while !closed.load(std::sync::atomic::Ordering::SeqCst) {
-        let n = app.wait_frames(last + 1, Duration::from_millis(500));
-        if app.exited().is_some() && n <= last {
-            let _ = ws_send(
-                &writer,
-                0x1,
-                Json::obj()
-                    .set("type", "exit")
-                    .set("status", app.exited())
-                    .to_string()
-                    .as_bytes(),
-            );
-            break;
-        }
-        if n <= last {
-            continue;
-        }
-        let Ok(frame) = app.latest_frame() else { break };
-        last = frame.number;
-        let (bytes, _) = encode(&frame, format, quality)?;
-        if ws_send(&writer, 0x2, &bytes).is_err() {
-            break;
-        }
+    let look = Look::parse(Some(req), None)?;
+    let spec = d.spec_for(id)?;
+    let stop = || closed.load(std::sync::atomic::Ordering::SeqCst);
+    live_images(
+        app,
+        &spec,
+        look,
+        (format, quality),
+        30.0,
+        &stop,
+        &mut |bytes, _| ws_send(&writer, 0x2, &bytes).is_ok(),
+    );
+    if let Some(status) = app.exited() {
+        let _ = ws_send(
+            &writer,
+            0x1,
+            Json::obj()
+                .set("type", "exit")
+                .set("status", status)
+                .to_string()
+                .as_bytes(),
+        );
     }
     let _ = ws_send(&writer, 0x8, &[]);
     Ok(())
 }
 
 const VIEWER: &str = include_str!("viewer.html");
+const DASHBOARD: &str = include_str!("dashboard.html");

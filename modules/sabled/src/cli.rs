@@ -1,5 +1,6 @@
 //! The `sable` command line for devices and apps. It talks to `sabled` over
 //! HTTP and starts it in the background when it is not running.
+use crate::codec;
 use crate::error::ApiError;
 use crate::http;
 use crate::json::Json;
@@ -18,17 +19,20 @@ imported, real apps launch on Linux arm64 but do not render yet
 Quick start:
   sable demo                          run the bundled example app (FirstFrame)
   sable run MyApp.app                 create/boot a device, install, launch (.app, .zip, .ipa)
+                                      [--type 'iPhone 17 Pro'] [--runtime 'iOS 27.2']
   sable screenshot shot.png           the screen, in points
   sable tap 100 400                   touch at (x, y) in points
   sable logs -f                       the app's output
 
 Devices and apps:
-  sable device ls | create [NAME] [--runtime ID] [--engine E] [--scale 1|3] | boot D | shutdown D | rm D
+  sable device ls | create [NAME] [--type 'iPhone 17 Pro'] [--runtime 'iOS 27.2'] [--scale 1|3] | boot D | shutdown D | rm D
+  sable devicetype ls | import DIR             device types from your Xcode data (screen, frame art)
   sable app install PATH | ls | launch BUNDLE_ID | terminate [BUNDLE_ID] | uninstall BUNDLE_ID
   sable tap X Y [--output shot.png] | long-press X Y [MS] | swipe X1 Y1 X2 Y2 [--duration MS]
   sable pinch X Y SCALE [--duration MS] | type TEXT | key KEY | button home|lock | rotate ORIENTATION | open-url URL
-  sable screenshot [FILE|-] [--format png|jpeg|raw]
-  sable stream [--output FILE|-] [--frames N]   MJPEG; without --output, prints the URLs
+  sable screenshot [FILE|-] [--format png|jpeg|raw] [--frame] [--touches] [--scale K]
+  sable frame [--type NAME] [--output FILE.svg|FILE.png]   the original device-frame drawing
+  sable stream [--output FILE|-] [--frames N] [--frame] [--touches]   MJPEG; without --output, prints the URLs
   sable logs [-f] [--tail N] [--all]          since the latest launch (--all: every launch)
 
 Runtimes (Apple's runtime is never shipped by Sable; you import your own):
@@ -51,6 +55,9 @@ Exit status: 0 ok, 1 error, 2 usage, 3 not supported by this runtime yet.";
 
 const PRODUCT: &[&str] = &[
     "demo",
+    "devicetype",
+    "devicetypes",
+    "frame",
     "docs",
     "runtime",
     "runtimes",
@@ -129,6 +136,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--agent",
     "--device-type",
     "--scale",
+    "--type",
     "--host-libs",
     "--dyld-cache",
     "--quality",
@@ -137,6 +145,9 @@ const VALUE_FLAGS: &[&str] = &[
 ];
 
 const SWITCHES: &[&str] = &[
+    "frame",
+    "touches",
+    "svg",
     "reference",
     "accept-apple-license",
     "with-apps",
@@ -452,11 +463,25 @@ pub fn run_app_json(
     device: Option<&str>,
     engine: Option<&str>,
 ) -> Result<(Json, String), ApiError> {
+    run_app_typed(paths, app, device, engine, None, None)
+}
+
+/// `run_app_json` with a device type ("iPhone 17 Pro") and runtime ("iOS 27.2").
+pub fn run_app_typed(
+    paths: &Paths,
+    app: &Path,
+    device: Option<&str>,
+    engine: Option<&str>,
+    device_type: Option<&str>,
+    runtime: Option<&str>,
+) -> Result<(Json, String), ApiError> {
     let c = Client::connect(paths, true)?;
     let body = Json::obj()
         .set("path", abs(&app.display().to_string()))
         .set("device", device)
-        .set("engine", engine);
+        .set("engine", engine)
+        .set("type", device_type)
+        .set("runtime", runtime);
     let v = c.call("POST", "/v1/run", Some(body))?;
     Ok((v, c.addr))
 }
@@ -601,6 +626,21 @@ pub fn dispatch(args: &[String]) -> i32 {
             if e.code == "not_supported" { 3 } else { 1 }
         }
     }
+}
+
+/// `&frame=1&touches=1&scale=K` from --frame, --touches, --scale.
+fn look_query(o: &Opts) -> String {
+    let mut q = String::new();
+    if o.switches.iter().any(|s| s == "frame") {
+        q.push_str("&frame=1");
+    }
+    if o.switches.iter().any(|s| s == "touches") {
+        q.push_str("&touches=1");
+    }
+    if let Some(k) = o.flags.get("scale") {
+        q.push_str(&format!("&scale={}", http::percent_encode(k)));
+    }
+    q
 }
 
 fn arg<'a>(o: &'a Opts, i: usize, what: &str) -> Result<&'a str, Fail> {
@@ -872,6 +912,7 @@ fn run(o: &Opts) -> Result<(), Fail> {
                             o.pos.get(2).cloned().or(o.flags.get("name").cloned()),
                         )
                         .set("runtime", o.flags.get("runtime").cloned())
+                        .set("type", o.flags.get("type").cloned())
                         .set("engine", o.flags.get("engine").cloned())
                         .set(
                             "scale",
@@ -1012,6 +1053,79 @@ fn run(o: &Opts) -> Result<(), Fail> {
             }
             Ok(())
         }
+        "devicetype" | "devicetypes" => match sub.unwrap_or("ls") {
+            "ls" | "list" => {
+                let types = crate::devicetype::list(&paths);
+                let v = Json::Arr(types.iter().map(crate::devicetype::json).collect());
+                out(o, &v, |_| {
+                    if types.is_empty() {
+                        return "no device types yet: they come with `sable runtime import` on a Mac, or `sable devicetype import DIR`".into();
+                    }
+                    types
+                        .iter()
+                        .map(|t| {
+                            let s = &t.spec;
+                            format!(
+                                "{:<36} {:>4}x{:<4} @{}x  {:<15} iOS {}+",
+                                t.name,
+                                s.width,
+                                s.height,
+                                s.scale,
+                                format!("{:?}", s.cutout).to_lowercase(),
+                                t.min_runtime.as_deref().unwrap_or("?")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                Ok(())
+            }
+            "import" => {
+                let src = arg(o, 2, "a NAME.simdevicetype or a directory of them")?;
+                let names = crate::devicetype::import(&paths, Path::new(src))?;
+                let v = Json::obj().set("imported", names.clone());
+                out(o, &v, |_| format!("imported {} device types", names.len()));
+                Ok(())
+            }
+            other => Err(Fail::Usage(format!("unknown devicetype command {other}"))),
+        },
+        "frame" => {
+            // The original device-frame drawing for a type, as SVG (default) or PNG.
+            let spec = match o.flags.get("type") {
+                Some(t) => {
+                    crate::devicetype::find(&paths, t)
+                        .ok_or_else(|| {
+                            ApiError::not_found(format!("no device type {t:?}"))
+                                .hint("`sable devicetype ls` lists them")
+                        })?
+                        .spec
+                }
+                None => crate::frame::DeviceSpec::generic("Sable profile", 390.0, 844.0, 40.0),
+            };
+            let output = o.flags.get("output").cloned().unwrap_or_else(|| "-".into());
+            if output.ends_with(".png") {
+                let k = o
+                    .flags
+                    .get("scale")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2.0);
+                let (sw, sh) = (spec.width.ceil() as usize, spec.height.ceil() as usize);
+                let black = [0u8, 0, 0, 255].repeat(sw * sh);
+                let (px, w, h, _) = crate::frame::compose(&spec, &black, sw, sh, &[], k);
+                std::fs::write(&output, codec::png_from_bgra(&px, w, h))
+                    .map_err(ApiError::internal)?;
+                println!("{output}: {w}x{h} ({} at {k} px/pt)", spec.name);
+            } else {
+                let svg = crate::frame::svg(&spec, None);
+                if output == "-" {
+                    print!("{svg}");
+                } else {
+                    std::fs::write(&output, svg).map_err(ApiError::internal)?;
+                    println!("{output}: {}", spec.name);
+                }
+            }
+            Ok(())
+        }
         "demo" => {
             let app = demo_app(&paths)?;
             let (v, addr) = run_app_json(
@@ -1032,11 +1146,13 @@ fn run(o: &Opts) -> Result<(), Fail> {
             let path = o.pos.get(1).ok_or_else(|| {
                 Fail::Usage("missing the app path (.app, .zip or .ipa); `sable demo` runs the bundled example".into())
             })?;
-            let (v, addr) = run_app_json(
+            let (v, addr) = run_app_typed(
                 &paths,
                 Path::new(path),
                 o.device.as_deref(),
                 o.flags.get("engine").map(String::as_str),
+                o.flags.get("type").map(String::as_str),
+                o.flags.get("runtime").map(String::as_str),
             )?;
             out(o, &v, |v| run_summary(v, &addr));
             Ok(())
@@ -1164,7 +1280,11 @@ fn run(o: &Opts) -> Result<(), Fail> {
             });
             let resp = c.raw(
                 "GET",
-                &format!("{}/screenshot?format={format}", dev_path(&o2)),
+                &format!(
+                    "{}/screenshot?format={format}{}",
+                    dev_path(&o2),
+                    look_query(o)
+                ),
                 "",
                 &[],
                 None,
@@ -1241,6 +1361,11 @@ fn run(o: &Opts) -> Result<(), Fail> {
                         String::new()
                     } else {
                         format!("?frames={frames}")
+                    };
+                    let q = if q.is_empty() {
+                        format!("?x=1{}", look_query(o))
+                    } else {
+                        format!("{q}{}", look_query(o))
                     };
                     let resp = c.raw("GET", &format!("{base}/stream{q}"), "", &[], None)?;
                     if resp.status >= 400 {

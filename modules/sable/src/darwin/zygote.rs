@@ -396,7 +396,11 @@ pub fn find_symbol(suffix: &str, name: &str) -> Option<u64> {
         space
             .regions
             .iter()
-            .filter(|(_, r)| r.path.as_deref().is_some_and(|p| p.ends_with(suffix)))
+            .filter(|(_, r)| {
+                r.path
+                    .as_deref()
+                    .is_some_and(|p| image_path_matches(p, suffix))
+            })
             .map(|(a, _)| *a)
             .collect()
     };
@@ -448,6 +452,17 @@ pub fn find_symbol(suffix: &str, name: &str) -> Option<u64> {
         }
     }
     None
+}
+
+/// A mapping's file is the image named by `suffix`: a file path, or one of
+/// Sable's embedded host libraries, whose memfd reads back as
+/// `/memfd:sable-NAME (deleted)` (darwin/hostlibs.rs).
+fn image_path_matches(path: &str, suffix: &str) -> bool {
+    path.ends_with(suffix)
+        || path
+            .strip_prefix("/memfd:sable-")
+            .and_then(|p| p.strip_suffix(" (deleted)"))
+            .is_some_and(|name| suffix.strip_prefix('/') == Some(name))
 }
 
 /// Read a u32 that may be unmapped: process_vm_readv on ourselves fails
