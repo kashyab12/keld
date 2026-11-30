@@ -722,8 +722,65 @@ static void sable_glass_shape(CALayer *shape) {
     shape.shadowRadius = 8;
     shape.shadowOffset = CGSizeMake(0, 2);
 }
+// Glass shapes SwiftUI and UIKit draw as SDF elements with their own frames
+// (a search field, a floating button): the SDF layer holding them is not
+// drawn, so each gets a companion layer behind it in the backdrop that hosts
+// the glass, with the element's frame and corners and the same glass look.
+// Synced before every render (a few elements per screen).
+static NSHashTable *sable_sdf_elements;
+static const char sable_companion_key = 0;
+static id (*sable_element_init_orig)(id, SEL);
+static id sable_element_init(__attribute__((ns_consumed)) id self, SEL _cmd) __attribute__((ns_returns_retained));
+static id sable_element_init(__attribute__((ns_consumed)) id self, SEL _cmd) {
+    id r = sable_element_init_orig(self, _cmd);
+    if (r) @synchronized(sable_sdf_elements) { [sable_sdf_elements addObject:r]; }
+    return r;
+}
+static void sable_glass_sync(void) {
+    if (sable_glass_off || !sable_sdf_elements) return;
+    NSArray *elements;
+    @synchronized(sable_sdf_elements) { elements = sable_sdf_elements.allObjects; }
+    if (!elements.count) return;
+    Class backdrop = objc_getClass("CABackdropLayer");
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer *e in elements) {
+        CALayer *companion = objc_getAssociatedObject(e, &sable_companion_key);
+        CALayer *host = nil;
+        for (CALayer *l = e.superlayer; l; l = l.superlayer)
+            if ([l isKindOfClass:backdrop]) { host = l; break; }
+        BOOL matched = [e animationForKey:@"match-bounds"] != nil;
+        CGRect r = host ? [e convertRect:e.bounds toLayer:host] : CGRectNull;
+        if (!host || matched || CGRectIsEmpty(r) || e.hidden || e.opacity <= 0) {
+            if (companion) companion.hidden = YES;
+            continue;
+        }
+        if (!companion || companion.superlayer != host) {
+            [companion removeFromSuperlayer];
+            companion = [CALayer layer];
+            objc_setAssociatedObject(e, &sable_companion_key, companion, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [host insertSublayer:companion atIndex:0];
+        }
+        companion.hidden = NO;
+        companion.frame = r;
+        companion.cornerRadius = e.cornerRadius;
+        sable_glass_shape(companion);
+    }
+    [CATransaction commit];
+}
+
 static void sable_glass_fallback(void) {
     if (getenv("SABLE_VDISPLAY") || getenv("SABLE_GLASS_OFF")) { sable_glass_off = YES; return; }
+    sable_sdf_elements = [NSHashTable weakObjectsHashTable];
+    {
+        Class element = objc_getClass("CASDFElementLayer");
+        Method in = element ? class_getInstanceMethod(element, @selector(init)) : NULL;
+        if (in) {
+            sable_element_init_orig = (id (*)(id, SEL))method_getImplementation(in);
+            class_addMethod(element, @selector(init), (IMP)sable_element_init, method_getTypeEncoding(in)) ||
+                (method_setImplementation(class_getInstanceMethod(element, @selector(init)), (IMP)sable_element_init), YES);
+        }
+    }
     // filters on any layer
     Method m = class_getInstanceMethod(CALayer.class, @selector(setFilters:));
     __block void (*set_filters)(id, SEL, NSArray *) = (void (*)(id, SEL, NSArray *))method_getImplementation(m);
@@ -1545,6 +1602,7 @@ static void sable_dump_display(UIWindow *w);
 static void sable_render(void) {
     UIWindow *win = sable_key_window();
     if (!win) return;
+    sable_glass_sync();
     double scale = sable_device().scale;
     if (!sable_ctx) {
         sable_w = (size_t)sable_device().pw;
