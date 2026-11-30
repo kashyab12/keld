@@ -762,9 +762,9 @@ impl Instance {
             let n = self.frames();
             let slot = n.checked_sub(1)? % ring.slots;
             let tag = ring.tag(slot).ok()?;
-            let (_, _, _, orientation) = ring.geometry(slot).ok()?;
+            let (width, height, _, orientation) = ring.geometry(slot).ok()?;
             if tag >= n && ring.tag(slot).ok()? == tag {
-                return Some(orientation);
+                return (matches!(orientation, 3 | 4) == (width > height)).then_some(orientation);
             }
         }
         None

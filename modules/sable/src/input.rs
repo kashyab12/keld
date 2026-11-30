@@ -197,8 +197,7 @@ impl P<'_> {
 
 /// Parse one input line, with touch coordinates bounded by a `width` x
 /// `height` (points) screen.
-#[cfg(test)]
-fn parse(line: &str, width: f64, height: f64) -> Result<Input> {
+pub fn parse(line: &str, width: f64, height: f64) -> Result<Input> {
     parse_with_receipt(line, width, height).map(|(event, _)| event)
 }
 
