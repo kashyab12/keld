@@ -30,6 +30,7 @@ pub mod loader;
 pub mod mach;
 pub mod mem;
 pub mod names;
+pub mod prof;
 pub mod services;
 pub mod socket;
 pub mod sys;
@@ -238,6 +239,7 @@ pub fn write_inventory() {
 }
 
 pub fn exit(code: i32) -> ! {
+    prof::dump("exit");
     write_inventory();
     unsafe { sys::_exit(code) }
 }
@@ -245,6 +247,22 @@ pub fn exit(code: i32) -> ! {
 /// Called from the signal trampoline with host TLS restored. Returns the
 /// thread pointer to restore for the guest.
 pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64) -> u64 {
+    if sig == sys::SIGPROF {
+        let st = CUR.with(|t| {
+            t.try_borrow()
+                .map(|t| {
+                    (
+                        t.port != 0,
+                        t.in_call.then_some((t.call, t.call_pc)),
+                        if t.in_call { t.call_fp } else { frame.x(29) },
+                        t.stack,
+                    )
+                })
+                .unwrap_or((true, Some((0, 0)), 0, (0, 0)))
+        });
+        prof::sample(frame.pc(), st.1, st.0, st.2, st.3);
+        return guest_tp;
+    }
     if sig == sys::SIGUSR2 {
         // thread_get_state sample: guest registers, or the call this thread is blocked in
         let tid = unsafe { sys::gettid() };
@@ -394,6 +412,7 @@ pub fn rd_bytes(addr: u64, len: usize) -> &'static [u8] {
 
 /// `sable sim [--root DIR] [--trace] EXE [ARGS...]`
 pub fn main(args: &[String]) -> i32 {
+    prof::start();
     let mut root = std::env::var("SABLE_SIM_ROOT").unwrap_or_default();
     let mut trace = std::env::var("SABLE_TRACE").is_ok_and(|v| v == "1");
     let mut agent_lib: Option<String> = None;

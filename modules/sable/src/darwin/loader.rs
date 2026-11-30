@@ -198,6 +198,7 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     // only those may make real Linux syscalls.
     trap::install_altstack();
     trap::install_handlers();
+    super::prof::arm();
     if std::env::var("SABLE_SECCOMP").as_deref() != Ok("off") {
         trap::install_seccomp()?;
     }
@@ -362,6 +363,7 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     regs.pc = boot;
     regs.tpidr = tsd;
     crate::trace!("entering dyld_sim");
+    super::prof::mark("enter dyld_sim");
     trap::enter(&regs)
 }
 

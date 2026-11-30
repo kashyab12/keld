@@ -64,6 +64,10 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64) -> Ret {
     let opts = opts.as_ref();
     let mut st = STATE.lock().unwrap();
     st.presented += 1;
+    if st.presented == 1 {
+        super::prof::mark("first frame");
+        super::prof::dump("first frame");
+    }
     let n = st.presented;
     if let (Some(path), Some(notify)) = (
         opts.and_then(|o| o.ring.clone()),
@@ -175,7 +179,15 @@ pub fn call(n: u64, frame: &mut Frame) -> Ret {
         0 => present(a[0], a[1], a[2], a[3]),
         1 => wait_event(a[0], frame),
         2 => {
-            log(&format!("agent: {}", read_cstr(a[0])));
+            if super::prof::TIMING.load(std::sync::atomic::Ordering::Relaxed) {
+                log(&format!(
+                    "agent: +{:.1} ms {}",
+                    super::prof::elapsed_ms(),
+                    read_cstr(a[0])
+                ));
+            } else {
+                log(&format!("agent: {}", read_cstr(a[0])));
+            }
             Ret::Raw(0)
         }
         _ => Ret::Raw(u64::MAX),

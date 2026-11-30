@@ -152,6 +152,7 @@ pub fn install_altstack() {
             sys::sigaltstack(&ss, std::ptr::null_mut()) == 0,
             "sigaltstack failed"
         );
+        super::prof::arm_thread();
     }
 }
 
@@ -165,13 +166,14 @@ pub fn install_handlers() {
         sys::SIGFPE,
         sys::SIGUSR1,
         sys::SIGUSR2,
+        sys::SIGPROF,
     ] {
         let act = SigAction {
             handler: sable_darwin_signal as *const () as usize,
             mask: [0; 16],
             flags: (sys::SA_SIGINFO
                 | sys::SA_ONSTACK
-                | if sig == sys::SIGUSR1 || sig == sys::SIGUSR2 {
+                | if sig == sys::SIGUSR1 || sig == sys::SIGUSR2 || sig == sys::SIGPROF {
                     sys::SA_RESTART
                 } else {
                     0

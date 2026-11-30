@@ -383,6 +383,14 @@ fn call_inner(i: usize, name: &str, a: &[u64; 8], sarg: u64, frame: &mut Frame) 
             wr32(errno_addr(), 45);
             Ret::Raw(if name == "opendir" { 0 } else { u64::MAX })
         }
+        "notifyMonitorOfDyldBeforeInitializers" => {
+            super::prof::mark("dyld: before initializers");
+            Ret::Raw(0)
+        }
+        "notifyMonitorOfMainCalled" => {
+            super::prof::mark("dyld: main");
+            Ret::Raw(0)
+        }
         // notifications and registrations: success, nothing to do
         _ => Ret::Raw(0),
     }
