@@ -274,6 +274,55 @@ def special_cases(rng, out):
              for w, rm in kernel]
         add(k, 'simd_int_kernel')
 
+    # FP vector forms translated natively (translate/fpv_native.rs), with
+    # lanes weighted to normals, ties, conversion bounds and edges, and the
+    # FPCR rounding mode varied (FRINTX/FRINTI use it).
+    s_ints = [0x3f000000, 0xbf000000, 0x3fc00000, 0xbfc00000, 0x40200000, 0xc0200000, 0x4effffff, 0x4f000000,
+              0xcf000000, 0xceffffff, 0x4f7fffff, 0x4f800000, 0xbf7fffff, 0xbf800000, 0x3f7fffff, 0x80000000]
+
+    def lane32():
+        k = rng.randrange(4)
+        if k == 0:
+            return rng.choice(oracle.S_EDGES)
+        if k == 1:
+            return rng.choice(s_ints)
+        return rng.getrandbits(1) << 31 | rng.randrange(100, 160) << 23 | rng.getrandbits(23)
+
+    def lane64():
+        k = rng.randrange(3)
+        if k == 0:
+            return rng.choice(oracle.D_EDGES)
+        return rng.getrandbits(1) << 63 | rng.randrange(900, 1150) << 52 | rng.getrandbits(52)
+
+    def fpv(double):
+        if double:
+            return lane64() | lane64() << 64
+        return sum(lane32() << (32 * i) for i in range(4))
+    fp_words = []
+    for _ in range(50):
+        q, sz = rng.randrange(2), rng.randrange(2)
+        sz = sz if q else 0
+        for base in (0x0e20cc00, 0x0ea0cc00, 0x0e20e400, 0x2e20e400, 0x2ea0e400,  # FMLA/FMLS, FCMEQ/GE/GT
+                     0x0ea0c800, 0x2ea0c800, 0x0ea0d800, 0x2ea0d800, 0x0ea0e800,  # FCM* #0
+                     0x0e218800, 0x0e219800, 0x0ea18800, 0x0ea19800, 0x2e219800, 0x2ea19800, 0x2e218800,  # FRINT*
+                     0x0ea1b800, 0x2ea1b800):  # FCVTZS/FCVTZU
+            fp_words.append((regs(base | q << 30 | sz << 22, base & 0x0e200400 == 0x0e200400), sz))
+        for op in (0x1000, 0x5000, 0x9000):  # FMLA/FMLS/FMUL by element, vector and scalar
+            h, l, mm = rng.randrange(2), rng.randrange(2), rng.randrange(32)
+            for scalar in (0, 1):
+                d = rng.randrange(2) if (q or scalar) else 0
+                w = (0x5f800000 if scalar else 0x0f800000 | q << 30) | d << 22 | op | h << 11 | (0 if d else l << 21) | mm << 16
+                fp_words.append((w | r5() | r5() << 5, d))
+    for w, double in fp_words:
+        add([w], 'simd_fp_native')
+        c = out[-1]
+        c['v'] = [fpv(double) for _ in range(32)]
+        c['fpcr'] = rng.randrange(4) << 22 if rng.randrange(3) == 0 else 0
+    for _ in range(100):
+        rt = rng.choice([0, 1, 5, 20, 29, 30])
+        add([0xd50b7420 | rt], 'dc_zva')
+        out[-1]['x'][rt] = DATA + rng.randrange(0, 448)
+
     # The SwiftUI sequence that exposed a bug: three tagged LDPs and a tagged
     # LDR off x4 (tag in bits 63:62), stores to the stack, register moves.
     swift = [0xa9416497, 0xa942709a, 0xa9432089, 0xa90027e8, 0xf940209b, 0xaa1703e0, 0xaa1303e1,

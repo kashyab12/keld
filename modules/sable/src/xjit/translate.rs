@@ -10,6 +10,7 @@ use super::{
 /// Guest register -> host register. Index 0-30 = X0-X30, 31 = SP.
 /// Chosen from register-operand frequency in the iOS frameworks (docs/xjit.md).
 mod fp_native;
+mod fpv_native;
 mod int_native;
 
 pub(crate) const MAP: [(u8, u8); 3] = [(0, x86::RBX), (1, x86::RSI), (31, x86::R14)];
@@ -1947,6 +1948,20 @@ impl Tr<'_> {
             self.get(RAX, (w & 31) as u8, false, true);
             self.a.mov_mr(true, Mem::base(RBP, OFF_TPIDR), RAX);
             self.flags_live = live;
+            return false;
+        }
+        if w & 0xffff_ffe0 == 0xd50b_7420 && w & 31 != 31 {
+            // DC ZVA: zero the 64-byte block (DCZID_EL0 says 64)
+            let base = self.base_reg((w & 31) as u8, R11);
+            self.a.mov_rr(true, RAX, base);
+            self.a.alu_ri(Alu::And, true, RAX, -64);
+            self.a.sse(Some(0x66), &[0xef], 0, Rm::Reg(0)); // PXOR xmm0
+            for i in 0..4 {
+                let m = self.gmem(RAX, 16 * i);
+                self.a.movdqu_store(m, 0);
+            }
+            // a tagged address is redone by the TBI retry (see load_store)
+            self.last_put = None;
             return false;
         }
         if w == 0xd500_401f {

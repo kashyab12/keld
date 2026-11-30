@@ -21,11 +21,11 @@ fn vlane(n: u32, byte: u32) -> Mem {
 }
 
 impl Tr<'_> {
-    fn vload(&mut self, x: u8, n: u32) {
+    pub(super) fn vload(&mut self, x: u8, n: u32) {
         self.a.movdqu_load(x, vreg(n));
     }
     /// Store a whole vector result; Q = 0 zeroes the upper 64 bits.
-    fn vstore(&mut self, d: u32, x: u8, q: bool) {
+    pub(super) fn vstore(&mut self, d: u32, x: u8, q: bool) {
         if q {
             self.a.movdqu_store(vreg(d), x);
         } else {
@@ -34,7 +34,7 @@ impl Tr<'_> {
         }
     }
     /// Load the low element (S or D) of Vn, zeroing the rest of the xmm.
-    fn sload(&mut self, x: u8, n: u32, double: bool) {
+    pub(super) fn sload(&mut self, x: u8, n: u32, double: bool) {
         if double {
             self.a.movq_load(x, vreg(n));
         } else {
@@ -47,7 +47,7 @@ impl Tr<'_> {
         self.a.mov_mi32(true, vlane(d, 8), 0);
     }
     /// Emit `body`; if it jumps to the returned slow label, run the exact helper.
-    fn with_slow(&mut self, body: impl FnOnce(&mut Self) -> Vec<usize>) {
+    pub(super) fn with_slow(&mut self, body: impl FnOnce(&mut Self) -> Vec<usize>) {
         let slow_jumps = body(self);
         let done = self.a.jmp32();
         let slow = self.a.len();
@@ -60,7 +60,7 @@ impl Tr<'_> {
         self.flags_live = false;
     }
     /// JP to slow path if any of `lanes` (mask) in xmm `x` is NaN.
-    fn nan_check_scalar(&mut self, x: u8, double: bool) -> usize {
+    pub(super) fn nan_check_scalar(&mut self, x: u8, double: bool) -> usize {
         if double {
             self.a.sse(P66, &[0x2e], x, Rm::Reg(x)); // UCOMISD x, x
         } else {
@@ -68,7 +68,7 @@ impl Tr<'_> {
         }
         self.a.jcc32(cc::P)
     }
-    fn nan_check_vector(&mut self, x: u8, double: bool, lanes_mask: i32) -> usize {
+    pub(super) fn nan_check_vector(&mut self, x: u8, double: bool, lanes_mask: i32) -> usize {
         // X2 = unordered(x, x); EAX = movemask; any bit -> slow.
         self.a.sse(None, &[0x28], X2, Rm::Reg(x)); // MOVAPS X2, x
         if double {
@@ -84,7 +84,7 @@ impl Tr<'_> {
 
     /// Jump to slow if 0 < |lane| <= min normal in any lane of xmm `x`: Arm
     /// detects underflow before rounding, x86 after, so only there can UFC differ.
-    fn tiny_check(&mut self, x: u8, double: bool, lanes: u32) -> usize {
+    pub(super) fn tiny_check(&mut self, x: u8, double: bool, lanes: u32) -> usize {
         if lanes == 1 {
             if double {
                 self.a.movq_rx(RAX, x);
@@ -138,7 +138,7 @@ impl Tr<'_> {
 
     /// Returns false if `w` has no native translation (caller uses the helper).
     pub(super) fn simd_fp_native(&mut self, w: u32, live: bool) -> bool {
-        if self.int_native(w) {
+        if self.int_native(w) || self.fpv_native(w) {
             return true;
         }
         if w & 0x5f00_0000 == 0x1e00_0000 && w & (1 << 21) != 0 {
