@@ -470,6 +470,14 @@ Swift interfaces (about a minute for SwiftUI on this Mac).
   which follows builds started anywhere (`--watch`, MCP, other clients) and
   then streams the running app's log.
 
+## Popular open-source apps
+
+Six widely used apps (IceCubesApp, NetNewsWire, mastodon-ios, wikipedia-ios, Pocket Casts,
+DuckDuckGo) are the next build corpus: IceCubesApp builds, NetNewsWire compiles and links, and the
+rest stop at the gaps listed with each in
+[evidence/build/COMPAT.md](../evidence/build/COMPAT.md), most often packages that rely on Xcode's
+implicit resource rules.
+
 ## Running what you built
 
 - `sable build --run [-d PHONE] [--type T] [--ios V] [--engine E]` builds,
