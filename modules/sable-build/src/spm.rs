@@ -140,7 +140,7 @@ fn package_resolved(input: &Input) -> Option<PathBuf> {
 }
 
 /// Common `swift build` arguments for the iOS simulator.
-fn swift_build_args(env: &Env, scratch: &Path) -> Vec<String> {
+fn swift_build_args(env: &Env, scratch: &Path, whole_module: bool) -> Vec<String> {
     let mut a = vec![
         "build".to_string(),
         "--build-system".into(),
@@ -172,20 +172,25 @@ fn swift_build_args(env: &Env, scratch: &Path) -> Vec<String> {
         "-Xcc".into(),
         env.sdk.clang_resource.display().to_string(),
     ];
-    // Packages compile whole-module (one frontend per module, object files
-    // per source on several threads), not file by file: every frontend job
-    // loads the SDK's modules again, which made per-file builds of nine
-    // packages cost 128 CPU-seconds against 29 (SimpleLogin, Graviton).
-    // Package sources rarely change between builds; a changed package
-    // rebuilds its whole module.
-    a.extend([
-        "-Xswiftc".into(),
-        "-wmo".into(),
-        "-Xswiftc".into(),
-        "-num-threads".into(),
-        "-Xswiftc".into(),
-        env.jobs.clamp(2, 8).to_string(),
-    ]);
+    // Mostly remote packages compile whole-module (one frontend per module,
+    // object files per source on several threads), not file by file: each
+    // frontend job loads the SDK's modules again, and nine independent
+    // packages cost 128 CPU-seconds per file against 29 whole-module
+    // (SimpleLogin, Graviton: 9.8 s -> 4.5 s). They are dependencies nobody
+    // edits. Local packages are part of the app and often a chain of modules,
+    // where whole-module type checking (one thread per module) lengthens the
+    // critical path (Hackers: 11.3 s per file, 22.9 s whole-module), so they
+    // compile file by file as Xcode compiles them.
+    if whole_module {
+        a.extend([
+            "-Xswiftc".into(),
+            "-wmo".into(),
+            "-Xswiftc".into(),
+            "-num-threads".into(),
+            "-Xswiftc".into(),
+            env.jobs.clamp(2, 8).to_string(),
+        ]);
+    }
     // Share the SDK module cache with the app's own compiles (SwiftUI's
     // interfaces are compiled once per SDK and toolchain, not per build).
     a.extend([
@@ -548,7 +553,11 @@ pub fn build_for_xcode(
     // Up to date when the wrapper (packages, versions, flags) is unchanged and
     // no local package file changed since the last successful package build.
     let args = {
-        let mut a = swift_build_args(env, &scratch);
+        let remote = deps
+            .values()
+            .filter(|l| l.starts_with(".package(url"))
+            .count();
+        let mut a = swift_build_args(env, &scratch, remote * 2 > deps.len());
         a.push("--target".into());
         a.push("SableDeps".into());
         a
@@ -785,7 +794,7 @@ pub fn build_package_app(
         };
         let scratch = derived.join("SourcePackages/build");
         log.step(format!("  swift build (native): target {exe}"));
-        let mut args = swift_build_args(&env, &scratch);
+        let mut args = swift_build_args(&env, &scratch, false);
         args.push("--target".into());
         args.push(exe.clone());
         swift_build(&env, dir, args)?;
