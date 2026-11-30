@@ -21,13 +21,14 @@ Loop:
 1. `start_phone` (CLI: `sable device create` / `boot`; `sable run APP` does steps 1-3).
 2. `install_app {path}`: a path *on the Sable host* to an `.app`, or a `.zip`/`.ipa` holding one. Note the returned `bundle_id`.
 3. `launch_app {bundle_id}`: returns after the first frame, with a screenshot.
-4. Look, act, look: `tap {x, y}` and `long_press` return a fresh screenshot. Use `screenshot` when you need one without acting.
+4. Look, act, look: `tap`, `long_press`, `swipe`, `pinch`, `type_text`, `press_key` and `press_button` return a fresh screenshot. Use `screenshot` when you need one without acting. Tap a text field before `type_text`.
 5. `get_logs` when the app misbehaves or exits.
 
 Conventions:
 
 - **Points.** Screenshots are 1 pixel per point, origin top-left. Pass the
-  pixel coordinates you see straight to `tap`. The profile screen is 390x844.
+  pixel coordinates you see straight to `tap`. The profile screen is 390x844;
+  a real-runtime phone is 402x874 (iPhone 18 Pro).
 - **One app per phone.** Launching replaces the running app. A launch that is
   refused before it starts (`app_failed` with "Nothing was started") leaves
   the running app alone.
@@ -35,9 +36,15 @@ Conventions:
   `sable tap X Y --output shot.png`, or `sable screenshot` afterwards.
 - **`phone`** can be left out when exactly one phone exists or is booted.
 - **`not_supported:`** errors mean the phone's runtime cannot do this yet. They
-  are not transient, so don't retry. Change your plan: under the built-in
-  `sable-profile` runtime, `swipe`, `type_text`, `press_key`, `press_button` and
-  `open_url` all return it. `list_phones` shows each phone's `capabilities`.
+  are not transient, so don't retry; change your plan. `list_phones` shows
+  each phone's `capabilities`, with notes on limits.
+  - Under the built-in `sable-profile`: `swipe`, `pinch`, `type_text`,
+    `press_key`, `press_button`, `rotate` and `open_url`.
+  - On the real runtime: volume buttons, `rotate` and `open_url`.
+- **Real-runtime limits:** swipes scroll without momentum (no fling), and
+  `type_text` takes printable ASCII without autocorrect. The software keyboard
+  is not drawn in screenshots, but text still reaches the focused field. Tab
+  bars in SwiftUI apps do not switch tabs yet.
 - **`app_failed`** says why the app could not start: either Sable's own check
   before launch (for example "not an iOS UI app"), or the engine's last log
   lines when the app started and then exited. Usually the app uses something the runtime lacks: the built-in
@@ -63,14 +70,16 @@ tool) use JSON-RPC codes. The CLI prints the hint on its own
 Runtimes: the built-in `sable-profile` runs apps written against Sable's
 UIKit subset (the example is FirstFrame: red screen, tap left for blue, tap
 right for green). Apple's real runtime is imported by the user (`sable runtime
-import ... --accept-apple-license`). On Linux arm64 it launches unmodified apps,
-but they render no frames yet. Never import or copy Apple runtimes yourself
-unless the user asked you to and accepted Apple's licence.
+import ... --accept-apple-license`, with Sable's agent). On Linux arm64 it runs
+unmodified UIKit and SwiftUI apps with frames and input. Never import or copy
+Apple runtimes yourself unless the user asked you to and accepted Apple's
+licence.
 
 Docs ship with sable: `sable docs` lists them, and `sable docs NAME` prints
 one (for example `sable docs support-matrix`). Hints refer to them that way.
 
 References: [docs/api.md](docs/api.md) (HTTP routes, MCP tools, errors),
+[docs/input.md](docs/input.md) (how input reaches real-runtime apps),
 [docs/support-matrix.md](docs/support-matrix.md) (what works where),
 [docs/quickstart.md](docs/quickstart.md).
 

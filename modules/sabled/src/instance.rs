@@ -72,14 +72,29 @@ pub struct Instance {
     pub started: SystemTime,
     pub backend: &'static str,
     pub log: PathBuf,
+    /// Device pixels per point of the frames this app presents.
+    pub scale: usize,
     child: Mutex<Option<Child>>,
     input: Option<Mutex<File>>,
-    ring: std::sync::OnceLock<(File, PathBuf)>,
+    /// Whether {"type":"quit"} ends the app (profile); otherwise SIGTERM.
+    quit_by_input: bool,
+    ring_path: Option<PathBuf>,
+    ring: std::sync::OnceLock<Ring>,
     progress: Mutex<Progress>,
     changed: Condvar,
     events: Mutex<u64>,
     /// Set when sabled stops the app (terminate, relaunch, shutdown).
     stopping: std::sync::atomic::AtomicBool,
+}
+
+/// An open frame ring and its geometry (ui::FrameRing's header).
+struct Ring {
+    file: File,
+    path: PathBuf,
+    width: usize,
+    height: usize,
+    stride: usize,
+    slots: u64,
 }
 
 pub struct ProfileLaunch<'a> {
@@ -94,6 +109,19 @@ pub struct ProfileLaunch<'a> {
     pub budget: u64,
 }
 
+/// What Sable's in-process agent needs to give a real-runtime app a screen
+/// and input (`sable sim --agent ... --frame-ring ... --input ...`).
+pub struct AgentSetup<'a> {
+    pub agent: &'a Path,
+    pub device_type: Option<&'a Path>,
+    pub run_dir: &'a Path,
+    pub ring_path: PathBuf,
+    /// Screen in device pixels and pixels per point.
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale: u32,
+}
+
 pub struct SimLaunch<'a> {
     pub engine_bin: &'a Path,
     pub root: &'a Path,
@@ -103,6 +131,7 @@ pub struct SimLaunch<'a> {
     pub executable: &'a Path,
     pub log: &'a Path,
     pub env: Vec<(String, String)>,
+    pub agent: Option<AgentSetup<'a>>,
 }
 
 fn log_files(log: &Path) -> Result<(Stdio, Stdio), String> {
@@ -115,17 +144,107 @@ fn log_files(log: &Path) -> Result<(Stdio, Stdio), String> {
     Ok((Stdio::from(f), Stdio::from(g)))
 }
 
+fn log_line(log: &Path, line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// The FIFOs a launch talks through: input (events in) and notify (frames out).
+struct Channels {
+    input_path: PathBuf,
+    notify_path: PathBuf,
+    input: File,
+    notify: File,
+}
+fn channels(run_dir: &Path) -> Result<Channels, String> {
+    std::fs::create_dir_all(run_dir).map_err(|e| e.to_string())?;
+    let input_path = run_dir.join("input.fifo");
+    let notify_path = run_dir.join("notify.fifo");
+    make_fifo(&input_path)?;
+    make_fifo(&notify_path)?;
+    Ok(Channels {
+        input: open_fifo(&input_path)?,
+        notify: open_fifo(&notify_path)?,
+        input_path,
+        notify_path,
+    })
+}
+
 impl Instance {
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        bundle_id: &str,
+        backend: &'static str,
+        log: &Path,
+        mut cmd: Command,
+        channels: Option<Channels>,
+        ring_path: Option<PathBuf>,
+        scale: usize,
+        quit_by_input: bool,
+    ) -> Result<Arc<Instance>, String> {
+        let (out, err) = log_files(log)?;
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .map_err(|e| format!("spawn {:?}: {e}", cmd.get_program()))?;
+        let (input, notify) = match channels {
+            Some(c) => (Some(Mutex::new(c.input)), Some(c.notify)),
+            None => (None, None),
+        };
+        let instance = Arc::new(Instance {
+            bundle_id: bundle_id.to_string(),
+            pid: child.id(),
+            started: SystemTime::now(),
+            backend,
+            log: log.to_path_buf(),
+            scale,
+            child: Mutex::new(Some(child)),
+            input,
+            quit_by_input,
+            ring_path,
+            ring: std::sync::OnceLock::new(),
+            progress: Mutex::new(Progress::default()),
+            changed: Condvar::new(),
+            events: Mutex::new(0),
+            stopping: std::sync::atomic::AtomicBool::new(false),
+        });
+        let sentinel = match &notify {
+            Some(n) => Some(n.try_clone().map_err(|e| e.to_string())?),
+            None => None,
+        };
+        Self::spawn_waiter(&instance, sentinel);
+        if let Some(notify) = notify {
+            // Frames: each notify line is "n slot [sha]"; "exit" is our sentinel.
+            let reader = Arc::clone(&instance);
+            std::thread::spawn(move || {
+                for line in BufReader::new(notify).lines() {
+                    let Ok(line) = line else { break };
+                    if line == "exit" {
+                        break;
+                    }
+                    if let Some(n) = line.split(' ').next().and_then(|n| n.parse::<u64>().ok()) {
+                        let _ = reader.open_ring();
+                        let mut p = reader.progress.lock().unwrap();
+                        p.frames = p.frames.max(n);
+                        reader.changed.notify_all();
+                    }
+                }
+            });
+        }
+        Ok(instance)
+    }
+
     pub fn launch_profile(bundle_id: &str, p: ProfileLaunch) -> Result<Arc<Instance>, String> {
-        std::fs::create_dir_all(p.run_dir).map_err(|e| e.to_string())?;
         let frames = p.run_dir.join("frames");
         std::fs::create_dir_all(&frames).map_err(|e| e.to_string())?;
-        let input_path = p.run_dir.join("input.fifo");
-        let notify_path = p.run_dir.join("notify.fifo");
-        make_fifo(&input_path)?;
-        make_fifo(&notify_path)?;
-        let input = open_fifo(&input_path)?;
-        let notify = open_fifo(&notify_path)?;
+        let ch = channels(p.run_dir)?;
         let mut cmd = Command::new(p.engine_bin);
         cmd.arg("run")
             .arg(p.executable)
@@ -139,126 +258,130 @@ impl Instance {
         cmd.arg("--info-plist")
             .arg(p.info_bplist)
             .arg("--input")
-            .arg(&input_path)
+            .arg(&ch.input_path)
             .arg("--frames")
             .arg(&frames)
             .arg("--frame-ring")
             .arg(&p.ring_path)
             .arg("--frame-notify")
-            .arg(&notify_path)
+            .arg(&ch.notify_path)
             .arg("--frame-slots")
             .arg(RING_SLOTS.to_string());
-        let (out, err) = log_files(p.log)?;
-        let mut log = std::fs::OpenOptions::new()
-            .append(true)
-            .open(p.log)
-            .map_err(|e| e.to_string())?;
-        let _ = writeln!(
-            log,
-            "[sabled] launch {bundle_id}: {} (engine {})",
-            p.executable.display(),
-            p.engine
+        log_line(
+            p.log,
+            &format!(
+                "[sabled] launch {bundle_id}: {} (engine {})",
+                p.executable.display(),
+                p.engine
+            ),
         );
-        let child = cmd
-            .stdin(Stdio::null())
-            .stdout(out)
-            .stderr(err)
-            .spawn()
-            .map_err(|e| format!("spawn {}: {e}", p.engine_bin.display()))?;
-        let pid = child.id();
-        // The ring file is created by the engine; open it once it exists.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let instance = Arc::new(Instance {
-            bundle_id: bundle_id.to_string(),
-            pid,
-            started: SystemTime::now(),
-            backend: "profile",
-            log: p.log.to_path_buf(),
-            child: Mutex::new(Some(child)),
-            input: Some(Mutex::new(input)),
-            ring: std::sync::OnceLock::new(),
-            progress: Mutex::new(Progress::default()),
-            changed: Condvar::new(),
-            events: Mutex::new(0),
-            stopping: std::sync::atomic::AtomicBool::new(false),
-        });
-        let notify_writer = notify.try_clone().map_err(|e| e.to_string())?;
-        Self::spawn_waiter(&instance, Some(notify_writer));
-        // Frames: each notify line is "n slot [sha]"; "exit" is our sentinel.
-        let reader = Arc::clone(&instance);
-        std::thread::spawn(move || {
-            for line in BufReader::new(notify).lines() {
-                let Ok(line) = line else { break };
-                if line == "exit" {
-                    break;
-                }
-                if let Some(n) = line.split(' ').next().and_then(|n| n.parse::<u64>().ok()) {
-                    let mut p = reader.progress.lock().unwrap();
-                    p.frames = p.frames.max(n);
-                    reader.changed.notify_all();
-                }
-            }
-        });
-        loop {
-            if let Ok(file) = File::open(&p.ring_path)
-                && file.metadata().map(|m| m.len()).unwrap_or(0) >= RING_HEADER
-            {
-                let _ = instance.ring.set((file, p.ring_path.clone()));
-                break;
-            }
-            if instance.progress.lock().unwrap().exited.is_some() || Instant::now() > deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Ok(instance)
+        Self::start(
+            bundle_id,
+            "profile",
+            p.log,
+            cmd,
+            Some(ch),
+            Some(p.ring_path),
+            1,
+            true,
+        )
     }
 
     pub fn launch_sim(bundle_id: &str, s: SimLaunch) -> Result<Arc<Instance>, String> {
         std::fs::create_dir_all(s.home).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(s.cache).map_err(|e| e.to_string())?;
-        let (out, err) = log_files(s.log)?;
-        if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(s.log) {
-            let _ = writeln!(
-                log,
-                "[sabled] launch {bundle_id}: {} (real iOS runtime at {})",
-                s.executable.display(),
-                s.root.display()
-            );
-        }
         let mut cmd = Command::new(s.engine_bin);
-        cmd.arg("sim")
-            .arg("--root")
-            .arg(s.root)
-            .arg(s.executable)
+        cmd.arg("sim").arg("--root").arg(s.root);
+        let mut ch = None;
+        let mut ring_path = None;
+        let mut scale = 1;
+        if let Some(a) = &s.agent {
+            let c = channels(a.run_dir)?;
+            if let Some(dt) = a.device_type {
+                cmd.arg("--device-type").arg(dt);
+            }
+            cmd.arg("--agent")
+                .arg(a.agent)
+                .arg("--frame-ring")
+                .arg(&a.ring_path)
+                .arg("--frame-notify")
+                .arg(&c.notify_path)
+                .arg("--frame-slots")
+                .arg(RING_SLOTS.to_string())
+                .arg("--input")
+                .arg(&c.input_path);
+            // The screen: Sable's display services read SABLE_SCREEN_*, the
+            // agent (in the guest) reads the same names through SIMCTL_CHILD_.
+            for (k, v) in [
+                ("SABLE_SCREEN_WIDTH", a.width_px),
+                ("SABLE_SCREEN_HEIGHT", a.height_px),
+                ("SABLE_SCREEN_SCALE", a.scale),
+            ] {
+                cmd.env(k, v.to_string())
+                    .env(format!("SIMCTL_CHILD_{k}"), v.to_string());
+            }
+            ring_path = Some(a.ring_path.clone());
+            scale = a.scale.max(1) as usize;
+            ch = Some(c);
+        }
+        cmd.arg(s.executable)
             .env("SABLE_SIM_HOST_LIBS", s.host_libs)
             .env("SABLE_SIM_CACHE", s.cache)
             .env("SABLE_SIM_HOME", s.home);
         for (k, v) in &s.env {
             cmd.env(k, v);
         }
-        let child = cmd
-            .stdin(Stdio::null())
-            .stdout(out)
-            .stderr(err)
-            .spawn()
-            .map_err(|e| format!("spawn {}: {e}", s.engine_bin.display()))?;
-        let instance = Arc::new(Instance {
-            bundle_id: bundle_id.to_string(),
-            pid: child.id(),
-            started: SystemTime::now(),
-            backend: "ios-simulator",
-            log: s.log.to_path_buf(),
-            child: Mutex::new(Some(child)),
-            input: None,
-            ring: std::sync::OnceLock::new(),
-            progress: Mutex::new(Progress::default()),
-            changed: Condvar::new(),
-            events: Mutex::new(0),
-            stopping: std::sync::atomic::AtomicBool::new(false),
+        log_line(
+            s.log,
+            &format!(
+                "[sabled] launch {bundle_id}: {} (real iOS runtime at {}{})",
+                s.executable.display(),
+                s.root.display(),
+                if s.agent.is_some() {
+                    ", with Sable's agent"
+                } else {
+                    ", headless: no agent"
+                }
+            ),
+        );
+        Self::start(
+            bundle_id,
+            "ios-simulator",
+            s.log,
+            cmd,
+            ch,
+            ring_path,
+            scale,
+            false,
+        )
+    }
+
+    /// Open the frame ring once its creator has written the header.
+    fn open_ring(&self) -> Option<&Ring> {
+        if let Some(r) = self.ring.get() {
+            return Some(r);
+        }
+        let path = self.ring_path.as_ref()?;
+        let file = File::open(path).ok()?;
+        let mut h = [0u8; 28];
+        file.read_exact_at(&mut h, 0).ok()?;
+        if &h[..8] != b"SABLRING" {
+            return None;
+        }
+        let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap()) as usize;
+        let (width, height, stride, slots) = (word(12), word(16), word(20), word(24));
+        if width == 0 || height == 0 || stride < width * 4 || slots == 0 || slots > 64 {
+            return None;
+        }
+        let _ = self.ring.set(Ring {
+            file,
+            path: path.clone(),
+            width,
+            height,
+            stride,
+            slots: slots as u64,
         });
-        Self::spawn_waiter(&instance, None);
-        Ok(instance)
+        self.ring.get()
     }
 
     fn spawn_waiter(instance: &Arc<Instance>, mut sentinel: Option<File>) {
@@ -301,8 +424,13 @@ impl Instance {
     pub fn exited(&self) -> Option<String> {
         self.progress.lock().unwrap().exited.clone()
     }
+    /// Whether this app presents frames (it has a frame ring).
     pub fn has_frames(&self) -> bool {
-        self.ring.get().is_some()
+        self.ring_path.is_some()
+    }
+    /// Whether this app takes input events.
+    pub fn takes_input(&self) -> bool {
+        self.input.is_some()
     }
 
     /// Wait until at least `n` frames were presented, the app exits, or timeout.
@@ -321,30 +449,42 @@ impl Instance {
 
     /// The newest presented frame, read consistently from the ring.
     pub fn latest_frame(&self) -> Result<Frame, String> {
-        let (file, _) = self.ring.get().ok_or("this app has no frame ring")?;
+        let ring = self
+            .open_ring()
+            .ok_or("the app has not presented a frame yet")?;
         for _ in 0..8 {
             let n = self.frames();
             if n == 0 {
                 return Err("the app has not presented a frame yet".into());
             }
-            let slot = (n - 1) % RING_SLOTS as u64;
-            let size = PROFILE_WIDTH * PROFILE_HEIGHT * 4;
+            let slot = (n - 1) % ring.slots;
+            let size = ring.stride * ring.height;
             let header_at = 64 + 8 * slot;
             let mut tag = [0u8; 8];
-            file.read_exact_at(&mut tag, header_at)
+            ring.file
+                .read_exact_at(&mut tag, header_at)
                 .map_err(|e| e.to_string())?;
             let before = u64::from_le_bytes(tag);
-            let mut bgra = vec![0u8; size];
-            file.read_exact_at(&mut bgra, RING_HEADER + slot * size as u64)
+            let mut raw = vec![0u8; size];
+            ring.file
+                .read_exact_at(&mut raw, RING_HEADER + slot * size as u64)
                 .map_err(|e| e.to_string())?;
-            file.read_exact_at(&mut tag, header_at)
+            ring.file
+                .read_exact_at(&mut tag, header_at)
                 .map_err(|e| e.to_string())?;
             if before == u64::from_le_bytes(tag) && before >= n {
+                let bgra = if ring.stride == ring.width * 4 {
+                    raw
+                } else {
+                    raw.chunks(ring.stride)
+                        .flat_map(|r| r[..ring.width * 4].to_vec())
+                        .collect()
+                };
                 return Ok(Frame {
                     number: before,
-                    width: PROFILE_WIDTH,
-                    height: PROFILE_HEIGHT,
-                    scale: 1,
+                    width: ring.width,
+                    height: ring.height,
+                    scale: self.scale,
                     bgra,
                 });
             }
@@ -376,7 +516,7 @@ impl Instance {
         self.stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if self.exited().is_none() {
-            if let Some(input) = &self.input {
+            if let (true, Some(input)) = (self.quit_by_input, &self.input) {
                 let _ = input.lock().unwrap().write_all(b"{\"type\":\"quit\"}\n");
             } else {
                 // SAFETY: plain syscall on our own child's pid.
@@ -400,8 +540,8 @@ impl Instance {
                 self.wait_frames(u64::MAX, Duration::from_secs(5));
             }
         }
-        if let Some((_, path)) = self.ring.get() {
-            let _ = std::fs::remove_file(path);
+        if let Some(r) = self.ring.get() {
+            let _ = std::fs::remove_file(&r.path);
         }
     }
 }

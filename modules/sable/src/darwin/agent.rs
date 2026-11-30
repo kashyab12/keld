@@ -2,9 +2,13 @@
 //! renders the app's key window on the CPU and hands the pixels over, and
 //! asks for input events, with `svc #0x80` and x16 = BASE + call.
 //!
-//!   BASE+0 present(pixels, width, height, stride) -> frame number
+//!   BASE+0 present(pixels, width, height, stride, x, y, w, h) -> frame number;
+//!          (x, y, w, h) is the region that changed since the last frame, in
+//!          pixels (w = 0: the whole frame)
 //!   BASE+1 wait_event(record32*) -> kind (1 began, 2 ended, 3 quit, 0 no input)
 //!   BASE+2 log(cstring)
+//!   BASE+3 wait_input(record128*, capacity) -> kind (crate::input: touches with
+//!          phases and up to 5 fingers, HID keys, buttons, orientation; 3 quit)
 //!
 //! Frames go to the shared-memory frame ring (`--frame-ring`/`--frame-notify`,
 //! ui::FrameRing, sized to the app's real screen) or, without a ring, to
@@ -52,14 +56,28 @@ static INPUT: Mutex<Input> = Mutex::new(Input {
     sequence: 0,
 });
 
-fn present(ptr: u64, w: u64, h: u64, stride: u64) -> Ret {
+fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
     if w == 0 || h == 0 || w > 16384 || h > 16384 || stride < w * 4 {
         return Ret::Raw(u64::MAX);
     }
-    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-    for row in 0..h {
-        pixels.extend_from_slice(rd_bytes(ptr + row * stride, (w * 4) as usize));
-    }
+    // changed rows; the whole frame when no region is given
+    let (y0, y1) = if dirty[2] == 0 || dirty[3] == 0 {
+        (0, h)
+    } else {
+        (dirty[1].min(h), (dirty[1] + dirty[3]).min(h))
+    };
+    // tightly packed frames are used in place; others are packed first
+    let packed: Vec<u8>;
+    let pixels: &[u8] = if stride == w * 4 {
+        rd_bytes(ptr, (w * h * 4) as usize)
+    } else {
+        let mut v = Vec::with_capacity((w * h * 4) as usize);
+        for row in 0..h {
+            v.extend_from_slice(rd_bytes(ptr + row * stride, (w * 4) as usize));
+        }
+        packed = v;
+        &packed
+    };
     let opts = OPTIONS.lock().unwrap();
     let opts = opts.as_ref();
     let mut st = STATE.lock().unwrap();
@@ -96,14 +114,14 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64) -> Ret {
             ));
             return Ret::Raw(u64::MAX);
         }
-        if let Err(e) = ring.present(n, &pixels) {
+        if let Err(e) = ring.present_rows(n, pixels, y0, y1) {
             log(&format!("agent: present: {e}"));
             return Ret::Raw(u64::MAX);
         }
     } else if let Some(dir) = opts.and_then(|o| o.frames.clone()) {
         let _ = std::fs::create_dir_all(&dir);
         let stem = format!("{dir}/{n:04}");
-        let ok = std::fs::write(format!("{stem}.bgra"), &pixels).is_ok()
+        let ok = std::fs::write(format!("{stem}.bgra"), pixels).is_ok()
             && std::fs::write(format!("{stem}.txt"), format!("{w} {h}\n")).is_ok();
         if !ok {
             return Ret::Raw(u64::MAX);
@@ -172,11 +190,86 @@ fn wait_event(rec: u64, frame: &Frame) -> Ret {
     }
 }
 
+/// Landscape swaps the input bounds (set when an orientation event passes).
+static LANDSCAPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn screen_points() -> (f64, f64) {
+    let env = |k: &str, d: f64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(d)
+    };
+    let s = env("SABLE_SCREEN_SCALE", 3.0);
+    let (w, h) = (
+        env("SABLE_SCREEN_WIDTH", 1206.0) / s,
+        env("SABLE_SCREEN_HEIGHT", 2622.0) / s,
+    );
+    if LANDSCAPE.load(std::sync::atomic::Ordering::Relaxed) {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+
+/// The richer input call (crate::input). Blocks until a valid event arrives;
+/// malformed lines are logged and skipped. Returns 3 (quit) at end of input.
+fn wait_input(rec: u64, cap: u64) -> Ret {
+    use crate::input::{self, Input};
+    if cap < input::RECORD as u64 {
+        return Ret::Raw(u64::MAX);
+    }
+    let path = OPTIONS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|o| o.input.clone());
+    let Some(path) = path else { return Ret::Raw(0) };
+    loop {
+        let mut st = INPUT.lock().unwrap();
+        if st.reader.is_none() {
+            match std::fs::File::open(&path) {
+                Ok(f) => st.reader = Some(std::io::BufReader::new(f)),
+                Err(e) => {
+                    log(&format!("agent: cannot open input {path}: {e}"));
+                    return Ret::Raw(0);
+                }
+            }
+        }
+        let mut line = String::new();
+        let n = {
+            use std::io::Read;
+            st.reader
+                .as_mut()
+                .unwrap()
+                .take(input::MAX_LINE as u64 + 2)
+                .read_line(&mut line)
+                .unwrap_or(0)
+        };
+        if n == 0 {
+            return Ret::Raw(3);
+        }
+        let (w, h) = screen_points();
+        match input::parse(&line, w, h) {
+            Ok(ev) => {
+                if let Input::Orientation(o) = ev {
+                    LANDSCAPE.store(o >= 3, std::sync::atomic::Ordering::Relaxed);
+                }
+                st.sequence += 1;
+                wr_bytes(rec, &ev.record(st.sequence));
+                crate::trace!("agent: input {ev:?}");
+                return Ret::Raw(ev.kind() as u64);
+            }
+            Err(e) => log(&format!("agent: {e}")),
+        }
+    }
+}
+
 pub fn call(n: u64, frame: &mut Frame) -> Ret {
-    let a: [u64; 4] = std::array::from_fn(|i| frame.x(i));
+    let a: [u64; 8] = std::array::from_fn(|i| frame.x(i));
     super::note("agent", n as i64, true);
     match n {
-        0 => present(a[0], a[1], a[2], a[3]),
+        0 => present(a[0], a[1], a[2], a[3], [a[4], a[5], a[6], a[7]]),
         1 => wait_event(a[0], frame),
         2 => {
             if super::prof::TIMING.load(std::sync::atomic::Ordering::Relaxed) {
@@ -190,6 +283,7 @@ pub fn call(n: u64, frame: &mut Frame) -> Ret {
             }
             Ret::Raw(0)
         }
+        3 => wait_input(a[0], a[1]),
         _ => Ret::Raw(u64::MAX),
     }
 }

@@ -2,7 +2,7 @@
 
 > Open-source (MIT) runtime for iOS simulator apps on Linux (arm64, x86_64) and macOS, with a daemon, HTTP/JSON API, MCP server and CLI for developers and agents. Screenshots and coordinates are in iOS points. Actions return fresh screenshots. Operations a runtime cannot do yet return `not_supported` and are never faked.
 
-Today the built-in `sable-profile` runtime runs apps written against Sable's own UIKit subset (the FirstFrame example), with screenshot, tap, long press, MJPEG/WebSocket streaming and logs. Apple's real iOS runtime is imported by the user. On Linux arm64 it launches unmodified apps to their run loop, but frames and input are not available yet.
+Today the built-in `sable-profile` runtime runs apps written against Sable's own UIKit subset (the FirstFrame example) on any host. With Apple's iOS runtime imported by the user (plus Sable's agent), unmodified UIKit and SwiftUI apps run on Linux arm64. Screenshots, streaming, tap, long press, swipe (without momentum), pinch, typing ASCII, keys, and home/lock all work there. Volume, rotation and opening URLs return `not_supported`.
 
 ## Use
 

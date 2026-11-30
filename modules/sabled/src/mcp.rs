@@ -31,10 +31,12 @@ fn tools() -> Json {
  {{"name": "screenshot", "description": "The screen as an image, in iOS points: the coordinates the touch tools take. Origin top-left.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "format": {{"type": "string", "enum": ["png", "jpeg"]}}}}}}}},
  {{"name": "tap", "description": "Tap at (x, y) in points. Returns a fresh screenshot unless screenshot is false.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y"]}}}},
  {{"name": "long_press", "description": "Touch down at (x, y) in points, hold for duration_ms (default 800), release.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y"]}}}},
- {{"name": "swipe", "description": "Swipe from (start_x, start_y) to (end_x, end_y) in points. Not supported by any runtime yet: returns not_supported (list_phones shows capabilities).", "inputSchema": {{"type": "object", "properties": {{"start_x": {{"type": "number"}}, "start_y": {{"type": "number"}}, "end_x": {{"type": "number"}}, "end_y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["start_x", "start_y", "end_x", "end_y"]}}}},
- {{"name": "type_text", "description": "Type text into the focused field. Not supported by any runtime yet: returns not_supported (list_phones shows capabilities).", "inputSchema": {{"type": "object", "properties": {{"text": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["text"]}}}},
- {{"name": "press_key", "description": "Press a key (return, delete, escape, tab, arrows...). Not supported by any runtime yet: returns not_supported (list_phones shows capabilities).", "inputSchema": {{"type": "object", "properties": {{"key": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["key"]}}}},
- {{"name": "press_button", "description": "Press a hardware button: home, lock, volume_up, volume_down. Not supported by any runtime yet: returns not_supported (list_phones shows capabilities).", "inputSchema": {{"type": "object", "properties": {{"button": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["button"]}}}},
+ {{"name": "swipe", "description": "Drag one finger from (start_x, start_y) to (end_x, end_y) in points over duration_ms (default 300), then lift after a short hold (no fling momentum).", "inputSchema": {{"type": "object", "properties": {{"start_x": {{"type": "number"}}, "start_y": {{"type": "number"}}, "end_x": {{"type": "number"}}, "end_y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["start_x", "start_y", "end_x", "end_y"]}}}},
+ {{"name": "pinch", "description": "Two-finger pinch centred on (x, y) in points: fingers move from 100 points apart to 100*scale apart over duration_ms (default 500). scale > 1 zooms in.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, "scale": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y", "scale"]}}}},
+ {{"name": "rotate", "description": "Rotate the device: portrait, portrait_upside_down, landscape_left or landscape_right.", "inputSchema": {{"type": "object", "properties": {{"orientation": {{"type": "string", "enum": ["portrait", "portrait_upside_down", "landscape_left", "landscape_right"]}}, {PHONE}, {SHOT}}}, "required": ["orientation"]}}}},
+ {{"name": "type_text", "description": "Type ASCII text (US keyboard layout) into the focused field, as hardware key presses. Supported where list_phones shows it (the imported iOS runtime with Sable's agent); otherwise not_supported.", "inputSchema": {{"type": "object", "properties": {{"text": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["text"]}}}},
+ {{"name": "press_key", "description": "Press a key (return, delete, escape, tab, arrows...). Supported where list_phones shows it (the imported iOS runtime with Sable's agent); otherwise not_supported.", "inputSchema": {{"type": "object", "properties": {{"key": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["key"]}}}},
+ {{"name": "press_button", "description": "Press a hardware button: home, lock, volume_up, volume_down. Supported where list_phones shows it (the imported iOS runtime with Sable's agent); otherwise not_supported.", "inputSchema": {{"type": "object", "properties": {{"button": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["button"]}}}},
  {{"name": "open_url", "description": "Open a URL on the phone. Not supported by any runtime yet: returns not_supported (list_phones shows capabilities).", "inputSchema": {{"type": "object", "properties": {{"url": {{"type": "string"}}, {PHONE}}}, "required": ["url"]}}}},
  {{"name": "get_logs", "description": "The phone's log since the most recent launch: the app's stdout/stderr, the engine's errors, and Sable's [sabled] launch/exit lines, newest last.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "tail": {{"type": "number", "description": "Lines (default 100)."}}, "all": {{"type": "boolean", "description": "Every launch on this phone, not just the latest."}}}}}}}}
 ]"#
@@ -255,7 +257,8 @@ fn call(d: &Arc<Daemon>, name: &str, args: &Json) -> Result<Vec<Json>, ApiError>
                 .into_iter()
                 .map(|r| {
                     let kind = r.str("kind").unwrap_or("profile").to_string();
-                    r.set("capabilities", daemon::capabilities(&kind))
+                    let agent = r.str("agent").is_some();
+                    r.set("capabilities", daemon::capabilities(&kind, agent))
                 })
                 .collect();
             text(
@@ -319,7 +322,50 @@ fn call(d: &Arc<Daemon>, name: &str, args: &Json) -> Result<Vec<Json>, ApiError>
             let out = d.long_press(&id, num(args, "x")?, num(args, "y")?, ms)?;
             with_shot(d, &id, args, out)
         }
-        "swipe" | "type_text" | "press_key" | "press_button" | "open_url" => {
+        "swipe" => {
+            let id = d.resolve(phone)?;
+            let ms = args.num("duration_ms").unwrap_or(300.0).max(0.0) as u64;
+            let out = d.swipe(
+                &id,
+                (num(args, "start_x")?, num(args, "start_y")?),
+                (num(args, "end_x")?, num(args, "end_y")?),
+                ms,
+            )?;
+            with_shot(d, &id, args, out)
+        }
+        "pinch" => {
+            let id = d.resolve(phone)?;
+            let ms = args.num("duration_ms").unwrap_or(500.0).max(0.0) as u64;
+            let out = d.pinch(
+                &id,
+                num(args, "x")?,
+                num(args, "y")?,
+                num(args, "scale")?,
+                ms,
+            )?;
+            with_shot(d, &id, args, out)
+        }
+        "type_text" => {
+            let id = d.resolve(phone)?;
+            let out = d.type_text(&id, string(args, "text")?)?;
+            with_shot(d, &id, args, out)
+        }
+        "press_key" => {
+            let id = d.resolve(phone)?;
+            let out = d.press_key(&id, string(args, "key")?)?;
+            with_shot(d, &id, args, out)
+        }
+        "press_button" => {
+            let id = d.resolve(phone)?;
+            let out = d.press_button(&id, string(args, "button")?)?;
+            with_shot(d, &id, args, out)
+        }
+        "rotate" => {
+            let id = d.resolve(phone)?;
+            let out = d.rotate(&id, string(args, "orientation")?)?;
+            with_shot(d, &id, args, out)
+        }
+        "open_url" => {
             let id = d.resolve(phone)?;
             text(d.unsupported(&id, name)?)
         }

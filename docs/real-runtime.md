@@ -442,10 +442,23 @@ frameworks:
   from it. The display corner radius comes from the device type
   (`--device-type`) or `SABLE_CORNER_RADIUS`.
 - **Rendering.** `CARenderServer` stays unprovided; remote `CAContext`s
-  become local ones. Before the main run loop sleeps (after CoreAnimation's
-  commit), the key window's layer tree is drawn with
-  `-[CALayer renderInContext:]` into a BGRA8 premultiplied sRGB bitmap at the
-  screen's pixel size; a frame is presented only if its pixels changed.
+  become local ones. Frames come from QuartzCore's own compositor, the
+  render server's `CA::OGL` renderer, running on its CPU backend
+  (`CA::OGL::SWContext`, `kCARenderSoftwareCallbacks`):
+  - A `CARenderer` made with `_initWithOptions:` gets a software context from
+    `CARenderOGLNew(&kCARenderSoftwareCallbacks, …)`.
+  - The frame buffer is its destination (`CARenderSoftwareSetDestination`).
+    Feature bits 0 and 1 make rows and textures top-down.
+  - It renders a display context of the agent's own, as the system
+    compositor does: a root layer scaling points to pixels hosts the app
+    window's context through a `CALayerHost`.
+  - `updateBounds` is the region that changed since the last frame. Only
+    that region is rendered, presented, and rewritten in the frame ring.
+  - Animations run in the compositor, so the next frame is scheduled at
+    `CARenderUpdateGetNextTime`, on the display's frame grid. An idle app
+    renders nothing.
+  - `SABLE_RENDERER=cg` falls back to `-[CALayer renderInContext:]`
+    (CoreGraphics, with no backdrops or glass).
 - **Display links.** No render server means no `CADisplay` and no vsync. The
   agent's `CADisplayLink` subclass ticks from a run-loop timer at the refresh
   rate (parked while paused) and asks for a frame after each tick, so
@@ -549,6 +562,36 @@ Two bugs found while measuring, both fixed:
 
 Still to do for density: render only damaged regions, cap the frame rate, and
 choose the output scale per client.
+
+### Rendering cost (QuartzCore's compositor on the CPU)
+
+SandboxDemo at 1206×2622 on this Mac, frame ring, timed under
+`~/.sable-bench.lock` (load average 25–100 during these runs). Commit
+6659763.
+
+| Workload | Render per frame (median / p99) | Presented fps | CPU |
+|---|---|---|---|
+| "+" button taps (dirty 252×174 px) | 1.2 / 5.1 ms (`renderInContext:`: 23.7 ms) | follows the taps | |
+| Small compositor animation | 0.4 / 1.7 ms | 52 | 11% of a core |
+| Full-screen opacity animation at 3× | 14–16 / 47–55 ms | 33–34 | |
+| Same at 2× (804×1748) | 8.8 ms | | |
+| Same at 1× (402×874) | 4.4 ms | | |
+
+Pixels against the Simulator, with this renderer:
+
+| App | Region | Identical | Mean abs diff |
+|---|---|---|---|
+| UIKitTemplate | below the status bar | 100% | 0 |
+| SandboxDemo | content | 99.78% | 0.035/255 (`renderInContext:`: 99.71%) |
+| SandboxDemo | tab bar rows 2373..2622 | 24.8% (within 8: 90.8%) | 17.4/255 (`renderInContext:`: 37.6/255) |
+
+In the tab bar, the selected-item glass lens is drawn but the glass platter
+and the tab items are not yet. The status bar is SpringBoard's and isn't
+drawn.
+
+Known issue found while measuring: tapping a tab in SandboxDemo under Sable
+sends UIKit's update sequence into a layout loop on the main thread. It never
+sleeps or presents again. This happens with both renderers.
 
 ### Against the bar (docs/bar.md)
 

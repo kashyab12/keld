@@ -391,7 +391,8 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             match a[0] {
                 0x10 | 0x80 | 0x400 => Ret::Ok(0),
                 0x200 => Ret::Ok(0),
-                0x20 => {
+                0x20 | 0x30 => {
+                    // WQOPS_QUEUE_REQTHREADS(2): reqcount threads at a priority
                     wq_request(a[1], a[3]);
                     Ret::Ok(0)
                 }
