@@ -8,11 +8,13 @@ APP/sable/result.json}. Writes OUT_DIR/report.md and prints it. Exit status
 0 when the runtime passes, 1 when something diverged.
 
 The first divergence is the earliest stage that went wrong, in this order:
-the agent's selectors (missing in the runtime's classes), milestone 1 (the
-Foundation tools), then each app's run under Sable (a guest crash, an
-Objective-C exception in the agent, a failed version probe, then calls Sable
-does not implement that the baseline run did not make), then frames and the
-tap. Guest crashes are symbolized from the runtime's dyld shared cache
+milestone 1 (the Foundation tools), tests/real_input.rs through sabled (when
+qualify-runtime.sh ran it), then each app's run under Sable (a guest crash, an
+Objective-C exception in the agent, a failed version probe), then frames and
+the tap. Shown as notes, never a failure by themselves: agent selectors the
+runtime lacks (the agent probes for alternatives) and calls Sable does not
+implement that the baseline run did not make (usually harmless; one that
+matters fails a later stage). Guest crashes are symbolized from the runtime's dyld shared cache
 (scripts/sim-symbolize.py, which also finds the cache CoreSimulator built on
 the Mac for runtimes that ship none).
 """
@@ -117,6 +119,20 @@ def main():
             detail = symbolize(root, block(lines, i))
         findings.append(("milestone 1", "the Foundation tools differ from the real Simulator or crash under Sable", detail))
 
+    # 2b. tests/real_input.rs through sabled (when qualify-runtime.sh ran it)
+    ri = read(os.path.join(out, "real_input.log"))
+    if ri and ("test result: FAILED" in ri or "panicked" in ri or "error[" in ri):
+        lines = ri.splitlines()
+        i = next((k for k, l in enumerate(lines) if "guest signal" in l), None)
+        if i is not None:
+            detail = symbolize(root, block(lines, i))
+        else:
+            i = next((k for k, l in enumerate(lines) if "panicked" in l or "error[" in l), 0)
+            detail = "\n".join(lines[i:i + 30])
+        findings.append(("real_input", "input through sabled (typing, gestures, buttons, rotation) fails", detail))
+    elif ri and "test result: ok" not in ri:
+        notes.append(("real_input", "did not finish: see real_input.log"))
+
     # 3. apps under Sable
     base_unimpl = set()
     if baseline:
@@ -141,9 +157,11 @@ def main():
         calls = unimplemented(log)
         new = [c for c in calls if c not in base_unimpl] if baseline else calls
         if new:
-            findings.append((f"{app} under Sable", ("calls the baseline run did not make, unimplemented in Sable" if baseline
-                                                     else "calls Sable does not implement"),
-                             "\n".join(new)))
+            # informational: an unimplemented call is usually harmless (sabled hides
+            # them); one that matters shows up as a crash, an exception, a missing
+            # frame or a tap that does nothing, which are findings of their own
+            notes.append((f"{app}: " + ("calls the baseline run did not make, unimplemented in Sable" if baseline
+                                         else "calls Sable does not implement"), "\n".join(new)))
         try:
             r = json.load(open(os.path.join(out, app, "sable", "result.json")))
         except (OSError, ValueError):

@@ -51,8 +51,10 @@ def env(p):
 def row(d):
     e = env(os.path.join(d, "row.env"))
     s = read(os.path.join(d, "summary.txt"))
-    r = {"version": e.get("VERSION"), "build": e.get("BUILD") or os.path.basename(d),
-         "device": e.get("DEVICE_NAME"), "m1": {}, "apps": {}}
+    r = {"key": os.path.basename(d), "version": e.get("VERSION"), "build": e.get("BUILD") or os.path.basename(d),
+         "device": e.get("DEVICE_NAME"), "m1": {}, "apps": {}, "windows": {}}
+    for m in re.finditer(r"^SandboxDemo window (\d+x\d+): first frame (\S+) s, tap changed sable frame: (yes|no)", s, re.M):
+        r["windows"][m.group(1)] = {"first_frame": m.group(2) != "none", "tap_changed": m.group(3) == "yes"}
     for m in re.finditer(r"^test (\S+) \.\.\. (ok|FAILED)", s, re.M):
         r["m1"][m.group(1)] = m.group(2) == "ok"
     r["m1_pass"] = bool(r["m1"]) and all(r["m1"].values())
@@ -86,12 +88,12 @@ def e2e_cases(path):
 
 def regressions(now, before):
     out = []
-    prev = {r["build"]: r for r in before.get("rows", [])}
+    prev = {r.get("key", r["build"]): r for r in before.get("rows", [])}
     for r in now["rows"]:
         if r.get("new"):
             continue
-        p = prev.get(r["build"])
-        tag = f"iOS {r['version']} ({r['build']})"
+        p = prev.get(r["key"])
+        tag = f"iOS {r['version']} ({r['build']}, {r['device']})"
         for tool, ok in r["m1"].items():
             if not ok and (p is None or p["m1"].get(tool, True)):
                 out.append(f"{tag}: milestone-1 tool {tool} fails")
@@ -106,6 +108,10 @@ def regressions(now, before):
                 x, y = a.get(f"identical_{phase}"), pa.get(f"identical_{phase}")
                 if x is not None and y is not None and x < y - 1.0:
                     out.append(f"{tag}: {app} {phase}-tap frame {x:.2f}% identical, was {y:.2f}%")
+        for w, x in r.get("windows", {}).items():
+            pw = (p or {}).get("windows", {}).get(w, {})
+            if not x["first_frame"] or (not x["tap_changed"] and pw.get("tap_changed", True)):
+                out.append(f"{tag}: SandboxDemo in a {w} window: " + ("no frame" if not x["first_frame"] else "the tap no longer changes the frame"))
     pe = before.get("e2e", {})
     for k, c in now.get("e2e", {}).items():
         if not c["ok"] and pe.get(k, {}).get("ok", True):
@@ -161,7 +167,8 @@ def main():
             v = r["apps"][app].get("identical_before")
             return "no frame" if v is None else f"{v:.2f}%"
         tap = r["apps"]["SandboxDemo"].get("tap_changed")
-        note = f"new: qualify {r['qualify']}" + (f" ({r['qualify_first_divergence']})" if r.get("qualify_first_divergence") else "") if r.get("new") else ""
+        win = ", ".join(f"{w} {'ok' if x['first_frame'] and x['tap_changed'] else 'FAIL'}" for w, x in r.get("windows", {}).items())
+        note = (f"windows {win}; " if win else "") + (f"new: qualify {r['qualify']}" + (f" ({r['qualify_first_divergence']})" if r.get("qualify_first_divergence") else "") if r.get("new") else "")
         md.append(f"| iOS {r['version']} ({r['build']}) | {r['device']} | {'pass' if r['m1_pass'] else 'FAIL'} | "
                   f"{pct('UIKitTemplate')} | {pct('SandboxDemo')} | {'changes' if tap else 'no change' if tap is False else '?'} | {note} |")
     if now["e2e"]:

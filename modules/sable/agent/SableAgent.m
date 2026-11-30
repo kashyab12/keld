@@ -2192,6 +2192,16 @@ static void sable_host_scene(void) {
             sable_log([NSString stringWithFormat:@"cannot load scene settings profile %s", profilePath]);
         }
     }
+    // SABLE_SCENE_WIDTH/HEIGHT (points): a window smaller than the screen, as
+    // iPad multitasking gives an app (Split View, Slide Over, a resized window),
+    // at the screen's top left. UIKit derives the size classes from it.
+    double sw = env_double("SABLE_SCENE_WIDTH", 0), shh = env_double("SABLE_SCENE_HEIGHT", 0);
+    if (sw > 0 || shh > 0) {
+        if (![settings respondsToSelector:sel_registerName("setFrame:")]) settings = [settings mutableCopy];
+        CGRect fr = CGRectMake(0, 0, sw > 0 ? sw : pw / scale, shh > 0 ? shh : ph / scale);
+        MSG(void, CGRect)(settings, sel_registerName("setFrame:"), fr);
+        sable_log([NSString stringWithFormat:@"scene frame %@ (multitasking size)", NSStringFromCGRect(fr)]);
+    }
     MSG(void, id)(params, sel_registerName("setSettings:"), settings);
     if ([params respondsToSelector:sel_registerName("setDisplay:")])
         MSG(void, id)(params, sel_registerName("setDisplay:"), display);

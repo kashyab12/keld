@@ -73,6 +73,29 @@ for app in UIKitTemplate SandboxDemo; do
     --agent "$AGENT" --app "$APPS/$app.app/$app" --out "$OUT/$app/sable" --tap "$TAP_X" "$TAP_Y" > /dev/null 2>&1
 done
 
+# 2b. iPad: SandboxDemo in multitasking-sized windows (half the width, as in
+# Split View, and 320 pt, as in Slide Over). There is no Simulator oracle for
+# these (simctl cannot arrange windows), so the row records the first frame and
+# whether the tap on "+" (moved with the window) changes it.
+case "$DEVICE_NAME" in iPad*)
+  PT_W=$((PW / SCALE)); PT_H=$((PH / SCALE))
+  for w in $((PT_W / 2 - 5)) 320; do
+    d=$OUT/SandboxDemo/window-$w
+    export SABLE_SIM_HOME=$d/home SIMCTL_CHILD_SABLE_SCENE_WIDTH=$w
+    rm -rf "$d"; mkdir -p "$SABLE_SIM_HOME"
+    unset SIMCTL_CHILD_SABLE_SCENE_PROFILE
+    python3 "$HERE/sim-app-run.py" --sable "$SABLE" --root "$ROOT" --device-type "$DTYPE" \
+      --agent "$AGENT" --app "$APPS/SandboxDemo.app/SandboxDemo" --out "$d/sable" \
+      --tap $((w / 2 + 50)) $((PT_H * 449 / 874)) > /dev/null 2>&1
+    first=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("first_frame_s"))' "$d/sable/result.json" 2>/dev/null)
+    changed=no
+    [ -f "$d/sable/before.png" ] && [ -f "$d/sable/after.png" ] && ! cmp -s "$d/sable/before.png" "$d/sable/after.png" && changed=yes
+    echo "SandboxDemo window ${w}x$PT_H: first frame ${first:-none} s, tap changed sable frame: $changed" >> "$SUMMARY"
+  done
+  unset SIMCTL_CHILD_SABLE_SCENE_WIDTH
+  ;;
+esac
+
 # 3. compare below the status bar and above the home indicator
 Y0=$((SAFE_TOP > 0 ? SAFE_TOP * SCALE : 162))
 for app in UIKitTemplate SandboxDemo; do

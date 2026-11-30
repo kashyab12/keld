@@ -67,6 +67,11 @@ TARGETS = {
     'x86-clean': {'arch': 'x86_64', 'type': 'c7i.4xlarge', 'volume': 'data-x86_64-clean', 'clean': True},
     # the smallest arm64 bare metal (KVM) for microVM runs, clean like the others
     'metal-clean': {'arch': 'arm64', 'type': 'c7g.metal', 'volume': 'data-arm64-metal-clean', 'clean': True, 'snapshot_from': 'data-arm64-clean'},
+    # the nightly runtime-version gate (scripts/lab/nightly.py): clean, and cloned
+    # from its own last snapshot, which holds every iOS runtime it has seen, their
+    # dyld caches and the toolchain, so a night copies only what is new
+    'graviton-versions': {'arch': 'arm64', 'type': 'c8g.4xlarge', 'volume': 'data-arm64-versions', 'clean': True,
+                          'snapshot_from': 'data-arm64-versions'},
 }
 LINUX = list(TARGETS)
 # Mac types in order of preference. The person accepted about $16-37/day;
@@ -247,7 +252,7 @@ def data_volume(target):
     source_clean = any(v.get('clean') for v in TARGETS.values() if v['volume'] == spec.get('snapshot_from'))
     if spec.get('clean') and not source_clean:
         snaps = []  # a clean volume starts empty, or from a clean volume's snapshot, never from one that held macOS files
-    elif named(target) and not snaps:
+    elif named(target) and not snaps and not spec.get('clean'):  # a clean box may start empty
         sys.exit(f'no completed {base} snapshot to clone for {target}: run `lab snapshot {kind(target)}` first')
     args = ['ec2', 'create-volume', '--availability-zone', AZ, '--volume-type', 'gp3', '--iops', '6000', '--throughput', '500',
             '--encrypted', '--tag-specifications', tagspec(['volume'], role)]

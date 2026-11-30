@@ -13,7 +13,7 @@
 #     runtimes that ship none;
 #  2. checks every selector Sable's agent names against the runtime's classes
 #     (fixtures/sim/qualify/agent_selectors.m, run on the real Simulator);
-#  3. runs scripts/version-matrix.sh with SABLE_ALLOW_UNTESTED_RUNTIME=1:
+#  3. runs scripts/version-matrix.sh with SABLE_ALLOW_UNTESTED_RUNTIME=1
 #     milestone 1, UIKitTemplate and SandboxDemo on the Simulator and under
 #     Sable in linux/arm64 Docker, frames and a tap;
 #  4. writes OUT_DIR/report.md (scripts/qualify-report.py): PASS, or the first
@@ -91,8 +91,35 @@ xcrun simctl spawn "$DEVICE" "$OUT/tools/agent_selectors" < "$OUT/tools/selector
 # 3. the row
 SABLE_ALLOW_UNTESTED_RUNTIME=1 scripts/version-matrix.sh --device "$DEVICE" "$OUT" > "$OUT/matrix.log" 2>&1 || true
 
-# 4. the verdict
 ROOT=$(sed -n 's/^runtime root //p' "$OUT/matrix.log" | head -1)
+
+# 3b. tests/real_input.rs through sabled (typing, gestures, buttons and, where
+# the suite has it, rotation), in linux/arm64 Docker with Sable's libsystem
+WORK=${SABLE_SIM_WORK:-$OUT/work}
+DTYPE_DIR=$(xcrun simctl list devicetypes -j | python3 -c '
+import json, sys
+print(next(t["bundlePath"] for t in json.load(sys.stdin)["devicetypes"] if t["identifier"] == sys.argv[1]))' "$DT")
+rm -rf "$WORK/devicetypes"; mkdir -p "$WORK/devicetypes/$(basename "$DTYPE_DIR")/Contents"
+cp -R "$DTYPE_DIR/Contents/Resources" "$DTYPE_DIR/Contents/Info.plist" "$WORK/devicetypes/$(basename "$DTYPE_DIR")/Contents/"
+CACHE_ARGS=""
+if [ -n "$ROOT" ] && [ ! -f "$ROOT/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64" ]; then
+  C=$(ls -d /Library/Developer/CoreSimulator/Caches/dyld/*/*."$BUILD" 2>/dev/null | tail -1)
+  [ -n "$C" ] && CACHE_ARGS="-v $C:/sim/dyldcache:ro -e SABLE_SIM_DYLD_CACHE=/sim/dyldcache"
+fi
+if [ -n "$ROOT" ]; then
+  # shellcheck disable=SC2086
+  docker run --rm --platform linux/arm64 $CACHE_ARGS -e SABLE_ALLOW_UNTESTED_RUNTIME=1 \
+    -v "$PWD":/src -w /src -v "$WORK/target":/target -e CARGO_TARGET_DIR=/target \
+    -v "$ROOT":/sim/root:ro -v "$WORK/apps":/sim/apps:ro -v "$WORK/agent":/sim/agent:ro \
+    -v "$WORK/devicetypes":/sim/devicetypes:ro -v "$WORK/cache":/sim/cache \
+    -e SABLE_SIM_ROOT=/sim/root -e SABLE_SIM_APPS=/sim/apps -e SABLE_SIM_AGENT=/sim/agent/libSableAgent.dylib \
+    -e SABLE_SIM_DEVICE_TYPES=/sim/devicetypes -e SABLE_SIM_DEVICE_TYPE="/sim/devicetypes/$(basename "$DTYPE_DIR")" \
+    -e SABLE_SIM_CACHE=/sim/cache -e SABLE_REQUIRE_SIM=1 \
+    "${SABLE_DEV_IMAGE:-sable-arm-dev:latest}" sh -c 'cargo test --release -p sable --test real_input -- --nocapture --test-threads 1' \
+    > "$OUT/real_input.log" 2>&1 || true
+fi
+
+# 4. the verdict
 set -- "$OUT" "$ROOT"
 [ -n "$BASELINE" ] && set -- "$@" --baseline "$BASELINE"
 python3 scripts/qualify-report.py "$@"

@@ -45,15 +45,28 @@ import lab  # noqa: E402
 import mac  # noqa: E402
 
 NAME = 'nightly'
-BOX = f'graviton-clean-{NAME}'
+BOX = f'graviton-versions-{NAME}'  # lab.py TARGETS['graviton-versions']: cloned from its last snapshot
 INDEX = 'https://devimages-cdn.apple.com/downloads/xcode/simulators/index2.dvtdownloadableindex'
 EVIDENCE = ROOT / 'evidence' / 'versions' / 'nightly'
 NIGHT = '~/lab/nightly'
 PREFERRED_DEVICE = 'iPhone 15 Pro'
+PREFERRED_PAD = 'iPad Pro 11-inch (M4)'
 
 
-def labcli(*args):
-    subprocess.run([sys.executable, str(HERE / 'lab.py'), *args], check=True)
+class Opts:
+    def __init__(self, **kw):
+        self.__dict__.update(type=None, hours=4, retries=1, apple=False, **kw)
+
+
+def keep_runtimes(lst):
+    """Snapshot the box's volume (its runtimes, dyld caches and toolchain) for the
+    next night, after clearing tonight's rows; drop all but the newest older one."""
+    lab.remote(lst, 'rm -rf /lab/nightly /tmp/sable-* && sync', check=False)
+    sid, old = lab.snapshot(BOX)
+    for s in sorted(old, key=lambda x: x['StartTime'])[:-1]:
+        lab.aws('ec2', 'delete-snapshot', '--snapshot-id', s['SnapshotId'])
+        lab.log(f'deleted old runtime snapshot {s["SnapshotId"]}')
+    return sid
 
 
 def tested_versions():
@@ -70,13 +83,20 @@ def installed(st):
     for r in d['runtimes']:
         if not r['identifier'].startswith('com.apple.CoreSimulator.SimRuntime.iOS') or not r.get('isAvailable'):
             continue
-        phones = [t for t in r.get('supportedDeviceTypes', []) if t.get('productFamily') == 'iPhone']
-        t = next((t for t in phones if t['name'] == PREFERRED_DEVICE), phones[0] if phones else None)
         # two builds can share one identifier (26.5 23F73 and 23F77): a device
-        # made on it gets one of them, so a row per identifier
-        if t and not any(o['id'] == r['identifier'] for o in out):
-            out.append({'id': r['identifier'], 'version': r['version'], 'build': r['buildversion'],
-                        'bundle': r['bundlePath'], 'device_type': t['identifier'], 'device_name': t['name']})
+        # made on it gets one of them, so rows per identifier
+        if any(o['id'] == r['identifier'] for o in out):
+            continue
+        types = r.get('supportedDeviceTypes', [])
+        phones = [t for t in types if t.get('productFamily') == 'iPhone']
+        pads = [t for t in types if t.get('productFamily') == 'iPad']
+        rows = [(r['buildversion'], next((t for t in phones if t['name'] == PREFERRED_DEVICE), phones[0] if phones else None))]
+        # an iPad row too where the runtime runs iPads (the device-specific iPhone runtimes do not)
+        rows.append((r['buildversion'] + '-ipad', next((t for t in pads if t['name'] == PREFERRED_PAD), pads[0] if pads else None)))
+        for key, t in rows:
+            if t:
+                out.append({'key': key, 'id': r['identifier'], 'version': r['version'], 'build': r['buildversion'],
+                            'bundle': r['bundlePath'], 'device_type': t['identifier'], 'device_name': t['name']})
     return out
 
 
@@ -125,11 +145,11 @@ def oracle(st, rt):
 cd ~/lab/src
 export SABLE_SIM_WORK={NIGHT}/work GH=~/lab/bin/gh
 mkdir -p $SABLE_SIM_WORK/apps $SABLE_SIM_WORK/agent && cp -R ~/lab/built/apps/*.app $SABLE_SIM_WORK/apps/
-U=$(xcrun simctl create nightly-{b} {rt['device_type']} {rt['id']})
+U=$(xcrun simctl create nightly-{rt['key']} {rt['device_type']} {rt['id']})
 trap 'xcrun simctl shutdown $U >/dev/null 2>&1; xcrun simctl delete $U' EXIT
 xcrun simctl boot $U; xcrun simctl bootstatus $U -b >/dev/null 2>&1 || true
-rm -rf {NIGHT}/rows/{b}
-scripts/version-matrix.sh --device $U --phase oracle {NIGHT}/rows/{b} | tail -2
+rm -rf {NIGHT}/rows/{rt['key']}
+scripts/version-matrix.sh --device $U --phase oracle {NIGHT}/rows/{rt['key']} | tail -2
 ls -d /Library/Developer/CoreSimulator/Caches/dyld/*/*.{b} 2>/dev/null | tail -1
 """
     out = mac.sh(lab, st, script, check=False).decode()
@@ -157,15 +177,24 @@ def ship_common(st, lst):
 
 
 def ship_row(st, lst, rt, cache):
+    """The runtime and its dyld cache unless the volume (cloned from the last
+    snapshot) has them; True when something was copied."""
     b = rt['build']
+    added = False
     have = lab.remote(lst, f'test -f /lab/apple/rt-{b}/Resources/RuntimeRoot/usr/lib/dyld_sim && echo yes', check=False).decode()
     if 'yes' not in have:
         mac.to_linux(lab, st, BOX, rt['bundle'] + '/Contents/Resources', f'/lab/apple/rt-{b}', sudo=True)
+        added = True
     if cache:
-        lab.remote(lst, f'rm -rf /lab/apple/dyld-{b}')
-        mac.to_linux(lab, st, BOX, cache, f'/lab/apple/dyld-{b}', sudo=True)
-    lab.remote(lst, f'rm -rf /lab/nightly/rows/{b} && mkdir -p /lab/nightly/rows')
-    mac.to_linux(lab, st, BOX, f'{mac_home(st)}/lab/nightly/rows/{b}', '/lab/nightly/rows')
+        have = lab.remote(lst, f'ls /lab/apple/dyld-{b}/*/dyld_sim_shared_cache_arm64 2>/dev/null', check=False).decode()
+        if not have.strip():
+            lab.remote(lst, f'rm -rf /lab/apple/dyld-{b}')
+            mac.to_linux(lab, st, BOX, cache, f'/lab/apple/dyld-{b}', sudo=True)
+            added = True
+    k = rt['key']
+    lab.remote(lst, f'rm -rf /lab/nightly/rows/{k} && mkdir -p /lab/nightly/rows')
+    mac.to_linux(lab, st, BOX, f'{mac_home(st)}/lab/nightly/rows/{k}', '/lab/nightly/rows')
+    return added
 
 
 def sable_row(lst, rt, cache):
@@ -175,7 +204,7 @@ def sable_row(lst, rt, cache):
            f'--root /lab/apple/rt-{b}/Resources/RuntimeRoot --device-type {dt} '
            f'--agent /lab/apple/versions/ship/agent/libSableAgent.dylib --apps /lab/apple/versions/apps '
            + (f'--dyld-cache "$(ls -d /lab/apple/dyld-{b}/* | head -1)" ' if cache else '') +
-           f'/lab/nightly/rows/{b} | tail -20')
+           f'/lab/nightly/rows/{rt["key"]} | tail -20')
     lab.log(lab.remote(lst, cmd, check=False).decode())
 
 
@@ -249,31 +278,37 @@ def night(o, st, date):
                 new_builds.append(c['build'])
         have = installed(st)
         # an installed runtime outside loader::TESTED is new too: qualify it
-        new_builds += [r['build'] for r in have
-                       if tuple(map(int, r['version'].split('.')[:2])) not in tested and r['build'] not in new_builds]
+        new_builds += sorted({r['build'] for r in have
+                              if tuple(map(int, r['version'].split('.')[:2])) not in tested and r['build'] not in new_builds})
     if o.only:
         keep = set(o.only.split(','))
         have = [r for r in have if r['build'] in keep]
-    lab.log('runtimes tonight: ' + ', '.join(f"iOS {r['version']} ({r['build']}, {r['device_name']})" for r in have))
-    labcli('up', 'graviton', '--clean', '--name', NAME, '--hours', '4')
+    lab.log('rows tonight: ' + ', '.join(f"iOS {r['version']} ({r['build']}, {r['device_name']})" for r in have))
+    t0 = time.monotonic()
+    lab.up_linux(BOX, Opts())
     try:
-        labcli('sync', 'graviton', '--clean', '--name', NAME, '--ref', o.ref)
+        lab.sync(BOX, Opts(ref=o.ref))
         lst = lab.load(BOX)
+        lab.log(f'box up and built in {time.monotonic() - t0:.0f} s')
+        added = False
         ship_common(st, lst)
         work = Path(o.work) / f'nightly-{date}'
         for rt in have:
             cache = oracle(st, rt)
-            ship_row(st, lst, rt, cache)
+            added |= ship_row(st, lst, rt, cache)
             sable_row(lst, rt, cache)
-            fetch_row(lst, rt['build'], work)
+            fetch_row(lst, rt['key'], work)
         e2e = lab.remote(lst, 'sh /lab/src/scripts/lab/versions_remote.sh /lab/nightly/e2e 2>&1 | tail -30', check=False).decode()
         lab.log(e2e)
         rows = work / 'rows'
         (work / 'e2e.txt').write_bytes(lab.remote(lst, 'cat /lab/nightly/e2e/summary.txt', check=False))
         sha = lab.remote(lst, 'cat /lab/src/.lab-sha', check=False).decode().strip()
+        if added:
+            lab.log(f'new runtimes or caches tonight: snapshot {keep_runtimes(lst)} for the next night')
+        lab.log(f'night done in {time.monotonic() - t0:.0f} s')
     finally:
         if not o.keep:
-            labcli('down', 'graviton', '--clean', '--name', NAME)
+            lab.down_linux(BOX)
     r = subprocess.run([sys.executable, str(ROOT / 'scripts/matrix-report.py'), str(rows), '--out', str(EVIDENCE),
                         '--previous', str(EVIDENCE / 'latest.json'), '--e2e', str(work / 'e2e.txt'),
                         '--new', ','.join(new_builds), '--date', date, '--commit', sha[:12]])
