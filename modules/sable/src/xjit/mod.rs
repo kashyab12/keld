@@ -597,6 +597,10 @@ mod runtime {
 
     impl Jit {
         pub fn new(opts: Options) -> Result<Arc<Self>, String> {
+            HELPER_STATS.store(
+                std::env::var_os("SABLE_XJIT_HELPER_STATS").is_some(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let size = std::env::var("SABLE_XJIT_CACHE_MB")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())

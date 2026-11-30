@@ -251,6 +251,8 @@ pub fn write_inventory() {
 
 pub fn exit(code: i32) -> ! {
     prof::dump("exit");
+    #[cfg(target_arch = "x86_64")]
+    crate::xjit::helper_report();
     zygote::report_exit(code);
     write_inventory();
     unsafe { sys::_exit(code) }
