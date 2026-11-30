@@ -1,0 +1,9 @@
+^CoreMark Size
+^Iterations  
+^Compiler version
+^Compiler flags
+^Memory location
+^seedcrc
+^\[[0-9]+\]crc
+ERROR! (list|matrix|state) crc
+ERROR! .*CRC
