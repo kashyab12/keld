@@ -546,6 +546,11 @@ fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
     }
 }
 
+/// Remove a port (a workqueue thread that never ran).
+pub fn destroy_port(name: u32) {
+    destroy(name);
+}
+
 fn destroy(name: u32) {
     with(|s| {
         s.ports.remove(&name);
@@ -657,40 +662,31 @@ pub fn sema_wait(name: u32, timeout_ns: Option<u64>) -> u32 {
 /// Armed mk_timers by (deadline, tiebreak) -> (port, generation).
 static TIMERS: Mutex<std::collections::BTreeMap<(u64, u64), (u32, u64)>> =
     Mutex::new(std::collections::BTreeMap::new());
-static TIMER_CV: Condvar = Condvar::new();
 static TIMER_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static TIMER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Fire due mk_timers: queue the expiry message on the port if the timer was
-/// not re-armed or cancelled since (its generation still matches).
-fn timer_thread() {
-    let mut t = TIMERS.lock().unwrap();
-    loop {
+/// not re-armed or cancelled since (its generation still matches). Called by
+/// the kqueue service thread, which serves timers too (one host thread per
+/// phone, not one each); returns the time until the next deadline.
+pub fn fire_timers() -> Option<std::time::Duration> {
+    let mut fired = false;
+    let next = loop {
+        let mut t = TIMERS.lock().unwrap();
         let Some((&(deadline, seq), &(name, tgen))) = t.iter().next() else {
-            t = TIMER_CV.wait(t).unwrap();
-            continue;
+            break None;
         };
         let now = super::commpage::abs_time();
         if now < deadline {
-            let ns = abs_to_ns(deadline - now).min(50_000_000);
-            t = TIMER_CV
-                .wait_timeout(t, std::time::Duration::from_nanos(ns))
-                .unwrap()
-                .0;
-            continue;
+            break Some(std::time::Duration::from_nanos(abs_to_ns(deadline - now)));
         }
         t.remove(&(deadline, seq));
         drop(t);
-        let fired = with(|s| match s.ports.get_mut(&name) {
-            // XNU sends an mk_timer's expiry from one preallocated message:
-            // while that is still queued, a later expiry adds nothing.
-            // Queuing one per expiry piled up 60 a second on timers whose
-            // owner reads them less often (a leak, and a backlog of stale
-            // wakeups).
-            Some(p) if p.timer_gen == tgen && !p.queue.is_empty() => false,
+        fired |= with(|s| match s.ports.get_mut(&name) {
+            // XNU sends an mk_timer's expiry from one preallocated message
+            // (queue limit 1): while it is still queued, a later expiry adds
+            // nothing.
             Some(p) if p.timer_gen == tgen => {
-                // like XNU's timer ports (queue limit 1): no second expiry
-                // message while one is still pending
                 if p.queue.is_empty() {
                     let mut m = vec![0u8; 48];
                     m[4..8].copy_from_slice(&48u32.to_le_bytes());
@@ -701,12 +697,11 @@ fn timer_thread() {
             }
             _ => false,
         });
-        if fired {
-            MSG_CV.notify_all();
-            super::kq::poke();
-        }
-        t = TIMERS.lock().unwrap();
+    };
+    if fired {
+        MSG_CV.notify_all();
     }
+    next
 }
 
 fn timer_arm(name: u32, deadline: u64) -> u32 {
@@ -723,15 +718,13 @@ fn timer_arm(name: u32, deadline: u64) -> u32 {
     let mut t = TIMERS.lock().unwrap();
     let pid = unsafe { sys::getpid() };
     if TIMER_PID.swap(pid, std::sync::atomic::Ordering::Relaxed) != pid {
-        // first timer in this process (or the first since fork): one thread
-        // serves every mk_timer, instead of a host thread per arm
+        // first timer in this process (or the first since fork)
         t.clear();
-        super::thread::spawn_host("mk_timer", timer_thread);
     }
     let seq = TIMER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     t.insert((deadline, seq), (name, tgen));
     drop(t);
-    TIMER_CV.notify_one();
+    super::kq::timers_changed();
     KERN_SUCCESS
 }
 

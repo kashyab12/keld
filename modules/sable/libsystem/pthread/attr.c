@@ -510,6 +510,8 @@ EXPORT NORETURN void _pthread_wqthread(pthread_t self, mach_port_t kport, void *
     self->thread_id = __thread_selfid();
     list_add_wq(self);
   }
+  /* WORKQ_EXIT_THREAD_NKEVENT: the kernel retires this idle thread */
+  if (nkevents == -1) wq_thread_exit(self);
   uint32_t pp = wq_priority(flags);
   tsd_set(TSD_QOS, (void *)(uintptr_t)pp);
   void *events = keventlist;

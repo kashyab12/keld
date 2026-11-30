@@ -702,6 +702,12 @@ fn service() {
     loop {
         let s = g.as_mut().unwrap();
         let mut wait = std::time::Duration::from_millis(500);
+        if let Some(d) = super::mach::fire_timers() {
+            wait = wait.min(d);
+        }
+        if super::thread::wq_tick() {
+            wait = wait.min(std::time::Duration::from_millis(20));
+        }
         let manager_busy = s.manager_active;
         if let Some(kq) = s.kqs.get_mut(&WORKQ_KQ) {
             // the event manager gets EVFILT_USER manager knotes; everything else goes to kevent threads
@@ -976,15 +982,28 @@ pub fn kevent_id(a: &[u64; 8]) -> Ret {
     Ret::Ok(out.len() as u64)
 }
 
+static SERVICE_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The host service thread: kqueue knotes, workloops, mk_timers and the
+/// workqueue's stalled constrained requests. One per process (and one again
+/// in a forked child).
 fn ensure_service() {
+    let pid = unsafe { super::sys::getpid() };
     let start = with(|s| {
-        let was = s.service;
+        let fresh = SERVICE_PID.swap(pid, std::sync::atomic::Ordering::Relaxed) != pid;
+        let was = s.service && !fresh;
         s.service = true;
         !was
     });
     if start {
         super::thread::spawn_host("kqueue", service);
     }
+}
+
+/// An mk_timer was armed: the service thread recomputes its next deadline.
+pub fn timers_changed() {
+    ensure_service();
+    poke();
 }
 
 /// The event manager thread parked.

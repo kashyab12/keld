@@ -26,16 +26,205 @@ struct Item {
     kqid: i64,
 }
 
+/// The workqueue, after XNU's (bsd/pthread/pthread_workqueue.c, read for its
+/// semantics):
+/// - constrained requests (no overcommit, kevent, workloop, manager or
+///   cooperative flag) are admitted only while fewer than ncpu constrained
+///   threads at that QoS or above are active; threads blocked in a call do
+///   not count (XNU counts only running threads), so admission cannot
+///   deadlock on blocked workers. The rest wait in `held`;
+/// - WQOPS_SHOULD_NARROW tells a constrained thread to return when the
+///   active count at its QoS reaches ncpu;
+/// - a thread idle for 5 s (500 ms when more than ncpu are idle) is retired,
+///   keeping one idle thread.
 struct Workq {
+    /// admitted items waiting for a thread
     pending: std::collections::VecDeque<Item>,
+    /// constrained items over the allowance, with when they arrived
+    held: std::collections::VecDeque<(Item, std::time::Instant)>,
     idle: usize,
     total: usize,
+    /// active (admitted and not blocked) constrained threads by THREAD_QOS
+    active: [usize; 8],
 }
 static WQ: Mutex<Workq> = Mutex::new(Workq {
     pending: std::collections::VecDeque::new(),
+    held: std::collections::VecDeque::new(),
     idle: 0,
     total: 0,
+    active: [0; 8],
 });
+const WQ_IDLE_RETIRE: std::time::Duration = std::time::Duration::from_secs(5);
+/// A held constrained item gets a thread anyway after this long (a worker
+/// blocked somewhere Sable does not see as blocking must not stall it).
+const WQ_STALL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The THREAD_QOS of a constrained item, 0 for others.
+fn constrained_qos(flags: u32) -> usize {
+    // OVERCOMMIT | KEVENT | EVENT_MANAGER | WORKLOOP | COOPERATIVE
+    if flags & (0x0001_0000 | 0x0008_0000 | 0x0010_0000 | 0x0040_0000 | 0x0100_0000) != 0
+        || flags & 0xfff == 0
+    {
+        0
+    } else {
+        ((flags & 0xfff) as usize).min(6)
+    }
+}
+
+impl Workq {
+    fn active_from(&self, qos: usize) -> usize {
+        self.active[qos..].iter().sum()
+    }
+    fn allowance(&self, qos: usize) -> bool {
+        self.active_from(qos) < super::commpage::ncpus() as usize
+    }
+    /// Hand an admitted item to an idle thread (one not already claimed by a
+    /// pending item), or say a new thread is needed.
+    fn place(&mut self, it: Item) -> Option<Item> {
+        if self.idle > self.pending.len() {
+            self.pending.push_back(it);
+            None
+        } else if self.total < WQ_MAX_THREADS {
+            self.total += 1;
+            Some(it)
+        } else {
+            self.pending.push_back(it);
+            None
+        }
+    }
+    /// Admit held items the allowance (or the stall window) lets through.
+    fn admit(&mut self, spawn: &mut Vec<Item>) {
+        let now = std::time::Instant::now();
+        while let Some((it, at)) = self.held.front() {
+            let q = constrained_qos(it.flags);
+            if !self.allowance(q) && now.duration_since(*at) < WQ_STALL {
+                break;
+            }
+            let (it, _) = self.held.pop_front().unwrap();
+            self.active[q] += 1;
+            spawn.extend(self.place(it));
+        }
+    }
+}
+
+/// For SABLE_KSTATS: workqueue threads, idle ones, active constrained ones by
+/// QoS and held requests.
+pub fn wq_stats() -> String {
+    let wq = WQ.lock().unwrap();
+    format!(
+        "wq total {} idle {} pending {} held {} active {:?}",
+        wq.total,
+        wq.idle,
+        wq.pending.len(),
+        wq.held.len(),
+        &wq.active[1..7]
+    )
+}
+
+fn spawn_all(spawn: Vec<Item>) {
+    for it in spawn {
+        wq_new_thread(it);
+    }
+}
+
+/// A Darwin call that can block for long (a receive, a wait, a sleep, I/O):
+/// a constrained worker inside one does not count as active.
+pub fn call_blocks(x16: u64, x0: u64) -> bool {
+    match x16 as i64 {
+        -31 | -47 => true, // mach_msg(2): may receive
+        -41..=-36 => true, // semaphore waits
+        0 => matches!(x0, 3 | 93 | 230 | 334 | 396 | 417 | 423),
+        3 | 29 | 93 | 230 | 301 | 305 | 334 | 363 | 369 | 374 | 375 | 396 | 417 | 423 | 515
+        | 544 => true,
+        _ => false,
+    }
+}
+
+/// The calling constrained worker enters (`true`) or leaves a blocking call.
+pub fn set_blocked(blocked: bool) {
+    let q = super::cur(|t| {
+        if t.wq_qos == 0 || t.wq_blocked == blocked {
+            return 0;
+        }
+        t.wq_blocked = blocked;
+        t.wq_qos as usize
+    });
+    if q == 0 {
+        return;
+    }
+    let mut spawn = Vec::new();
+    {
+        let mut wq = WQ.lock().unwrap();
+        if blocked {
+            wq.active[q] = wq.active[q].saturating_sub(1);
+            wq.admit(&mut spawn);
+        } else {
+            wq.active[q] += 1;
+        }
+    }
+    if !spawn.is_empty() {
+        WQ_CV.notify_all();
+        spawn_all(spawn);
+    }
+}
+
+/// The calling worker stops running constrained work (it parks or retires).
+fn constrained_done() {
+    let q = super::cur(|t| {
+        let q = t.wq_qos as usize;
+        let was_blocked = t.wq_blocked;
+        t.wq_qos = 0;
+        t.wq_blocked = false;
+        if was_blocked { 0 } else { q }
+    });
+    let mut spawn = Vec::new();
+    {
+        let mut wq = WQ.lock().unwrap();
+        if q != 0 {
+            wq.active[q] = wq.active[q].saturating_sub(1);
+        }
+        wq.admit(&mut spawn);
+    }
+    if !spawn.is_empty() {
+        WQ_CV.notify_all();
+        spawn_all(spawn);
+    }
+}
+
+/// From the kqueue service thread: let stalled held items through.
+/// Returns whether any are still held (the caller checks again soon).
+pub fn wq_tick() -> bool {
+    let mut spawn = Vec::new();
+    let held = {
+        let mut wq = WQ.lock().unwrap();
+        if wq.held.is_empty() {
+            return false;
+        }
+        wq.admit(&mut spawn);
+        !wq.held.is_empty()
+    };
+    if !spawn.is_empty() {
+        WQ_CV.notify_all();
+        spawn_all(spawn);
+    }
+    held
+}
+
+/// WQOPS_SHOULD_NARROW(priority) for the calling thread (XNU: EINVAL unless a
+/// constrained workqueue thread).
+fn should_narrow(pp: u64) -> Ret {
+    let (workq, mine, blocked) = super::cur(|t| (t.workq, t.wq_qos as usize, t.wq_blocked));
+    if !workq || mine == 0 {
+        return Ret::Err(22);
+    }
+    let q = qos_of(pp) as usize;
+    let wq = WQ.lock().unwrap();
+    let mut n = wq.active_from(q);
+    if mine >= q && !blocked {
+        n = n.saturating_sub(1); // not counting the caller
+    }
+    Ret::Ok((n >= super::commpage::ncpus() as usize) as u64)
+}
 static WQ_CV: Condvar = Condvar::new();
 const WQ_MAX_THREADS: usize = 64;
 
@@ -149,6 +338,10 @@ fn guest_main(regs: GuestRegs, port: u32, workq: bool, stack: (u64, u64), servic
 }
 
 fn set_thread_port_tid(port: u32) {
+    set_thread_port_tid_to(port, unsafe { sys::gettid() });
+}
+
+fn set_thread_port_tid_to(port: u32, linux_tid: i32) {
     if let Some(Some(mach::Port {
         kind: mach::Kind::Thread(tid),
         ..
@@ -158,7 +351,7 @@ fn set_thread_port_tid(port: u32) {
         .as_mut()
         .map(|s| s.ports.get_mut(&port))
     {
-        *tid = unsafe { sys::gettid() };
+        *tid = linux_tid;
     }
 }
 
@@ -230,10 +423,20 @@ fn wq_new_thread(item: Item) {
         .spawn(move || {
             // a workloop item is processed by the thread that runs it; if it
             // finds nothing, the new thread waits for other work first
-            let item = match take(item, port) {
+            let item = match take(item, port).or_else(|| wait_item(port)) {
                 Some(it) => it,
-                None => wait_item(port),
+                None => {
+                    // retired before it ever ran guest code
+                    let _ = mem::unmap(stackaddr, alloc);
+                    mach::destroy_port(port);
+                    unsafe { sys::raw(sys::nr::EXIT, [0, 0, 0, 0, 0, 0]) };
+                    unreachable!()
+                }
             };
+            if constrained_qos(item.flags) != 0 {
+                let q = constrained_qos(item.flags) as u8;
+                super::cur(|t| t.wq_qos = q);
+            }
             let regs = wq_regs(stackaddr, port, &item);
             // the kernel stores the thread port in the TSD
             wr64(
@@ -270,45 +473,74 @@ fn take(item: Item, port: u32) -> Option<Item> {
     })
 }
 
-/// Park as an idle workqueue thread until an item with work arrives.
-fn wait_item(port: u32) -> Item {
+/// Park as an idle workqueue thread until an item with work arrives, or
+/// `None` when the thread is retired (idle too long).
+fn wait_item(port: u32) -> Option<Item> {
     loop {
         let it = {
             let mut wq = WQ.lock().unwrap();
             wq.idle += 1;
+            let mut since = std::time::Instant::now();
             loop {
                 if let Some(f) = wq.pending.pop_front() {
+                    wq.idle -= 1;
                     break f;
                 }
-                wq = WQ_CV.wait(wq).unwrap();
+                let ncpu = super::commpage::ncpus() as usize;
+                let window = if wq.idle > ncpu {
+                    WQ_IDLE_RETIRE / 10
+                } else {
+                    WQ_IDLE_RETIRE
+                };
+                let left = window.saturating_sub(since.elapsed());
+                if left.is_zero() {
+                    if wq.idle > 1 {
+                        wq.idle -= 1;
+                        wq.total -= 1;
+                        return None;
+                    }
+                    since = std::time::Instant::now();
+                    continue;
+                }
+                wq = WQ_CV.wait_timeout(wq, left).unwrap().0;
             }
         };
         if let Some(it) = take(it, port) {
-            return it;
+            if constrained_qos(it.flags) != 0 {
+                let q = constrained_qos(it.flags) as u8;
+                super::cur(|t| {
+                    t.wq_qos = q;
+                    t.wq_blocked = false;
+                });
+            }
+            return Some(it);
         }
     }
 }
 
 fn wq_submit(items: Vec<Item>) {
     let mut spawn = Vec::new();
+    let mut held = false;
     {
         let mut wq = WQ.lock().unwrap();
         for it in items {
-            if wq.idle > 0 {
-                wq.idle -= 1;
-                wq.pending.push_back(it);
-            } else if wq.total < WQ_MAX_THREADS {
-                wq.total += 1;
-                spawn.push(it);
-            } else {
-                wq.pending.push_back(it);
+            let q = constrained_qos(it.flags);
+            if q != 0 {
+                if !wq.held.is_empty() || !wq.allowance(q) {
+                    wq.held.push_back((it, std::time::Instant::now()));
+                    held = true;
+                    continue;
+                }
+                wq.active[q] += 1;
             }
+            spawn.extend(wq.place(it));
         }
     }
     WQ_CV.notify_all();
-    for it in spawn {
-        wq_new_thread(it);
+    if held {
+        super::kq::poke();
     }
+    spawn_all(spawn);
 }
 
 /// WQOPS_QUEUE_REQTHREADS(2): `n` threads at priority `pp`; for the
@@ -355,7 +587,7 @@ pub fn wq_deliver(events: Vec<super::kq::Kev>, manager: bool) {
 /// Bring up a servicer for a workloop; it takes the events when it runs.
 pub fn wq_request_workloop(id: i64) {
     wq_submit(vec![Item {
-        flags: 0,
+        flags: 0x0008_0000 | 0x0040_0000, // KEVENT | WORKLOOP: the rest at pickup
         events: vec![],
         kqid: id,
     }]);
@@ -367,9 +599,29 @@ fn wq_park(frame: &mut Frame) -> Ret {
     if super::cur(|t| std::mem::take(&mut t.manager)) {
         super::kq::manager_done();
     }
+    constrained_done();
+    if super::cur(|t| std::mem::take(&mut t.wq_retiring)) {
+        // a libpthread that does not know the exit signal parked instead
+        WQ.lock().unwrap().total += 1;
+    }
     let port = super::cur(|t| t.port);
-    let item = wait_item(port);
-    wq_run(frame, item)
+    match wait_item(port) {
+        Some(item) => wq_run(frame, item),
+        None => {
+            // retired: re-enter _pthread_wqthread with nkevents ==
+            // WORKQ_EXIT_THREAD_NKEVENT (-1), as XNU's WQ_SETUP_EXIT_THREAD;
+            // libpthread exits the thread (bsdthread_terminate)
+            let item = Item {
+                flags: 0x0004_0000 | 0x4000 | 4, // NEWSPI | PRIO_QOS | default
+                events: vec![],
+                kqid: 0,
+            };
+            let r = wq_run(frame, item);
+            frame.set_x(5, -1i64 as u64);
+            super::cur(|t| t.wq_retiring = true);
+            r
+        }
+    }
 }
 
 /// Re-enter _pthread_wqthread on this workqueue thread with `item`.
@@ -439,7 +691,10 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         361 => {
             // bsdthread_terminate(freeaddr, freesize, kport, joinsem)
-            super::kq::thread_exit(super::cur(|t| t.port));
+            let port = super::cur(|t| t.port);
+            super::kq::thread_exit(port);
+            // the port no longer names a thread (task_threads leaves it out)
+            set_thread_port_tid_to(port, 0);
             if a[3] != 0 {
                 mach::sema_signal(a[3] as u32, false);
             }
@@ -454,7 +709,7 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             // workq_kernreturn(options, item, affinity, prio)
             match a[0] {
                 0x10 | 0x80 | 0x400 => Ret::Ok(0),
-                0x200 => Ret::Ok(0),
+                0x200 => should_narrow(a[2]),
                 0x20 | 0x30 => {
                     // WQOPS_QUEUE_REQTHREADS(2)(options, item, reqcount, priority)
                     let n = a[2] as u32 as u64;
@@ -521,15 +776,13 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         515 | 544 => ulock_wait(n, a),
         516 => ulock_wake(a),
-        // bsdthread_ctl BSDTHREAD_CTL_QOS_MAX_PARALLELISM: 1. An instance is
-        // one phone among many on the host, so dispatch_apply (CoreAnimation's
-        // software renderer calls it for every polygon) runs on the calling
-        // thread instead of fanning out to workers. The old answer, 0, made
-        // libdispatch use one worker per host CPU, and work items it handed
-        // to workers that never ran kept their continuations: libdispatch's
-        // heap grew 14 MB at a time, about 390 KB/s of private memory while
-        // animating. (Sable's workqueue requests are the open part of that.)
-        478 if a[0] == 0x800 => Ret::Ok(1),
+        // bsdthread_ctl BSDTHREAD_CTL_QOS_MAX_PARALLELISM: the CPU count,
+        // as XNU (and the real Simulator, which reports the host's CPUs).
+        // It answered 1 while the workqueue brought up one thread per
+        // request (dispatch_apply's helpers then piled up); now every
+        // requested thread arrives, constrained ones are admitted up to the
+        // CPU count, and idle ones retire.
+        478 if a[0] == 0x800 => Ret::Ok(super::commpage::ncpus() as u64),
         478 => Ret::Ok(0), // other bsdthread_ctl: QoS overrides are advisory here
         _ => {
             super::unimplemented("bsd", n as i64, super::names::bsd(n), frame);
