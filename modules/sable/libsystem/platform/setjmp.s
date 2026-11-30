@@ -122,20 +122,28 @@ __sigtramp:
 	svc	#0x80
 	brk	#1
 
-// void sys_icache_invalidate(void *start, size_t len)
+// The cache line size comes from the commpage (_COMM_PAGE_CACHE_LINESIZE,
+// 0x026); XNU does not let user code read CTR_EL0. 64 if it is not set.
+	.p2align 2
+Lline_size:
+	movz	x6, #0xc026
+	movk	x6, #0xffff, lsl #16
+	movk	x6, #0xf, lsl #32
+	ldrh	w6, [x6]
+	cbnz	w6, 1f
+	mov	x6, #64
+1:	ret
+
+// void sys_icache_invalidate(void *start, size_t len): clean the data cache
+// and invalidate the instruction cache to the point of unification
 	.globl _sys_icache_invalidate
 	.p2align 2
 _sys_icache_invalidate:
 	cbz	x1, 3f
-	mrs	x3, ctr_el0
-	and	x4, x3, #0xf		// IminLine: log2(words)
-	mov	x5, #4
-	lsl	x5, x5, x4
-	ubfx	x4, x3, #16, #4		// DminLine
-	mov	x6, #4
-	lsl	x6, x6, x4
+	mov	x9, x30
+	bl	Lline_size
+	mov	x30, x9
 	add	x2, x0, x1
-	// clean data to the point of unification
 	sub	x7, x6, #1
 	bic	x7, x0, x7
 1:	dc	cvau, x7
@@ -143,10 +151,10 @@ _sys_icache_invalidate:
 	cmp	x7, x2
 	b.lo	1b
 	dsb	ish
-	sub	x7, x5, #1
+	sub	x7, x6, #1
 	bic	x7, x0, x7
 2:	ic	ivau, x7
-	add	x7, x7, x5
+	add	x7, x7, x6
 	cmp	x7, x2
 	b.lo	2b
 	dsb	ish
@@ -158,10 +166,9 @@ _sys_icache_invalidate:
 	.p2align 2
 _sys_dcache_flush:
 	cbz	x1, 2f
-	mrs	x3, ctr_el0
-	ubfx	x4, x3, #16, #4
-	mov	x6, #4
-	lsl	x6, x6, x4
+	mov	x9, x30
+	bl	Lline_size
+	mov	x30, x9
 	add	x2, x0, x1
 	sub	x7, x6, #1
 	bic	x7, x0, x7

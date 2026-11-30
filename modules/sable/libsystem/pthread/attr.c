@@ -108,7 +108,8 @@ EXPORT int pthread_attr_getstack(const pthread_attr_t *attr, void **addr, size_t
 }
 EXPORT int pthread_attr_setguardsize(pthread_attr_t *attr, size_t size) {
   CHECK(attr);
-  A(attr)->guardsize = (size + PAGE16K - 1) & ~(PAGE16K - 1);
+  if (size % PAGE16K) return EINVAL;
+  A(attr)->guardsize = size;
   return 0;
 }
 EXPORT int pthread_attr_getguardsize(const pthread_attr_t *attr, size_t *size) {
@@ -116,11 +117,11 @@ EXPORT int pthread_attr_getguardsize(const pthread_attr_t *attr, size_t *size) {
   *size = A(attr)->guardsize;
   return 0;
 }
+uint32_t _pthread_qos_class_encode(unsigned cls, int relpri, unsigned long flags);
 EXPORT int pthread_attr_set_qos_class_np(pthread_attr_t *attr, unsigned cls, int relpri) {
   CHECK(attr);
-  int q = qos_from_class(cls);
-  if (!q || relpri > 0 || relpri < -15) return EINVAL;
-  A(attr)->qos = pp_make(q, relpri, 0);
+  /* an unknown class is stored as none, as Apple's library does */
+  A(attr)->qos = _pthread_qos_class_encode(cls, relpri, 0);
   return 0;
 }
 EXPORT int pthread_attr_get_qos_class_np(pthread_attr_t *attr, unsigned *cls, int *relpri) {
@@ -249,15 +250,15 @@ EXPORT int pthread_once(pthread_once_t *once, void (*fn)(void)) {
 uint32_t _pthread_qos_class_encode(unsigned cls, int relpri, unsigned long flags);
 int __bsdthread_ctl(uintptr_t cmd, uintptr_t a1, uintptr_t a2, uintptr_t a3);
 #define BSDTHREAD_CTL_SET_QOS 0x10
-#define BSDTHREAD_CTL_QOS_OVERRIDE_START 0x20
-#define BSDTHREAD_CTL_QOS_OVERRIDE_END 0x40
+#define BSDTHREAD_CTL_QOS_OVERRIDE_START 0x40
+#define BSDTHREAD_CTL_QOS_OVERRIDE_END 0x80
 #define BSDTHREAD_CTL_SET_SELF 0x100
 #define BSDTHREAD_CTL_QOS_OVERRIDE_RESET 0x200
 #define BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH 0x400
 #define BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_ADD 0x401
 #define BSDTHREAD_CTL_QOS_MAX_PARALLELISM 0x800
 #define BSDTHREAD_CTL_WORKQ_ALLOW_KILL 0x1000
-#define BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK 0x2000
+#define BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK 0x4000
 
 EXPORT unsigned qos_class_self(void) { return class_from_qos(pp_qos((uint32_t)(uintptr_t)tsd_get(TSD_QOS))); }
 EXPORT unsigned qos_class_main(void) { return class_from_qos(pp_qos(G.main_pp)); }
@@ -437,11 +438,14 @@ EXPORT int _pthread_workqueue_init(workq_fn w, int offset, int flags) {
   return workq_setup(w, NULL, NULL, (uint64_t)offset, 0);
 }
 EXPORT int _pthread_workqueue_supported(void) { return (int)G.features; }
+/* before the workqueue is set up there is nothing to add threads to */
 EXPORT int _pthread_workqueue_addthreads(int n, uint32_t pp) {
+  if (!wq_cb) return EPERM;
   int r = __workq_kernreturn(WQOPS_QUEUE_REQTHREADS, NULL, n, (int)pp);
   return r == -1 ? errno : 0;
 }
 EXPORT int _pthread_workqueue_add_cooperativethreads(int n, uint32_t pp) {
+  if (!wq_cb) return EPERM;
   int r = __workq_kernreturn(WQOPS_QUEUE_REQTHREADS2, NULL, n, (int)pp);
   return r == -1 ? errno : 0;
 }
@@ -458,13 +462,14 @@ EXPORT bool _pthread_workqueue_allow_kill(void) { return true; }
 int __kqueue_workloop_ctl(unsigned cmd, uint64_t options, void *addr, size_t size);
 struct workloop_params { int version, flags; uint64_t id; int sched_pri, sched_pol; uint32_t cpu_pct, cpu_refill; };
 EXPORT int _pthread_workloop_create(uint64_t id, uint64_t options, const pthread_attr_t *attr) {
-  struct workloop_params p = {1, 0, id, 0, 0, 0, 0};
-  (void)attr;
+  struct workloop_params p = {(int)sizeof(struct workloop_params), 0, id, 0, 0, 0, 0};
+  const struct pthread_attr_impl *a = (const void *)attr;
+  if (!a || a->sig != PTHREAD_ATTR_SIG) return EINVAL;
   int r = __kqueue_workloop_ctl(1 /* KQ_WORKLOOP_CREATE */, options, &p, sizeof(p));
   return r == -1 ? errno : 0;
 }
 EXPORT int _pthread_workloop_destroy(uint64_t id) {
-  struct workloop_params p = {1, 0, id, 0, 0, 0, 0};
+  struct workloop_params p = {(int)sizeof(struct workloop_params), 0, id, 0, 0, 0, 0};
   int r = __kqueue_workloop_ctl(2 /* KQ_WORKLOOP_DESTROY */, 0, &p, sizeof(p));
   return r == -1 ? errno : 0;
 }

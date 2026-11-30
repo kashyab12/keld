@@ -11,6 +11,11 @@
 #define PTHREAD_T_OFFSET (12ul * 1024) /* between the stack and the pthread, as the kernel lays out workqueue threads */
 
 /* signatures of the public opaque types (pthread/pthread_impl.h) */
+/* pthread_s.cancel bits */
+#define CANCEL_DISABLE 1
+#define CANCEL_ASYNC 2
+#define CANCELED 4
+
 #define PTHREAD_SIG 0x54485244L /* 'THRD' */
 #define PTHREAD_ATTR_SIG 0x54484441L
 #define PTHREAD_MUTEX_SIG 0x4D555458L

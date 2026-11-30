@@ -62,6 +62,10 @@ static void put_esc(sbuf *b, char c, bool esc) {
   put(b, c);
 }
 
+/* The conversions Apple's _simple printf knows: %c %s %d %i %u %x %X %o %p
+ * and %%, with an optional 0 flag, a width and l/ll. Any other character
+ * after % (a '-' or '.', a 'z', ...) is printed as itself. %o shows an int
+ * sign-extended to 64 bits. */
 static void vformat(sbuf *b, const char *fmt, va_list ap, bool esc) {
   for (const char *p = fmt; *p; p++) {
     if (*p != '%') {
@@ -69,41 +73,19 @@ static void vformat(sbuf *b, const char *fmt, va_list ap, bool esc) {
       continue;
     }
     p++;
-    bool left = false, zero = false, alt = false;
-    for (;; p++) {
-      if (*p == '-') left = true;
-      else if (*p == '0') zero = true;
-      else if (*p == '#') alt = true;
-      else if (*p == ' ' || *p == '+') continue;
-      else break;
-    }
-    int width = 0, prec = -1;
-    if (*p == '*') {
-      width = va_arg(ap, int);
+    bool zero = false;
+    if (*p == '0') {
+      zero = true;
       p++;
-    } else {
-      while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
     }
-    if (*p == '.') {
-      p++;
-      prec = 0;
-      if (*p == '*') {
-        prec = va_arg(ap, int);
-        p++;
-      } else {
-        while (*p >= '0' && *p <= '9') prec = prec * 10 + (*p++ - '0');
-      }
-    }
+    int width = 0;
+    while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
     int lng = 0;
-    for (;; p++) {
-      if (*p == 'l') lng++;
-      else if (*p == 'q' || *p == 'j' || *p == 'z' || *p == 't') lng = 2;
-      else if (*p == 'h') continue;
-      else break;
-    }
+    while (*p == 'l') lng++, p++;
     char tmp[32];
     const char *s = tmp;
     size_t n = 0;
+    bool neg = false;
     char c = *p;
     switch (c) {
     case 'c':
@@ -114,7 +96,6 @@ static void vformat(sbuf *b, const char *fmt, va_list ap, bool esc) {
       s = va_arg(ap, const char *);
       if (!s) s = "(null)";
       n = strlen(s);
-      if (prec >= 0 && (size_t)prec < n) n = (size_t)prec;
       break;
     case 'd':
     case 'i':
@@ -124,19 +105,20 @@ static void vformat(sbuf *b, const char *fmt, va_list ap, bool esc) {
     case 'o':
     case 'p': {
       uint64_t v;
-      bool neg = false;
+      bool alt = false;
       if (c == 'p') {
         v = (uint64_t)(uintptr_t)va_arg(ap, void *);
         alt = true;
-        c = 'x';
       } else if (c == 'd' || c == 'i') {
         int64_t sv = lng ? va_arg(ap, long) : va_arg(ap, int);
         neg = sv < 0;
         v = neg ? (uint64_t)-sv : (uint64_t)sv;
+      } else if (c == 'o') {
+        v = lng ? va_arg(ap, unsigned long) : (uint64_t)(int64_t)va_arg(ap, int);
       } else {
         v = lng ? va_arg(ap, unsigned long) : va_arg(ap, unsigned int);
       }
-      unsigned base = (c == 'x' || c == 'X') ? 16 : (c == 'o') ? 8 : 10;
+      unsigned base = (c == 'x' || c == 'X' || c == 'p') ? 16 : (c == 'o') ? 8 : 10;
       const char *digits = c == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
       char *e = tmp + sizeof(tmp);
       char *q = e;
@@ -144,11 +126,10 @@ static void vformat(sbuf *b, const char *fmt, va_list ap, bool esc) {
         *--q = digits[v % base];
         v /= base;
       } while (v);
-      if (alt && base == 16) {
+      if (alt) {
         *--q = 'x';
         *--q = '0';
       }
-      if (neg) *--q = '-';
       s = q;
       n = (size_t)(e - q);
       break;
@@ -160,17 +141,20 @@ static void vformat(sbuf *b, const char *fmt, va_list ap, bool esc) {
     case 0:
       return;
     default:
-      tmp[0] = '%';
-      tmp[1] = c;
-      n = 2;
+      tmp[0] = c;
+      n = 1;
       break;
     }
-    size_t pad = width > 0 && (size_t)width > n ? (size_t)width - n : 0;
-    if (!left)
-      for (size_t i = 0; i < pad; i++) put(b, zero && c != 's' ? '0' : ' ');
-    for (size_t i = 0; i < n; i++) put_esc(b, s[i], esc && c == 's');
-    if (left)
+    size_t total = n + (neg ? 1 : 0);
+    size_t pad = width > 0 && (size_t)width > total ? (size_t)width - total : 0;
+    if (zero && c != 's' && c != 'c') {
+      if (neg) put(b, '-');
+      for (size_t i = 0; i < pad; i++) put(b, '0');
+    } else {
       for (size_t i = 0; i < pad; i++) put(b, ' ');
+      if (neg) put(b, '-');
+    }
+    for (size_t i = 0; i < n; i++) put_esc(b, s[i], esc && c == 's');
   }
 }
 

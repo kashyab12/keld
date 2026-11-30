@@ -40,7 +40,8 @@ awk -v trace="$TRACE" '
       printf "\tldp\tx0, x1, [sp, #16]\n\tldp\tx2, x3, [sp, #32]\n\tldp\tx4, x5, [sp, #48]\n\tldp\tx6, x7, [sp, #64]\n\tldp\tx29, x30, [sp], #80\n"
     }
     if (kind == "bsd") {
-      printf "\tmov\tx16, #%d\n\tsvc\t#0x80\n\tb.cs\t1f\n\tret\n1:\tb\t___sable_cerror\n", n
+      ce = (sym ~ /NOCANCEL|nocancel/) ? "___sable_cerror_nocancel" : "___sable_cerror"
+      printf "\tmov\tx16, #%d\n\tsvc\t#0x80\n\tb.cs\t1f\n\tret\n1:\tb\t%s\n", n, ce
     } else {
       printf "\tmov\tx16, #-%d\n\tsvc\t#0x80\n\tret\n", n
     }

@@ -248,11 +248,21 @@ EXPORT int pthread_cond_destroy(struct cond *c) {
 
 int __gettimeofday(struct timeval *, void *);
 
-/* timeout_ns: 0 waits forever */
-static int cond_wait(struct cond *c, struct mutex *m, uint64_t timeout_ns) {
+/* timeout_ns: 0 waits forever. A cancelable wait is a cancellation point:
+ * a pending cancel is acted on before waiting and, with the mutex taken
+ * again, after the wait ends; the wait is sliced so a cancel that arrives
+ * just before it blocks is still seen. */
+#define CANCEL_SLICE_NS 50000000ull
+void pthread_testcancel(void);
+static bool cancel_pending(void) {
+  pthread_t self = pthread_self();
+  return self && (self->cancel & (CANCELED | CANCEL_DISABLE)) == CANCELED;
+}
+static int cond_wait_impl(struct cond *c, struct mutex *m, uint64_t timeout_ns, bool cancelable) {
   if (!cond_ready(c) || !mutex_ready(m)) return EINVAL;
   uint32_t self = self_port();
   if (owner_of(__atomic_load_n(&m->lock, RLX)) != owner_of(self) && m->type != MUTEX_NORMAL) return EPERM;
+  if (cancelable) pthread_testcancel();
   uint32_t seq = __atomic_load_n(&c->seq, ACQ);
   __atomic_fetch_add(&c->waiters, 1, __ATOMIC_SEQ_CST);
   c->mutex = m;
@@ -260,15 +270,27 @@ static int cond_wait(struct cond *c, struct mutex *m, uint64_t timeout_ns) {
   m->count = 0;
   uint32_t old = __atomic_exchange_n(&m->lock, 0, REL);
   if (!(old & NOWAITERS)) ulock_wake(UL_UNFAIR_LOCK, (void *)&m->lock, 0);
-  int r = ulock_wait(UL_COMPARE_AND_WAIT, (void *)&c->seq, seq, timeout_ns);
+  int r;
+  uint64_t left = timeout_ns;
+  for (;;) {
+    uint64_t slice = cancelable && (!left || left > CANCEL_SLICE_NS) ? CANCEL_SLICE_NS : left;
+    r = ulock_wait(UL_COMPARE_AND_WAIT, (void *)&c->seq, seq, slice);
+    if (r != -ETIMEDOUT || slice == left) break;
+    if (__atomic_load_n(&c->seq, RLX) != seq || (cancelable && cancel_pending())) break;
+    if (left) left -= slice;
+  }
   __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_SEQ_CST);
   uint32_t z = 0;
   if (!__atomic_compare_exchange_n(&m->lock, &z, self, false, ACQ, RLX)) mutex_wait_loop(m, self);
   m->count = count;
+  if (cancelable) pthread_testcancel();
   return (r == -ETIMEDOUT && __atomic_load_n(&c->seq, RLX) == seq) ? ETIMEDOUT : 0;
 }
+static int cond_wait(struct cond *c, struct mutex *m, uint64_t timeout_ns) {
+  return cond_wait_impl(c, m, timeout_ns, true);
+}
 EXPORT int pthread_cond_wait(struct cond *c, struct mutex *m) { return cond_wait(c, m, 0); }
-EXPORT int pthread_cond_wait$NOCANCEL(struct cond *c, struct mutex *m) { return cond_wait(c, m, 0); }
+EXPORT int pthread_cond_wait$NOCANCEL(struct cond *c, struct mutex *m) { return cond_wait_impl(c, m, 0, false); }
 EXPORT int pthread_cond_timedwait_relative_np(struct cond *c, struct mutex *m, const struct timespec *rel) {
   if (!rel || rel->tv_nsec < 0 || rel->tv_nsec >= 1000000000) return EINVAL;
   if (rel->tv_sec < 0 || (rel->tv_sec == 0 && rel->tv_nsec == 0)) return ETIMEDOUT;
@@ -284,7 +306,12 @@ EXPORT int pthread_cond_timedwait(struct cond *c, struct mutex *m, const struct 
   return cond_wait(c, m, (uint64_t)ns);
 }
 EXPORT int pthread_cond_timedwait$NOCANCEL(struct cond *c, struct mutex *m, const struct timespec *abs) {
-  return pthread_cond_timedwait(c, m, abs);
+  if (!abs || abs->tv_nsec < 0 || abs->tv_nsec >= 1000000000) return EINVAL;
+  struct timeval now;
+  __gettimeofday(&now, NULL);
+  int64_t ns = ((int64_t)abs->tv_sec - now.tv_sec) * 1000000000ll + (abs->tv_nsec - (int64_t)now.tv_usec * 1000);
+  if (ns <= 0) return ETIMEDOUT;
+  return cond_wait_impl(c, m, (uint64_t)ns, false);
 }
 EXPORT int pthread_cond_signal(struct cond *c) {
   if (!cond_ready(c)) return EINVAL;
@@ -417,7 +444,7 @@ EXPORT int pthread_rwlock_unlock(struct rwlock *l) {
   } else if (s & RW_READERS) {
     __atomic_fetch_sub(&l->state, 1, REL);
   } else {
-    return EPERM;
+    return 0; /* not locked: nothing to release, as Apple's answers */
   }
   __atomic_fetch_add(&l->seq, 1, __ATOMIC_SEQ_CST);
   if (__atomic_load_n(&l->waiters, __ATOMIC_SEQ_CST))

@@ -21,12 +21,9 @@ kern_return_t semaphore_wait(mach_port_t);
 extern mach_port_t mach_task_self_;
 void abort_with_reason(uint32_t ns, uint64_t code, const char *msg, uint64_t flags);
 
-/* a client bug: the process ends as Apple's library ends it (SIGKILL with
- * a libsystem reason) */
-static NORETURN void client_crash(const char *msg) {
-  abort_with_reason(18 /* OS_REASON_LIBSYSTEM */, 1, msg, 0);
-  __builtin_trap();
-}
+/* a client bug (sync.c's crash) */
+HIDDEN NORETURN void __sable_platform_crash(const char *msg);
+#define client_crash __sable_platform_crash
 
 EXPORT void _OSSpinLockLockSlow(volatile int32_t *l) { OSSpinLockLock(l); }
 

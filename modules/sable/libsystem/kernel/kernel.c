@@ -13,12 +13,19 @@ EXPORT int *__error(void) {
   return p ? p : &main_errno;
 }
 
-/* Syscall stubs branch here when the carry flag reports an error. */
-HIDDEN long __sable_cerror(long e) {
+/* Syscall stubs branch here when the carry flag reports an error. A
+ * cancellation point (any call but the _nocancel ones) that the kernel
+ * interrupted gives libpthread the chance to act on a pending cancel. */
+static void (*cancel_hook)(int);
+EXPORT void __sable_set_cancel_hook(void (*hook)(int)) { cancel_hook = hook; }
+HIDDEN long __sable_cerror_nocancel(long e) {
   *__error() = (int)e;
   return -1;
 }
-HIDDEN long __sable_cerror_nocancel(long e) { return __sable_cerror(e); }
+HIDDEN long __sable_cerror(long e) {
+  if (e == EINTR && cancel_hook) cancel_hook((int)e);
+  return __sable_cerror_nocancel(e);
+}
 
 /* ---- data the runtime reads directly ---- */
 

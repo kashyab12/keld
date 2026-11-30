@@ -144,10 +144,16 @@ EXPORT void spin_unlock(volatile int32_t *l) { OSSpinLockUnlock(l); }
 
 #define NOWAITERS 1u
 
+/* A client bug ends the process as Apple's libraries end it: terminated
+ * with a libsystem reason (SIGKILL), the message on stderr; a trap if the
+ * kernel refuses. */
 static NORETURN void crash(const char *msg) {
   sys3(SYS_write, 2, msg, sable_strlen(msg));
+  long pid = sys0(20 /* getpid */).v;
+  sys6(520 /* terminate_with_payload */, pid, 18 /* OS_REASON_LIBSYSTEM */, 1, 0, 0, (long)msg);
   __builtin_trap();
 }
+HIDDEN NORETURN void __sable_platform_crash(const char *msg) { crash(msg); }
 
 static uint32_t self_port(void) {
   uint32_t p = (uint32_t)(uintptr_t)tsd_get(TSD_MACH_THREAD_SELF);

@@ -58,13 +58,16 @@ EXPORT int _pthread_workqueue_asynchronous_override_reset_all_self(void) {
   int r = __bsdthread_ctl(BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET, 1, 0, 0);
   return r == -1 ? errno : 0;
 }
-/* qos class and override in one word: the override QoS in the top byte */
+/* qos class and override in one word: the override class sits where a
+ * relative priority would (stored minus one in the low byte) */
 EXPORT uint32_t _pthread_qos_class_and_override_encode(unsigned cls, unsigned override_cls) {
-  return (uint32_t)override_cls << 24 | (_pthread_qos_class_encode(cls, 0, 0) & 0x00ffffff);
+  return _pthread_qos_class_encode(cls, (int)override_cls, 0);
 }
 EXPORT unsigned _pthread_qos_class_and_override_decode(uint32_t v, unsigned *override_cls) {
-  if (override_cls) *override_cls = v >> 24;
-  return _pthread_qos_class_decode(v & 0x00ffffff, NULL, NULL);
+  int rel = 0;
+  unsigned c = _pthread_qos_class_decode(v, &rel, NULL);
+  if (override_cls) *override_cls = (unsigned)rel;
+  return c;
 }
 EXPORT void _pthread_mutex_enable_legacy_mode(void) {}
 EXPORT void cthread_yield(void) { swtch_pri(0); }

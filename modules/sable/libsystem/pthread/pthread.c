@@ -14,8 +14,13 @@ _Static_assert(__builtin_offsetof(struct pthread_s, cleanup_stack) == 8, "cleanu
 
 struct pthread_globals G;
 
+/* A client bug ends the process as Apple's libraries end it: terminated
+ * with a libsystem reason (SIGKILL), the message on stderr; a trap if the
+ * kernel refuses. */
 static NORETURN void crash(const char *msg) {
   sys3(SYS_write, 2, msg, sable_strlen(msg));
+  long pid = sys0(20 /* getpid */).v;
+  sys6(520 /* terminate_with_payload */, pid, 18 /* OS_REASON_LIBSYSTEM */, 1, 0, 0, (long)msg);
   __builtin_trap();
 }
 HIDDEN NORETURN void pthread_crash(const char *msg) { crash(msg); }
@@ -117,21 +122,24 @@ EXPORT uint32_t _pthread_qos_class_encode(unsigned cls, int relpri, unsigned lon
   if (!q) return (uint32_t)flags & PP_FLAGS_MASK;
   return pp_make(q, relpri, (uint32_t)flags);
 }
+/* a scheduler-priority value carries no QoS */
 EXPORT unsigned _pthread_qos_class_decode(unsigned long pp, int *relpri, unsigned long *flags) {
-  if (relpri) *relpri = pp_relpri((uint32_t)pp);
+  bool sched = (pp & PP_SCHED_PRI) != 0;
+  if (relpri) *relpri = sched ? 0 : pp_relpri((uint32_t)pp);
   if (flags) *flags = pp & PP_FLAGS_MASK;
-  return class_from_qos(pp_qos((uint32_t)pp));
+  return sched ? 0 : class_from_qos(pp_qos((uint32_t)pp));
 }
+/* WORKQ_HIGH, DEFAULT, LOW, BG_PRIOQUEUE (0..3); anything else is a client bug */
 EXPORT uint32_t _pthread_qos_class_encode_workqueue(int queue_priority, unsigned long flags) {
-  /* WORKQ_HIGH/DEFAULT/LOW/BG_PRIOQUEUE -> qos */
-  int q = queue_priority == 2 ? 5 : queue_priority == 0 ? 4 : queue_priority == -2 ? 3 : 2;
-  return pp_make(q, 0, (uint32_t)flags);
+  static const int q[4] = {6, 4, 3, 2};
+  if (queue_priority < 0 || queue_priority > 3) pthread_crash("BUG IN LIBPTHREAD: invalid workqueue priority\n");
+  return pp_make(q[queue_priority], 0, (uint32_t)flags);
 }
 EXPORT uint32_t _pthread_sched_pri_encode(int pri, unsigned long flags) {
-  return ((uint32_t)flags & PP_FLAGS_MASK) | PP_SCHED_PRI | (uint32_t)(pri & 0xffff);
+  return (uint32_t)flags | PP_SCHED_PRI | (uint32_t)pri;
 }
 EXPORT int _pthread_sched_pri_decode(uint32_t pp, unsigned long *flags) {
-  if (flags) *flags = pp & PP_FLAGS_MASK;
+  if (flags) *flags = pp & PP_FLAGS_MASK & ~PP_SCHED_PRI;
   return (pp & PP_SCHED_PRI) ? (int)(pp & 0xffff) : 0;
 }
 
@@ -198,8 +206,11 @@ HIDDEN void thread_tsd_init(pthread_t t) {
   t->tsd[TSD_PTR_MUNGE] = (void *)G.ptr_munge;
 }
 
+void __sable_set_cancel_hook(void (*hook)(int));
+void __pthread_exit_if_canceled(int error);
 EXPORT int __pthread_init(const void *funcs, const char *envp[], const char *apple[], const void *vars) {
   (void)funcs; (void)envp; (void)vars;
+  __sable_set_cancel_hook(__pthread_exit_if_canceled);
   pthread_t self = (pthread_t)((char *)sable_tsd() - PTHREAD_TSD_OFFSET);
   G.main = self;
   const char *v = apple_value(apple, "ptr_munge");
@@ -478,9 +489,12 @@ EXPORT int pthread_main_np(void) {
   return self && (self->flags & F_MAIN) ? 1 : 0;
 }
 EXPORT pthread_t pthread_main_thread_np(void) { return G.main; }
+/* the kernel writes a new thread's port into its TSD at creation, before
+ * the thread itself records it */
 EXPORT mach_port_t pthread_mach_thread_np(pthread_t t) {
   if (t == pthread_self()) return (mach_port_t)(uintptr_t)tsd_get(TSD_MACH_THREAD_SELF);
-  return t->kport;
+  mach_port_t p = t->kport;
+  return p ? p : (mach_port_t)(uintptr_t)t->tsd[TSD_MACH_THREAD_SELF];
 }
 EXPORT pthread_t pthread_from_mach_thread_np(mach_port_t port) {
   pthread_t found = NULL;
@@ -598,22 +612,23 @@ EXPORT int sched_get_priority_max(int policy) { (void)policy; return 47; }
 
 /* ---- cancellation ---- */
 
-#define CANCEL_DISABLE 1
-#define CANCEL_ASYNC 2
-#define CANCELED 4
 
+/* PTHREAD_CANCEL_ENABLE 1, DISABLE 0; DEFERRED 2, ASYNCHRONOUS 0. The
+ * kernel keeps its own copy of the state (__pthread_canceled 1 enable,
+ * 2 disable), so interruptible waits honour it. */
 EXPORT int pthread_setcancelstate(int state, int *old) {
   pthread_t self = pthread_self();
-  if (state != 0 /* ENABLE */ && state != 1 /* DISABLE */) return EINVAL;
-  if (old) *old = (self->cancel & CANCEL_DISABLE) ? 1 : 0;
-  if (state) self->cancel |= CANCEL_DISABLE;
+  if (state != 1 && state != 0) return EINVAL;
+  if (old) *old = (self->cancel & CANCEL_DISABLE) ? 0 : 1;
+  if (state == 0) self->cancel |= CANCEL_DISABLE;
   else self->cancel &= ~CANCEL_DISABLE;
+  sys1(SYS_pthread_canceled, state == 1 ? 1 : 2);
   return 0;
 }
 EXPORT int pthread_setcanceltype(int type, int *old) {
   pthread_t self = pthread_self();
-  if (type != 1 /* DEFERRED */ && type != 0 /* ASYNCHRONOUS */) return EINVAL;
-  if (old) *old = (self->cancel & CANCEL_ASYNC) ? 0 : 1;
+  if (type != 2 && type != 0) return EINVAL;
+  if (old) *old = (self->cancel & CANCEL_ASYNC) ? 0 : 2;
   if (type == 0) self->cancel |= CANCEL_ASYNC;
   else self->cancel &= ~CANCEL_ASYNC;
   return 0;
@@ -630,7 +645,7 @@ EXPORT int pthread_cancel(pthread_t t) {
   return 0;
 }
 EXPORT void __pthread_exit_if_canceled(int error) {
-  if (error == EINTR) pthread_testcancel();
+  if (error == EINTR && pthread_self()) pthread_testcancel();
 }
 EXPORT void _pthread_exit_if_canceled(int error) { __pthread_exit_if_canceled(error); }
 

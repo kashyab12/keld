@@ -82,10 +82,8 @@ EXPORT const struct error_system mach_errors_tab[64] __asm__("__mach_errors") = 
 
 /* ---- errno helpers and indirect system calls ---- */
 
-EXPORT long cerror(int err) {
-  errno = err;
-  return -1;
-}
+long __sable_cerror(long e);
+EXPORT long cerror(int err) { return __sable_cerror(err); }
 EXPORT long cerror_nocancel(int err) {
   errno = err;
   return -1;
