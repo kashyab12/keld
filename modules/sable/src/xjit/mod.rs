@@ -538,6 +538,9 @@ mod runtime {
         pub opts: Options,
         entry_fn: unsafe extern "C" fn(*mut State, u64) -> u32,
         exit_addr: u64,
+        /// The RX view's range (fixed for the Jit's life), for lock-free checks.
+        code_lo: u64,
+        code_hi: u64,
     }
 
     // SAFETY: all mutable state is behind the mutex; code is immutable once
@@ -574,6 +577,8 @@ mod runtime {
             cache.write(entry, &entry_code);
             let exit = entry + exit_off;
             let entry_addr = cache.rx_addr(entry);
+            let code_lo = cache.rx as u64;
+            let code_hi = code_lo + cache.size as u64;
             let exit_addr = cache.rx_addr(exit);
             // SAFETY: the entry trampoline follows the SysV ABI: (state, code) -> u32.
             let entry_fn = unsafe {
@@ -593,14 +598,19 @@ mod runtime {
                 opts,
                 entry_fn,
                 exit_addr,
+                code_lo,
+                code_hi,
             }))
         }
 
         /// The guest PC of the instruction whose translation contains host
-        /// address `rip` (signal handlers: never blocks, None if busy or not
-        /// translated code).
+        /// address `rip` (None outside translated code). Call only from a
+        /// thread interrupted in translated code (it holds no translator lock).
         pub fn guest_pc(&self, rip: u64) -> Option<u64> {
-            let inner = self.inner.try_lock().ok()?;
+            if !self.in_code(rip) {
+                return None;
+            }
+            let inner = self.inner.lock().ok()?;
             let rx = inner.cache.rx as u64;
             if rip < rx || rip >= rx + inner.cache.used as u64 {
                 return None;
@@ -628,7 +638,11 @@ mod runtime {
         pub unsafe fn retry_untagged(&self, gregs: *mut u64, st: &mut State) -> bool {
             // host register number -> index in gregs
             const GI: [usize; 16] = [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
-            let Ok(inner) = self.inner.try_lock() else {
+            // SAFETY: caller contract.
+            if !self.in_code(unsafe { *gregs.add(16) }) {
+                return false;
+            }
+            let Ok(inner) = self.inner.lock() else {
                 return false;
             };
             // SAFETY: caller contract.
@@ -701,12 +715,10 @@ mod runtime {
         }
 
         /// Is `rip` inside translated code?
+        /// Lock-free: a thread interrupted here holds no translator lock, so
+        /// a fault handler may then take it.
         pub fn in_code(&self, rip: u64) -> bool {
-            let Ok(inner) = self.inner.try_lock() else {
-                return false;
-            };
-            let rx = inner.cache.rx as u64;
-            rip >= rx && rip < rx + inner.cache.size as u64
+            rip >= self.code_lo && rip < self.code_hi
         }
 
         /// Guest code in `[start, start+len)` changed or went away: every
