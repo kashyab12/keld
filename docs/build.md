@@ -394,7 +394,8 @@ Results (linux/arm64; full table, amd64 rows, times and screenshots in
 |---|---|---|---|---|
 | UIKitTemplate | Xcode UIKit template (storyboards) | 0.000% | 2.5s / 1.0s | 14.0s / 5.7s |
 | SwiftUITemplate | Xcode SwiftUI template | 0.000% | 10.4s / 1.1s | 35.6s / 30.4s |
-| StoryboardShowcase | tab bar, navigation, table cells, segues, xib, controls, constraints, asset catalog | 0.000-0.048% (3 screens) | 3.5s / 1.8s | 21.7s / 11.5s |
+| SwiftDataTemplate | Xcode SwiftUI + SwiftData template (`@Model`, `@Query`) | 0.000% | first build 51.1s (SwiftData interfaces) | 17.6s |
+| StoryboardShowcase | tab bar, navigation, prototype and static cells, storyboard references, segues, xib, controls, constraints, colour and data assets | 0.000-0.048% (6 screens) | 1.2s / 0.5s | 5.8s / 2.0s |
 | SandboxDemo | iphone-sandbox demo-app, plain Swift sources | 0.000% | 12.9s / 1.8s | 4.2s (swiftc script) |
 | PackageShowcase | SwiftPM app: executable target, Bundle.module, package asset catalog, remote package | no Xcode reference; launches | 65.8s / 7.7s | - |
 | Hackers (MIT) | SwiftUI, 6 local packages, iOS 26 | 0.204% (= Xcode vs Xcode) | 34.3s / 1.5s | 62.3s / 6.2s |
