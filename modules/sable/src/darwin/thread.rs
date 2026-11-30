@@ -458,20 +458,31 @@ fn take(item: Item, port: u32) -> Option<Item> {
     if item.kqid == 0 {
         return Some(item);
     }
-    let events = super::kq::workloop_process(item.kqid, port);
-    if events.is_empty() {
+    let delivery = super::kq::workloop_process(item.kqid, port);
+    if delivery.events.is_empty() {
         return None;
     }
+    Some(workloop_item(item.kqid, delivery))
+}
+
+fn workloop_item(id: i64, delivery: super::kq::WorkloopDelivery) -> Item {
+    let events = delivery.events;
     let pp = events
         .iter()
         .map(|e| e.qos as u32 as u64)
         .max()
         .unwrap_or(0);
-    Some(Item {
-        flags: wq_flags(pp) | 0x0008_0000 | 0x0040_0000, // KEVENT | WORKLOOP
+    let mut flags = wq_flags(pp);
+    if delivery.outside_qos {
+        // XNU uses OUTSIDEQOS instead of conveying a QoS class when the
+        // workloop has its own scheduler priority.
+        flags = (flags & !0x4fff) | 0x0080_0000;
+    }
+    Item {
+        flags: flags | 0x0008_0000 | 0x0040_0000,
         events,
-        kqid: item.kqid,
-    })
+        kqid: id,
+    }
 }
 
 /// Park as an idle workqueue thread until an item with work arrives, or
@@ -732,21 +743,11 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                     // WQOPS_THREAD_WORKLOOP_RETURN: apply the servicer's
                     // changes; it runs again if the workloop gave it events
                     let id = super::cur(|t| std::mem::take(&mut t.servicing));
-                    let events = super::kq::workloop_return(id, a[1], a[2] as usize);
-                    if events.is_empty() {
+                    let delivery = super::kq::workloop_return(id, a[1], a[2] as usize);
+                    if delivery.events.is_empty() {
                         wq_park(frame)
                     } else {
-                        let pp = events
-                            .iter()
-                            .map(|e| e.qos as u32 as u64)
-                            .max()
-                            .unwrap_or(0);
-                        let item = Item {
-                            flags: wq_flags(pp) | 0x0008_0000 | 0x0040_0000,
-                            events,
-                            kqid: id,
-                        };
-                        wq_run(frame, item)
+                        wq_run(frame, workloop_item(id, delivery))
                     }
                 }
                 op => {

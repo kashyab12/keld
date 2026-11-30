@@ -75,7 +75,8 @@ typedef struct pthread_s *pthread_t;
 typedef struct { long sig; char opaque[56]; } pthread_attr_t;
 struct pthread_attr_impl {
   long sig;
-  uint32_t detached;  /* 1 when PTHREAD_CREATE_DETACHED (2) */
+  uint16_t workloop_flags; /* scheduler attributes explicitly set by the caller */
+  uint16_t detached;  /* 1 when PTHREAD_CREATE_DETACHED (2) */
   uint32_t inherit;   /* PTHREAD_INHERIT_SCHED 1, PTHREAD_EXPLICIT_SCHED 2 */
   uint32_t policy;
   int priority;
@@ -84,7 +85,8 @@ struct pthread_attr_impl {
   size_t guardsize;
   uint32_t qos;       /* pthread_priority_t, 0 when unset */
   uint32_t cpupercent;
-  uint64_t workinterval;
+  uint32_t refill_ms;
+  mach_port_t workinterval;
 };
 _Static_assert(sizeof(struct pthread_attr_impl) <= 64, "pthread_attr_t size");
 

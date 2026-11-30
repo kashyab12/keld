@@ -21,3 +21,5 @@ port empty: n=0
 port message: n=1 same_port=1
 port dispatch disabled: n=0
 port re-enabled, still queued: n=1
+attributed workloop lifecycle: 22 0 17 0 2
+attributed workloop source: event=1 cancel=1

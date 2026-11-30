@@ -486,7 +486,7 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         362 => super::kq::create(),
         363 | 369 | 374 => super::kq::kevent(n, a),
         375 => super::kq::kevent_id(a),
-        530 => Ret::Err(45), // kqueue_workloop_ctl (bound-thread workloops): unsupported
+        530 => super::kq::workloop_ctl(a),
         360 | 361 | 366 | 367 | 368 | 515 | 516 | 544 | 301 | 302 | 303 | 304 | 305 | 312 | 478
         | 443 => thread::bsd(n, a, frame),
         372 => ok(super::cur(|t| t.linux_tid) as u64),
