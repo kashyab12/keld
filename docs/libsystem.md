@@ -267,16 +267,20 @@ libraries differ. Two programs (`modules/sable/libsystem/conformance`):
   join and detach errors, attributes and their limits, and `sigwait`.
 
 On the lab's EC2 Mac host (mac-m4.metal, Apple M4, macOS 26.7.3, Xcode 27.2,
-iOS 27.2 24B8117, commit 3d64e5b;
+iOS 27.2 24B8117, commit 94fcc4d;
 [evidence](../evidence/libsystem/2026-11-30-mac-m4-conformance.md)):
 
 | library | Apple exports | Sable exports | called or read | identical in every profile | not called | in semantic tests | identical there |
 |---|---|---|---|---|---|---|---|
-| libsystem_kernel | 1,495 | 1,495 | 1,464 | 1,297 (89%) | 31 | 49 | 49 |
-| libsystem_platform | 163 | 163 | 162 | 145 (90%) | 1 | 68 | 68 |
+| libsystem_kernel | 1,495 | 1,495 | 1,464 | 1,296 (89%) | 31 | 53 | 53 |
+| libsystem_platform | 163 | 163 | 162 | 146 (90%) | 1 | 68 | 68 |
 | libsystem_pthread | 206 | 206 | 198 | 175 (88%) | 8 | 75 | 75 |
 
-The semantic program prints 1,899 lines, identical with both libraries. The
+The semantic part prints 1,935 lines, identical with both libraries. Besides
+semantic.c it runs the store probe (`fixtures/sim/store_tool.m`: SQLite with a
+rollback journal and with WAL, then Core Data saving and fetching), the build
+corpus's SwiftDataTemplate (built with xcodebuild, launched: it keeps running
+and creates a non-empty store) and the runtime's `launchctl`. The
 evidence file lists every remaining difference; they fall in the categories
 above.
 
@@ -286,7 +290,9 @@ cancellation of a thread blocked in a condition wait, which never woke), the
 kernel's three-port `mach_ports_register`, the LP64 `vm_*` routines, poly
 dispositions in MIG requests, `mach_msg_priority_t` and the
 workqueue-priority encodings, `CTR_EL0` (which XNU does not let user code
-read), and many argument checks. Fixing them also made `foundation_tool`,
+read), `mach_msg_destroy` freeing out-of-line memory whose `deallocate` flag is
+clear (libxpc owns such regions; XNU killed `launchctl` with a VM guard), and
+many argument checks. Fixing them also made `foundation_tool`,
 which hung on real XNU with Sable's libraries, print what it prints with
 Apple's.
 
@@ -350,6 +356,33 @@ own, in its source tree. On commit 4a04bb1 (main plus the lab change),
 `SABLE_REQUIRE_NO_MACOS=1`: the three tools print what the Simulator prints,
 UIKitTemplate's and SandboxDemo's first and tapped frames equal the reference
 byte for byte, the taps reach UIKit, and the fork server gives the same results.
+
+### Persistent stores (SQLite, Core Data, SwiftData)
+
+Apps that keep a SQLite store (directly, or through Core Data or SwiftData)
+could not use it under Sable: SwiftDataTemplate exited with
+`SQLITE_CANTOPEN`, SimpleLogin's Core Data store stayed a 0-byte file, and WAL
+mode silently stayed a rollback journal. The causes were in Sable's kernel:
+
+- `statfs` wrote the filesystem type over `f_fstypename`, so SQLite saw an
+  unknown filesystem and fell back to proxy locking (a lock file in
+  `sqliteplocks`, no WAL shared memory). It now reports a local, journaled APFS
+  volume at Darwin's offsets.
+- `fcntl` record locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`) answered success without
+  locking, and open-file-description locks (`F_OFD_*`, which Apple's SQLite
+  uses) were refused. Both are now the host's own locks (the sandbox allows
+  those commands), so two connections to one file exclude each other as on XNU.
+- `getattrlist`, `fgetattrlist` and `getattrlistat` were refused, so Foundation
+  read a file size of 0. They are implemented from the host's stat and statfs
+  (`src/darwin/attrlist.rs`).
+- `guarded_close_np` (descriptors leaked), `guarded_write_np`/`pwrite_np`,
+  `utimes`/`futimes`, `F_SETCONFINED` and the `mach_vm_purgable_control` trap
+  were missing.
+
+`store_tool` now prints under Sable exactly what it prints on the Simulator
+(it is a `real_runtime` fixture); SwiftDataTemplate creates
+`Library/Application Support/default.store` with its `-wal` and `-shm`;
+SimpleLogin's store is 40 KB with its schema.
 
 ### Real apps and other iOS versions
 

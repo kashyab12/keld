@@ -1,16 +1,19 @@
 # libsystem conformance: Sable vs Apple (iOS 27.2 (24B8117))
 
 The lab's EC2 Mac host (mac-m4.metal: Apple M4, macOS 26.7.3 25G342, Xcode 27.2), commit
-3d64e5b, `python3 scripts/libsystem-conformance.py` on a fresh iPhone device of the iOS 27.2
-runtime (151 s). Raw outputs stay on the host in `~/libsystem-conformance/out`.
+94fcc4d, `python3 scripts/libsystem-conformance.py` on a fresh iPhone device of the iOS 27.2
+runtime (213 s). The semantic run includes the store probe (SQLite rollback and WAL, Core
+Data), the build corpus's SwiftDataTemplate (launched; its store created and non-empty) and
+`launchctl list` / `launchctl print system`. Raw outputs stay on the host in
+`~/libsystem-conformance/out`.
 
 | library | Apple exports | Sable exports | generic: exercised | generic: identical | skipped | semantic: covered | semantic: identical | identical overall |
 |---|---|---|---|---|---|---|---|---|
-| libsystem_kernel | 1495 | 1495 | 1464 | 1297 | 31 | 49 | 49 | 1297 |
-| libsystem_platform | 163 | 163 | 162 | 145 | 1 | 68 | 68 | 145 |
+| libsystem_kernel | 1495 | 1495 | 1464 | 1296 | 31 | 53 | 53 | 1296 |
+| libsystem_platform | 163 | 163 | 162 | 146 | 1 | 68 | 68 | 146 |
 | libsystem_pthread | 206 | 206 | 198 | 175 | 8 | 75 | 75 | 175 |
 
-Semantic program: 1899 lines from Apple, 1899 from Sable; 0 sections differ.
+Semantic program: 1935 lines from Apple, 1935 from Sable; 0 sections differ.
 
 ## libsystem_kernel: differences
 
@@ -19,13 +22,14 @@ Semantic program: 1899 lines from Apple, 1899 from Sable; 0 sections differ.
 - `___os_nexus_get_llink_info`: buf: apple signal=5 | sable ret=0 errno=0 bufs=eb05052ea5b62325; ones: apple signal=5 | sable signal=11; self: apple signal=5 | sable signal=11
 - `___sandbox_me`: ones: apple ret=ffffffffffffffff errno=14 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=45 bufs=eb05052ea5b62325; self: apple ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=14 bufs=eb05052ea5b62325
 - `___sandbox_mm`: buf: apple ret=ffffffffffffffff errno=2 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=103 bufs=eb05052ea5b62325
+- `__kernelrpc_mach_port_construct`: self: apple ret=0 errno=0 bufs=80bb8a5d49f26479 | sable ret=0 errno=0 bufs=4f05bdef6bf9b7bf
+- `__kernelrpc_mach_port_construct_trap`: self: apple ret=0 errno=0 bufs=80bb8a5d49f26479 | sable ret=0 errno=0 bufs=4f05bdef6bf9b7bf
 - `__thread_set_tsd_base`: buf: apple ret=300000000 errno=22 bufs=eb05052ea5b62325 | sable ret=300000000 errno=0 bufs=eb05052ea5b62325
-- `_audit_session_self`: ones: apple ret=1f03 errno=0 bufs=eb05052ea5b62325 | sable ret=903 errno=0 bufs=eb05052ea5b62325
 - `_clock_sleep`: buf: apple ret=12 errno=0 bufs=387a8c75e47d96f6 | sable ret=12 errno=0 bufs=6eb630752cf25dd5
 - `_errno`: -: apple data=000000000000003c | sable data=0000000000000000
 - `_exc_server_routine`: ones: apple signal=11 | sable ret=0 errno=0 bufs=eb05052ea5b62325; self: apple signal=11 | sable ret=0 errno=0 bufs=eb05052ea5b62325; zero: apple signal=11 | sable ret=0 errno=0 bufs=eb05052ea5b62325
-- `_host_self`: self: apple ret=903 errno=0 bufs=eb05052ea5b62325 | sable ret=1f03 errno=0 bufs=eb05052ea5b62325
-- `_host_self_trap`: ones: apple ret=1f03 errno=0 bufs=eb05052ea5b62325 | sable ret=903 errno=0 bufs=eb05052ea5b62325
+- `_host_self`: buf: apple ret=1f03 errno=0 bufs=eb05052ea5b62325 | sable ret=903 errno=0 bufs=eb05052ea5b62325; zero: apple ret=1f03 errno=0 bufs=eb05052ea5b62325 | sable ret=903 errno=0 bufs=eb05052ea5b62325
+- `_host_self_trap`: self: apple ret=903 errno=0 bufs=eb05052ea5b62325 | sable ret=1f03 errno=0 bufs=eb05052ea5b62325
 - `_kpersona_find`: buf: apple ret=ffffffffffffffff errno=3 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=14 bufs=eb05052ea5b62325; ones: apple signal=11 | sable ret=ffffffffffffffff errno=14 bufs=eb05052ea5b62325; self: apple signal=11 | sable ret=ffffffffffffffff errno=14 bufs=eb05052ea5b62325
 - `_kpersona_find_by_type`: buf: apple ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=14 bufs=eb05052ea5b62325; self: apple ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=14 bufs=eb05052ea5b62325
 - `_kpersona_get`: buf: apple ret=ffffffffffffffff errno=3 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=1 bufs=eb05052ea5b62325; ones: apple ret=ffffffffffffffff errno=3 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=1 bufs=eb05052ea5b62325; self: apple ret=ffffffffffffffff errno=3 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=1 bufs=eb05052ea5b62325; zero: apple ret=ffffffffffffffff errno=3 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=1 bufs=eb05052ea5b62325
@@ -40,7 +44,6 @@ Semantic program: 1899 lines from Apple, 1899 from Sable; 0 sections differ.
 - `_mach_eventlink_signal`: buf: apple ret=f errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; ones: apple ret=f errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; self: apple ret=14 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; zero: apple ret=f errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325
 - `_mach_eventlink_signal_wait_until`: buf: apple ret=4 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; ones: apple signal=11 | sable ret=2e errno=0 bufs=eb05052ea5b62325; self: apple ret=4 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; zero: apple signal=11 | sable ret=2e errno=0 bufs=eb05052ea5b62325
 - `_mach_eventlink_wait_until`: buf: apple ret=4 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; ones: apple signal=11 | sable ret=2e errno=0 bufs=eb05052ea5b62325; self: apple ret=4 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; zero: apple signal=11 | sable ret=2e errno=0 bufs=eb05052ea5b62325
-- `_mach_right_recv_construct`: buf: apple ret=1f03 errno=0 bufs=d1b55aa98586b7bf | sable ret=1f03 errno=0 bufs=ef3b6cbfa8c037bf
 - `_mach_sync_ipc_link_monitoring_start`: buf: apple ret=2e errno=0 bufs=147b765fc10210c1 | sable ret=2e errno=0 bufs=59cef5afeeb16479
 - `_mach_vm_read_list`: ones: apple signal=11 | sable ret=10000003 errno=0 bufs=eb05052ea5b62325; zero: apple signal=11 | sable ret=10000003 errno=0 bufs=eb05052ea5b62325
 - `_mach_vm_reclaim_update_kernel_accounting`: buf: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=10000003 errno=0 bufs=eb05052ea5b62325; ones: apple signal=11 | sable ret=10000003 errno=0 bufs=eb05052ea5b62325; self: apple signal=11 | sable ret=38 errno=0 bufs=eb05052ea5b62325; zero: apple signal=11 | sable ret=10000003 errno=0 bufs=eb05052ea5b62325
@@ -49,15 +52,14 @@ Semantic program: 1899 lines from Apple, 1899 from Sable; 0 sections differ.
 - `_mach_zone_get_zlog_zones`: buf: apple ret=10000003 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; ones: apple ret=10000003 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; self: apple ret=5 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; zero: apple ret=10000003 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325
 - `_mach_zone_info_for_largest_zone`: buf: apple ret=10000003 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; ones: apple ret=10000003 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; self: apple ret=16 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; zero: apple ret=10000003 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325
 - `_mig_get_reply_port`: buf: apple ret=403 errno=0 bufs=eb05052ea5b62325 | sable ret=603 errno=0 bufs=eb05052ea5b62325; ones: apple ret=403 errno=0 bufs=eb05052ea5b62325 | sable ret=603 errno=0 bufs=eb05052ea5b62325; self: apple ret=403 errno=0 bufs=eb05052ea5b62325 | sable ret=603 errno=0 bufs=eb05052ea5b62325; zero: apple ret=403 errno=0 bufs=eb05052ea5b62325 | sable ret=603 errno=0 bufs=eb05052ea5b62325
-- `_mig_get_special_reply_port`: buf: apple ret=1f03 errno=0 bufs=eb05052ea5b62325 | sable ret=903 errno=0 bufs=eb05052ea5b62325; ones: apple ret=903 errno=0 bufs=eb05052ea5b62325 | sable ret=1f03 errno=0 bufs=eb05052ea5b62325
+- `_mig_get_special_reply_port`: zero: apple ret=903 errno=0 bufs=eb05052ea5b62325 | sable ret=1f03 errno=0 bufs=eb05052ea5b62325
 - `_mig_reply_setup`: buf: apple ret=300000000 errno=0 bufs=745ee482f651e254 | sable ret=300000000 errno=0 bufs=3ed1dbbf50840111
-- `_mk_timer_create`: self: apple ret=1f03 errno=0 bufs=eb05052ea5b62325 | sable ret=903 errno=0 bufs=eb05052ea5b62325
-- `_msgget`: ones: apple ret=10001 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=17 bufs=eb05052ea5b62325
+- `_mk_timer_create`: buf: apple ret=903 errno=0 bufs=eb05052ea5b62325 | sable ret=1f03 errno=0 bufs=eb05052ea5b62325; zero: apple ret=903 errno=0 bufs=eb05052ea5b62325 | sable ret=1f03 errno=0 bufs=eb05052ea5b62325
 - `_nfsclnt`: buf: apple ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325 | sable signal=12; ones: apple ret=ffffffffffffffff errno=14 bufs=eb05052ea5b62325 | sable signal=12; self: apple ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325 | sable signal=12; zero: apple ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325 | sable signal=12
 - `_os_buflet_set_data_length`: buf: apple ret=0 errno=0 bufs=852252df15c23fd5 | sable ret=0 errno=0 bufs=eb05052ea5b62325
 - `_os_buflet_set_data_offset`: buf: apple ret=0 errno=0 bufs=c8ac08513958a375 | sable ret=0 errno=0 bufs=eb05052ea5b62325
 - `_os_channel_advance_slot`: buf: apple signal=11 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; ones: apple signal=11 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; self: apple signal=11 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; zero: apple signal=11 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325
-- `_os_channel_attr_create`: buf: apple ret=104bb0f10 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325; ones: apple ret=104bb0f10 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325; self: apple ret=104bb0f10 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325; zero: apple ret=104bb0f10 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325
+- `_os_channel_attr_create`: buf: apple ret=100e54f10 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325; ones: apple ret=100e54f10 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325; self: apple ret=100e54f10 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325; zero: apple ret=100e54f10 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325
 - `_os_channel_attr_destroy`: buf: apple signal=6 | sable ret=300000000 errno=0 bufs=eb05052ea5b62325; ones: apple signal=11 | sable ret=ffffffffffffffff errno=0 bufs=eb05052ea5b62325; self: apple signal=11 | sable ret=103 errno=0 bufs=eb05052ea5b62325; zero: apple signal=11 | sable ret=0 errno=0 bufs=eb05052ea5b62325
 - `_os_channel_attr_get`: buf: apple ret=16 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; ones: apple ret=16 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; self: apple ret=16 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; zero: apple signal=11 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325
 - `_os_channel_attr_get_key`: self: apple signal=11 | sable ret=0 errno=0 bufs=eb05052ea5b62325
@@ -97,11 +99,11 @@ Semantic program: 1899 lines from Apple, 1899 from Sable; 0 sections differ.
 - `_os_cpu_copy_in_cksum`: buf: apple signal=11 | sable ret=3000 errno=0 bufs=eb05052ea5b62325
 - `_os_cpu_in_cksum`: buf: apple timeout | sable ret=2000 errno=0 bufs=eb05052ea5b62325
 - `_os_cpu_in_cksum_mbuf`: buf: apple timeout | sable ret=300003000 errno=0 bufs=eb05052ea5b62325; ones: apple signal=11 | sable ret=ffffffffffffffff errno=0 bufs=eb05052ea5b62325; self: apple signal=11 | sable ret=300003000 errno=0 bufs=eb05052ea5b62325; zero: apple timeout | sable ret=0 errno=0 bufs=eb05052ea5b62325
-- `_os_fault_with_payload`: buf: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=16 bufs=eb05052ea5b62325; ones: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=16 bufs=eb05052ea5b62325; self: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=16 bufs=eb05052ea5b62325; zero: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325
+- `_os_fault_with_payload`: zero: apple ret=ffffffffffffffff errno=16 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=16 bufs=eb05052ea5b62325
 - `_os_inet_checksum`: buf: apple timeout | sable ret=2000 errno=0 bufs=eb05052ea5b62325
 - `_os_nexus_attr_destroy`: buf: apple signal=6 | sable signal=11; ones: apple signal=6 | sable ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325; self: apple signal=6 | sable ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325
 - `_os_nexus_controller_add_traffic_rule`: self: apple ret=2d errno=0 bufs=eb05052ea5b62325 | sable signal=11
-- `_os_nexus_controller_create`: buf: apple ret=102fd7b50 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=45 bufs=eb05052ea5b62325; ones: apple ret=102fd7b50 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=14 bufs=eb05052ea5b62325; self: apple ret=102fd7b50 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=14 bufs=eb05052ea5b62325; zero: apple ret=102fd7b50 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=22 bufs=eb05052ea5b62325
+- `_os_nexus_controller_create`: buf: apple ret=1014cfb50 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=45 bufs=eb05052ea5b62325; ones: apple ret=1014cfb50 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=14 bufs=eb05052ea5b62325; self: apple ret=1014cfb50 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=14 bufs=eb05052ea5b62325; zero: apple ret=1014cfb50 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=22 bufs=eb05052ea5b62325
 - `_os_nexus_controller_destroy`: buf: apple signal=6 | sable signal=11
 - `_os_nexus_controller_read_provider_attr`: zero: apple ret=16 errno=0 bufs=eb05052ea5b62325 | sable signal=11
 - `_os_nexus_controller_register_provider`: self: apple ret=16 errno=0 bufs=eb05052ea5b62325 | sable signal=11
@@ -146,7 +148,7 @@ Semantic program: 1899 lines from Apple, 1899 from Sable; 0 sections differ.
 - `_proc_disable_cpumon`: buf: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=13 bufs=eb05052ea5b62325; ones: apple ret=ffffffffffffffff errno=3 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325; zero: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=13 bufs=eb05052ea5b62325
 - `_proc_get_cpumon_params`: self: apple ret=ffffffffffffffff errno=3 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325
 - `_proc_get_dirty`: zero: apple ret=16 errno=0 bufs=eb05052ea5b62325 | sable signal=11
-- `_proc_listpidspath`: buf: apple ret=ffffffff errno=2 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; ones: apple ret=ffffffff errno=14 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; self: apple ret=ffffffff errno=2 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; zero: apple ret=648 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325
+- `_proc_listpidspath`: buf: apple ret=ffffffff errno=2 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; ones: apple ret=ffffffff errno=14 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; self: apple ret=ffffffff errno=2 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325; zero: apple ret=678 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=45 bufs=eb05052ea5b62325
 - `_proc_name`: zero: apple ret=0 errno=12 bufs=eb05052ea5b62325 | sable ret=0 errno=1 bufs=eb05052ea5b62325
 - `_proc_reset_footprint_interval`: buf: apple ret=ffffffffffffffff errno=13 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=22 bufs=eb05052ea5b62325; ones: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=22 bufs=eb05052ea5b62325; self: apple ret=ffffffffffffffff errno=3 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=22 bufs=eb05052ea5b62325; zero: apple ret=ffffffffffffffff errno=13 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=22 bufs=eb05052ea5b62325
 - `_proc_resume_cpumon`: buf: apple ret=ffffffffffffffff errno=4 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=13 bufs=eb05052ea5b62325; ones: apple ret=ffffffffffffffff errno=3 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325; zero: apple ret=ffffffffffffffff errno=4 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=13 bufs=eb05052ea5b62325
@@ -159,14 +161,16 @@ Semantic program: 1899 lines from Apple, 1899 from Sable; 0 sections differ.
 - `_stackshot_config_dealloc`: buf: apple signal=6 | sable signal=11
 - `_stackshot_config_get_stackshot_size`: buf: apple ret=ffffffff errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325
 - `_stackshot_config_set_pagetable_mask`: buf: apple ret=0 errno=0 bufs=1d091a3495baa575 | sable ret=0 errno=0 bufs=3c154bd9916fcd75
-- `_swtch`: buf: apple ret=1 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325; ones: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325; self: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325; zero: apple ret=1 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325
-- `_swtch_pri`: buf: apple ret=1 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325; ones: apple ret=1 errno=0 bufs=eb05052ea5b62325 | sable ret=1 errno=0 bufs=eb05052ea5b62325; self: apple ret=1 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325; zero: apple ret=1 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=eb05052ea5b62325
+- `_swtch`: zero: apple ret=1 errno=0 bufs=eb05052ea5b62325 | sable ret=1 errno=0 bufs=eb05052ea5b62325
+- `_swtch_pri`: buf: apple ret=1 errno=0 bufs=eb05052ea5b62325 | sable ret=1 errno=0 bufs=eb05052ea5b62325; ones: apple ret=1 errno=0 bufs=eb05052ea5b62325 | sable ret=1 errno=0 bufs=eb05052ea5b62325; self: apple ret=1 errno=0 bufs=eb05052ea5b62325 | sable ret=1 errno=0 bufs=eb05052ea5b62325
+- `_task_generate_corpse`: self: apple ret=6 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=a5136689cd1c6479
 - `_task_get_exception_ports`: self: apple ret=0 errno=0 bufs=3cfe1b0531918b74 | sable ret=0 errno=0 bufs=9e959564ec300dfc
 - `_task_get_exception_ports_info`: self: apple ret=0 errno=0 bufs=3cfe1b0531918b74 | sable ret=0 errno=0 bufs=673721b01a088cfc
 - `_thread_get_exception_ports`: self: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=756f3154b2d846ad
 - `_thread_get_exception_ports_info`: self: apple ret=0 errno=0 bufs=eb05052ea5b62325 | sable ret=0 errno=0 bufs=8c6efd7f0c3a46ad
 - `_thread_get_register_pointer_values`: buf: apple ret=10000003 errno=0 bufs=eb05052ea5b62325 | sable ret=2e errno=0 bufs=eb05052ea5b62325; ones: apple signal=11 | sable ret=2e errno=0 bufs=eb05052ea5b62325
-- `_vm_pressure_monitor`: ones: apple timeout | sable ret=T errno=14 bufs=eb05052ea5b62325; self: apple ret=T errno=0 bufs=eb05052ea5b62325 | sable ret=T errno=0 bufs=2ffa53b9ed8e8658
+- `_thread_get_special_reply_port`: ones: apple ret=1f03 errno=0 bufs=eb05052ea5b62325 | sable ret=903 errno=0 bufs=eb05052ea5b62325; self: apple ret=903 errno=0 bufs=eb05052ea5b62325 | sable ret=1f03 errno=0 bufs=eb05052ea5b62325
+- `_vm_pressure_monitor`: ones: apple ret=T errno=14 bufs=eb05052ea5b62325 | sable ret=T errno=14 bufs=eb05052ea5b62325
 - `_vm_read_list`: ones: apple signal=11 | sable ret=10000003 errno=0 bufs=eb05052ea5b62325; zero: apple signal=11 | sable ret=10000003 errno=0 bufs=eb05052ea5b62325
 - `_work_interval_copy_port`: ones: apple signal=11 | sable ret=ffffffff errno=22 bufs=eb05052ea5b62325; self: apple signal=11 | sable ret=ffffffff errno=22 bufs=eb05052ea5b62325
 - `_work_interval_create`: buf: apple ret=ffffffffffffffff errno=1 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=22 bufs=eb05052ea5b62325; self: apple ret=ffffffffffffffff errno=1 bufs=eb05052ea5b62325 | sable ret=ffffffff errno=22 bufs=eb05052ea5b62325
@@ -193,7 +197,6 @@ In the SDK's export list but absent from the runtime's library: _mach_vm_deferre
 - `__OSSpinLockLockSlow`: buf: apple ret=* errno=0 bufs=147b765fc10210c1 | sable ret=* errno=0 bufs=105ebd1cf4b22324; ones: apple signal=10 | sable signal=11
 - `___os_once_reset`: ones: apple signal=10 | sable signal=11
 - `__os_log_simple`: self: apple signal=11 | sable ret=* errno=0 bufs=eb05052ea5b62325
-- `__os_semaphore_create`: zero: apple ret=1f03 errno=0 bufs=eb05052ea5b62325 | sable ret=903 errno=0 bufs=eb05052ea5b62325
 - `__simple_asl_msg_set`: buf: apple signal=11 | sable ret=* errno=0 bufs=eb05052ea5b62325
 - `__simple_put`: buf: apple ret=* errno=0 bufs=3c154bd9916fcd75 | sable ret=* errno=0 bufs=eb05052ea5b62325
 - `__spin_lock`: buf: apple ret=* errno=0 bufs=147b765fc10210c1 | sable ret=* errno=0 bufs=105ebd1cf4b22324; ones: apple signal=10 | sable signal=11
@@ -209,8 +212,8 @@ In the SDK's export list but absent from the runtime's library: _mach_vm_deferre
 - `__pthread_atfork_child`: buf: apple ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325 | sable ret=203 errno=0 bufs=eb05052ea5b62325; ones: apple ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325 | sable ret=203 errno=0 bufs=eb05052ea5b62325; self: apple ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325 | sable ret=203 errno=0 bufs=eb05052ea5b62325; zero: apple ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325 | sable ret=203 errno=0 bufs=eb05052ea5b62325
 - `__pthread_atfork_parent_handlers`: buf: apple signal=9 | sable ret=* errno=0 bufs=eb05052ea5b62325; ones: apple signal=9 | sable ret=* errno=0 bufs=eb05052ea5b62325; self: apple signal=9 | sable ret=* errno=0 bufs=eb05052ea5b62325; zero: apple signal=9 | sable ret=* errno=0 bufs=eb05052ea5b62325
 - `__pthread_qos_class_and_override_decode`: self: apple ret=0 errno=0 bufs=5688eefb08510b1f | sable ret=9 errno=0 bufs=dd69f49a87c26324
-- `__pthread_qos_class_decode`: self: apple ret=0 errno=0 bufs=5688eefb08510b1f | sable ret=9 errno=0 bufs=bc2415e7f3da072d
-- `__pthread_set_self`: buf: apple ret=* errno=22 bufs=c76eb35aed28ddf2 | sable ret=* errno=0 bufs=eb05052ea5b62325
+- `__pthread_qos_class_decode`: self: apple ret=9 errno=0 bufs=dd69f49a87c26324 | sable ret=9 errno=0 bufs=b471c8334cf83318
+- `__pthread_set_self`: buf: apple ret=* errno=22 bufs=09288cb0ce5b4d6f | sable ret=* errno=0 bufs=eb05052ea5b62325
 - `__pthread_workloop_create`: ones: apple ret=16 errno=0 bufs=eb05052ea5b62325 | sable signal=11
 - `__pthread_yield_to_enqueuer_4dispatch`: buf: apple signal=10 | sable ret=* errno=0 bufs=eb05052ea5b62325; self: apple signal=11 | sable ret=* errno=0 bufs=eb05052ea5b62325
 - `_pthread_attr_init`: buf: apple ret=0 errno=0 bufs=138c761dcfcdd4ec | sable ret=0 errno=0 bufs=f9215b02cf34dd0b
@@ -228,6 +231,6 @@ In the SDK's export list but absent from the runtime's library: _mach_vm_deferre
 - `_pthread_mutexattr_setpolicy_np`: ones: apple signal=11 | sable ret=16 errno=0 bufs=eb05052ea5b62325; zero: apple signal=11 | sable ret=16 errno=0 bufs=eb05052ea5b62325
 - `_pthread_override_qos_class_end_np`: ones: apple signal=10 | sable signal=11
 - `_pthread_qos_max_parallelism`: zero: apple ret=a errno=0 bufs=eb05052ea5b62325 | sable ret=ffffffffffffffff errno=22 bufs=eb05052ea5b62325
-- `_pthread_stack_frame_decode_np`: self: apple ret=da91a076224d35 errno=0 bufs=eb05052ea5b62325 | sable ret=54485244 errno=0 bufs=eb05052ea5b62325
+- `_pthread_stack_frame_decode_np`: self: apple ret=969c3910dd8cf0 errno=0 bufs=eb05052ea5b62325 | sable ret=54485244 errno=0 bufs=eb05052ea5b62325
 
 In the SDK's export list but absent from the runtime's library: _pthread_jit_write_with_callback_np
