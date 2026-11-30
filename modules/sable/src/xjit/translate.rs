@@ -920,7 +920,13 @@ impl Tr<'_> {
             0b1000 | 0b1001 => self.dp_imm(w),
             0b1010 | 0b1011 => return self.branch_sys(w, live),
             0b0101 | 0b1101 => self.dp_reg(w, live),
-            0b0100 | 0b0110 | 0b1100 | 0b1110 => self.load_store(w),
+            0b0100 | 0b0110 | 0b1100 | 0b1110 => {
+                self.load_store(w);
+                // A memory access can fault and be redone by the tagged-pointer
+                // retry, which writes State but not scratch registers: the
+                // next instruction must not reuse a scratch copy.
+                self.last_put = None;
+            }
             _ => self.simd_fp(w, live),
         }
         false
