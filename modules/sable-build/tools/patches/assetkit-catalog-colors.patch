@@ -20,7 +20,7 @@ index 688b18c..00800dc 100644
 @@ -57,9 +57,9 @@ struct CatalogLoader: Sendable {
          var symbolSets: [LoadedSymbolSet] = []
          var appIcons: [LoadedAppIcon] = []
- 
+
 -        try walk(url, fileManager: fm) { entry in
 +        try walk(url, namespace: "", fileManager: fm, decoder: decoder) { entry, namespace in
              let ext = entry.pathExtension
@@ -32,7 +32,7 @@ index 688b18c..00800dc 100644
 @@ -115,16 +115,31 @@ struct CatalogLoader: Sendable {
          }
      }
- 
+
 -    private func walk(_ root: URL, fileManager fm: FileManager, visit: (URL) throws -> Void) throws {
 +    private struct Group: Decodable {
 +        struct Properties: Decodable {
@@ -95,7 +95,7 @@ index a988f12..42047fc 100644
 +++ b/Sources/AssetKit/Rendition/Rendition.swift
 @@ -99,10 +99,7 @@ struct DataBody: Sendable {
  }
- 
+
  struct ColorBody: Sendable {
 -    var red: Double
 -    var green: Double
@@ -104,14 +104,14 @@ index a988f12..42047fc 100644
 +    var components: [Double]
      var colorSpaceID: UInt8
  }
- 
+
 diff --git a/Sources/AssetKit/Schema/Contents.swift b/Sources/AssetKit/Schema/Contents.swift
 index cf4d934..7c6113c 100644
 --- a/Sources/AssetKit/Schema/Contents.swift
 +++ b/Sources/AssetKit/Schema/Contents.swift
 @@ -168,12 +168,13 @@ struct ColorSetContents: Codable, Sendable {
          }
- 
+
          struct Components: Codable, Sendable {
 -            var red: String
 -            var green: String
@@ -121,7 +121,7 @@ index cf4d934..7c6113c 100644
 +            var blue: String?
 +            var white: String?
              var alpha: String
- 
+
 -            func asDoubles() throws -> (r: Double, g: Double, b: Double, a: Double) {
 +            func asDoubles(grayscale: Bool) throws -> [Double] {
                  func parse(_ s: String) throws -> Double {
@@ -148,7 +148,7 @@ index 00c17a9..69e8137 100644
 --- a/Tests/AssetKitTests/CSIWriterTests.swift
 +++ b/Tests/AssetKitTests/CSIWriterTests.swift
 @@ -52,7 +52,7 @@ struct CSIWriterTests {
- 
+
      @Test("Color CSI body starts with COLR magic and four IEEE-754 doubles")
      func colorBody() {
 -        let body = ColorBody(red: 1, green: 0, blue: 0.5, alpha: 1, colorSpaceID: 0)
@@ -156,6 +156,44 @@ index 00c17a9..69e8137 100644
          let data = CSIWriter.color(name: "Accent", body: body)
          // CSI header is 184 bytes; body starts at offset 184
          #expect(data.count >= 184 + 4 + 4 + 4 + 4 + 8 * 4)
+diff --git a/Tests/AssetKitTests/CatalogLoaderTests.swift b/Tests/AssetKitTests/CatalogLoaderTests.swift
+index a0f55f8..c121175 100644
+--- a/Tests/AssetKitTests/CatalogLoaderTests.swift
++++ b/Tests/AssetKitTests/CatalogLoaderTests.swift
+@@ -32,6 +32,33 @@ struct CatalogLoaderTests {
+         }
+     }
+
++    @Test("Nested namespaces qualify a grayscale color but skip ordinary groups")
++    func namespacedGrayscale() async throws {
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        defer { try? FileManager.default.removeItem(at: root) }
++        let set = root.appendingPathComponent("Theme/system/Background/Canvas.colorset")
++        try FileManager.default.createDirectory(at: set, withIntermediateDirectories: true)
++        for group in ["Theme", "Theme/system"] {
++            try Data(#"{"properties":{"provides-namespace":true}}"#.utf8)
++                .write(to: root.appendingPathComponent(group + "/Contents.json"))
++        }
++        let json = """
++        {"info":{"version":1,"author":"xcode"},"colors":[{"idiom":"universal","color":{
++          "color-space":"gray-gamma-22","components":{"white":"0.4","alpha":"0.7"}}}]}
++        """
++        try Data(json.utf8).write(to: set.appendingPathComponent("Contents.json"))
++        let catalog = try await CatalogLoader().load(catalog: root)
++        let color = try #require(catalog.colorSets.first)
++        #expect(color.name == "Theme/system/Canvas")
++        let renditions = try ColorRenderer.renditions(for: color)
++        guard case .color(let body) = try #require(renditions.first).body else {
++            Issue.record("expected a named color")
++            return
++        }
++        #expect(body.components == [0.4, 0.7])
++        #expect(body.colorSpaceID == 2)
++    }
++
+     @Test("Loads empty catalog")
+     func empty() async throws {
+         let tmp = FileManager.default.temporaryDirectory
 diff --git a/Tests/AssetKitTests/ColorRendererTests.swift b/Tests/AssetKitTests/ColorRendererTests.swift
 index 2483c8d..708a31f 100644
 --- a/Tests/AssetKitTests/ColorRendererTests.swift
@@ -174,7 +212,7 @@ index 2483c8d..708a31f 100644
 +        #expect(abs(body.components[3] - 1) < 1e-9)
          #expect(body.colorSpaceID == 1)
      }
- 
+
 @@ -97,8 +97,8 @@ struct ColorRendererTests {
              Issue.record("expected color body")
              return
