@@ -82,11 +82,11 @@ which you import from your own Xcode. On Linux arm64 such an app gets through
 sable runtime import "/path/to/iOS 27.2.simruntime" --accept-apple-license
 # Or from an Xcode .xip that bundles a runtime, on Linux too (needs only xz).
 # A 7.6 GB archive took 95 s, and only RuntimeRoot is written.
-sable runtime import Xcode.xip --host-libs DIR --accept-apple-license
+sable runtime import Xcode.xip --accept-apple-license
 sable device create ios --runtime ios-27.2-24b8117
 sable run MyApp.app -d ios
 ```
 
-On Linux, `--host-libs` names a directory holding `libsystem_kernel.dylib`,
-`libsystem_platform.dylib` and `libsystem_pthread.dylib`, copied from a Mac's
-`/usr/lib/system`. On a Mac they are found automatically.
+Nothing from macOS is needed: the three host libraries a simulator process
+loads from a Mac's `/usr/lib/system` are Sable's own ([libsystem.md](libsystem.md)).
+`--host-libs DIR` makes a runtime use other copies instead, to compare.

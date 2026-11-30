@@ -212,6 +212,7 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
             format!("runtime {id} is already imported (sable runtime rm {id} first)"),
         ));
     }
+    std::fs::create_dir_all(&dir).map_err(ApiError::internal)?;
     let mut missing = Vec::new();
     if let Some(src) = &o.host_libs {
         std::fs::create_dir_all(dir.join("hostlib")).map_err(ApiError::internal)?;

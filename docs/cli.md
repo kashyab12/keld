@@ -75,7 +75,7 @@ Every import of Apple files goes through `sabled::apple` and lands in one place:
 ```
 $SABLE_HOME/apple/
   LICENSE-ACCEPTED     written once by --accept-apple-license; covers every import
-  runtimes/<id>/       runtime.json, root/ (or a reference), hostlib/, cache/   (sable runtime import)
+  runtimes/<id>/       runtime.json, root/ (or a reference), cache/, hostlib/ (only with --host-libs)   (sable runtime import)
   sdks/<id>/           sdk.json and the SDK/toolchain files                     (sable sdk import)
   tmp/                 apple::Scratch dirs: .xip expansion, removed after use
 ```
