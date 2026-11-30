@@ -766,6 +766,12 @@ fn normalize_sets(catalog: &Path, warnings: &mut Vec<String>) -> Result<(), ApiE
                 }
                 continue;
             }
+            // An entry without a colour (Xcode's empty AccentColor template)
+            // compiles to nothing, as actool leaves it out.
+            if key == "colors" && e.get("color").is_none() {
+                changed = true;
+                continue;
+            }
             kept.push(e);
         }
         if !changed {
