@@ -13,19 +13,69 @@ extern const NDR_record_t NDR_record;
 
 /* ---- mach_msg ---- */
 
+/* mach_msg2_trap with the header passed in registers: bits|send_size,
+ * remote|local, voucher|id, descriptor count|receive name, receive
+ * size|priority, timeout. XNU on arm64 accepts only this form. */
+/* The kind of destination, in the 64-bit options: a message queue (what
+ * mach_msg sends to) or a kernel object (the MIG routines below). XNU
+ * kills a process whose message does not match its destination. */
+#define MACH64_SEND_KOBJECT_CALL 0x200000000ull
+#define MACH64_SEND_MQ_CALL 0x400000000ull
+/* mach_msg2_trap with the retries a caller expects: interrupted sends and
+ * receives go again with the registers of the first attempt (after the
+ * send the header in memory no longer names the destination a sync wait is
+ * linked to); a retried receive drops MACH_SEND_MSG and the send size, and
+ * after a send+receive also MACH_RCV_SYNC_WAIT. The interrupt options are
+ * this library's to act on, never the kernel's. libdispatch calls this
+ * directly. */
+EXPORT mach_msg_return_t mach_msg2_internal(void *data, uint64_t opt, uint64_t bits_size, uint64_t remote_local,
+                                            uint64_t voucher_id, uint64_t desc_rcvname, uint64_t rcvsize_prio,
+                                            uint64_t timeout) {
+  const uint64_t intr = MACH_SEND_INTERRUPT | MACH_RCV_INTERRUPT;
+  uint64_t first = opt & ~intr;
+  mach_msg_return_t mr = (mach_msg_return_t)trap8(-47, (long)data, (long)first, (long)bits_size, (long)remote_local,
+                                                  (long)voucher_id, (long)desc_rcvname, (long)rcvsize_prio,
+                                                  (long)timeout);
+  if (mr == MACH_MSG_SUCCESS) return mr;
+  if (!(opt & MACH_SEND_INTERRUPT))
+    while (mr == MACH_SEND_INTERRUPTED)
+      mr = (mach_msg_return_t)trap8(-47, (long)data, (long)first, (long)bits_size, (long)remote_local,
+                                    (long)voucher_id, (long)desc_rcvname, (long)rcvsize_prio, (long)timeout);
+  if (!(opt & MACH_RCV_INTERRUPT) && mr == MACH_RCV_INTERRUPTED) {
+    uint64_t drop = MACH_SEND_MSG | intr;
+    if ((opt & (MACH_SEND_MSG | MACH_RCV_MSG)) == (MACH_SEND_MSG | MACH_RCV_MSG)) drop |= MACH_RCV_SYNC_WAIT;
+    do {
+      mr = (mach_msg_return_t)trap8(-47, (long)data, (long)(opt & ~drop), (long)(uint32_t)bits_size,
+                                    (long)remote_local, (long)voucher_id, (long)desc_rcvname, (long)rcvsize_prio,
+                                    (long)timeout);
+    } while (mr == MACH_RCV_INTERRUPTED);
+  }
+  return mr;
+}
+
+static mach_msg_return_t msg2_kind(mach_msg_header_t *m, mach_msg_option_t option, mach_msg_size_t send_size,
+                                   mach_msg_size_t rcv_size, mach_port_name_t rcv_name, mach_msg_timeout_t timeout,
+                                   uint32_t priority, uint64_t kind) {
+  uint32_t desc = 0;
+  if ((option & MACH_SEND_MSG) && (m->msgh_bits & MACH_MSGH_BITS_COMPLEX))
+    desc = ((mach_msg_body_t *)(m + 1))->msgh_descriptor_count;
+  return mach_msg2_internal(m, (uint64_t)(int64_t)option | kind, (uint64_t)m->msgh_bits | (uint64_t)send_size << 32,
+                            (uint64_t)m->msgh_remote_port | (uint64_t)m->msgh_local_port << 32,
+                            (uint64_t)m->msgh_voucher_port | (uint64_t)(uint32_t)m->msgh_id << 32,
+                            (uint64_t)desc | (uint64_t)rcv_name << 32, (uint64_t)rcv_size | (uint64_t)priority << 32,
+                            timeout);
+}
+
 EXPORT mach_msg_return_t mach_msg(mach_msg_header_t *msg, mach_msg_option_t option,
                                   mach_msg_size_t send_size, mach_msg_size_t rcv_size,
                                   mach_port_name_t rcv_name, mach_msg_timeout_t timeout,
                                   mach_port_name_t notify) {
-  mach_msg_return_t mr = trap(TRAP_msg, msg, option, send_size, rcv_size, rcv_name, timeout, notify);
-  if (mr == MACH_MSG_SUCCESS) return mr;
-  if (!(option & MACH_SEND_INTERRUPT))
-    while (mr == MACH_SEND_INTERRUPTED)
-      mr = trap(TRAP_msg, msg, option, send_size, rcv_size, rcv_name, timeout, notify);
-  if (!(option & MACH_RCV_INTERRUPT))
-    while (mr == MACH_RCV_INTERRUPTED)
-      mr = trap(TRAP_msg, msg, option & ~MACH_SEND_MSG, 0, rcv_size, rcv_name, timeout, notify);
-  return mr;
+  /* sending, the notify argument carries the priority (MACH_SEND_OVERRIDE);
+   * a receive-only MACH_RCV_SYNC_WAIT names in it the port it waits on */
+  uint32_t prio = (option & MACH_SEND_MSG) ? notify : 0;
+  if ((option & (MACH_RCV_SYNC_WAIT | MACH_RCV_MSG | MACH_SEND_MSG)) == (MACH_RCV_SYNC_WAIT | MACH_RCV_MSG))
+    msg->msgh_remote_port = notify;
+  return msg2_kind(msg, option, send_size, rcv_size, rcv_name, timeout, prio, MACH64_SEND_MQ_CALL);
 }
 
 EXPORT mach_msg_return_t mach_msg_overwrite(mach_msg_header_t *msg, mach_msg_option_t option,
@@ -149,16 +199,36 @@ EXPORT int mach_msg_priority_relpri(uint32_t p) { return (int8_t)(p & 0xff); }
 EXPORT int mach_msg_priority_qos(uint32_t p) { return (int)((p >> 8) & 0xff); }
 EXPORT int mach_msg_priority_overide_qos(uint32_t p) { return (int)((p >> 16) & 0xff); }
 
-/* ---- vouchers: Sable's kernel has none ---- */
+/* ---- vouchers: libdispatch owns them and installs its functions with
+ * __libkernel_voucher_init; without them messages carry no voucher ---- */
 
-EXPORT boolean_t voucher_mach_msg_set(mach_msg_header_t *msg) { (void)msg; return 0; }
+struct voucher_hooks {
+  uintptr_t version;
+  boolean_t (*set)(mach_msg_header_t *);
+  void (*clear)(mach_msg_header_t *);
+  void *(*adopt)(mach_msg_header_t *);
+  void (*revert)(void *);
+};
+static const struct voucher_hooks no_hooks;
+static const struct voucher_hooks *voucher_hooks = &no_hooks;
+
+EXPORT int __libkernel_voucher_init(const struct voucher_hooks *hooks) {
+  voucher_hooks = hooks ? hooks : &no_hooks;
+  return 0;
+}
+EXPORT boolean_t voucher_mach_msg_set(mach_msg_header_t *msg) {
+  return voucher_hooks->set ? voucher_hooks->set(msg) : 0;
+}
 EXPORT void voucher_mach_msg_clear(mach_msg_header_t *msg) {
-  msg->msgh_bits &= ~MACH_MSGH_BITS_VOUCHER_MASK;
-  msg->msgh_voucher_port = 0;
+  if (voucher_hooks->clear) voucher_hooks->clear(msg);
 }
 #define VOUCHER_MACH_MSG_STATE_UNCHANGED ((void *)~0ul)
-EXPORT void *voucher_mach_msg_adopt(mach_msg_header_t *msg) { (void)msg; return VOUCHER_MACH_MSG_STATE_UNCHANGED; }
-EXPORT void voucher_mach_msg_revert(void *state) { (void)state; }
+EXPORT void *voucher_mach_msg_adopt(mach_msg_header_t *msg) {
+  return voucher_hooks->adopt ? voucher_hooks->adopt(msg) : VOUCHER_MACH_MSG_STATE_UNCHANGED;
+}
+EXPORT void voucher_mach_msg_revert(void *state) {
+  if (voucher_hooks->revert) voucher_hooks->revert(state);
+}
 EXPORT kern_return_t mach_voucher_deallocate(mach_port_t voucher) {
   return mach_port_deallocate(mach_task_self_, voucher);
 }
@@ -284,9 +354,10 @@ static void req_bytes(struct mig_req *r, const void *p, unsigned n) {
 /* Send the request to `dest` and receive the reply. On success the reply
  * is in r->m and *body points after its header, descriptors, NDR and
  * RetCode (for simple replies). */
+/* MIG puts an NDR record in a request only before inline arguments: a
+ * request with none (or with only port descriptors) has none. */
 static kern_return_t mig_call(struct mig_req *r, mach_port_t dest, int id, const unsigned char **body,
                               const unsigned char **descs, unsigned *ndesc) {
-  if (!r->ndr) req_ndr(r);
   if (r->ndesc) sable_copy(r->m.b, &r->ndesc, 4);
   mach_port_t reply = mig_get_reply_port();
   r->m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE) |
@@ -296,8 +367,8 @@ static kern_return_t mig_call(struct mig_req *r, mach_port_t dest, int id, const
   r->m.h.msgh_local_port = reply;
   r->m.h.msgh_voucher_port = 0;
   r->m.h.msgh_id = id;
-  mach_msg_return_t mr = mach_msg(&r->m.h, MACH_SEND_MSG | MACH_RCV_MSG, r->m.h.msgh_size,
-                                  (mach_msg_size_t)sizeof(r->m), reply, 0, 0);
+  mach_msg_return_t mr = msg2_kind(&r->m.h, MACH_SEND_MSG | MACH_RCV_MSG, r->m.h.msgh_size,
+                                   (mach_msg_size_t)sizeof(r->m), reply, 0, 0, MACH64_SEND_KOBJECT_CALL);
   if (mr != MACH_MSG_SUCCESS) {
     if (mr >= 0x10004000 && mr <= 0x1000400f) mig_dealloc_reply_port(reply);
     return mr;

@@ -189,7 +189,6 @@ _listxattr bsd 240
 _lseek bsd 199
 _lstat bsd 340
 _mach_generate_activity_id mach 43
-_mach_msg2_internal mach 47
 _mach_msg2_trap mach 47
 _mach_msg_overwrite_trap mach 32
 _mach_msg_trap mach 31

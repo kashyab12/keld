@@ -403,6 +403,25 @@ EXPORT NORETURN void pthread_exit(void *value) {
   __builtin_trap();
 }
 
+/* A workqueue thread the kernel retired: destructors, then terminate,
+ * giving back the stack the kernel allocated (its guard page below
+ * stack_bottom up to the end of this pthread). */
+HIDDEN NORETURN void wq_thread_exit(pthread_t self) {
+  self->flags |= F_EXITING;
+  tsd_run_destructors(self);
+  notify(HOOK_TERMINATE, self);
+  list_lock();
+  list_remove_locked(self);
+  list_unlock();
+  notify(HOOK_DESTROY, self);
+  uintptr_t base = self->stack_bottom - self->guardsize;
+  uintptr_t end = ((uintptr_t)self + sizeof(struct pthread_s) + PAGE16K - 1) & ~(PAGE16K - 1);
+  mach_port_t kport = self->kport;
+  self->sig = 0;
+  __bsdthread_terminate((void *)base, end - base, kport, 0);
+  __builtin_trap();
+}
+
 EXPORT int pthread_join(pthread_t t, void **value) {
   pthread_t self = (pthread_t)tsd_get(TSD_SELF);
   if (!pthread_valid(t)) return ESRCH;

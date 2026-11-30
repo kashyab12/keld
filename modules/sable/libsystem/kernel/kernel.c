@@ -62,7 +62,6 @@ EXPORT void __libkernel_init(const void *funcs, const char *envp[],
 }
 EXPORT void __libkernel_init_late(const void *funcs) { (void)funcs; }
 EXPORT void __libkernel_init_after_boot_tasks(const void *funcs) { (void)funcs; }
-EXPORT void __libkernel_voucher_init(void *hooks) { (void)hooks; }
 
 /* After fork the child has a new task port and no reply port. */
 EXPORT void _mach_fork_child(void) {
@@ -118,20 +117,48 @@ EXPORT kern_return_t mach_timebase_info(struct timebase *tb) {
   return KERN_SUCCESS;
 }
 
-static inline uint64_t cntvct(void) {
+/* The commpage says how user space reads the clock (byte 0x090): 0 through
+ * the kernel, 1 CNTVCT_EL0 after an ISB, 2 CNTVCTSS_EL0, 3 Apple's own
+ * self-synchronizing counter. Absolute time adds the offset at 0x088 (read
+ * until stable); continuous time, when the hardware clock keeps counting
+ * through sleep (byte 0x091), adds the offset at 0x0A8. */
+static inline uint64_t counter(uint8_t type) {
   uint64_t v;
-  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+  if (type == 2) {
+    __asm__ volatile("mrs %0, S3_3_C14_C0_6" : "=r"(v)); /* CNTVCTSS_EL0 */
+  } else if (type == 3) {
+    __asm__ volatile("mrs %0, S3_4_C15_C10_6" : "=r"(v));
+  } else {
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+  }
   return v;
 }
+#define TB_TYPE (*(volatile uint8_t *)COMMPAGE_USER_TIMEBASE)
+
+EXPORT uint64_t mach_absolute_time_kernel(void) { return (uint64_t)trap8(-3, 0, 0, 0, 0, 0, 0, 0, 0); }
+EXPORT uint64_t mach_continuous_time_kernel(void) { return (uint64_t)trap8(-4, 0, 0, 0, 0, 0, 0, 0, 0); }
 
 EXPORT uint64_t mach_absolute_time(void) {
-  return cntvct() + *(volatile uint64_t *)COMMPAGE_TIMEBASE_OFFSET;
+  uint8_t type = TB_TYPE;
+  if (unlikely(type == 0)) return mach_absolute_time_kernel();
+  volatile uint64_t *off = (volatile uint64_t *)COMMPAGE_TIMEBASE_OFFSET;
+  for (;;) {
+    uint64_t o = *off, c = counter(type);
+    if (o == *off) return c + o;
+  }
 }
-EXPORT uint64_t mach_approximate_time(void) { return mach_absolute_time(); }
+EXPORT uint64_t mach_approximate_time(void) {
+  if (*(volatile uint8_t *)COMMPAGE_APPROX_TIME_SUPPORTED) return *(volatile uint64_t *)COMMPAGE_APPROX_TIME;
+  return mach_absolute_time();
+}
 EXPORT uint64_t mach_continuous_time(void) {
-  return cntvct() + *(volatile uint64_t *)COMMPAGE_CONT_TIMEBASE;
+  if (unlikely(!*(volatile uint8_t *)COMMPAGE_CONT_HWCLOCK)) return mach_continuous_time_kernel();
+  return counter(TB_TYPE) + *(volatile uint64_t *)COMMPAGE_CONT_HW_TIMEBASE;
 }
-EXPORT uint64_t mach_continuous_approximate_time(void) { return mach_continuous_time(); }
+EXPORT uint64_t mach_continuous_approximate_time(void) {
+  uint64_t base = *(volatile uint64_t *)COMMPAGE_CONT_TIMEBASE;
+  return base + mach_approximate_time();
+}
 EXPORT uint64_t mach_boottime_usec(void) { return *(volatile uint64_t *)COMMPAGE_BOOTTIME_USEC; }
 
 int __gettimeofday(struct timeval *, void *);

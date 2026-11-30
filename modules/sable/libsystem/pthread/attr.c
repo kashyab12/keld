@@ -487,6 +487,7 @@ static uint32_t wq_priority(int flags) {
 }
 
 void list_add_wq(pthread_t t);
+NORETURN void wq_thread_exit(pthread_t self);
 
 /* Entered (through start_wqthread) for every workqueue thread request: a
  * new thread whose pthread the kernel placed at the top of its stack, or a
@@ -520,5 +521,6 @@ HIDDEN NORETURN void _pthread_wqthread(pthread_t self, mach_port_t kport, void *
     wq_cb(pp);
     __workq_kernreturn(WQOPS_THREAD_RETURN, NULL, 0, 0);
   }
-  pthread_crash("BUG IN LIBPTHREAD: __workq_kernreturn returned\n");
+  /* the kernel returns when it retires this thread: it exits */
+  wq_thread_exit(self);
 }

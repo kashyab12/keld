@@ -32,7 +32,7 @@ u32 = symbolize.u32
 
 LIBS = ["kernel", "platform", "pthread"]
 HOST = {f"/usr/lib/system/libsystem_{l}.dylib": l for l in LIBS}
-LC_LOAD = (0xC, 0x80000018, 0x8000001F, 0x80000023)  # LOAD, LOAD_WEAK, REEXPORT, LOAD_UPWARD
+LC_LOAD = (0xC, 0x80000018, 0x8000001F, 0x20, 0x80000023)  # LOAD, LOAD_WEAK, REEXPORT, LAZY_LOAD, LOAD_UPWARD
 
 
 def uleb(b, o):
@@ -47,30 +47,35 @@ def uleb(b, o):
 
 
 def trie(b):
+    """Exports of an export trie (iterative; a damaged trie yields what parses)."""
     out = {}
-
-    def walk(o, pre):
-        size, p = uleb(b, o)
-        if size:
-            flags, q = uleb(b, p)
-            if flags & 8:
-                ordinal, q = uleb(b, q)
-                name = b[q:b.index(b"\0", q)].decode()
-                out[pre] = ("reexport", ordinal, name or pre)
-            else:
-                out[pre] = ("def",)
-        p += size
-        n = b[p]
-        p += 1
-        for _ in range(n):
-            e = b.index(b"\0", p)
-            label = b[p:e].decode(errors="replace")
-            p = e + 1
-            child, p = uleb(b, p)
-            walk(child, pre + label)
-
-    if b:
-        walk(0, "")
+    stack, seen = [(0, "")], set()
+    while stack:
+        o, pre = stack.pop()
+        if o in seen or o >= len(b):
+            continue
+        seen.add(o)
+        try:
+            size, p = uleb(b, o)
+            if size:
+                flags, q = uleb(b, p)
+                if flags & 8:
+                    ordinal, q = uleb(b, q)
+                    name = b[q:b.index(b"\0", q)].decode(errors="replace")
+                    out[pre] = ("reexport", ordinal, name or pre)
+                else:
+                    out[pre] = ("def",)
+            p += size
+            n = b[p]
+            p += 1
+            for _ in range(n):
+                e = b.index(b"\0", p)
+                label = b[p:e].decode(errors="replace")
+                p = e + 1
+                child, p = uleb(b, p)
+                stack.append((child, pre + label))
+        except (IndexError, ValueError):
+            continue
     return out
 
 
@@ -128,6 +133,8 @@ def resolve(images, lib, sym, depth=0):
         e = exports[sym]
         if e[0] == "def":
             return lib
+        if not 0 < e[1] <= len(deps):
+            return None
         return resolve(images, deps[e[1] - 1], e[2], depth + 1)
     for r in reexports:
         hit = resolve(images, r, sym, depth + 1)

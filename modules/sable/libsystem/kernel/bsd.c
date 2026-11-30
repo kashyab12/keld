@@ -133,8 +133,8 @@ EXPORT int posix_madvise(void *addr, size_t len, int advice) {
   return ret_err(sys3(SYS_madvise, addr, len, advice));
 }
 
-EXPORT int pthread_getugid_np(uid_t *uid, gid_t *gid) { return ret_err(sys2(286, uid, gid)); }
-EXPORT int pthread_setugid_np(uid_t uid, gid_t gid) { return ret_err(sys2(285, uid, gid)); }
+EXPORT int pthread_getugid_np(uid_t *uid, gid_t *gid) { return (int)ret(sys2(286, uid, gid)); }
+EXPORT int pthread_setugid_np(uid_t uid, gid_t gid) { return (int)ret(sys2(285, uid, gid)); }
 
 EXPORT int clonefile(const char *src, const char *dst, uint32_t flags) {
   return (int)ret(sys5(SYS_clonefileat, AT_FDCWD, src, AT_FDCWD, dst, flags));
@@ -190,9 +190,9 @@ EXPORT int csr_get_active_config(uint32_t *config) {
   return (int)ret(sys3(SYS_csrctl, 1 /* CSR_SYSCALL_GET_ACTIVE_CONFIG */, config, sizeof(*config)));
 }
 
-struct iopol { int type, scope, policy; };
+struct iopol { int scope, type, policy; };
 EXPORT int getiopolicy_np(int type, int scope) {
-  struct iopol p = {type, scope, 0};
+  struct iopol p = {scope, type, 0};
   struct sys_ret r = sys2(SYS_iopolicysys, 0 /* IOPOL_CMD_GET */, &p);
   if (r.err) {
     errno = r.err;
@@ -201,7 +201,7 @@ EXPORT int getiopolicy_np(int type, int scope) {
   return p.policy;
 }
 EXPORT int setiopolicy_np(int type, int scope, int policy) {
-  struct iopol p = {type, scope, policy};
+  struct iopol p = {scope, type, policy};
   return (int)ret(sys2(SYS_iopolicysys, 1 /* IOPOL_CMD_SET */, &p));
 }
 
