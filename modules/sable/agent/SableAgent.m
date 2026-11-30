@@ -1150,11 +1150,78 @@ static void sable_cp_install(void) {
     }
 }
 
+// ShareSheet already has a local content controller. Ask the session to
+// use it when UIKit builds the presentation context.
+static BOOL sable_bool_no(id self, SEL _cmd);
+// The local view model consumes the same action proxies that sharingd
+// normally returns. Keep UIKit's activity matching and execution paths.
+static void sable_share_update(id interactor, SEL _cmd) {
+    id session = MSG(id)(interactor, sel_registerName("session"));
+    id manager = MSG(id)(session, sel_registerName("activitiesManager"));
+    id context = MSG(id)(session, sel_registerName("_createActivityMatchingContext"));
+    MSG(void, id)(manager, sel_registerName("updateActivitiesWithContext:"), context);
+    NSMutableArray *actions = [NSMutableArray array], *shares = [NSMutableArray array];
+    for (UIActivity *activity in MSG(id)(manager, sel_registerName("orderedActivities"))) {
+        id proxy = MSG(id, id)([objc_getClass("_UIHostActivityProxy") alloc],
+                               sel_registerName("initWithActivity:"), activity);
+        if (!proxy) continue;
+        // AirDrop requires the system transfer service and a destination.
+        if ([activity.activityType isEqualToString:UIActivityTypeAirDrop]) continue;
+        id title = MSG(id, id)([objc_getClass("SFProxyText") alloc], sel_registerName("initWithText:"), activity.activityTitle);
+        MSG(void, id)(proxy, sel_registerName("setActivityTitle:"), title);
+        [([[activity class] activityCategory] == UIActivityCategoryShare ? shares : actions) addObject:proxy];
+    }
+    id config = [objc_getClass("UISDShareSheetSessionConfiguration") new];
+    MSG(void, id)(config, sel_registerName("setActionProxies:"), actions);
+    MSG(void, id)(config, sel_registerName("setShareProxies:"), shares);
+    MSG(void, id)(config, sel_registerName("setPeopleProxies:"), @[]);
+    MSG(void, id)(session, sel_registerName("setConfiguration:"), config);
+    sable_log([NSString stringWithFormat:@"service host: share sheet, %lu actions, %lu shares", (unsigned long)actions.count, (unsigned long)shares.count]);
+}
+static void sable_share_perform(id interactor, SEL _cmd, id identifier) {
+    id session = MSG(id)(interactor, sel_registerName("session"));
+    id manager = MSG(id)(session, sel_registerName("activitiesManager"));
+    id activity = MSG(id, id)(manager, sel_registerName("activityForIdentifier:"), identifier);
+    if (activity) MSG(void, id)(interactor, sel_registerName("performActivity:"), activity);
+}
+static void sable_share_install(void) {
+    dlopen("/System/Library/PrivateFrameworks/ShareSheet.framework/ShareSheet", RTLD_LAZY);
+    Class cls = objc_getClass("SHSheetContext");
+    Method method = cls ? class_getInstanceMethod(cls, sel_registerName("useRemoteUIService")) : NULL;
+    if (method) method_setImplementation(method, (IMP)sable_bool_no);
+    cls = objc_getClass("SHSheetInteractor");
+    method = class_getInstanceMethod(cls, sel_registerName("requestServiceUpdate"));
+    if (method) method_setImplementation(method, (IMP)sable_share_update);
+    method = class_getInstanceMethod(cls, sel_registerName("performActionActivityWithIdentifier:"));
+    if (method) method_setImplementation(method, (IMP)sable_share_perform);
+    method = class_getInstanceMethod(cls, sel_registerName("performShareActivityWithIdentifier:"));
+    if (method) method_setImplementation(method, (IMP)sable_share_perform);
+}
+
 static const sable_service sable_services[] = {
     {"com.apple.UIKit.ColorPickerUIService", "/Applications/ColorPickerUIService.app/ColorPickerUIService", sable_cp_install},
+    {"com.apple.SharingUIService", NULL, sable_share_install},
 };
 
+// These controllers broker access to user files or photos. They cannot
+// share an address space with the requesting app.
+static void (*sable_present)(id, SEL, UIViewController *, BOOL, void (^)(void));
+static void sable_present_service(id self, SEL cmd, UIViewController *controller, BOOL animated, void (^completion)(void)) {
+    int service = 0;
+    if ([controller isKindOfClass:NSClassFromString(@"UIDocumentPickerViewController")]) service = 1;
+    else if ([controller isKindOfClass:NSClassFromString(@"PHPickerViewController")]) service = 2;
+    else if ([controller isKindOfClass:UIImagePickerController.class] &&
+             ((UIImagePickerController *)controller).sourceType != UIImagePickerControllerSourceTypeCamera) service = 2;
+    if (service) {
+        sable_call(6, service, 0, 0, 0);
+        return;
+    }
+    sable_present(self, cmd, controller, animated, completion);
+}
+
 static void sable_service_hosts(void) {
+    Method present = class_getInstanceMethod(UIViewController.class, @selector(presentViewController:animated:completion:));
+    sable_present = (void *)method_setImplementation(present, (IMP)sable_present_service);
     if (getenv("SABLE_NO_SERVICE_HOSTS")) return;
     for (size_t i = 0; i < sizeof sable_services / sizeof sable_services[0]; i++) sable_services[i].install();
 }

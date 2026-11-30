@@ -88,6 +88,7 @@ pub struct Frame {
 
 #[derive(Default)]
 struct Progress {
+    refused: Option<(Instant, &'static str)>,
     frames: u64,
     exited: Option<String>,
     /// Bumped on every touch event (for overlays that follow fingers).
@@ -292,6 +293,16 @@ impl Instance {
                     let Ok(line) = line else { break };
                     if line == "exit" {
                         break;
+                    }
+                    let refused = match line.as_str() {
+                        "not_supported document_picker" => Some("document_picker"),
+                        "not_supported photo_picker" => Some("photo_picker"),
+                        _ => None,
+                    };
+                    if let Some(picker) = refused {
+                        reader.progress.lock().unwrap().refused = Some((Instant::now(), picker));
+                        reader.changed.notify_all();
+                        continue;
                     }
                     if let Some(n) = line.split(' ').next().and_then(|n| n.parse::<u64>().ok()) {
                         let _ = reader.open_ring();
@@ -590,6 +601,15 @@ impl Instance {
     pub fn arrived_after(&self, n: u64) -> Option<Instant> {
         let p = self.progress.lock().unwrap();
         p.arrived.iter().find(|(m, _)| *m > n).map(|(_, t)| *t)
+    }
+
+    pub fn picker_refused_since(&self, start: Instant) -> Option<&'static str> {
+        self.progress
+            .lock()
+            .unwrap()
+            .refused
+            .filter(|(time, _)| *time >= start)
+            .map(|(_, picker)| picker)
     }
 
     pub fn frames(&self) -> u64 {

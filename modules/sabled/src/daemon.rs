@@ -102,6 +102,8 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             .set("stream", yes())
             .set("tap", yes())
             .set("long_press", yes())
+            .set("photo_picker", no("the photo library requires a separate picker process"))
+            .set("document_picker", no("file selection requires a separate picker process"))
             .set("swipe", note(SWIPE_NOTE))
             .set("pinch", yes())
             .set("type_text", note("keys go through UIKit's hardware-keyboard path; the text reaches the first responder through UIKeyInput (no autocorrect or predictive text: the keyboard's input manager runs in an InputUI process Sable does not have)"))
@@ -1381,6 +1383,11 @@ impl Daemon {
                 }
             }
         };
+        if let Some(picker) = app.picker_refused_since(t0) {
+            return Err(ApiError::not_supported(format!(
+                "{picker} requires a separate service process"
+            )));
+        }
         if let Some(status) = app.exited() {
             return Err(ApiError::app_failed(format!(
                 "the app exited while handling input ({status}).\n{}",
