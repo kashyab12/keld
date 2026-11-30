@@ -796,6 +796,9 @@ pub fn main(args: &[String]) -> i32 {
             daemons::register_launch(unsafe { sys::getpid() } as u32, &rest[0]);
         }
     }
+    if let Some(version) = daemons::start_time(unsafe { sys::getpid() } as u32) {
+        mach::set_pid_version(version as u32);
+    }
     // namespaces and cgroup need a single-threaded process (confine/mod.rs)
     prof::mark("sandbox: early layers");
     let _ = commpage::ncpus(); // reads the cgroup quota while /sys is still open

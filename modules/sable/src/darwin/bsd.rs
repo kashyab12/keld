@@ -934,77 +934,56 @@ fn csops(a: &[u64; 8], by_token: bool) -> Ret {
     } else {
         None
     };
-    if by_token
-        && a[4] != 0
-        && let Some(p) = &peer
-    {
+    if pid != me && pid != 0 && peer.is_none() {
+        return Ret::Err(3);
+    }
+    if addr == 0 && size != 0 {
+        return Ret::Err(14);
+    }
+    if by_token && let Some(p) = &peer {
+        if a[4] == 0 {
+            return Ret::Err(22);
+        }
         if super::rd32(a[4] + 20) != pid || super::rd32(a[4] + 28) != p.token[7] {
             return Ret::Err(3);
         }
     }
-    let put_blob = |blob: &[u8]| -> Ret {
-        if (size as usize) < blob.len() {
-            if size >= 8 {
-                wr_bytes(addr, &blob[..8]);
-            }
-            return Ret::Err(34); // ERANGE, with the header that says how much
-        }
-        wr_bytes(addr, blob);
-        Ret::Ok(0)
+    let identity = || match &peer {
+        Some(p) => &p.identity,
+        None => super::codesign::own(),
     };
-    if let Some(p) = &peer {
-        return match ops {
-            0 => {
-                if size >= 4 {
-                    wr32(addr, 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x2000_0000);
-                }
-                Ret::Ok(0)
-            }
-            7 => {
-                let e = &p.identity.entitlements;
-                let mut blob = 0xfade_7171u32.to_be_bytes().to_vec();
-                blob.extend_from_slice(&((8 + e.len()) as u32).to_be_bytes());
-                blob.extend_from_slice(e);
-                put_blob(&blob)
-            }
-            5 => {
-                // CS_OPS_CDHASH
-                let n = (size as usize).min(20);
-                wr_bytes(addr, &p.identity.cdhash[..n]);
-                Ret::Ok(0)
-            }
-            11 if !p.identity.identifier.is_empty() => {
-                put_blob(&super::codesign::identity_blob(&p.identity.identifier))
-            }
-            _ => Ret::Err(22),
-        };
-    }
-    if pid != me && pid != 0 {
-        return Ret::Err(3); // ESRCH: no such process here
-    }
     match ops {
         0 => {
-            // CS_OPS_STATUS: valid, adhoc, get-task-allow, signed
-            if size >= 4 {
-                wr32(addr, 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x2000_0000);
+            if size < 4 {
+                return Ret::Err(34);
             }
+            wr32(addr, 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x2000_0000);
             Ret::Ok(0)
         }
         5 => {
-            // CS_OPS_CDHASH: the main executable's CodeDirectory hash
-            let n = (size as usize).min(20);
-            wr_bytes(addr, &super::codesign::own().cdhash[..n]);
+            let Some(hash) = &identity().cdhash else {
+                return Ret::Err(22);
+            };
+            if size < hash.len() as u64 {
+                return Ret::Err(34);
+            }
+            wr_bytes(addr, hash);
             Ret::Ok(0)
         }
-        7 => entitlements_blob(addr, size),
-        11 => {
-            // CS_OPS_IDENTITY: the main executable's signing identifier
-            let id = &super::codesign::own().identifier;
-            if id.is_empty() {
-                return Ret::Err(22);
-            }
-            put_blob(&super::codesign::identity_blob(id))
+        7 => {
+            let xml = peer.as_ref().map_or(ENTITLEMENTS.as_bytes(), |p| {
+                p.identity.entitlements.as_slice()
+            });
+            let mut blob = 0xfade_7171u32.to_be_bytes().to_vec();
+            blob.extend_from_slice(&((8 + xml.len()) as u32).to_be_bytes());
+            blob.extend_from_slice(xml);
+            csops_put(addr, size, &blob)
         }
+        11 if !identity().identifier.is_empty() => csops_put(
+            addr,
+            size,
+            &super::codesign::identity_blob(&identity().identifier),
+        ),
         _ => Ret::Err(22),
     }
 }
@@ -1025,18 +1004,14 @@ const ENTITLEMENTS: &str = concat!(
 /// CS_OPS_ENTITLEMENTS_BLOB: a CSMAGIC_EMBEDDED_ENTITLEMENTS blob (big-endian
 /// magic 0xfade7171 and length, then the XML plist). A buffer too small for
 /// it gets the 8-byte header and ERANGE, as from XNU.
-fn entitlements_blob(addr: u64, size: u64) -> Ret {
-    let mut blob = Vec::with_capacity(8 + ENTITLEMENTS.len());
-    blob.extend_from_slice(&0xfade_7171u32.to_be_bytes());
-    blob.extend_from_slice(&((8 + ENTITLEMENTS.len()) as u32).to_be_bytes());
-    blob.extend_from_slice(ENTITLEMENTS.as_bytes());
+fn csops_put(addr: u64, size: u64, blob: &[u8]) -> Ret {
     if (size as usize) < blob.len() {
         if size >= 8 {
             wr_bytes(addr, &blob[..8]);
         }
         return Ret::Err(34);
     }
-    wr_bytes(addr, &blob);
+    wr_bytes(addr, blob);
     Ret::Ok(0)
 }
 
@@ -1087,7 +1062,12 @@ fn proc_info(a: &[u64; 8]) -> Ret {
             let mut d = vec![0u8; 56];
             d[16..24].copy_from_slice(&(0x5ab1_0000u64 + pid as u64).to_le_bytes());
             d[24..32].copy_from_slice(&1u64.to_le_bytes());
-            d[32..36].copy_from_slice(&peer.as_ref().map_or(1, |p| p.token[7]).to_le_bytes());
+            d[32..36].copy_from_slice(
+                &peer
+                    .as_ref()
+                    .map_or_else(super::mach::pid_version, |p| p.token[7])
+                    .to_le_bytes(),
+            );
             put(&d)
         }
         (2, 13) => {
@@ -1418,10 +1398,54 @@ fn sysctl(a: &[u64; 8]) -> Ret {
 /// The check's argument block: +0 result pointer (nonzero u64 = denied),
 /// +8 pid, +16 operation, +24 filter type (6 = global name), +32 filter value.
 fn mac_syscall(a: &[u64; 8]) -> Ret {
-    if super::read_cstr(a[0]) != "Sandbox" || a[1] != 2 || a[2] == 0 {
+    if super::read_cstr(a[0]) != "Sandbox" || a[2] == 0 {
         return Ret::Err(78);
     }
     let args = a[2];
+    if a[1] == 4 {
+        // sandbox_container_path_for_pid / _for_audit_token
+        let pid = super::rd64(args) as u32;
+        let me = unsafe { sys::getpid() } as u32;
+        if pid != me && pid != 0 {
+            return Ret::Err(3);
+        }
+        let home = std::env::var("SABLE_SIM_HOME").unwrap_or_else(|_| "/tmp/sable-sim-home".into());
+        let buf = super::rd64(args + 16);
+        let cap = super::rd64(args + 24) as usize;
+        if buf == 0 || cap <= home.len() {
+            return Ret::Err(34);
+        }
+        wr_bytes(buf, home.as_bytes());
+        super::wr_bytes(buf + home.len() as u64, &[0]);
+        return Ret::Ok(0);
+    }
+    if a[1] == 12 {
+        // sandbox_passthrough_access(fd, flags). CFPrefs asks whether its
+        // open preferences file is writable. Reopen that inode through the
+        // host sandbox, without changing it or following a replacement path.
+        if super::rd64(args + 8) != 0x102 {
+            return Ret::Err(45);
+        }
+        let fd = super::rd64(args) as i32;
+        let file = format!("/proc/self/fd/{fd}");
+        match std::fs::metadata(&file) {
+            Ok(info) if info.is_file() => {}
+            Ok(_) => return Ret::Err(45),
+            Err(e) => return Ret::Err(errno(e.raw_os_error().unwrap_or(9))),
+        }
+        let path = std::ffi::CString::new(file).unwrap();
+        let flags = 1 | 0o4000 | 0o2000000; // O_WRONLY | O_NONBLOCK | O_CLOEXEC
+        return match sys::call(
+            nr::OPENAT,
+            [AT_FDCWD_LINUX, path.as_ptr() as u64, flags, 0, 0, 0],
+        ) {
+            Ok(opened) => lx(nr::CLOSE, [opened, 0, 0, 0, 0, 0]),
+            Err(error) => Ret::Err(errno(error)),
+        };
+    }
+    if a[1] != 2 {
+        return Ret::Err(78);
+    }
     let result = super::rd64(args);
     let op = super::read_cstr(super::rd64(args + 16));
     let filter = super::rd64(args + 24);

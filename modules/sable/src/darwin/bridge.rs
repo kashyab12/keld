@@ -593,6 +593,7 @@ pub fn attach(fd: u64) -> u32 {
 pub fn serve(conn: u32, sender: Option<[u32; 8]>, on_hello: impl Fn(&str) -> Option<u32>) {
     let fd = with(|s| s.conns.get(&conn).map(|c| c.fd));
     let Some(fd) = fd else { return };
+    let sender = sender.map(std::sync::Arc::new);
     while let Some((ty, p)) = read_frame(fd) {
         match ty {
             F_HELLO => {
@@ -607,7 +608,7 @@ pub fn serve(conn: u32, sender: Option<[u32; 8]>, on_hello: impl Fn(&str) -> Opt
                 conn_send(conn, F_PORT, &out);
             }
             F_MSG => match decode_msg(conn, &p) {
-                Some((dest, m)) => deliver(dest, m, sender),
+                Some((dest, m)) => deliver(dest, m, sender.clone()),
                 None => crate::trace!("bridge: bad message on connection {conn}"),
             },
             F_DEAD => {
@@ -630,7 +631,7 @@ pub fn serve(conn: u32, sender: Option<[u32; 8]>, on_hello: impl Fn(&str) -> Opt
     closed(conn);
 }
 
-fn deliver(dest: u32, m: Vec<u8>, sender: Option<[u32; 8]>) {
+fn deliver(dest: u32, m: Vec<u8>, sender: Option<std::sync::Arc<[u32; 8]>>) {
     match mach::kind_of(dest) {
         Some(Kind::Remote { .. }) | Some(Kind::DeadName) | None => {
             crate::trace!("bridge: message for {dest:#x} has nowhere to go");

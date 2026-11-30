@@ -244,6 +244,10 @@ fn daemon_broker(engine_bin: &Path, root: &Path) -> Option<PathBuf> {
         .arg(root)
         .arg("--home")
         .arg(dir.join("home"))
+        .env(
+            "SABLE_BROKER_BUNDLES",
+            crate::store::Paths::from_env().home.join("bundles"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(log)

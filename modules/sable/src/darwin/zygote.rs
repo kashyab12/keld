@@ -174,6 +174,39 @@ fn recv_fds(fd: i32) -> std::io::Result<(Vec<u8>, Vec<i32>)> {
     Ok((buf, fds))
 }
 
+/// The stream was accepted by the template. SCM_CREDENTIALS identifies
+/// the forked child that wrote the first reply on it. Read the credentials
+/// without consuming the reply line.
+fn reply_sender(stream: &UnixStream) -> Option<i32> {
+    let mut byte = 0u8;
+    let mut iov = IoVec {
+        base: (&mut byte as *mut u8).cast(),
+        len: 1,
+    };
+    let mut control = [0u64; 4];
+    let mut msg = MsgHdr {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        control: control.as_mut_ptr().cast(),
+        controllen: 32,
+        flags: 0,
+    };
+    // With SO_PASSCRED Linux puts SCM_CREDENTIALS first. Its cmsghdr and
+    // ucred fill the control buffer, leaving no room for descriptor rights.
+    if unsafe {
+        recvmsg(stream.as_raw_fd(), &mut msg, 2 /* MSG_PEEK */)
+    } != 1
+        || msg.controllen < 28
+        || control[0] != 28
+        || control[1] != (2u64 << 32) | 1
+    {
+        return None;
+    }
+    Some(control[2] as i32)
+}
+
 /// Per-launch settings, `key=value` lines.
 #[derive(Default, Debug)]
 struct Request {
@@ -418,10 +451,11 @@ fn child(stream: UnixStream, r: Request, fds: &[i32]) {
         unsafe {
             std::env::set_var("SABLE_DAEMON_SOCK", broker);
         }
-        let mut ready = [0];
-        if s.read_exact(&mut ready).is_err() || ready != [1] {
+        let mut version = [0; 4];
+        if s.read_exact(&mut version).is_err() {
             super::exit(125);
         }
+        super::mach::set_pid_version(u32::from_le_bytes(version));
     }
     // the client went away: so does this launch
     super::thread::spawn_host("zygote-client", move || {
@@ -854,6 +888,25 @@ pub fn client(
     for (k, v) in launch {
         req.push_str(&format!("{k}={v}\n"));
     }
+    let register = launch.iter().any(|(k, _)| k == "broker");
+    if register {
+        let on = 1u32;
+        if sys::call(
+            sys::nr::SETSOCKOPT,
+            [
+                stream.as_raw_fd() as u64,
+                1,
+                16, /* SO_PASSCRED */
+                &on as *const _ as u64,
+                4,
+                0,
+            ],
+        )
+        .is_err()
+        {
+            return 125;
+        }
+    }
     if let Err(e) = send_fds(stream.as_raw_fd(), req.as_bytes(), &[0, 1, 2]) {
         eprintln!("sable sim: zygote: send: {e}");
         return 125;
@@ -861,6 +914,11 @@ pub fn client(
     for sig in [1, 2, 15] {
         unsafe { signal(sig, forward as *const () as usize) };
     }
+    let sender = if register {
+        reply_sender(&stream)
+    } else {
+        None
+    };
     let mut lines = std::io::BufReader::new(&stream);
     let mut status = 137;
     let mut record = None;
@@ -880,10 +938,14 @@ pub fn client(
                 );
             }
             let pid: i32 = p.parse().unwrap_or(0);
+            if pid <= 0 || CHILD.load(Ordering::SeqCst) != 0 || (register && sender != Some(pid)) {
+                break;
+            }
             CHILD.store(pid, Ordering::SeqCst);
-            if launch.iter().any(|(k, _)| k == "broker") {
+            if register {
                 record = super::daemons::register_launch(pid as u32, exe);
-                if (&stream).write_all(&[1]).is_err() {
+                let version = super::daemons::start_time(pid as u32).unwrap_or(1) as u32;
+                if (&stream).write_all(&version.to_le_bytes()).is_err() {
                     break;
                 }
             }

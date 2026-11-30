@@ -39,7 +39,7 @@ pub struct Sema {
 #[derive(Clone, Debug)]
 pub struct QueuedMessage {
     pub bytes: Vec<u8>,
-    sender: Option<[u32; 8]>,
+    sender: Option<Arc<[u32; 8]>>,
 }
 
 impl From<Vec<u8>> for QueuedMessage {
@@ -222,7 +222,7 @@ pub fn port_kinds() -> String {
             let e = by.entry(k).or_default();
             e.0 += 1;
             e.1 += p.queue.len() as u64;
-            e.2 += p.queue.iter().map(|m| m.len() as u64).sum::<u64>();
+            e.2 += p.queue.iter().map(|m| m.bytes.len() as u64).sum::<u64>();
         }
         let mut out = format!("ports {}", s.ports.len());
         for (k, (n, q, b)) in by {
@@ -677,7 +677,7 @@ pub fn enqueue(name: u32, m: Vec<u8>) -> bool {
     enqueue_from(name, m, None)
 }
 
-pub fn enqueue_from(name: u32, bytes: Vec<u8>, sender: Option<[u32; 8]>) -> bool {
+pub fn enqueue_from(name: u32, bytes: Vec<u8>, sender: Option<Arc<[u32; 8]>>) -> bool {
     let ok = with(|s| match s.ports.get_mut(&name) {
         Some(p) => {
             p.queue.push_back(QueuedMessage { bytes, sender });
@@ -1318,6 +1318,8 @@ fn receive(buf: u64, rcv_size: u32, name: u32, timeout_ns: Option<u64>, opts: u6
                 if tsize >= 52 {
                     for (i, v) in message
                         .sender
+                        .as_deref()
+                        .copied()
                         .unwrap_or_else(audit_token)
                         .iter()
                         .enumerate()
@@ -1924,6 +1926,16 @@ fn host_info_bytes(flavor: u32, info: &mut [u8]) -> usize {
     }
 }
 
+static PID_VERSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+pub fn set_pid_version(version: u32) {
+    PID_VERSION.store(version, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn pid_version() -> u32 {
+    PID_VERSION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn audit_token() -> [u32; 8] {
     // auid, euid, egid, ruid, rgid, pid, asid, pidversion
     let pid = unsafe { sys::getpid() } as u32;
@@ -1934,7 +1946,7 @@ pub fn audit_token() -> [u32; 8] {
         id(sys::nr::GETEUID),
         id(sys::nr::GETEGID),
     );
-    [uid, euid, egid, uid, gid, pid, pid, 1]
+    [uid, euid, egid, uid, gid, pid, pid, pid_version()]
 }
 
 fn put32(info: &mut [u8], i: usize, v: u32) {

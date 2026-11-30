@@ -83,6 +83,43 @@ fn simulator_binaries_match_the_real_simulator() {
     }
 }
 
+#[test]
+fn entitled_processes_share_files_and_preferences_on_one_phone() {
+    let (Some(root), Some(bins)) = (env_dir("SABLE_SIM_ROOT"), env_dir("SABLE_SIM_FIXTURES"))
+    else {
+        return skip("the simulator runtime and group fixtures");
+    };
+    let dir = std::env::temp_dir().join(format!("sable-groups-{}", sabled::store::random_hex(8)));
+    let run = |tool: &str, arg: Option<&str>, phone: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sable"))
+            .arg("sim")
+            .arg("--root")
+            .arg(&root)
+            .arg(bins.join(tool))
+            .args(arg)
+            .env("SABLE_SIM_HOME", dir.join(phone))
+            .output()
+            .expect("launch group fixture");
+        assert!(
+            out.status.success(),
+            "{tool}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let mut output = run("group_tool", None, "first");
+    output.push_str(&run("group_reader", Some("read"), "first"));
+    assert_eq!(
+        output,
+        include_str!("../fixtures/sim/groups/groups.expected")
+    );
+    assert_eq!(
+        run("group_reader", Some("empty"), "second"),
+        "other phone empty: yes\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// (app, tap point in points on an iPhone 18 Pro (402x874), whether the tap
 /// changes the picture). Both apps lay out from the centre, so the point is
 /// moved with the device type's screen (`tap_on`).

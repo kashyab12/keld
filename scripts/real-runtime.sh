@@ -103,6 +103,16 @@ for src in modules/sable/fixtures/sim/*.m; do
     -framework Foundation -framework CoreData -framework Network -framework Security -lsqlite3 "$src" -o "$WORK/bin/$name"
 done
 
+# Different signing identifiers, one shared app group. Simulator builds
+# carry their iOS entitlements in __TEXT, separate from the ad-hoc signature.
+GROUPS_SRC=modules/sable/fixtures/sim/groups
+for name in group_tool group_reader; do
+  xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -fobjc-arc -O1 \
+    -framework Foundation "$GROUPS_SRC/group_tool.m" \
+    -Wl,-sectcreate,__TEXT,__entitlements,"$GROUPS_SRC/groups.plist" -o "$WORK/bin/$name"
+  codesign -f -s - -i "dev.sable.$name" "$WORK/bin/$name"
+done
+
 # the sandbox exploit fixture as a real Simulator binary (tests/sandbox.rs)
 xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 \
   modules/sable/fixtures/escape.c -o "$WORK/zbin/escape_tool"
@@ -169,6 +179,16 @@ for src in modules/sable/fixtures/sim/*.m; do
     status=1
   fi
 done
+
+{
+  xcrun simctl spawn "$DEVICE" "$WORK/bin/group_tool"
+  xcrun simctl spawn "$DEVICE" "$WORK/bin/group_reader" read
+} > "$WORK/groups.simulator"
+if [ "$UPDATE" = 1 ]; then
+  cp "$WORK/groups.simulator" "$GROUPS_SRC/groups.expected"
+elif ! diff -u "$GROUPS_SRC/groups.expected" "$WORK/groups.simulator"; then
+  status=1
+fi
 
 # the fork-server test runs the Simulator fixtures and the zygote tools together
 cp "$WORK"/zbin/* "$WORK/bin/"

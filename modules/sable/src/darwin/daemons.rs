@@ -86,15 +86,14 @@ pub fn lookup(name: &str) -> Option<u32> {
 /// The launcher writes this record before running guest code. For a forked
 /// app the unconfined launch proxy writes it for the child it just started.
 /// The broker checks the Linux process start time before using the record.
-fn start_time(pid: u32) -> Option<String> {
+pub fn start_time(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    Some(
-        stat.rsplit_once(')')?
-            .1
-            .split_whitespace()
-            .nth(19)?
-            .to_owned(),
-    )
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 
 fn record_path(sock: &str, pid: u32) -> std::path::PathBuf {
@@ -121,6 +120,22 @@ pub fn register_launch(pid: u32, exe: &str) -> Option<std::path::PathBuf> {
     Some(path)
 }
 
+/// A cold launch cannot remove its own record after confinement. Reclaim
+/// finished launches, including proxies killed before their normal cleanup.
+fn prune_clients(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if start_time(pid).is_none() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 struct Client {
     token: [u32; 8],
     home: String,
@@ -143,18 +158,17 @@ fn client(sock: &str, fd: u64) -> Option<Client> {
     )
     .ok()?;
     let [pid, uid, gid] = cred;
-    let record = std::fs::read_to_string(record_path(sock, pid)).ok()?;
-    let mut fields = record.splitn(3, '\0');
     let start = start_time(pid)?;
-    if fields.next()? != start {
-        return None;
-    }
-    let version = start.parse::<u64>().ok()? as u32;
-    Some(Client {
-        token: [uid, uid, gid, uid, gid, pid, pid, version],
-        home: fields.next()?.into(),
-        exe: fields.next()?.into(),
-    })
+    let version = start as u32;
+    let token = [uid, uid, gid, uid, gid, pid, pid, version];
+    let record = std::fs::read_to_string(record_path(sock, pid)).unwrap_or_default();
+    let mut fields = record.splitn(3, '\0');
+    let (home, exe) = if fields.next().and_then(|v| v.parse().ok()) == Some(start) {
+        (fields.next()?.to_owned(), fields.next()?.to_owned())
+    } else {
+        (String::new(), String::new())
+    };
+    Some(Client { token, home, exe })
 }
 
 #[derive(Clone)]
@@ -381,6 +395,8 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
         return 1;
     }
     let exe = std::env::current_exe().map_or("sable".into(), |p| p.to_string_lossy().into_owned());
+    prune_clients(&clients);
+    let mut last_prune = std::time::Instant::now();
     let mut running: HashMap<(String, String), Running> = HashMap::new();
     loop {
         // the listening socket and stdin (closed when the owner exits)
@@ -399,6 +415,12 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
         let Ok(c) = sys::call(nr::ACCEPT4, [lfd, 0, 0, 0o2000000, 0, 0]) else {
             continue;
         };
+        if last_prune.elapsed().as_secs() >= 60 {
+            prune_clients(&clients);
+            last_prune = std::time::Instant::now();
+        }
+        let timeout = [1i64, 0]; // SO_RCVTIMEO during the hello
+        let _ = sys::call(nr::SETSOCKOPT, [c, 1, 20, timeout.as_ptr() as u64, 16, 0]);
         // the client's hello names the service; peek, the daemon reads it
         // MSG_WAITALL for a short fixed header: a stream may split the
         // hello across writes. Peek so the daemon's bridge can consume it.
@@ -437,16 +459,15 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
         };
         // a per-device daemon: one per phone, at home in the phone's data
         let per_device = PER_DEVICE.contains(&service.as_str());
-        let client = client(sock, c);
-        if per_device && client.is_none() {
+        let Some(client) = client(sock, c) else {
+            let _ = sys::call(nr::CLOSE, [c, 0, 0, 0, 0, 0]);
+            continue;
+        };
+        if per_device && client.home.is_empty() {
             let _ = sys::call(nr::CLOSE, [c, 0, 0, 0, 0, 0]);
             continue;
         }
-        let phone = client
-            .as_ref()
-            .filter(|_| per_device)
-            .map(|p| p.home.as_str())
-            .unwrap_or("");
+        let phone = if per_device { client.home.as_str() } else { "" };
         let key = (d.label.clone(), phone.to_owned());
         let dhome = if per_device {
             phone.to_owned()
@@ -468,7 +489,7 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
                 &log,
                 sock,
                 d,
-                client.as_ref().filter(|_| per_device),
+                per_device.then_some(&client),
             ) {
                 Some(r) => {
                     eprintln!(
@@ -486,15 +507,16 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
         }
         let r = &running[&key];
         let mut data = Vec::new();
-        let token = client.as_ref().map(|p| p.token).unwrap_or([0; 8]);
-        for v in token {
+        for v in client.token {
             data.extend(v.to_le_bytes());
         }
         data.extend(service.as_bytes());
         data.push(0);
-        if let Some(client) = &client {
+        if per_device {
             data.extend(client.exe.as_bytes());
         }
+        let blocking = [0i64; 2];
+        let _ = sys::call(nr::SETSOCKOPT, [c, 1, 20, blocking.as_ptr() as u64, 16, 0]);
         if !send_fd(r.ctl, &data, c) {
             eprintln!("sable broker: cannot hand a connection to {}", d.label);
         }
@@ -558,15 +580,14 @@ fn start(
     if let Some(client) = client {
         // Packaged apps are launched from sabled's immutable bundle store.
         // A standalone broker grants only the first client's executable.
-        let bundles = sabled::store::Paths::from_env().home.join("bundles");
+        let bundles = std::env::var_os("SABLE_BROKER_BUNDLES").map(std::path::PathBuf::from);
         let path = std::path::Path::new(&client.exe);
         cmd.env(
             "SABLE_DAEMON_IMAGES",
-            if path.starts_with(&bundles) {
-                &bundles
-            } else {
-                path
-            },
+            bundles
+                .as_deref()
+                .filter(|root| path.starts_with(root))
+                .unwrap_or(path),
         );
     }
     for (k, v) in &d.env {

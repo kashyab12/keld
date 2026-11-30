@@ -227,7 +227,7 @@ runtime anyway.
 | App | What it uses | `sable build` | Under Sable (through sabled) |
 |---|---|---|---|
 | Mlem (Lemmy) | SwiftUI, async/await, networking | no: local Swift package references are not resolved ("package product Theming is not provided by any package reference") | Xcode build: crashes at launch (SIGSEGV in libdispatch's `_dispatch_source_invoke`: a workloop drained on a pthread root-queue thread reads `DISPATCH_WLH_ANON` as a workloop). The Simulator shows the Lemmy feed |
-| IceCubes (Mastodon) | SwiftUI, SwiftData, async/await, networking | no: SwiftData's `@Model` macro expands without the public `init(backingData:)` the SDK's protocol requires | not run |
+| IceCubes (Mastodon), `98098b9c4b59` | SwiftUI, SwiftData, async/await, networking | yes, with its example xcconfig | The Linux-built app opens Add Account on Apple’s iOS 27.2 Simulator. On Graviton with app groups, it reaches Core Data, then exits before frame 1 at the same libdispatch instruction as Mlem. |
 | NetNewsWire | UIKit, SQLite, networking | no: local Swift package references | Xcode's package resolution hung (Sparkle); not run |
 | Swiftfin (Jellyfin) | SwiftUI, Combine, networking | no: local Swift package references | pending |
 | Pocket Casts | UIKit and SwiftUI, Core Data, networking | no: local Swift package references | pending |

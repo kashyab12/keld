@@ -14,7 +14,7 @@ pub struct Identity {
     /// the entitlements plist (XML), empty when there are none
     pub entitlements: Vec<u8>,
     /// the CodeDirectory hash (SHA-256, truncated to 20 bytes)
-    pub cdhash: [u8; 20],
+    pub cdhash: Option<[u8; 20]>,
 }
 
 fn u32le(b: &[u8], o: usize) -> Option<u32> {
@@ -45,98 +45,84 @@ fn slice(b: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Parse a Mach-O image's signing identifier and entitlements.
-pub fn parse(file: &[u8]) -> Identity {
-    let mut id = Identity::default();
-    let Some(b) = slice(file) else { return id };
-    let ncmds = u32le(b, 16).unwrap_or(0) as usize;
-    let mut o = 32;
-    let mut sig_ents: Vec<u8> = Vec::new();
-    for _ in 0..ncmds.min(4096) {
-        let (Some(cmd), Some(sz)) = (u32le(b, o), u32le(b, o + 4)) else {
-            break;
-        };
-        let sz = sz as usize;
-        if sz < 8 {
-            break;
+fn text_entitlements<'a>(cmd: &[u8], image: &'a [u8]) -> Option<&'a [u8]> {
+    if !cmd.get(8..24)?.starts_with(b"__TEXT\0") {
+        return None;
+    }
+    let count = u32le(cmd, 64)? as usize;
+    let sections = cmd.get(72..)?.get(..count.checked_mul(80)?)?;
+    for sect in sections.chunks_exact(80) {
+        if sect[..16].starts_with(b"__entitlements\0") && sect[16..32].starts_with(b"__TEXT\0") {
+            let size = u64::from_le_bytes(sect[40..48].try_into().ok()?) as usize;
+            let off = u32le(sect, 48)? as usize;
+            return image.get(off..off.checked_add(size)?);
         }
-        match cmd {
-            0x19 => {
-                // LC_SEGMENT_64: __TEXT,__entitlements
-                let nsect = u32le(b, o + 64).unwrap_or(0) as usize;
-                for k in 0..nsect.min(256) {
-                    let s = o + 72 + k * 80;
-                    let Some(name) = b.get(s..s + 16) else { break };
-                    if name.starts_with(b"__entitlements\0") || name == b"__entitlements\0\0" {
-                        let size = u64::from_le_bytes(
-                            b.get(s + 40..s + 48)
-                                .and_then(|x| x.try_into().ok())
-                                .unwrap_or([0; 8]),
-                        ) as usize;
-                        let off = u32le(b, s + 48).unwrap_or(0) as usize;
-                        if let Some(x) = b.get(off..off.saturating_add(size)) {
-                            id.entitlements = x.to_vec();
-                        }
-                    }
+    }
+    None
+}
+
+fn signature(id: &mut Identity, sb: &[u8]) -> Option<()> {
+    if u32be(sb, 0)? != 0xfade_0cc0 {
+        return None;
+    }
+    let sb = sb.get(..u32be(sb, 4)? as usize)?;
+    let count = u32be(sb, 8)? as usize;
+    let index = sb.get(12..)?.get(..count.checked_mul(8)?)?;
+    for entry in index.chunks_exact(8) {
+        let blob = sb.get(u32be(entry, 4)? as usize..)?;
+        let blob = blob.get(..u32be(blob, 4)? as usize)?;
+        match (u32be(entry, 0)?, u32be(blob, 0)?) {
+            (0 | 0x1000..=0x1004, 0xfade_0c02) => {
+                // Pick a supported CodeDirectory and keep its identifier
+                // and cdhash together. Types 2 and 3 both use SHA-256.
+                if matches!(blob.get(37), Some(2 | 3)) {
+                    let name = blob.get(u32be(blob, 20)? as usize..)?;
+                    let name = std::ffi::CStr::from_bytes_until_nul(name)
+                        .ok()?
+                        .to_str()
+                        .ok()?;
+                    id.identifier = name.to_owned();
+                    id.cdhash = Some(crate::ui::sha256(blob)[..20].try_into().ok()?);
                 }
             }
+            (5, 0xfade_7171) => id.entitlements = blob.get(8..)?.to_vec(),
+            _ => {}
+        }
+    }
+    Some(())
+}
+
+fn image_identity(file: &[u8]) -> Option<Identity> {
+    let image = slice(file)?;
+    let count = u32le(image, 16)?;
+    let mut cmds = image.get(32..)?.get(..u32le(image, 20)? as usize)?;
+    let mut id = Identity::default();
+    let mut entitlements = None;
+    for _ in 0..count {
+        let size = u32le(cmds, 4)? as usize;
+        if size < 8 {
+            return None;
+        }
+        let (cmd, rest) = cmds.split_at_checked(size)?;
+        match u32le(cmd, 0)? {
+            0x19 if entitlements.is_none() => entitlements = text_entitlements(cmd, image),
             0x1d => {
-                // LC_CODE_SIGNATURE: the SuperBlob's CodeDirectory and entitlements
-                let (Some(off), Some(size)) = (u32le(b, o + 8), u32le(b, o + 12)) else {
-                    break;
-                };
-                if let Some(sb) = b.get(off as usize..(off as usize).saturating_add(size as usize))
-                {
-                    let count = u32be(sb, 8).unwrap_or(0) as usize;
-                    for k in 0..count.min(64) {
-                        let (Some(ty), Some(bo)) = (u32be(sb, 12 + k * 8), u32be(sb, 16 + k * 8))
-                        else {
-                            break;
-                        };
-                        let bo = bo as usize;
-                        match (ty, u32be(sb, bo)) {
-                            (0 | 0x1000..=0x1004, Some(0xfade_0c02)) => {
-                                // a CodeDirectory (primary or alternate): the
-                                // SHA-256 one (hashType 2) gives the cdhash
-                                let len = u32be(sb, bo + 4).unwrap_or(0) as usize;
-                                if sb.get(bo + 37) == Some(&2) {
-                                    if let Some(cd) = sb.get(bo..bo + len) {
-                                        let h = crate::ui::sha256(cd);
-                                        id.cdhash.copy_from_slice(&h[..20]);
-                                    }
-                                }
-                                if !id.identifier.is_empty() {
-                                    continue;
-                                }
-                                // CodeDirectory: identOffset at +20
-                                if let Some(io) = u32be(sb, bo + 20) {
-                                    let start = bo + io as usize;
-                                    if let Some(rest) = sb.get(start..) {
-                                        let end = rest.iter().position(|&c| c == 0).unwrap_or(0);
-                                        id.identifier =
-                                            String::from_utf8_lossy(&rest[..end]).into_owned();
-                                    }
-                                }
-                            }
-                            (5, Some(0xfade_7171)) => {
-                                let len = u32be(sb, bo + 4).unwrap_or(8) as usize;
-                                if let Some(x) = sb.get(bo + 8..bo + len.max(8)) {
-                                    sig_ents = x.to_vec();
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                let off = u32le(cmd, 8)? as usize;
+                let len = u32le(cmd, 12)? as usize;
+                signature(&mut id, image.get(off..off.checked_add(len)?)?)?;
             }
             _ => {}
         }
-        o += sz;
+        cmds = rest;
     }
-    if id.entitlements.is_empty() {
-        id.entitlements = sig_ents;
+    if let Some(xml) = entitlements {
+        id.entitlements = xml.to_vec();
     }
-    id
+    Some(id)
+}
+
+pub fn parse(file: &[u8]) -> Identity {
+    image_identity(file).unwrap_or_default()
 }
 
 /// This process's own identity (its main executable).
