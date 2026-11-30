@@ -18,6 +18,7 @@ pub const KERN_FAILURE: u32 = 5;
 pub const KERN_NOT_SUPPORTED: u32 = 46;
 pub const KERN_INVALID_NAME: u32 = 15;
 pub const KERN_INVALID_RIGHT: u32 = 17;
+pub const KERN_INVALID_VALUE: u32 = 18;
 pub const KERN_OPERATION_TIMED_OUT: u32 = 49;
 pub const KERN_NOT_IN_SET: u32 = 12;
 pub const MACH_SEND_INVALID_DEST: u32 = 0x1000_0003;
@@ -196,6 +197,19 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         10 => {
             // mach_vm_allocate(target, *addr, size, flags)
             kr(vm_allocate(a[1], a[2], a[3] as u32, 0))
+        }
+        11 => {
+            // _kernelrpc_mach_vm_purgable_control_trap(target, address, control, *state)
+            let state = if a[3] != 0 { rd32(a[3]) as i32 } else { 0 };
+            match mem::purgable_control(a[1], a[2] as i32, state) {
+                Ok(old) => {
+                    if a[3] != 0 {
+                        wr32(a[3], old as u32);
+                    }
+                    kr(KERN_SUCCESS)
+                }
+                Err(e) => kr(e),
+            }
         }
         12 => {
             if a[2] != 0 {
@@ -476,6 +490,9 @@ fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
         };
         match mem::map_anon(None, size, 3, align, tag) {
             Ok(a) => {
+                if flags & VM_FLAGS_PURGABLE != 0 {
+                    mem::mark_purgable(a, size);
+                }
                 wr64(addrp, a);
                 KERN_SUCCESS
             }
@@ -495,11 +512,18 @@ fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
             }
         }
         match mem::map_anon(Some(at), size, 3, 0, tag) {
-            Ok(_) => KERN_SUCCESS,
+            Ok(_) => {
+                if flags & VM_FLAGS_PURGABLE != 0 {
+                    mem::mark_purgable(at, size);
+                }
+                KERN_SUCCESS
+            }
             Err(_) => KERN_NO_SPACE,
         }
     }
 }
+
+const VM_FLAGS_PURGABLE: u32 = 0x2;
 
 fn destroy(name: u32) {
     with(|s| {
@@ -1327,6 +1351,30 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             match u32_at(m, b + 4) {
                 1 => reply_port(HOST, 17),
                 _ => reply_simple(KERN_INVALID_ARGUMENT),
+            }
+        }
+        4818 | 3830 => {
+            // mach_vm_purgable_control / vm_purgable_control(target, address, control, state) -> state
+            let (addr, control, state) = (
+                u64_at(m, b),
+                u32_at(m, b + 8) as i32,
+                u32_at(m, b + 12) as i32,
+            );
+            match mem::purgable_control(addr, control, state) {
+                Ok(old) => reply_with(0, &(old as u32).to_le_bytes()),
+                Err(e) => reply_simple(e),
+            }
+        }
+        3215 => {
+            // mach_port_extract_right(task, name, msgt_name) -> poly: the right
+            // comes back to this task as a port descriptor (one name space here)
+            let (name, msgt) = (u32_at(m, b), u32_at(m, b + 4));
+            if !(16..=21).contains(&msgt) {
+                reply_simple(KERN_INVALID_VALUE)
+            } else if with(|s| s.ports.contains_key(&name)) {
+                reply_port(name, received_disposition(msgt) as u8)
+            } else {
+                reply_simple(KERN_INVALID_NAME)
             }
         }
         4810 | 4802 => reply_simple(0),
