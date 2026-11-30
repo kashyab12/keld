@@ -307,6 +307,22 @@ fn flag_use(w: u32) -> FlagUse {
         // loads and stores other than exclusives/CAS (which don't touch NZCV either)
         return none;
     }
+    if (w >> 25) & 7 == 7 {
+        // SIMD/FP data processing: only FCMP/FCMPE, FCCMP and FCSEL use NZCV
+        if w & 0x5f20_3c00 == 0x1e20_2000 {
+            return write;
+        }
+        if w & 0x5f20_0c00 == 0x1e20_0400 {
+            return FlagUse {
+                reads: true,
+                writes: true,
+            };
+        }
+        if w & 0x5f20_0c00 == 0x1e20_0c00 {
+            return read;
+        }
+        return none;
+    }
     // Everything else (system, FP compares, helpers): assume it may read.
     read
 }
@@ -494,6 +510,10 @@ struct Tr<'o> {
     /// locals before this one. Emitted after this instruction's pc_map entry,
     /// so a tagged-pointer retry (which resumes there) reloads them too.
     vreload_pending: u32,
+    /// Pass 1: (instruction index, guest register, is V) of every counted use,
+    /// and the index of the last branch back to the loop head.
+    use_log: Vec<(u16, u8, bool)>,
+    last_loop: Option<usize>,
     /// V locals written through vstore by the current instruction.
     vstored: u32,
 }
@@ -534,7 +554,38 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             break;
         }
     }
-    let uses: Vec<FlagUse> = words.iter().map(|&w| flag_use(w)).collect();
+    // A CBZ/TBZ side exit keeps NZCV live only if its target may read it
+    // before writing it: scan the target (within the branch's own page, so
+    // only memory the guest is running from is read).
+    let target_reads = |from: u64, t: u64| -> bool {
+        for k in 0..12u64 {
+            let at = t.wrapping_add(4 * k);
+            if at >> 12 != from >> 12 {
+                return true;
+            }
+            // SAFETY: the page holding the branch itself is mapped guest code.
+            let w = unsafe { ((mem_base.wrapping_add(at)) as *const u32).read_unaligned() };
+            let u = flag_use(w);
+            if u.reads || ends_block(w) {
+                return true;
+            }
+            if u.writes {
+                return false;
+            }
+        }
+        true
+    };
+    let uses: Vec<FlagUse> = words
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| {
+            let mut u = flag_use(w);
+            if w & 0x7e00_0000 == 0x3400_0000 || w & 0x7e00_0000 == 0x3600_0000 {
+                u.reads = target_reads(pcs[i], cond_target(pcs[i], w));
+            }
+            u
+        })
+        .collect();
     // A flag result is dead if a later instruction in this block overwrites
     // NZCV before anything reads it.
     let n = words.len();
@@ -622,6 +673,8 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             vread_first: 0,
             vwrites: 0,
             vreload_pending: 0,
+            use_log: Vec::new(),
+            last_loop: None,
             vstored: 0,
         };
         // Patchable entry: an 8-byte NOP that invalidation replaces, in one
@@ -669,8 +722,23 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
     // Pass 1 finds the unmapped guest registers this block uses; pass 2 gives
     // the most used ones host registers for the whole block.
     let first = pass([0xff; 32], 0, 0, false, ([0xff; 32], 0, 0));
+    // Uses inside the loop body (up to the last branch back to the head)
+    // count 8 times: a loop's carried registers beat the cold tail's temps.
+    let (mut weight, mut vweight) = ([0u32; 32], [0u32; 32]);
+    for &(i, r, v) in &first.use_log {
+        let w = if first.last_loop.is_some_and(|l| i as usize <= l) {
+            8
+        } else {
+            1
+        };
+        if v {
+            vweight[r as usize] += w;
+        } else {
+            weight[r as usize] += w;
+        }
+    }
     let mut ranked: Vec<u8> = (0..31u8).filter(|&r| first.uses[r as usize] >= 2).collect();
-    ranked.sort_by_key(|&r| (std::cmp::Reverse(first.uses[r as usize]), r));
+    ranked.sort_by_key(|&r| (std::cmp::Reverse(weight[r as usize]), r));
     let mut local = [0xffu8; 32];
     let mut written = 0u32;
     let mut load = 0u32;
@@ -691,7 +759,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         let mut vr: Vec<u8> = (0..32u8)
             .filter(|&r| first.vuses[r as usize] >= 2)
             .collect();
-        vr.sort_by_key(|&r| (std::cmp::Reverse(first.vuses[r as usize]), r));
+        vr.sort_by_key(|&r| (std::cmp::Reverse(vweight[r as usize]), r));
         for (k, &g) in vr.iter().take(16).enumerate() {
             vl.0[g as usize] = 16 + k as u8;
             vl.2 |= first.vwrites & (1 << g);
@@ -759,6 +827,7 @@ impl Tr<'_> {
                 self.read_first |= 1 << r;
             }
             self.uses[r as usize] += 1;
+            self.use_log.push((self.cur as u16, r, false));
             if write {
                 self.writes |= 1 << r;
             }
@@ -918,6 +987,7 @@ impl Tr<'_> {
         {
             // Self loop: block-local registers stay live.
             self.self_loop = true;
+            self.last_loop = Some(self.cur);
             let at = self.a.jmp32();
             self.a.patch32(at, head);
             return;
@@ -933,6 +1003,7 @@ impl Tr<'_> {
             && let Some(head) = self.loop_head
         {
             self.self_loop = true;
+            self.last_loop = Some(self.cur);
             let at = self.a.jcc32(c);
             self.a.patch32(at, head);
             return;

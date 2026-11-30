@@ -54,6 +54,7 @@ impl Tr<'_> {
             self.vread_first |= 1 << n;
         }
         self.vuses[n] = self.vuses[n].saturating_add(1);
+        self.use_log.push((self.cur as u16, n as u8, true));
         if write {
             self.vwrites |= 1 << n;
         }
