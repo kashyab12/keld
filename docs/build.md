@@ -65,7 +65,9 @@ $SABLE_HOME/apple/sdks/iphonesimulator-27.2-24b8118/
 ```
 
 That is 268 MB for Xcode 27.2, imported in about 4 s from a mounted
-Xcode.app. A `.xip` is expanded first (`xip` on macOS, `xar`+`pbzx`+`cpio` on
+Xcode.app. The import then compiles the SDK's Swift modules once (below);
+`--no-prebuild` skips that, and `sable sdk prebuild [ID]` runs it again. A
+`.xip` is expanded first (`xip` on macOS, `xar`+`pbzx`+`cpio` on
 Linux). `--reference` records paths into an Xcode.app instead of copying. No
 compiler, linker, actool, ibtool or macro plugin is taken from Xcode.
 
@@ -74,6 +76,24 @@ Licence: the import is gated by `--accept-apple-license` (or
 ships no Apple files; nothing under `$SABLE_HOME/apple` is committed, baked
 into an image or uploaded. Running Apple's SDK on non-Apple hardware is the
 user's call under their Xcode licence.
+
+### Prebuilt SDK modules
+
+The SDK ships its Swift modules as `.swiftinterface` text. Xcode also ships
+them precompiled for its own compiler (`prebuilt-modules`), which an
+open-source compiler cannot load, so without a replacement every project's
+first build compiled SwiftUI, Foundation and the rest from their interfaces,
+and again for every deployment target (the implicit module cache is keyed by
+it). `sable sdk import` compiles all of them once (`swiftc -frontend
+-compile-module-from-interface`, dependencies first, one job per core,
+fewer when memory is short) into `$SABLE_HOME/build/PrebuiltModules-<sdk>-<key>`,
+keyed by SDK and compiler like the module cache beside it; builds pass it as
+`-prebuilt-module-cache-path`, and the compiler loads those modules for any
+deployment target. It is derived on the user's machine from their own SDK,
+never shipped. iOS 27.2: 263 of 266 modules (the three left out are private
+modules nothing public imports) in 57-60 s on a 16-core Graviton.
+`sable build` runs it first when it is missing (an older store, a new
+compiler).
 
 ## How a build works
 
@@ -299,10 +319,16 @@ Observation, Foundation (`#Predicate`, `#Expression`) and Swift's own macros
 come with the open-source toolchain. Package macros (swift-syntax based) are
 built by SwiftPM for the host and loaded through SwiftPM's own plugin flags.
 
-Not supported: the AppIntents macros (`@AppIntent(schema:)`,
-`@AppEntity(schema:)`, `@AppEnum(schema:)`, the assistant schema macros,
-`@ComputedProperty`, `@DeferredProperty`, `@UnionValue`; App Intents written
-with the protocols alone, the common form, compile), TipKit and
+The same patch adds AppIntents' macros: `@AppIntent(schema:)`,
+`@AppEntity(schema:)`, `@AppEnum(schema:)` and their deprecated
+`@Assistant…(schema:)` forms (the schema conformance and name, the base
+protocol when it is missing, `@Parameter()` / `@Property` on stored
+properties), `@ComputedProperty`, `@DeferredProperty` and `@UnionValue`;
+their expansions are identical to Xcode 27.2's for the probe types, and
+StoryboardShowcase compiles `@ComputedProperty`, `@DeferredProperty` and
+`@UnionValue` (the schema macros are checked by their expansions only).
+
+Not supported: `@_ModelDelegationIntent` (internal), TipKit and
 StateReporting macros; a project using them fails to compile with the
 compiler's "plugin not found" error.
 
@@ -432,16 +458,34 @@ Swift interfaces (about a minute for SwiftUI on this Mac).
 
 ## Platforms and timing
 
-On the lab (Graviton c8g.4xlarge against Xcode 27.2 on an M4 EC2 Mac;
-[evidence/build/LAB.md](../evidence/build/LAB.md)): with a warm SDK module
-cache, sable's clean builds of the two templates take 0.6 s against Xcode's
-1.6 s, and incremental builds 0.5-1.3 s against 1.0-2.4 s; package-heavy
-clean builds are slower (Hackers 15.2 s vs 10.5 s, SimpleLogin 30.5 s vs
-11.8 s: SwiftPM's native build system compiles the packages less in parallel
-than Xcode). The first build after an SDK import is much slower (65 s for a
-template, 3 minutes for SimpleLogin) because the open-source compiler builds
-the SDK's modules from their interfaces; Xcode ships them prebuilt. That cost
-is paid once per SDK and shared by every project.
+On the lab (a dedicated Graviton c8g.4xlarge against Xcode 27.2 on an M4 EC2
+Mac; [evidence/build/LAB.md](../evidence/build/LAB.md)):
+
+| Project | first build after import (sable / Xcode cold) | clean | incremental |
+|---|---|---|---|
+| UIKitTemplate | 4.5 s / 26.0 s | 0.55 s / 1.6 s | 0.45 s / 1.0 s |
+| SwiftUITemplate | 4.6 s / 4.1 s | 0.50 s / 1.6 s | 0.42 s / 1.0 s |
+| Hackers | 28.7 s / 23.7 s | 13.6 s / 10.5 s | 1.2 s / 2.4 s |
+| SimpleLogin | 32.4 s / 27.1 s | 14.4 s / 11.8 s | 2.2 s / 2.3 s |
+
+What made the difference, measured on SimpleLogin's clean build (31.9 s to
+14.4 s) and first builds (65-186 s to 4.5-32 s):
+
+- prebuilt SDK modules (above);
+- Swift packages: mostly-remote package graphs compile whole-module with
+  `-num-threads` (one frontend per module instead of one per batch of files,
+  each of which loaded the SDK's modules again: 128 CPU-seconds down to 29,
+  9.8 s to 4.5 s). Graphs of mostly local packages (part of the app, and often
+  a chain of modules) still compile file by file, where whole-module type
+  checking would lengthen the critical path (Hackers: 11.3 s against 22.9 s);
+- asset catalogs: renditions (PNG decoding, SVG rasterising, LZFSE) are
+  produced on every core (a patch to AssetKit: 5.3 s to 1.6 s), and targets
+  with identical catalogs in one build (an app and its extensions) compile
+  them once.
+
+The remaining gap on package-heavy clean builds is the package graph itself:
+Hackers' local modules form a chain that compiles one module after another,
+and a Graviton4 core is slower than an M4 core on that single-threaded path.
 
 The sable-build image builds for linux/arm64 and linux/amd64 from the same
 Dockerfile. Both are checked on the corpus; amd64 ran under emulation on an

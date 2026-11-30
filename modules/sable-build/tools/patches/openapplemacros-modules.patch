@@ -1,8 +1,19 @@
 diff --git a/Package.swift b/Package.swift
-index 1a033e2..35f1fce 100644
+index 1a033e2..5785f56 100644
 --- a/Package.swift
 +++ b/Package.swift
-@@ -14,6 +14,10 @@ let macroTargets: [Target] = [
+@@ -3,6 +3,10 @@
+ import PackageDescription
+ 
+ let macroTargets: [Target] = [
++    .target(
++        name: "AppIntentsMacros",
++        dependencies: ["OpenAppleMacrosBase"],
++    ),
+     .target(
+         name: "FoundationModelsMacros",
+         dependencies: [
+@@ -14,6 +18,10 @@ let macroTargets: [Target] = [
          name: "PreviewsMacros",
          dependencies: ["OpenAppleMacrosBase"],
      ),
@@ -13,24 +24,333 @@ index 1a033e2..35f1fce 100644
      .target(
          name: "SwiftUIMacros",
          dependencies: [
+diff --git a/Sources/AppIntentsMacros/AppIntentsMacros.swift b/Sources/AppIntentsMacros/AppIntentsMacros.swift
+new file mode 100644
+index 0000000..903caf6
+--- /dev/null
++++ b/Sources/AppIntentsMacros/AppIntentsMacros.swift
+@@ -0,0 +1,278 @@
++import OpenAppleMacrosBase
++
++// The AppIntents macros, expanding to what Apple's AppIntentsMacros produce
++// (checked against `-dump-macro-expansions` from Xcode 27.2).
++
++let schemaAvailability = "@available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *)"
++
++/// The `schema:` argument: its expression, and "domain.member" from `.domain.member`.
++func schemaArgument(_ node: AttributeSyntax) -> (expr: String, name: String)? {
++    guard case let .argumentList(list) = node.arguments,
++          let arg = list.first(where: { $0.label?.text == "schema" }) ?? list.first else { return nil }
++    let expr = arg.expression.trimmedDescription
++    var name = expr
++    if name.hasPrefix(".") { name.removeFirst() }
++    return (expr, name)
++}
++
++func hasAnyAttribute(_ v: VariableDeclSyntax) -> Bool {
++    v.attributes.contains { if case .attribute = $0 { return true } else { return false } }
++}
++
++func isStoredInstanceVar(_ v: VariableDeclSyntax) -> Bool {
++    if v.modifiers.contains(where: { $0.name.tokenKind == .keyword(.static) || $0.name.tokenKind == .keyword(.class) }) {
++        return false
++    }
++    guard v.bindingSpecifier.tokenKind == .keyword(.var), v.bindings.count == 1, let b = v.bindings.first,
++          b.pattern.is(IdentifierPatternSyntax.self) else { return false }
++    if let acc = b.accessorBlock {
++        if case .getter = acc.accessors { return false }
++        if case .accessors(let list) = acc.accessors,
++           list.contains(where: { [.keyword(.get), .keyword(.set)].contains($0.accessorSpecifier.tokenKind) }) {
++            return false
++        }
++    }
++    return true
++}
++
++func variableName(_ v: VariableDeclSyntax) -> String? {
++    v.bindings.first?.pattern.as(IdentifierPatternSyntax.self)?.identifier.trimmedDescription
++}
++
++/// Shared shape of the schema macros.
++enum SchemaKind {
++    case entity, intent, enumeration
++
++    var suffix: String {
++        switch self {
++        case .entity: "Entity"
++        case .intent: "Intent"
++        case .enumeration: "Enum"
++        }
++    }
++    var base: String {
++        switch self {
++        case .entity: "AppEntity"
++        case .intent: "AppIntent"
++        case .enumeration: "AppEnum"
++        }
++    }
++}
++
++func schemaExtensions(
++    kind: SchemaKind, assistant: Bool, node: AttributeSyntax,
++    type: some TypeSyntaxProtocol, protocols: [TypeSyntax]
++) throws -> [ExtensionDeclSyntax] {
++    guard let schema = schemaArgument(node) else { return [] }
++    let t = type.trimmedDescription
++    let value = assistant ? "AssistantSchema(\(schema.expr))" : "\"\(schema.name)\""
++    let member = assistant ? "__assistantSchema\(kind.suffix)" : "__appSchema\(kind.suffix)"
++    var out: [ExtensionDeclSyntax] = [
++        try ExtensionDeclSyntax("""
++        \(raw: schemaAvailability)
++        extension \(raw: t): AssistantSchema\(raw: kind.suffix) {
++            static let \(raw: member) = \(raw: value)
++        }
++        """),
++    ]
++    // The base protocol, when the type does not declare it (the compiler lists
++    // in `protocols` only the conformances still missing).
++    if !assistant, kind != .enumeration,
++       protocols.contains(where: { $0.trimmedDescription.hasSuffix(kind.base) }) {
++        out.append(try ExtensionDeclSyntax("extension \(raw: t): \(raw: kind.base) {\n}"))
++    }
++    return out
++}
++
++func schemaMemberAttributes(kind: SchemaKind, assistant: Bool, member: some DeclSyntaxProtocol) -> [AttributeSyntax] {
++    guard let v = member.as(VariableDeclSyntax.self), isStoredInstanceVar(v), !hasAnyAttribute(v),
++          let name = variableName(v) else { return [] }
++    switch kind {
++    case .entity:
++        if name == "id" { return [] }
++        return [assistant ? "@Property()" : "@Property"]
++    case .intent:
++        return ["@Parameter()"]
++    case .enumeration:
++        return []
++    }
++}
++
++struct AppEntityMacro: MemberAttributeMacro, ExtensionMacro {
++    static func expansion(of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++                          providingAttributesFor member: some DeclSyntaxProtocol,
++                          in context: some MacroExpansionContext) throws -> [AttributeSyntax] {
++        schemaMemberAttributes(kind: .entity, assistant: false, member: member)
++    }
++    static func expansion(of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++                          providingExtensionsOf type: some TypeSyntaxProtocol, conformingTo protocols: [TypeSyntax],
++                          in context: some MacroExpansionContext) throws -> [ExtensionDeclSyntax] {
++        try schemaExtensions(kind: .entity, assistant: false, node: node, type: type, protocols: protocols)
++    }
++}
++
++struct AppIntentMacro: MemberAttributeMacro, ExtensionMacro {
++    static func expansion(of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++                          providingAttributesFor member: some DeclSyntaxProtocol,
++                          in context: some MacroExpansionContext) throws -> [AttributeSyntax] {
++        schemaMemberAttributes(kind: .intent, assistant: false, member: member)
++    }
++    static func expansion(of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++                          providingExtensionsOf type: some TypeSyntaxProtocol, conformingTo protocols: [TypeSyntax],
++                          in context: some MacroExpansionContext) throws -> [ExtensionDeclSyntax] {
++        try schemaExtensions(kind: .intent, assistant: false, node: node, type: type, protocols: protocols)
++    }
++}
++
++struct AppEnumMacro: ExtensionMacro {
++    static func expansion(of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++                          providingExtensionsOf type: some TypeSyntaxProtocol, conformingTo protocols: [TypeSyntax],
++                          in context: some MacroExpansionContext) throws -> [ExtensionDeclSyntax] {
++        try schemaExtensions(kind: .enumeration, assistant: false, node: node, type: type, protocols: protocols)
++    }
++}
++
++struct AssistantEntityMacros: MemberAttributeMacro, ExtensionMacro {
++    static func expansion(of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++                          providingAttributesFor member: some DeclSyntaxProtocol,
++                          in context: some MacroExpansionContext) throws -> [AttributeSyntax] {
++        schemaMemberAttributes(kind: .entity, assistant: true, member: member)
++    }
++    static func expansion(of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++                          providingExtensionsOf type: some TypeSyntaxProtocol, conformingTo protocols: [TypeSyntax],
++                          in context: some MacroExpansionContext) throws -> [ExtensionDeclSyntax] {
++        try schemaExtensions(kind: .entity, assistant: true, node: node, type: type, protocols: protocols)
++    }
++}
++
++struct AssistantIntentMacros: MemberAttributeMacro, ExtensionMacro {
++    static func expansion(of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++                          providingAttributesFor member: some DeclSyntaxProtocol,
++                          in context: some MacroExpansionContext) throws -> [AttributeSyntax] {
++        schemaMemberAttributes(kind: .intent, assistant: true, member: member)
++    }
++    static func expansion(of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++                          providingExtensionsOf type: some TypeSyntaxProtocol, conformingTo protocols: [TypeSyntax],
++                          in context: some MacroExpansionContext) throws -> [ExtensionDeclSyntax] {
++        try schemaExtensions(kind: .intent, assistant: true, node: node, type: type, protocols: protocols)
++    }
++}
++
++struct AssistantEnumMacros: ExtensionMacro {
++    static func expansion(of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++                          providingExtensionsOf type: some TypeSyntaxProtocol, conformingTo protocols: [TypeSyntax],
++                          in context: some MacroExpansionContext) throws -> [ExtensionDeclSyntax] {
++        try schemaExtensions(kind: .enumeration, assistant: true, node: node, type: type, protocols: protocols)
++    }
++}
++
++/// `@ComputedProperty` / `@DeferredProperty` on an entity: an `EntityProperty`
++/// beside the property, read through a key path or an async getter.
++struct EntityPropertyMacro: PeerMacro, AccessorMacro {
++    static func expansion(of node: AttributeSyntax, providingPeersOf declaration: some DeclSyntaxProtocol,
++                          in context: some MacroExpansionContext) throws -> [DeclSyntax] {
++        guard let v = declaration.as(VariableDeclSyntax.self), let name = variableName(v),
++              let type = v.bindings.first?.typeAnnotation?.type.trimmedDescription else {
++            throw MacroError("@ComputedProperty and @DeferredProperty need a property with a type annotation")
++        }
++        let deferred = node.attributeName.trimmedDescription.hasSuffix("DeferredProperty")
++        var args = ["identifier: \"\(name)\""]
++        if case let .argumentList(list) = node.arguments {
++            args += list.map { $0.trimmedDescription.hasSuffix(",") ? String($0.trimmedDescription.dropLast()) : $0.trimmedDescription }
++        }
++        if deferred {
++            args.append("asyncGetter: { (entity: Self) in\n        try await entity.\(name)\n    }")
++        } else {
++            let owner = context.lexicalContext.lazy.compactMap { ctx -> String? in
++                if let s = ctx.as(StructDeclSyntax.self) { return s.name.trimmedDescription }
++                if let c = ctx.as(ClassDeclSyntax.self) { return c.name.trimmedDescription }
++                if let e = ctx.as(EnumDeclSyntax.self) { return e.name.trimmedDescription }
++                if let x = ctx.as(ExtensionDeclSyntax.self) { return x.extendedType.trimmedDescription }
++                return nil
++            }.first ?? "Self"
++            args.append("getter: \\\(owner).\(name)")
++        }
++        return [
++            "var _\(raw: name) = EntityProperty<\(raw: type)>(\(raw: args.joined(separator: ", ")))",
++            """
++            var $\(raw: name): EntityProperty<\(raw: type)> {
++                _\(raw: name)
++            }
++            """,
++        ]
++    }
++
++    static func expansion(of node: AttributeSyntax, providingAccessorsOf declaration: some DeclSyntaxProtocol,
++                          in context: some MacroExpansionContext) throws -> [AccessorDeclSyntax] {
++        []
++    }
++}
++
++/// `@UnionValue` on an enum whose cases each carry one intent value.
++struct _UnionValueMacro: ExtensionMacro {
++    static func expansion(of node: AttributeSyntax, attachedTo declaration: some DeclGroupSyntax,
++                          providingExtensionsOf type: some TypeSyntaxProtocol, conformingTo protocols: [TypeSyntax],
++                          in context: some MacroExpansionContext) throws -> [ExtensionDeclSyntax] {
++        guard let e = declaration.as(EnumDeclSyntax.self) else {
++            throw MacroError("@UnionValue can only be applied to an enum")
++        }
++        let t = type.trimmedDescription
++        var cases: [(name: String, value: String)] = []
++        for member in e.memberBlock.members {
++            guard let c = member.decl.as(EnumCaseDeclSyntax.self) else { continue }
++            for el in c.elements {
++                guard let p = el.parameterClause, p.parameters.count == 1, let param = p.parameters.first else {
++                    throw MacroError("@UnionValue: each case needs exactly one associated value")
++                }
++                cases.append((el.name.trimmedDescription.replacingBackticks, param.type.trimmedDescription))
++            }
++        }
++        func resolverName(_ value: String) -> String {
++            String(value.unicodeScalars.filter { ($0.properties.isAlphabetic || ("0"..."9").contains($0) || $0 == "_") }.map(Character.init)) + "Resolver"
++        }
++        let types = cases.map { "\($0.value).self" }.joined(separator: ", ")
++        let switchCases = cases.map { "        case let .\($0.name)(_1):\n            return _1" }.joined(separator: "\n")
++        let resolvers = cases.map { "        \(resolverName($0.value))()" }.joined(separator: "\n")
++        let structs = cases.map {
++            """
++                struct \(resolverName($0.value)): AppIntents.Resolver {
++                    func resolve(from input: \($0.value), context: IntentParameterContext<\(t)>) async throws -> \(t)? {
++                        .\($0.name)(input)
++                    }
++                }
++            """
++        }.joined(separator: "\n")
++        let caseList = cases.map { "        case `\($0.name)`" }.joined(separator: "\n")
++        return [
++            try ExtensionDeclSyntax("""
++            nonisolated extension \(raw: t): _IntentValueRepresentable {
++                static var allIntentValueTypes: [any _IntentValue.Type] {
++                    [\(raw: types)]
++                }
++                var asIntentValue: any _IntentValue {
++                    switch self {
++            \(raw: switchCases)
++                    }
++                }
++                @ResolverSpecificationBuilder<Self> static var defaultResolverSpecification: some ResolverSpecification {
++            \(raw: resolvers)
++                }
++            \(raw: structs)
++            }
++            """),
++            try ExtensionDeclSyntax("""
++            @available(macOS 27.0, *) @available(iOS 27.0, *) @available(watchOS 27.0, *) @available(tvOS 27.0, *) @available(visionOS 27.0, *) nonisolated extension \(raw: t): AppUnionValue {
++                typealias Cases = \(raw: t)Cases
++                enum \(raw: t)Cases: String, AppUnionValueCasesProviding {
++                    typealias UnionValue = \(raw: t)
++            \(raw: caseList)
++                }
++            }
++            """),
++        ]
++    }
++}
++
++extension String {
++    var replacingBackticks: String { String(filter { $0 != "`" }) }
++}
+diff --git a/Sources/AppIntentsMacros/Macros.swift b/Sources/AppIntentsMacros/Macros.swift
+new file mode 100644
+index 0000000..418ec5b
+--- /dev/null
++++ b/Sources/AppIntentsMacros/Macros.swift
+@@ -0,0 +1,14 @@
++import OpenAppleMacrosBase
++
++package var all: [Macro.Type] {
++    [
++        AppEntityMacro.self,
++        AppEnumMacro.self,
++        AppIntentMacro.self,
++        AssistantEntityMacros.self,
++        AssistantEnumMacros.self,
++        AssistantIntentMacros.self,
++        EntityPropertyMacro.self,
++        _UnionValueMacro.self,
++    ]
++}
 diff --git a/Sources/OpenAppleMacrosKit/Generated/All.swift b/Sources/OpenAppleMacrosKit/Generated/All.swift
-index 09e5b3c..364fb37 100644
+index 09e5b3c..3bf2098 100644
 --- a/Sources/OpenAppleMacrosKit/Generated/All.swift
 +++ b/Sources/OpenAppleMacrosKit/Generated/All.swift
-@@ -3,15 +3,18 @@
+@@ -1,17 +1,23 @@
+ // Generated with `make umbrella`. Do not modify manually.
+ 
  import OpenAppleMacrosBase
++import AppIntentsMacros
  import FoundationModelsMacros
  import PreviewsMacros
 +import SwiftDataMacros
  import SwiftUIMacros
  
  var allMacros: [[any Macro.Type]] { [
++    AppIntentsMacros.all,
      FoundationModelsMacros.all,
      PreviewsMacros.all,
 +    SwiftDataMacros.all,
      SwiftUIMacros.all,
  ] }
  var allModules: [String] { [
++    "AppIntentsMacros",
      "FoundationModelsMacros",
      "PreviewsMacros",
 +    "SwiftDataMacros",

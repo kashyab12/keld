@@ -1,0 +1,76 @@
+diff --git a/Sources/AssetKit/CAR/CARWriter.swift b/Sources/AssetKit/CAR/CARWriter.swift
+index f1a4ca4..50effbf 100644
+--- a/Sources/AssetKit/CAR/CARWriter.swift
++++ b/Sources/AssetKit/CAR/CARWriter.swift
+@@ -24,10 +24,12 @@ struct CARWriter: Sendable {
+         let headerBlockID = bom.addBlock(CARHeaderBlock.data(renditionCount: UInt32(renditions.count)))
+         bom.setVariable("CARHEADER", blockID: headerBlockID)
+ 
+-        let renditionEntries: [BOMTree.Entry] = renditions.map { rendition in
++        let writer = self
++        let bodies = try! concurrentMap(renditions) { writer.csiData(for: $0) }
++        let renditionEntries: [BOMTree.Entry] = zip(renditions, bodies).map { rendition, body in
+             BOMTree.Entry(
+                 key: RenditionKey(rendition: rendition).encode(),
+-                value: csiData(for: rendition)
++                value: body
+             )
+         }
+         let renditionsTreeID = BOMTree.insert(into: &bom, entries: renditionEntries)
+diff --git a/Sources/AssetKit/ConcurrentMap.swift b/Sources/AssetKit/ConcurrentMap.swift
+new file mode 100644
+index 0000000..d69e6f5
+--- /dev/null
++++ b/Sources/AssetKit/ConcurrentMap.swift
+@@ -0,0 +1,30 @@
++import Dispatch
++import Foundation
++
++/// Results written by index from concurrent iterations, each slot exactly once.
++private final class Slots<R: Sendable>: @unchecked Sendable {
++    private var values: [Result<R, Error>?]
++    private let lock = NSLock()
++    init(_ n: Int) { values = Array(repeating: nil, count: n) }
++    func set(_ i: Int, _ r: Result<R, Error>) {
++        lock.lock(); values[i] = r; lock.unlock()
++    }
++    func all() throws -> [R] { try values.map { try $0!.get() } }
++}
++
++/// `map` over independent inputs on every core, results in input order. The
++/// first error (by input order) is rethrown. Rendition work (PNG decoding,
++/// SVG rasterising, LZFSE compression) is independent per asset.
++func concurrentMap<T: Sendable, R: Sendable>(
++    _ items: [T],
++    _ transform: @escaping @Sendable (T) throws -> R
++) throws -> [R] {
++    if items.count < 2 {
++        return try items.map(transform)
++    }
++    let slots = Slots<R>(items.count)
++    DispatchQueue.concurrentPerform(iterations: items.count) { i in
++        slots.set(i, Result { try transform(items[i]) })
++    }
++    return try slots.all()
++}
+diff --git a/Sources/AssetKit/XCAssetCompiler.swift b/Sources/AssetKit/XCAssetCompiler.swift
+index 51dc2ba..21b93df 100644
+--- a/Sources/AssetKit/XCAssetCompiler.swift
++++ b/Sources/AssetKit/XCAssetCompiler.swift
+@@ -82,11 +82,11 @@ public struct XCAssetCompiler: Sendable {
+ 
+         var renditions: [Rendition] = []
+ 
+-        for imageSet in loaded.imageSets {
+-            renditions.append(contentsOf: try ImageRenderer.renditions(
+-                for: imageSet,
+-                svgRasterizer: svgRasterizer
+-            ))
++        let rasterizer = svgRasterizer
++        for sets in try concurrentMap(loaded.imageSets, { imageSet in
++            try ImageRenderer.renditions(for: imageSet, svgRasterizer: rasterizer)
++        }) {
++            renditions.append(contentsOf: sets)
+         }
+         for colorSet in loaded.colorSets {
+             renditions.append(contentsOf: try ColorRenderer.renditions(for: colorSet))

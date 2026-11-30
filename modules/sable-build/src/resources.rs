@@ -147,10 +147,19 @@ fn compile_catalogs(c: &Context, catalogs: &[PathBuf], out: &mut Outcome) -> Res
         }
     }
     let key = crate::sha::hex(&crate::sha::sha256(fingerprint.as_bytes()));
-    let stamp = c.work.join("actool.stamp");
-    let carout = c.work.join("actool-out");
-    let plist_json = c.work.join("assetcatalog_generated_info.json");
-    if std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str()) && carout.is_dir() {
+    // Compiled catalogs are kept by fingerprint beside the targets' build
+    // directories, so targets built from the same catalogs (an app and its
+    // extensions) compile them once; `--clean` removes them with the rest.
+    let shared = c
+        .work
+        .parent()
+        .unwrap_or(c.work)
+        .join("AssetCatalogs")
+        .join(&key[..16]);
+    let stamp = shared.join("done");
+    let carout = shared.join("actool-out");
+    let plist_json = shared.join("assetcatalog_generated_info.json");
+    if stamp.is_file() && carout.is_dir() {
         if let Some(accent) = &c.accent_color
             && catalog_has_named(catalogs, accent, "colorset")
         {
@@ -232,6 +241,7 @@ fn compile_catalogs(c: &Context, catalogs: &[PathBuf], out: &mut Outcome) -> Res
         return Ok(());
     };
     fsutil::remove(&carout)?;
+    fsutil::mkdirs(&shared)?;
     crate::fsutil::Tool::new(actool, "asset catalog compiler (sable-actool)")
         .arg(&merged)
         .arg("--output")

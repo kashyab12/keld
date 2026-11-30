@@ -631,7 +631,8 @@ def main():
     ap_.add_argument('--ref', default='main')
     ap_.add_argument('--target', help='copy to this box only, e.g. graviton-clean or graviton-NAME (default: every Linux box that is up)')
     ap_.add_argument('--no-build', action='store_true', help='copy what the Mac host built last')
-    for sp in (u, s, b, x, d, sn):
+    ap_.add_argument('--clean', action='store_true', help='with --target graviton or x86: its clean box')
+    for sp in (u, s, b, x, d, sn, ap_):
         sp.add_argument('--name', help='Linux targets: a separate box TARGET-NAME with its own tags, state and cloned data volume')
     o = p.parse_args()
     if o.op == 'apps' and o.target and kind(o.target) not in TARGETS:
@@ -649,11 +650,11 @@ def main():
         # a misplaced flag would otherwise run the command on the base box
         sys.exit(f'lab ssh: {o.cmd[0]} after the target is not a box option (only --clean and --name are)')
     if getattr(o, 'clean', False):
-        if o.target not in ('graviton', 'x86'):
+        if getattr(o, 'target', None) is None or o.target not in ('graviton', 'x86'):
             sys.exit('--clean is for the Linux targets (graviton, x86)')
         o.target += '-clean'
     if getattr(o, 'name', None):
-        if o.target in ('mac', 'all') or not o.name.replace('_', '').isalnum():
+        if getattr(o, 'target', None) is None or o.target in ('mac', 'all') or not o.name.replace('_', '').isalnum():
             sys.exit('--name takes letters, digits and _ and works only with graviton or x86')
         o.target = f'{o.target}-{o.name}'
     if o.op == 'up':

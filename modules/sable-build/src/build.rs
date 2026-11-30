@@ -315,6 +315,8 @@ pub fn build(paths: &Paths, req: &Request) -> Result<Product, ApiError> {
         sdk.version,
         sdk.id
     ));
+    // The SDK's Swift modules, compiled once per SDK and compiler.
+    crate::prebuild::ensure(&sdk, &tc, &module_cache(paths, &sdk, &tc), &log)?;
     let mut product = match &input {
         Input::Package(dir) => spm::build_package_app(paths, req, &log, &sdk, &tc, dir)?,
         _ => build_xcode(paths, req, &log, &sdk, &tc, &input)?,
@@ -1657,6 +1659,7 @@ fn build_target(
             );
         }
         args.extend(ctx.tc.plugin_flags());
+        args.extend(crate::prebuild::flags(&ctx.module_cache));
         args.extend(pkg.swift_flags.iter().cloned());
         args.extend(expand_list(&s, "OTHER_SWIFT_FLAGS"));
         // Output file map: one object per source.

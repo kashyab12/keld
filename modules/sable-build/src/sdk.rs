@@ -23,7 +23,31 @@ use std::path::{Path, PathBuf};
 
 pub const KIND_FILE: &str = "sdk.json";
 
-pub const USAGE: &str = "usage: sable sdk import XCODE [--accept-apple-license] [--reference] [--id ID] | sable sdk ls | sable sdk rm ID";
+pub const USAGE: &str = "usage: sable sdk import XCODE [--accept-apple-license] [--reference] [--id ID] [--no-prebuild] | sable sdk prebuild [ID] | sable sdk ls | sable sdk rm ID";
+
+/// Compile the SDK's Swift modules for the installed compiler (see prebuild.rs).
+/// Skipped, with a note, where no Linux build toolchain is installed.
+fn prebuild(paths: &Paths, id: Option<&str>, json: bool) -> Result<Option<Json>, ApiError> {
+    let sdk = resolve(paths, id)?;
+    let tc = match crate::toolchain::Toolchain::find() {
+        Ok(t) => t,
+        Err(e) => {
+            if !json {
+                eprintln!(
+                    "note: the SDK's Swift modules were not precompiled ({}); the first `sable build` does it",
+                    e.message
+                );
+            }
+            return Ok(None);
+        }
+    };
+    let cache = crate::build::module_cache(paths, &sdk, &tc);
+    let log = crate::build::Log {
+        verbose: false,
+        quiet: json,
+    };
+    Ok(Some(crate::prebuild::build(&sdk, &tc, &cache, &log)?))
+}
 
 /// An imported SDK, with absolute paths resolved.
 #[derive(Clone, Debug)]
@@ -412,7 +436,12 @@ pub fn cli(raw: &[String]) -> Result<i32, Fail> {
     let a = Args::parse(
         raw.get(1..).unwrap_or(&[]),
         &["--id"],
-        &["--accept-apple-license", "--reference", "--json"],
+        &[
+            "--accept-apple-license",
+            "--reference",
+            "--json",
+            "--no-prebuild",
+        ],
         &[],
     )?;
     let json = a.flag(&["--json"]);
@@ -439,6 +468,15 @@ pub fn cli(raw: &[String]) -> Result<i32, Fail> {
                     id: a.value(&["--id"]).map(str::to_string),
                 },
             )?;
+            let pre = if a.flag(&["--no-prebuild"]) {
+                None
+            } else {
+                prebuild(&paths, r.str("id"), json)?
+            };
+            let r = match pre {
+                Some(p) => r.set("prebuilt_modules", p),
+                None => r,
+            };
             if !json {
                 println!(
                     "imported {} (iPhoneSimulator {} {}, from Xcode {}; {} MB) into {}",
@@ -448,6 +486,21 @@ pub fn cli(raw: &[String]) -> Result<i32, Fail> {
                     r.str("xcode_version").unwrap_or(""),
                     (r.num("bytes").unwrap_or(0.0) / 1e6).round(),
                     r.str("path").unwrap_or("")
+                );
+                return Ok(0);
+            }
+            r
+        }
+        "prebuild" => {
+            let r = prebuild(&paths, a.positional.first().map(String::as_str), json)?
+                .ok_or_else(|| ApiError::new(412, "no_toolchain", "no Linux Swift toolchain found to compile with (run in the sable-build image)"))?;
+            if !json {
+                println!(
+                    "compiled {} of {} Swift modules in {}s ({} jobs)",
+                    r.num("built").unwrap_or(0.0),
+                    r.num("modules").unwrap_or(0.0),
+                    r.num("seconds").unwrap_or(0.0),
+                    r.num("jobs").unwrap_or(0.0)
                 );
                 return Ok(0);
             }
