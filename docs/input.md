@@ -43,7 +43,9 @@ still works.
   `UIRemoteKeyboardWindow`. On iOS 27 the agent handles FrontBoard's request
   for a keyboard input scene and pairs it with the app scene. Sable composites
   the keyboard window above the app and sends a touch sequence to the window
-  hit by its first contact. `sable device keyboard NAME hardware` hides the
+  hit by its first contact. When the keyboard opens on an empty field, the
+  agent supplies TextInput's sentence-start state so UIKit can apply the
+  field's capitalization setting. `sable device keyboard NAME hardware` hides the
   software keyboard on subsequent app launches. `software` restores it.
 - **Home and lock** update the scene's settings (`foreground`), as SpringBoard
   does. **Orientation** would set `interfaceOrientation` and the frame, but the

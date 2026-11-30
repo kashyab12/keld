@@ -430,4 +430,39 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         let (s, v) = call(&d, "POST", &format!("/v1/devices/{dev}/{op}"), Some(body));
         assert_eq!(s, 501, "{op}: {}", v.pretty());
     }
+
+    // Relaunch the same app on the same phone. The default fork server must
+    // use the new hardware attachment state when the field becomes active.
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/keyboard"),
+        Some(Json::obj().set("mode", "hardware")),
+    );
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/apps/dev.sable.InputLab/launch"),
+        None,
+    );
+    wait_log(&d, &dev, "lab: layout field");
+    let before_focus = raw_screen(&d, &dev);
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/tap"),
+        Some(Json::obj().set("x", field.0).set("y", field.1)),
+    );
+    wait_log(&d, &dev, "lab: editing began");
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/type"),
+        Some(Json::obj().set("text", "hi")),
+    );
+    wait_log(&d, &dev, "lab: text hi");
+    assert!(
+        raw_screen(&d, &dev)[lower_quarter..] == before_focus[lower_quarter..],
+        "hardware mode presented a software keyboard"
+    );
 }

@@ -2986,6 +2986,25 @@ static BOOL sable_bool_no(id self, SEL _cmd) { return NO; }
 static BOOL sable_hw_keyboard_imp(id self, SEL cmd) { return sable_hardware_keyboard_mode(); }
 static BOOL sable_keyboard_focus(id self, SEL cmd) { return sable_foreground; }
 
+// On the Simulator, TextInput marks the first key in an empty field as the
+// start of a sentence. With the in-process keyboard that state starts unset.
+// Give UIKit the same context so its text traits and Shift key govern casing.
+static void sable_initial_keyboard_shift(void) {
+    id impl = MSG(id)(objc_getClass("UIKeyboardImpl"), sel_registerName("activeInstance"));
+    id input = MSG(id)(impl, sel_registerName("delegate"));
+    if (![input conformsToProtocol:@protocol(UITextInput)]) return;
+    id<UITextInput> text = input;
+    if (!text.selectedTextRange ||
+        [text comparePosition:text.beginningOfDocument toPosition:text.endOfDocument] != NSOrderedSame) return;
+    id state = MSG(id)(impl, sel_registerName("inputManagerState"));
+    SEL mark = sel_registerName("setNextInputWouldStartSentence:");
+    SEL refresh = sel_registerName("forceShiftUpdate");
+    if ([state respondsToSelector:mark] && [impl respondsToSelector:refresh]) {
+        MSG(void, BOOL)(state, mark, YES);
+        MSG(void)(impl, refresh);
+    }
+}
+
 static void sable_hardware_keyboard(void) {
     Method attachment = class_getInstanceMethod(UIDevice.class, sel_registerName("_isHardwareKeyboardAvailable"));
     if (attachment) method_setImplementation(attachment, (IMP)sable_hw_keyboard_imp);
@@ -3000,6 +3019,8 @@ static void sable_hardware_keyboard(void) {
         if (request) sable_workspace_request = (void (*)(id, SEL, id, SableSceneReply))method_setImplementation(request, (IMP)sable_local_scene_request);
     }
     sable_watch_keyboard_window();
+    [NSNotificationCenter.defaultCenter addObserverForName:UIKeyboardDidShowNotification object:nil queue:nil
+        usingBlock:^(NSNotification *note) { sable_initial_keyboard_shift(); }];
 }
 
 // No dictation runs under Sable (no assistant daemon), so its availability
