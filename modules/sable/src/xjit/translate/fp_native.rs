@@ -17,6 +17,10 @@ const X1: u8 = 1;
 const X2: u8 = 2;
 
 fn vlane(n: u32, byte: u32) -> Mem {
+    assert!(
+        !vreg_resident(),
+        "xjit: direct State V lane access in a V-register-resident instruction"
+    );
     Mem::base(RBP, OFF_V + 16 * n as i32 + byte as i32)
 }
 
@@ -43,36 +47,81 @@ impl Tr<'_> {
         self.vc[n as usize] = c;
         c
     }
-    /// Vn as an SSE source operand: its cached xmm, or State.
-    pub(super) fn vsrc(&self, n: u32) -> Rm {
+    /// Pass 1: count a use of Vn through the accessors.
+    fn vnote(&mut self, n: u32, write: bool) {
+        let n = n as usize;
+        if self.vuses[n] == 0 && !write {
+            self.vread_first |= 1 << n;
+        }
+        self.vuses[n] = self.vuses[n].saturating_add(1);
+        self.use_log.push((self.cur as u16, n as u8, true));
+        if write {
+            self.vwrites |= 1 << n;
+        }
+    }
+    fn vl(&self, n: u32) -> Option<u8> {
+        let x = self.vlocal[n as usize];
+        (x != 0xff).then_some(x)
+    }
+    /// Vn as an SSE source operand: xmm7 (from its V local), its cached
+    /// xmm, or State. At most one per instruction.
+    pub(super) fn vsrc(&mut self, n: u32) -> Rm {
+        self.vnote(n, false);
+        if let Some(x) = self.vl(n) {
+            evex_rr(&mut self.a, false, 0x6f, 7, x);
+            return Rm::Reg(7);
+        }
         match self.vc_of(n) {
             Some(c) => Rm::Reg(c),
-            None => Rm::Mem(vreg(n)),
+            None => Rm::Mem(vreg_raw(n)),
         }
     }
     pub(super) fn vload(&mut self, x: u8, n: u32) {
-        if let Some(c) = self.vc_of(n) {
+        self.vnote(n, false);
+        if let Some(v) = self.vl(n) {
+            evex_rr(&mut self.a, false, 0x6f, x, v);
+        } else if let Some(c) = self.vc_of(n) {
             self.a.sse(P66, &[0x6f], x, Rm::Reg(c)); // MOVDQA
         } else {
-            self.a.movdqu_load(x, vreg(n));
-            let c = self.vc_alloc(n);
-            self.a.sse(P66, &[0x6f], c, Rm::Reg(x));
+            self.a.movdqu_load(x, vreg_raw(n));
+            if !evex() {
+                let c = self.vc_alloc(n);
+                self.a.sse(P66, &[0x6f], c, Rm::Reg(x));
+            }
         }
     }
     /// The low 64 bits of Vn, upper half zero.
     pub(super) fn vload_lo(&mut self, x: u8, n: u32) {
+        self.vnote(n, false);
+        if let Some(v) = self.vl(n) {
+            evex_rr(&mut self.a, true, 0x7e, x, v);
+            return;
+        }
         match self.vc_of(n) {
             Some(c) => self.a.sse(PF3, &[0x7e], x, Rm::Reg(c)), // MOVQ
-            None => self.a.movq_load(x, vreg(n)),
+            None => self.a.movq_load(x, vreg_raw(n)),
         }
     }
     /// Store a whole vector result; Q = 0 zeroes the upper 64 bits.
     pub(super) fn vstore(&mut self, d: u32, x: u8, q: bool) {
+        self.vnote(d, true);
+        if let Some(v) = self.vl(d) {
+            // the V local is the value now; State is written at exits
+            evex_rr(&mut self.a, !q, if q { 0x6f } else { 0x7e }, v, x);
+            self.vdirty |= 1 << d;
+            self.vstored |= 1 << d;
+            self.put_gen += 1;
+            return;
+        }
         if q {
-            self.a.movdqu_store(vreg(d), x);
+            self.a.movdqu_store(vreg_raw(d), x);
         } else {
-            self.a.movq_store(vreg(d), x);
-            self.a.mov_mi32(true, vlane(d, 8), 0);
+            self.a.movq_store(vreg_raw(d), x);
+            self.a
+                .mov_mi32(true, Mem::base(RBP, OFF_V + 16 * d as i32 + 8), 0);
+        }
+        if evex() {
+            return;
         }
         let c = self.vc_alloc(d);
         if q {
@@ -83,16 +132,25 @@ impl Tr<'_> {
     }
     /// Load the low element (S or D) of Vn, zeroing the rest of the xmm.
     pub(super) fn sload(&mut self, x: u8, n: u32, double: bool) {
+        if let Some(v) = self.vl(n) {
+            self.vnote(n, false);
+            evex_rr(&mut self.a, true, 0x7e, x, v); // VMOVQ: upper 64 zero
+            if !double {
+                self.a.sse_imm(P66, &[0x3a, 0x21], x, Rm::Reg(x), 0x0e); // INSERTPS: lanes 1-3 zero
+            }
+            return;
+        }
+        self.vnote(n, false);
         if double {
-            self.a.movq_load(x, vreg(n));
+            self.a.movq_load(x, vreg_raw(n));
         } else {
-            self.a.movd_load(x, vreg(n));
+            self.a.movd_load(x, vreg_raw(n));
         }
     }
     /// Store a 64-bit GPR value as the whole of Vd (upper 64 bits zero).
     fn store_low64(&mut self, d: u32, r: u8) {
-        self.a.mov_mr(true, vreg(d), r);
-        self.a.mov_mi32(true, vlane(d, 8), 0);
+        self.a.movq_xr(X0, r);
+        self.vstore(d, X0, true);
     }
     /// Emit `body`; if it jumps to the returned slow label, run the exact helper.
     pub(super) fn with_slow(&mut self, body: impl FnOnce(&mut Self) -> Vec<usize>) {
@@ -352,27 +410,18 @@ impl Tr<'_> {
         let orr_bic = cmode < 12 && cmode & 1 == 1;
         let mvni = op == 1 && cmode != 14 && cmode != 15 && !orr_bic;
         let value = if mvni { !imm } else { imm };
+        // X1 = the 64-bit value in both halves
+        let v = if orr_bic && op == 1 { !value } else { value };
+        self.a.mov_ri(RAX, v);
+        self.a.movq_xr(X1, RAX);
+        self.a.sse(P66, &[0x6c], X1, Rm::Reg(X1)); // PUNPCKLQDQ
         if orr_bic {
-            let (alu, v) = if op == 0 {
-                (Alu::Or, value)
-            } else {
-                (Alu::And, !value)
-            };
-            self.a.mov_ri(RAX, v);
-            self.a.alu_mr(alu, true, vreg(d), RAX);
-            if q {
-                self.a.alu_mr(alu, true, vlane(d, 8), RAX);
-            } else {
-                self.a.mov_mi32(true, vlane(d, 8), 0);
-            }
-            return true;
-        }
-        self.a.mov_ri(RAX, value);
-        self.a.mov_mr(true, vreg(d), RAX);
-        if q {
-            self.a.mov_mr(true, vlane(d, 8), RAX);
+            self.vload(X0, d);
+            self.a
+                .sse(P66, &[if op == 0 { 0xeb } else { 0xdb }], X0, Rm::Reg(X1));
+            self.vstore(d, X0, q);
         } else {
-            self.a.mov_mi32(true, vlane(d, 8), 0);
+            self.vstore(d, X1, q);
         }
         true
     }
@@ -398,19 +447,22 @@ impl Tr<'_> {
                         (false, 2) => 0xeb,
                         _ => 0xef,
                     };
-                    self.a.sse(P66, &[opcode], X0, Rm::Mem(vreg(m)));
+                    let src = self.vsrc(m);
+                    self.a.sse(P66, &[opcode], X0, src);
                 }
                 (false, 1) => {
                     // BIC: n & ~m
                     self.vload(X0, m);
-                    self.a.sse(P66, &[0xdf], X0, Rm::Mem(vreg(n)));
+                    let src = self.vsrc(n);
+                    self.a.sse(P66, &[0xdf], X0, src);
                 }
                 (false, _) => {
                     // ORN: n | ~m
                     self.vload(X0, m);
                     self.a.sse(P66, &[0x76], X1, Rm::Reg(X1)); // all ones
                     self.a.sse(P66, &[0xef], X0, Rm::Reg(X1));
-                    self.a.sse(P66, &[0xeb], X0, Rm::Mem(vreg(n)));
+                    let src = self.vsrc(n);
+                    self.a.sse(P66, &[0xeb], X0, src);
                 }
                 (true, s) => {
                     // BSL: m ^ ((m ^ n) & d); BIT: d ^ ((d ^ n) & m); BIF: d ^ ((d ^ n) & ~m)
@@ -424,7 +476,8 @@ impl Tr<'_> {
                         self.a.sse(P66, &[0xdf], X2, Rm::Reg(X1));
                         self.a.sse(P66, &[0xef], X0, Rm::Reg(X2));
                     } else {
-                        self.a.sse(P66, &[0xdb], X1, Rm::Mem(vreg(sel)));
+                        let src = self.vsrc(sel);
+                        self.a.sse(P66, &[0xdb], X1, src);
                         self.a.sse(P66, &[0xef], X0, Rm::Reg(X1));
                     }
                 }
@@ -454,8 +507,8 @@ impl Tr<'_> {
                 self.vload(X0, n);
                 self.vload(X1, m);
             } else {
-                self.a.movq_load(X0, vreg(n));
-                self.a.movq_load(X1, vreg(m));
+                self.vload_lo(X0, n);
+                self.vload_lo(X1, m);
             }
             self.a.sse(P66, &[0x6f], X2, Rm::Reg(X0)); // X2 = n
             self.a.sse(P66, &[sat], X0, Rm::Reg(X1));
@@ -493,7 +546,8 @@ impl Tr<'_> {
             _ => return false,
         };
         self.vload(X0, n);
-        self.a.sse(P66, opcode, X0, Rm::Mem(vreg(m)));
+        let src = self.vsrc(m);
+        self.a.sse(P66, opcode, X0, src);
         self.vstore(d, X0, q);
         true
     }
@@ -530,8 +584,8 @@ impl Tr<'_> {
                 t.vload(X0, n);
                 t.vload(X1, m);
             } else {
-                t.a.movq_load(X0, vreg(n));
-                t.a.movq_load(X1, vreg(m));
+                t.vload_lo(X0, n);
+                t.vload_lo(X1, m);
             }
             t.a.sse(prefix, &[op], X0, Rm::Reg(X1));
             let mut j = vec![t.nan_check_vector(X0, double, lanes)];
@@ -585,7 +639,7 @@ impl Tr<'_> {
             t.a.byte(0xc0 | (X0 << 3) | X2);
             let j = t.nan_check_scalar(X0, double);
             let k = t.tiny_check(X0, double, 1);
-            t.a.movdqu_store(vreg(d), X0);
+            t.vstore(d, X0, true);
             vec![j, k]
         });
         true
@@ -606,7 +660,12 @@ impl Tr<'_> {
                 let opc = (w >> 16) & 7;
                 match (opc, rmode, sf, ty) {
                     (6, 0, false, 0) | (6, 0, true, 1) => {
-                        self.a.mov_rm(sf, RAX, vreg(n));
+                        self.vload_lo(X0, n);
+                        if sf {
+                            self.a.movq_rx(RAX, X0);
+                        } else {
+                            self.a.movd_rx(RAX, X0);
+                        }
                         self.put(RAX, d as u8, false, sf);
                     }
                     (7, 0, false, 0) | (7, 0, true, 1) => {
@@ -614,12 +673,15 @@ impl Tr<'_> {
                         self.store_low64(d, RAX);
                     }
                     (6, 1, true, 2) => {
-                        self.a.mov_rm(true, RAX, vlane(n, 8));
+                        self.vload(X0, n);
+                        self.a.sse_w_imm(P66, &[0x3a, 0x16], X0, Rm::Reg(RAX), 1); // PEXTRQ
                         self.put(RAX, d as u8, false, true);
                     }
                     (7, 1, true, 2) => {
                         self.get(RAX, n as u8, false, true);
-                        self.a.mov_mr(true, vlane(d, 8), RAX);
+                        self.vload(X0, d);
+                        self.a.sse_w_imm(P66, &[0x3a, 0x22], X0, Rm::Reg(RAX), 1); // PINSRQ
+                        self.vstore(d, X0, true);
                     }
                     (2, 0, _, 0 | 1) => {
                         // SCVTF from W/X
@@ -629,7 +691,7 @@ impl Tr<'_> {
                         }
                         self.a.sse(P66, &[0xef], X0, Rm::Reg(X0));
                         self.a.sse_w(pf, &[0x2a], X0, Rm::Reg(RAX));
-                        self.a.movdqu_store(vreg(d), X0);
+                        self.vstore(d, X0, true);
                     }
                     (0, 3, _, 0 | 1) => {
                         // FCVTZS to W/X: CVTT*2SI, sentinel -> exact helper
@@ -664,7 +726,12 @@ impl Tr<'_> {
                 let opc = (w >> 15) & 63;
                 match opc {
                     0..=2 => {
-                        self.a.mov_rm(double, RAX, vreg(n));
+                        self.vload_lo(X0, n);
+                        if double {
+                            self.a.movq_rx(RAX, X0);
+                        } else {
+                            self.a.movd_rx(RAX, X0);
+                        }
                         let bit = if double { 63 } else { 31 };
                         match opc {
                             1 => {
@@ -685,7 +752,7 @@ impl Tr<'_> {
                             t.sload(X0, n, double);
                             t.a.sse(pf, &[0x51], X0, Rm::Reg(X0));
                             let j = t.nan_check_scalar(X0, double);
-                            t.a.movdqu_store(vreg(d), X0);
+                            t.vstore(d, X0, true);
                             vec![j]
                         });
                         true
@@ -700,7 +767,7 @@ impl Tr<'_> {
                             if double {
                                 j.push(t.tiny_check(X0, false, 1));
                             }
-                            t.a.movdqu_store(vreg(d), X0);
+                            t.vstore(d, X0, true);
                             j
                         });
                         true
@@ -722,7 +789,7 @@ impl Tr<'_> {
                                 mode,
                             );
                             let j = t.nan_check_scalar(X0, double);
-                            t.a.movdqu_store(vreg(d), X0);
+                            t.vstore(d, X0, true);
                             vec![j]
                         });
                         true
@@ -776,7 +843,7 @@ impl Tr<'_> {
                     if op == 0x59 || op == 0x5e {
                         j.push(t.tiny_check(X0, double, 1));
                     }
-                    t.a.movdqu_store(vreg(d), X0);
+                    t.vstore(d, X0, true);
                     j
                 });
                 true
@@ -785,7 +852,7 @@ impl Tr<'_> {
                 // FCSEL
                 let Some(c) = x86_cond((w >> 12) & 15) else {
                     self.sload(X0, n, double);
-                    self.a.movdqu_store(vreg(d), X0);
+                    self.vstore(d, X0, true);
                     return true;
                 };
                 self.need_flags(live);
@@ -797,7 +864,7 @@ impl Tr<'_> {
                 self.sload(X0, n, double);
                 let end = self.a.len();
                 self.a.patch32(done, end);
-                self.a.movdqu_store(vreg(d), X0);
+                self.vstore(d, X0, true);
                 self.flags_live = true;
                 true
             }

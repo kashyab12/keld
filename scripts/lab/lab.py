@@ -240,13 +240,15 @@ def data_volume(target):
     if vols:
         return vols[0]
     spec = TARGETS[kind(target)]
-    snaps = []
+    snaps, source = [], None
     for r in [base] + ([spec['snapshot_from']] if spec.get('snapshot_from') else []):
-        snaps = snaps or aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
-                             'Name=tag:KeldLab,Values=' + r, 'Name=status,Values=completed')['Snapshots']
-    source_clean = any(v.get('clean') for v in TARGETS.values() if v['volume'] == spec.get('snapshot_from'))
+        if not snaps:
+            snaps = aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
+                        'Name=tag:KeldLab,Values=' + r, 'Name=status,Values=completed')['Snapshots']
+            source = r
+    source_clean = source == base or any(v.get('clean') for v in TARGETS.values() if v['volume'] == source)
     if spec.get('clean') and not source_clean:
-        snaps = []  # a clean volume starts empty, or from a clean volume's snapshot, never from one that held macOS files
+        snaps = []  # a clean volume starts empty, or from a clean volume's snapshot (its own role's included), never from one that held macOS files
     elif named(target) and not snaps:
         sys.exit(f'no completed {base} snapshot to clone for {target}: run `lab snapshot {kind(target)}` first')
     args = ['ec2', 'create-volume', '--availability-zone', AZ, '--volume-type', 'gp3', '--iops', '6000', '--throughput', '500',

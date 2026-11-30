@@ -385,6 +385,32 @@ def special_cases(rng, out):
         add(ws, 'simd_vcache_seq')
         out[-1]['v'] = [fpv(False) if i % 2 else halves() for i in range(32)]
 
+    # Loops over v0-v5 for block-local V registers (xmm16-31 on AVX-512):
+    # vector ops with direct-State V instructions mixed in (LDR/STR q, scalar
+    # FP, lane loads, UMOV), then SUB x9 / CBNZ back to the start, 1-4 times.
+    raw_t = [0x3dc00280, 0x3d800280, 0x1e202800, 0x0d409280, 0x0e0c3c00, 0x4e0c1c00]  # LDR q, STR q, FADD s, LD1 lane, UMOV, INS
+    for _ in range(200):
+        body = []
+        for _ in range(rng.randrange(4, 12)):
+            if rng.randrange(4) == 0:
+                t = rng.choice(raw_t)
+                low = rng.randrange(6) if t & 0x3f000000 in (0x3d000000,) else rng.randrange(6) | rng.randrange(6) << 5
+                if t in (0x3dc00280, 0x3d800280, 0x0d409280):
+                    low = rng.randrange(6)
+                if t == 0x0e0c3c00:
+                    low = rng.choice([2, 3, 4, 5, 6, 7]) | rng.randrange(6) << 5  # UMOV w2-w7, v.s[1]
+                body.append(t | low)
+            else:
+                t = rng.choice(seq_t[:20])
+                body.append(t | rng.randrange(6) | rng.randrange(6) << 5 | (rng.randrange(6) << 16 if t & 0x0e200400 == 0x0e200400 else 0))
+        n = len(body)
+        body.append(0xd1000529)  # SUB x9, x9, #1
+        body.append(0xb5000009 | ((-(n + 1)) & 0x7ffff) << 5)  # CBNZ x9, start
+        add(body, 'simd_vloop_seq')
+        c = out[-1]
+        c['v'] = [fpv(False) if i % 2 else halves() for i in range(32)]
+        c['x'][9] = rng.randrange(1, 5)
+
     for _ in range(100):
         rt = rng.choice([0, 1, 5, 20, 29, 30])
         add([0xd50b7420 | rt], 'dc_zva')
