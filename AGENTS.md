@@ -56,7 +56,8 @@ Conventions:
   - On the real runtime: volume buttons, `rotate` and `open_url`.
 - **Real-runtime limits:** swipes scroll without momentum (no fling), and
   `type_text` takes printable ASCII without autocorrect. The software keyboard
-  is not drawn in screenshots, but text still reaches the focused field. Tab
+  appears when you focus a field and accepts taps. Use `set_keyboard_mode`
+  with `mode: "hardware"` to hide it on subsequent app launches. Tab
   bars in SwiftUI apps do not switch tabs yet. An app can stop drawing after
   typing and then swiping: actions then return a `warning`; relaunch it.
 - **`app_failed`** says why the app could not start: either Sable's own check

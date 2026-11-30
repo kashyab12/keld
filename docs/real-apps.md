@@ -101,8 +101,9 @@ are usually harmless, and counts them. `--verbose` shows them.
 ## Limits today
 
 - Swipes scroll without momentum (no fling).
-- `type` takes printable ASCII without autocorrect. The software keyboard is
-  not drawn in screenshots, but the text reaches the field.
+- Tap a field to show the software keyboard, then tap its keys or use `type`
+  for printable ASCII. To hide the keyboard on the phone's next app launch,
+  use `sable device keyboard NAME hardware`. Use `software` to restore it.
 - SwiftUI tab bars don't switch tabs yet. Translucent "glass" bars draw
   incompletely, and there is no status bar.
 - An app can stop drawing after typing followed by a swipe. Sable warns when
