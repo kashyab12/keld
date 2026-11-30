@@ -172,6 +172,20 @@ fn swift_build_args(env: &Env, scratch: &Path) -> Vec<String> {
         "-Xcc".into(),
         env.sdk.clang_resource.display().to_string(),
     ];
+    // Packages compile whole-module (one frontend per module, object files
+    // per source on several threads), not file by file: every frontend job
+    // loads the SDK's modules again, which made per-file builds of nine
+    // packages cost 128 CPU-seconds against 29 (SimpleLogin, Graviton).
+    // Package sources rarely change between builds; a changed package
+    // rebuilds its whole module.
+    a.extend([
+        "-Xswiftc".into(),
+        "-wmo".into(),
+        "-Xswiftc".into(),
+        "-num-threads".into(),
+        "-Xswiftc".into(),
+        env.jobs.clamp(2, 8).to_string(),
+    ]);
     // Share the SDK module cache with the app's own compiles (SwiftUI's
     // interfaces are compiled once per SDK and toolchain, not per build).
     a.extend([
