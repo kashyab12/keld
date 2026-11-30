@@ -3,6 +3,7 @@
 
   normal  `sable sim` (the runtime's files are in the page cache after the
           first run, nothing else is kept)
+  (--drop-caches: the page cache is dropped before each normal and cold launch)
   cold    `sable sim --zygote DIR` with no template: the template is built
           (dyld_sim and every initializer, to the app's main), then forked
   warm    `sable sim --zygote DIR` with the template already parked at main
@@ -50,6 +51,10 @@ def stop_templates(d):
         except OSError:
             pass
     shutil.rmtree(d, ignore_errors=True)
+
+
+def drop_caches():
+    subprocess.run(["sh", "-c", "sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null"], check=True)
 
 
 def launch(a, mode, i):
@@ -107,6 +112,8 @@ def main():
     ap.add_argument("--timeout", type=float, default=120)
     ap.add_argument("--work", default="/tmp/sable-launch")
     ap.add_argument("--zygote", default="/tmp/sable-launch-zygote")
+    ap.add_argument("--drop-caches", action="store_true",
+                    help="before each normal and cold launch, drop the page cache (sudo), so the runtime is read from disk")
     a = ap.parse_args()
     out = {"app": os.path.basename(a.app), "runs": a.runs, "modes": {}}
     for mode in a.modes.split(","):
@@ -117,6 +124,8 @@ def main():
         for i in range(a.runs):
             if mode == "cold":
                 stop_templates(a.zygote)
+            if a.drop_caches and mode in ("normal", "cold"):
+                drop_caches()
             rs.append(launch(a, mode, i))
         ok = [r["s"] for r in rs if r["s"] is not None]
         cpu = [r["cpu_ms"] for r in rs if r["cpu_ms"] is not None]
