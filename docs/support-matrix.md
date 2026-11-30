@@ -108,6 +108,38 @@ reference frames with Apple's host libraries, then `real_runtime` (3 tests)
 and `zygote` (2 tests) with Sable's libsystem and no macOS files
 (`SABLE_REQUIRE_NO_MACOS=1`).
 
+Through sabled, on the lab's clean Graviton (c8g.4xlarge, no macOS files,
+2026-11-30, [evidence](../evidence/versions/2026-11-30-graviton-sabled.txt)):
+all five runtimes imported by reference (iOS 26.5 with its Mac-built dyld
+cache), then `sable run SandboxDemo.app --runtime ... --type ...`, a
+screenshot and a tap on "+" for each. Every tap changed the screen and every
+selection chose the runtime asked for, including `iOS 27.2` with `--type
+'iPhone Duo'` → 24B91016s and `iOS 27.2` with `--type 'iPhone 15 Pro'` → 24B8117.
+
+`tests/real_input.rs` (typing, return, drag, long press, pinch, double tap, home
+and lock through sabled), on the Mac in linux/arm64 Docker, with Sable's
+libsystem:
+
+| Runtime | real_input |
+|---|---|
+| iOS 27.0, 27.2 (iPhone 15 Pro); 27.1, 27.2 24B91016s (iPhone Duo) | pass |
+| iOS 26.5 (iPhone 15 Pro) | typing and return pass; the card drag fails (below) |
+
+Open, found in these runs:
+
+- iOS 26.5 builds its software keyboard inside the app. When a text field has
+  focus, its window (a `UIRemoteKeyboardWindow` with the prediction bar) lies
+  over the bottom of the screen. Sable does not draw it, but it takes the
+  touches there, so a drag on InputLab's card after typing reaches the
+  keyboard. Answering UIKit's hardware-keyboard queries puts UIKit in
+  hardware-keyboard mode but leaves the input assistant up. Not fixed.
+- An intermittent libdispatch crash on every version under load: "BUG IN
+  LIBDISPATCH: Invalid wlh state" (`_dispatch_queue_drain_try_lock_wlh`): a
+  workloop servicer started for a queue that was no longer enqueued, so the
+  thread request Sable's workloop emulation (`kq.rs`) delivered was stale.
+  Seen as SIGTRAP (exit 133) at launch or while typing, in roughly 1 of 10 app
+  runs on the loaded Mac. Not fixed.
+
 Launch times in these runs were 1.5–13 s to the first frame. The Mac was
 shared, with load averages of 150–1,000, so they say nothing about speed.
 

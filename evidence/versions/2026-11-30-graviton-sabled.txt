@@ -1,0 +1,11 @@
+sable 044391cc20eb83d6a48bdc7a6f8aba5ff2c1a6ee on aarch64, 16 CPUs; agent /lab/apple/versions/ship/agent/libSableAgent.dylib; apps /lab/apple/versions/apps
+import 24B8117: ios-27.2-24b8117 ready restricted to nothing
+import 23F73: ios-26.5-23f73 ready restricted to nothing
+import 24A434: ios-27.0-24a434 ready restricted to nothing
+import 24A94425: ios-27.1-24a94425 ready restricted to ['com.apple.CoreSimulator.SimDeviceType.V68']
+import 24B91016s: ios-27.2-24b91016s ready restricted to ['iPhone19,4']
+iOS 26.5 / iPhone 15 Pro: device 0bf8e1ff on ios-26.5-23f73 | iPhone 15 Pro | {"height": 852, "scale": 3, "units": "points", "width": 393}; screenshot 393x852; tap (246, 437) changed the screen: yes; runtime is 23F73: yes
+iOS 27.0 / iPhone 15 Pro: device 5ad84d1b on ios-27.0-24a434 | iPhone 15 Pro | {"height": 852, "scale": 3, "units": "points", "width": 393}; screenshot 393x852; tap (246, 437) changed the screen: yes; runtime is 24A434: yes
+iOS 27.1 / iPhone Duo: device 7aa6b246 on ios-27.1-24a94425 | iPhone Duo | {"height": 678, "scale": 3, "units": "points", "width": 466}; screenshot 466x678; tap (283, 348) changed the screen: yes; runtime is 24A94425: yes
+iOS 27.2 / iPhone 15 Pro: device da8adde2 on ios-27.2-24b8117 | iPhone 15 Pro | {"height": 852, "scale": 3, "units": "points", "width": 393}; screenshot 393x852; tap (246, 437) changed the screen: yes; runtime is 24B8117: yes
+iOS 27.2 / iPhone Duo: device 600b52b1 on ios-27.2-24b91016s | iPhone Duo | {"height": 678, "scale": 3, "units": "points", "width": 466}; screenshot 466x678; tap (283, 348) changed the screen: yes; runtime is 24B91016s: yes

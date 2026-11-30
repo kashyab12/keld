@@ -126,7 +126,15 @@ fn call(d: &Daemon, method: &str, path: &str, body: Option<Json>) -> (u16, Json)
 
 fn ok(d: &Daemon, method: &str, path: &str, body: Option<Json>) -> Json {
     let (s, v) = call(d, method, path, body);
-    assert!(s < 300, "{method} {path}: {s} {}", v.pretty());
+    if s >= 300 {
+        // a device call that failed: the app's log says why
+        let log = path
+            .strip_prefix("/v1/devices/")
+            .and_then(|p| p.split('/').next())
+            .map(|dev| logs(d, dev))
+            .unwrap_or_default();
+        panic!("{method} {path}: {s} {}\n{log}", v.pretty());
+    }
     v
 }
 
