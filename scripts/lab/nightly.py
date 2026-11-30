@@ -180,13 +180,23 @@ def sable_row(lst, rt, cache):
 
 
 def fetch_row(lst, b, dest):
-    """One row's text files (summary, logs, row.env), never frames, FIFOs or Apple files."""
-    data = lab.remote(lst, f'cd /lab/nightly && tar -cf - --exclude="*.png" --exclude="*.bgra" --exclude="frames" '
-                           f'--exclude="bin" --exclude="cache" --exclude="home" --exclude="*.profile" --exclude="input" '
-                           f'rows/{b}', check=False)
-    dest.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(data)) as t:
-        t.extractall(dest, members=[m for m in t.getmembers() if m.isfile() or m.isdir()], filter='data')
+    """One row's text files (summary, logs, row.env), never frames, FIFOs or Apple
+    files. Checked: a cut-off stream is fetched again."""
+    import shutil
+    for attempt in range(3):
+        data = lab.remote(lst, f'cd /lab/nightly && tar -czf - --exclude="*.png" --exclude="*.bgra" --exclude="frames" '
+                               f'--exclude="bin" --exclude="cache" --exclude="home" --exclude="*.profile" --exclude="input" '
+                               f'rows/{b}', check=False)
+        shutil.rmtree(dest / 'rows' / b, ignore_errors=True)
+        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as t:
+                t.extractall(dest, members=[m for m in t.getmembers() if m.isfile() or m.isdir()], filter='data')
+        except (tarfile.TarError, EOFError) as e:
+            lab.log(f'fetch {b}: {e}')
+        if (dest / 'rows' / b / 'summary.txt').is_file():
+            return
+    lab.log(f'fetch {b}: no summary after 3 attempts')
 
 
 def ci_ingress(open_):
