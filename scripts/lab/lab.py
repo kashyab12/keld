@@ -588,6 +588,9 @@ def main():
     for sp in (u, s, b, x, d):
         sp.add_argument('--name', help='Linux targets: a separate box TARGET-NAME with its own tags, state and cloned data volume')
     o = p.parse_args()
+    # `lab ssh graviton --name N cmd`: the command is argparse.REMAINDER, which swallows --name
+    if o.op == 'ssh' and o.cmd[:1] == ['--name'] and len(o.cmd) > 1:
+        o.name, o.cmd = o.cmd[1], o.cmd[2:]
     if getattr(o, 'name', None):
         if o.target in ('mac', 'all') or not o.name.replace('_', '').isalnum():
             sys.exit('--name takes letters, digits and _ and works only with graviton or x86')
