@@ -113,6 +113,8 @@ pub mod nr {
     pub const PREAD64: i64 = 67;
     pub const PWRITE64: i64 = 68;
     pub const PPOLL: i64 = 73;
+    pub const TIMERFD_CREATE: i64 = 85;
+    pub const TIMERFD_SETTIME: i64 = 86;
     pub const READLINKAT: i64 = 78;
     pub const NEWFSTATAT: i64 = 79;
     pub const FSTAT: i64 = 80;
@@ -193,6 +195,8 @@ pub mod nr {
     pub const PREAD64: i64 = 17;
     pub const PWRITE64: i64 = 18;
     pub const PPOLL: i64 = 271;
+    pub const TIMERFD_CREATE: i64 = 283;
+    pub const TIMERFD_SETTIME: i64 = 286;
     pub const READLINKAT: i64 = 267;
     pub const NEWFSTATAT: i64 = 262;
     pub const FSTAT: i64 = 5;

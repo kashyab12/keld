@@ -228,7 +228,7 @@ fn rlimit_resource(r: u64) -> Option<u64> {
 
 pub fn syscall(n: u64, frame: &mut Frame) -> Ret {
     let a: [u64; 8] = std::array::from_fn(|i| frame.x(i));
-    let r = call(n, &a, frame);
+    let r = absent_not_denied(n, &a, call(n, &a, frame));
     if super::TRACE.load(std::sync::atomic::Ordering::Relaxed) {
         let shown = match &r {
             Ret::Ok(v) | Ret::Raw(v) => format!("{v:#x}"),
@@ -267,6 +267,33 @@ fn host_lib_path(p: u64) -> Option<u64> {
         *b = full.into_bytes();
         b.as_ptr() as u64
     }))
+}
+
+/// The sandbox (Landlock) refuses a path outside what the guest may open
+/// with EACCES, even when nothing is there; Darwin says ENOENT (or ENOTDIR)
+/// for a path that does not exist (libxml2 probes /etc/xml/catalog and
+/// printed "Permission denied"). A path that exists keeps EACCES.
+fn absent_not_denied(n: u64, a: &[u64; 8], r: Ret) -> Ret {
+    if !matches!(r, Ret::Err(13)) {
+        return r;
+    }
+    let (dir, path) = match n {
+        5 | 398 | 33 | 338 | 340 | 58 | 136 | 220 => (AT_FDCWD_LINUX, a[0]),
+        463 | 464 | 466 | 469 | 470 | 473 | 475 => (dirfd(a[0]), a[1]),
+        _ => return r,
+    };
+    if path == 0 {
+        return r;
+    }
+    let mut st = [0u8; 256];
+    match sys::call(
+        nr::NEWFSTATAT,
+        [dir, path, st.as_mut_ptr() as u64, 0x100, 0, 0], // AT_SYMLINK_NOFOLLOW
+    ) {
+        Err(2) => Ret::Err(2),
+        Err(20) => Ret::Err(20),
+        _ => r,
+    }
 }
 
 pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
@@ -1300,7 +1327,12 @@ fn mac_syscall(a: &[u64; 8]) -> Ret {
     let op = super::read_cstr(super::rd64(args + 16));
     let filter = super::rd64(args + 24);
     if op != "mach-lookup" || filter != 6 || result == 0 {
-        return Ret::Err(78);
+        // A Simulator process runs without a sandbox profile: every other
+        // check is allowed (ENOSYS read as "sandboxed": `log` refused to run)
+        if result != 0 {
+            super::wr64(result, 0);
+        }
+        return Ret::Ok(0);
     }
     let name = super::read_cstr(super::rd64(args + 32));
     let denied = !super::services::provided(&name);

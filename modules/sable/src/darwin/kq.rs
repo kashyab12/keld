@@ -274,8 +274,13 @@ pub fn stats() -> String {
                 stranded.push(format!("{id:#x}={v:#x}"));
             }
         }
+        let o = std::sync::atomic::Ordering::Relaxed;
+        let loops = LOOPS.load(o).max(1);
         format!(
-            "kqs {} workloops {wl} knotes {notes} sync {sync} owned {owned} stranded {} {}",
+            "service loops {loops} timeouts {} pokes {} mean wait {} us | kqs {} workloops {wl} knotes {notes} sync {sync} owned {owned} stranded {} {}",
+            TIMEOUTS.load(o),
+            POKES.load(o),
+            WAIT_NS.load(o) / loops / 1000,
             s.kqs.len(),
             stranded.len(),
             stranded.join(",")
@@ -285,7 +290,141 @@ pub fn stats() -> String {
 
 /// Something changed (a message was queued, a knote was added): re-check.
 pub fn poke() {
+    POKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DIRTY.store(true, std::sync::atomic::Ordering::Release);
     CV.notify_all();
+    if POLLING.load(std::sync::atomic::Ordering::Acquire) {
+        let fd = POKE_FD.load(std::sync::atomic::Ordering::Relaxed);
+        if fd >= 0 {
+            let one = 1u64;
+            let _ = sys::call(
+                sys::nr::WRITE,
+                [fd as u64, &one as *const u64 as u64, 8, 0, 0, 0],
+            );
+        }
+    }
+}
+
+/// Ports (or port sets) an EVFILT_MACHPORT knote watches, with how many.
+/// A message to any other port does not wake the service thread: animating
+/// phones sent several per frame, and each woke it (279 wakeups/s a phone).
+static WATCHED: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
+
+fn watch_new(c: &Kev) {
+    if c.filter == EVFILT_MACHPORT {
+        let mut g = WATCHED.lock().unwrap();
+        *g.get_or_insert_with(HashMap::new)
+            .entry(c.ident as u32)
+            .or_insert(0) += 1;
+    }
+}
+
+fn watch(n: &Knote, add: bool) {
+    if n.kev.filter != EVFILT_MACHPORT {
+        return;
+    }
+    let mut g = WATCHED.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    let port = n.kev.ident as u32;
+    if add {
+        *m.entry(port).or_insert(0) += 1;
+    } else if let Some(c) = m.get_mut(&port) {
+        *c -= 1;
+        if *c == 0 {
+            m.remove(&port);
+        }
+    }
+}
+
+/// A message was queued on `port` (a member of `sets`): wake the service
+/// thread only if a knote watches it.
+pub fn message_for(port: u32, sets: &[u32]) {
+    let watched = WATCHED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&port) || sets.iter().any(|s| m.contains_key(s)));
+    if watched {
+        poke();
+    }
+}
+
+/// The service thread waits in ppoll on knote descriptors (not every 5 ms
+/// in a loop) while this is set; pokes then also write POKE_FD (an eventfd).
+/// For SABLE_KSTATS: service loop iterations, waits that timed out, pokes.
+pub static LOOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static POKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Set by every poke; the service loop checks it right before it sleeps, so
+/// a poke between its scan and its wait is not lost.
+static DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// While the service thread sleeps: the monotonic time (ns) it wakes by (0: awake).
+static SLEEP_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+static POLLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static POKE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+/// A timerfd the service thread also sleeps on (-1 if the sandbox refuses
+/// timerfd): arming an earlier mk_timer moves it forward with
+/// timerfd_settime, so the kernel wakes the service thread at the deadline
+/// and the arm does not have to (a display link re-arms every frame).
+static TIMER_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Have TIMER_FD fire `due` from now (if it would fire later).
+fn timerfd_arm(due: std::time::Duration) -> bool {
+    let fd = TIMER_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd < 0 {
+        return false;
+    }
+    let due = due.max(std::time::Duration::from_nanos(1));
+    // itimerspec { interval {0, 0}, value {sec, nsec} }, relative
+    let spec = [0i64, 0, due.as_secs() as i64, due.subsec_nanos() as i64];
+    sys::call(
+        sys::nr::TIMERFD_SETTIME,
+        [fd as u64, 0, spec.as_ptr() as u64, 0, 0, 0],
+    )
+    .is_ok()
+}
+
+/// Wait until a descriptor is ready, a poke arrives or `wait` passes.
+fn poll_wait(fds: &[(i32, bool)], wait: std::time::Duration) {
+    let poke = POKE_FD.load(std::sync::atomic::Ordering::Relaxed);
+    let tfd = TIMER_FD.load(std::sync::atomic::Ordering::Relaxed);
+    let mut p: Vec<[i32; 2]> = Vec::with_capacity(fds.len() + 2);
+    p.push([poke, 1]); // POLLIN
+    if tfd >= 0 {
+        p.push([tfd, 1]);
+    }
+    for (fd, write) in fds {
+        p.push([*fd, if *write { 4 } else { 1 }]);
+    }
+    let ts = [wait.as_secs() as i64, wait.subsec_nanos() as i64];
+    unsafe {
+        sys::raw(
+            sys::nr::PPOLL,
+            [
+                p.as_mut_ptr() as u64,
+                p.len() as u64,
+                ts.as_ptr() as u64,
+                0,
+                8,
+                0,
+            ],
+        )
+    };
+    // clear the eventfd and the timerfd (non-blocking)
+    let mut v = 0u64;
+    let _ = sys::call(
+        sys::nr::READ,
+        [poke as u64, &mut v as *mut u64 as u64, 8, 0, 0, 0],
+    );
+    if tfd >= 0 {
+        let _ = sys::call(
+            sys::nr::READ,
+            [tfd as u64, &mut v as *mut u64 as u64, 8, 0, 0, 0],
+        );
+    }
 }
 
 fn now_mono() -> u64 {
@@ -506,7 +645,7 @@ fn apply(kq: &mut Kq, c: &Kev) -> i32 {
     if c.flags & EV_DELETE != 0 {
         return match idx {
             Some(i) => {
-                kq.notes.remove(i);
+                watch(&kq.notes.remove(i), false);
                 0
             }
             None => 2,
@@ -515,6 +654,7 @@ fn apply(kq: &mut Kq, c: &Kev) -> i32 {
     let i = match idx {
         Some(i) => i,
         None if c.flags & EV_ADD != 0 => {
+            watch_new(c);
             kq.notes.push(Knote {
                 kev: *c,
                 kflags: (c.flags & !0x200)
@@ -665,7 +805,7 @@ fn consumed(kq: &mut Kq, i: usize, owner: i64) -> bool {
     let n = &mut kq.notes[i];
     let f = n.kev.flags;
     if f & EV_ONESHOT != 0 {
-        kq.notes.remove(i);
+        watch(&kq.notes.remove(i), false);
         return true;
     }
     if f & EV_DISPATCH != 0 {
@@ -710,9 +850,10 @@ fn collect(kq: &mut Kq, max: usize, owner: i64, filter: impl Fn(&Knote) -> bool)
     out
 }
 
-fn next_deadline(kq: &Kq) -> (Option<u64>, bool) {
+/// The next timer deadline and the descriptors to watch.
+fn next_deadline(kq: &Kq) -> (Option<u64>, Vec<(i32, bool)>) {
     let mut d: Option<u64> = None;
-    let mut fds = false;
+    let mut fds = Vec::new();
     for n in &kq.notes {
         if n.disabled || n.owner != 0 {
             continue;
@@ -721,7 +862,7 @@ fn next_deadline(kq: &Kq) -> (Option<u64>, bool) {
             d = Some(d.map_or(t, |x: u64| x.min(t)));
         }
         if matches!(n.kev.filter, EVFILT_READ | EVFILT_WRITE) {
-            fds = true;
+            fds.push((n.kev.ident as i32, n.kev.filter == EVFILT_WRITE));
         }
     }
     (d, fds)
@@ -729,10 +870,24 @@ fn next_deadline(kq: &Kq) -> (Option<u64>, bool) {
 
 /// The service thread: deliver ready workqueue-kqueue events to workqueue threads.
 fn service() {
+    // the eventfd pokes write while the service thread sleeps in ppoll
+    if let Ok(fd) = sys::call(sys::nr::EVENTFD2, [0, 0x80800, 0, 0, 0, 0]) {
+        // EFD_CLOEXEC | EFD_NONBLOCK
+        POKE_FD.store(fd as i32, std::sync::atomic::Ordering::Relaxed);
+    }
+    // CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK
+    if let Ok(fd) = sys::call(sys::nr::TIMERFD_CREATE, [1, 0x80800, 0, 0, 0, 0]) {
+        TIMER_FD.store(fd as i32, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut g = STATE.lock().unwrap();
     loop {
         let s = g.as_mut().unwrap();
         let mut wait = std::time::Duration::from_millis(500);
+        let mut poll_fds: Vec<(i32, bool)> = Vec::new();
+        if POKE_FD.load(std::sync::atomic::Ordering::Relaxed) >= 0 {
+            // from here pokes also count in the eventfd (it was in use last time)
+            POLLING.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(d) = super::mach::fire_timers() {
             wait = wait.min(d);
         }
@@ -772,9 +927,7 @@ fn service() {
                     d.saturating_sub(now_mono()),
                 ));
             }
-            if fds {
-                wait = wait.min(std::time::Duration::from_millis(5));
-            }
+            poll_fds.extend(fds);
         }
         // workloops: one servicer at a time, carrying the thread request and ready knotes
         let s = g.as_mut().unwrap();
@@ -793,9 +946,7 @@ fn service() {
                         d.saturating_sub(now_mono()),
                     ));
                 }
-                if fds {
-                    wait = wait.min(std::time::Duration::from_millis(5));
-                }
+                poll_fds.extend(fds);
             }
         }
         if !deliveries.is_empty() {
@@ -807,7 +958,30 @@ fn service() {
             g = STATE.lock().unwrap();
             continue;
         }
-        g = CV.wait_timeout(g, wait).unwrap().0;
+        if DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            continue; // something changed while scanning: scan again
+        }
+        LOOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        WAIT_NS.fetch_add(wait.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        SLEEP_UNTIL.store(
+            now_mono() + wait.as_nanos() as u64,
+            std::sync::atomic::Ordering::Release,
+        );
+        if poll_fds.is_empty() && TIMER_FD.load(std::sync::atomic::Ordering::Relaxed) < 0 {
+            POLLING.store(false, std::sync::atomic::Ordering::Release);
+            let (g2, to) = CV.wait_timeout(g, wait).unwrap();
+            g = g2;
+            if to.timed_out() {
+                TIMEOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            // descriptors to watch: sleep in ppoll on them and the poke
+            // eventfd (pokes made since the loop's top are already counted)
+            drop(g);
+            poll_wait(&poll_fds, wait);
+            g = STATE.lock().unwrap();
+        }
+        SLEEP_UNTIL.store(0, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1034,7 +1208,23 @@ fn ensure_service() {
     }
 }
 
-/// An mk_timer was armed: the service thread recomputes its next deadline.
+/// An mk_timer (or itimer) was armed `due` from now. The service thread
+/// recomputes its next deadline, unless it sleeps and wakes by then anyway
+/// (a display link re-arms its timer every frame).
+pub fn timers_changed_due(due: std::time::Duration) {
+    ensure_service();
+    let until = SLEEP_UNTIL.load(std::sync::atomic::Ordering::Acquire);
+    if until != 0 && until <= now_mono() + due.as_nanos() as u64 {
+        return;
+    }
+    // asleep in ppoll with the timerfd: move the timerfd, no wakeup
+    if until != 0 && POLLING.load(std::sync::atomic::Ordering::Acquire) && timerfd_arm(due) {
+        return;
+    }
+    poke();
+}
+
+/// Something about timers changed: the service thread recomputes.
 pub fn timers_changed() {
     ensure_service();
     poke();
@@ -1049,16 +1239,21 @@ pub fn manager_done() {
 /// A workqueue thread (by its thread port) finished with the events it was given.
 pub fn release_owner(port: u32) {
     let tid = port as i64;
-    with(|s| {
+    let changed = with(|s| {
+        let mut changed = false;
         for kq in s.kqs.values_mut() {
             for n in kq.notes.iter_mut() {
                 if n.owner == tid || n.owner == -1 {
                     n.owner = 0;
+                    changed = true;
                 }
             }
         }
+        changed
     });
-    poke();
+    if changed {
+        poke();
+    }
 }
 
 /// Apply changes to the workqueue kqueue (from WQOPS_THREAD_KEVENT_RETURN).
@@ -1095,7 +1290,11 @@ pub fn is_kq(fd: u64) -> bool {
 }
 
 pub fn close(fd: u64) {
-    with(|s| s.kqs.remove(&(fd as i64)));
+    if let Some(kq) = with(|s| s.kqs.remove(&(fd as i64))) {
+        for n in &kq.notes {
+            watch(n, false);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1203,7 +1402,7 @@ pub fn kevent(n: u64, a: &[u64; 8]) -> Ret {
             if let Some(d) = nd {
                 wait = wait.min(std::time::Duration::from_nanos(d.saturating_sub(now)));
             }
-            if fds {
+            if !fds.is_empty() {
                 wait = wait.min(std::time::Duration::from_millis(5));
             }
             g = CV.wait_timeout(g, wait).unwrap().0;

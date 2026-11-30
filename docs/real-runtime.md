@@ -296,6 +296,32 @@ XNU's KEVENT_PANIC_ON_NON_ENQUEUED_PROCESS. `tests/kernel.rs` stresses all of
 this with `fixtures/sim/stress/wlstress.c` and `wqstress.c`, and soaks an
 animating app for flat memory (`SABLE_SOAK_SECS=600`).
 
+### Kernel conformance
+
+`scripts/kernel-conformance.py` runs the runtime's own command-line tools
+(xmllint, tidy, tab2space, truncate, defaults, notifyutil, df, swift-inspect,
+symbols, atos, ...) with fixed inputs on the real Simulator (`oracle`) and
+under Sable (`sable`), then compares exit status, normalized stdout and
+stderr, and the files each tool left (`diff`). The Simulator's results are in
+`fixtures/conformance/sim.json`; `tests/kernel.rs`
+`runtime_tools_print_what_the_simulator_prints` fails on any new divergence.
+`simctl spawn /usr/bin/X` runs the Mac's own X when macOS has one, so the
+oracle runs the runtime's binaries through a symlink tree.
+
+43 cases, 39 match. The four that differ are known:
+- `notifyutil` and `defaults write` need notifyd and cfprefsd, which Sable
+  does not run yet;
+- libxml2 probes `/etc/xml/catalog`, which exists on a Linux host (the sandbox
+  refuses it) but not on macOS.
+
+Fixed along the way:
+- a path the sandbox refuses but that does not exist reads as ENOENT, not
+  EACCES;
+- `sandbox_check` reports a Simulator process as unsandboxed (`log` refused
+  to run);
+- ATTR_VOL_SPACEUSED is an `off_t` (df reported nothing used, and later
+  volume attributes were shifted).
+
 ### Signals
 
 Darwin signals for guest code follow XNU (`signal.rs`).
