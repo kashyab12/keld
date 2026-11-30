@@ -83,7 +83,11 @@ def frame_art(d, k):
     im = Image.new('RGBA', (W, H), (0, 0, 0, 0))
     g = ImageDraw.Draw(im)
     def rr(x, y, w, h, r, c):
-        g.rounded_rectangle([x * k, y * k, (x + w) * k, (y + h) * k], radius=max(0, r * k), fill=c)
+        # whole pixels, radius below half the short side (PIL inverts its inner rectangles otherwise)
+        x0, y0 = round(x * k), round(y * k)
+        x1, y1 = max(x0 + 2, round((x + w) * k)), max(y0 + 2, round((y + h) * k))
+        rad = max(0, min(int(r * k), (min(x1 - x0, y1 - y0) - 1) // 2))
+        g.rounded_rectangle([x0, y0, x1, y1], radius=rad, fill=c)
     bx, by, bw, bh, br, band = L['bx'], L['by'], L['bw'], L['bh'], L['br'], L['band']
     q = d['h'] / 874
     btn = (0x48, 0x48, 0x4c, 255)
@@ -216,6 +220,8 @@ APPS = [
     {'name': 'UIKitTemplate'},
     {'name': 'SandboxDemo', 'animation': 'small', 'tap': lambda d: (d['w'] / 2 + 50, d['h'] * 449 / 874)},
     {'name': 'UIKitTemplate', 'animation': 'small'},
+    {'name': 'Forecast'},
+    {'name': 'InputLab'},
 ]
 
 
