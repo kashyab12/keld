@@ -825,3 +825,151 @@ fn cli_runs_an_app_and_drives_it() {
         "SABLE_ARM64_DARWIN_OK\n"
     );
 }
+
+#[test]
+fn limits_refusals_and_hints() {
+    let d = start("limits");
+    // A JSON body over 1 MiB is refused, not buffered.
+    let big = format!("{{\"name\":\"{}\"}}", "x".repeat(2 << 20));
+    let r = http::request(
+        &d.addr,
+        "POST",
+        "/v1/devices",
+        "application/json",
+        big.as_bytes(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r.status, 413);
+    // Chunked bodies and malformed request lines are refused.
+    let mut s = std::net::TcpStream::connect(&d.addr).unwrap();
+    s.write_all(b"POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 411"), "{reply}");
+    let mut s = std::net::TcpStream::connect(&d.addr).unwrap();
+    s.write_all(b"GET relative HTTP/1.1\r\n\r\n").unwrap();
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    // Errors say what to do next.
+    let (s, e) = call(
+        &d,
+        "POST",
+        "/v1/devices/nope/tap",
+        Some(Json::obj().set("x", 1).set("y", 1)),
+    );
+    assert_eq!(s, 404);
+    assert!(
+        e.get("error")
+            .unwrap()
+            .str("hint")
+            .unwrap()
+            .contains("sable device ls")
+    );
+    // A large upload (over the in-memory limit) is spooled to disk and installs.
+    let ff = firstframe(&d.home.join("bundles"));
+    let noise: Vec<u8> = (0..3u32 << 20)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+        .collect();
+    let files: Vec<(String, Vec<u8>, u32)> = vec![
+        (
+            "FirstFrame.app/Info.plist".into(),
+            std::fs::read(ff.join("Info.plist")).unwrap(),
+            0o100644,
+        ),
+        (
+            "FirstFrame.app/FirstFrame".into(),
+            std::fs::read(ff.join("FirstFrame")).unwrap(),
+            0o100755,
+        ),
+        ("FirstFrame.app/noise.bin".into(), noise, 0o100644),
+    ];
+    let entries: Vec<(&str, &[u8], u32, bool)> = files
+        .iter()
+        .map(|(n, b, m)| (n.as_str(), b.as_slice(), *m, false))
+        .collect();
+    let zip = sabled::fuzz::make_zip(&entries);
+    assert!(zip.len() > 1 << 20);
+    let dev = ok(
+        &d,
+        "POST",
+        "/v1/devices",
+        Some(Json::obj().set("name", "up")),
+    )
+    .str("id")
+    .unwrap()
+    .to_string();
+    let r = http::request(
+        &d.addr,
+        "POST",
+        &format!("/v1/devices/{dev}/apps"),
+        "application/zip",
+        &zip,
+        None,
+        None,
+    )
+    .unwrap();
+    let status = r.status;
+    let body = String::from_utf8_lossy(&r.body().unwrap()).into_owned();
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        std::fs::read_dir(d.home.join("spool"))
+            .map(|e| e.count())
+            .unwrap_or(0)
+            == 0,
+        "spooled upload removed"
+    );
+    // A zip that tries to escape is refused with the reason.
+    let evil = sabled::fuzz::make_zip(&[("../../escape", b"x", 0o100644, false)]);
+    let r = http::request(
+        &d.addr,
+        "POST",
+        &format!("/v1/devices/{dev}/apps"),
+        "application/zip",
+        &evil,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r.status, 400);
+    assert!(String::from_utf8_lossy(&r.body().unwrap()).contains("escapes"));
+}
+
+#[test]
+fn demo_and_bind_policy() {
+    let home = scratch("bind");
+    let r = Command::new(BIN)
+        .args(["daemon", "--listen", "0.0.0.0:0"])
+        .env("SABLE_HOME", &home)
+        .env_remove("SABLE_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(r.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&r.stderr)
+            .contains("refusing to listen on 0.0.0.0:0 without a bearer token")
+    );
+    let r = Command::new(BIN)
+        .args(["daemon", "--listen", "0.0.0.0:0", "--token", "short"])
+        .env("SABLE_HOME", &home)
+        .env_remove("SABLE_TOKEN")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&r.stderr).contains("too short"));
+    let _ = std::fs::remove_dir_all(&home);
+
+    let d = start("demo");
+    let r = Command::new(BIN)
+        .args(["demo", "--json"])
+        .env("SABLE_HOME", &d.home)
+        .env("SABLE_ADDR", &d.addr)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v = Json::parse(&String::from_utf8_lossy(&r.stdout)).unwrap();
+    let dev = v.get("device").unwrap().str("id").unwrap().to_string();
+    screen_is(&d, &dev, RED);
+}

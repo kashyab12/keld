@@ -4,7 +4,32 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 
-pub const MAX_BODY: usize = 2 << 30;
+/// Limits on what a client may send. Everything beyond them is refused with a
+/// 4xx status before it costs memory or a thread for long.
+pub mod limits {
+    /// Request line and each header line, including CRLF.
+    pub const LINE: usize = 8 * 1024;
+    pub const HEADERS: usize = 64;
+    pub const HEADER_BYTES: usize = 32 * 1024;
+    /// Request line plus headers must arrive within this time.
+    pub const HEADER_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+    /// Bodies held in memory (JSON, MCP).
+    pub const BODY: usize = 1 << 20;
+    /// App uploads (`.zip`/`.ipa` bodies) are spooled to disk up to this size.
+    pub const UPLOAD: u64 = 4 << 30;
+}
+
+#[derive(Debug)]
+pub struct HttpError {
+    pub status: u16,
+    pub message: String,
+}
+fn bad(status: u16, message: impl Into<String>) -> HttpError {
+    HttpError {
+        status,
+        message: message.into(),
+    }
+}
 
 pub struct Request {
     pub method: String,
@@ -12,6 +37,18 @@ pub struct Request {
     pub query: BTreeMap<String, String>,
     pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
+    /// A large upload, spooled to this file (removed when the request drops).
+    pub body_file: Option<std::path::PathBuf>,
+    /// The peer connected over loopback (only loopback peers may name paths
+    /// on the daemon's host).
+    pub local_peer: bool,
+}
+impl Drop for Request {
+    fn drop(&mut self) {
+        if let Some(f) = &self.body_file {
+            let _ = std::fs::remove_file(f);
+        }
+    }
 }
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -59,56 +96,162 @@ pub fn percent_encode(s: &str) -> String {
     out
 }
 
-pub fn read_request(stream: &TcpStream) -> Result<Request, String> {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .by_ref()
-        .take(8192)
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    let mut parts = line.split_whitespace();
-    let method = parts.next().ok_or("empty request")?.to_string();
-    let target = parts.next().ok_or("no request target")?.to_string();
+fn read_line<R: BufRead>(r: &mut R, what: &str) -> Result<String, HttpError> {
+    let mut buf = Vec::new();
+    r.take(limits::LINE as u64 + 1)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| bad(408, format!("reading {what}: {e}")))?;
+    if buf.len() > limits::LINE {
+        return Err(bad(
+            431,
+            format!("{what} longer than {} bytes", limits::LINE),
+        ));
+    }
+    if !buf.ends_with(b"\n") {
+        return Err(bad(400, format!("connection closed inside {what}")));
+    }
+    buf.pop();
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    String::from_utf8(buf).map_err(|_| bad(400, format!("{what} is not UTF-8")))
+}
+
+fn is_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Parse a request head (and an in-memory body) from `r`. `spool` is where a
+/// large upload body goes; without it, bodies over `limits::BODY` are refused.
+pub fn parse_request<R: BufRead>(
+    r: &mut R,
+    spool: Option<&std::path::Path>,
+    deadline: Option<std::time::Instant>,
+) -> Result<Request, HttpError> {
+    let late = || deadline.is_some_and(|d| std::time::Instant::now() > d);
+    let line = read_line(r, "request line")?;
+    let mut parts = line.split(' ');
+    let (method, target, version) = (parts.next(), parts.next(), parts.next());
+    let (Some(method), Some(target), Some(version), None) = (method, target, version, parts.next())
+    else {
+        return Err(bad(400, "malformed request line"));
+    };
+    if !is_token(method) || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(bad(400, "malformed method"));
+    }
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(bad(505, "only HTTP/1.0 and HTTP/1.1 are supported"));
+    }
+    if !target.starts_with('/') || target.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return Err(bad(400, "request target must be an absolute path"));
+    }
     let mut headers = BTreeMap::new();
-    for _ in 0..100 {
-        let mut h = String::new();
-        reader
-            .by_ref()
-            .take(8192)
-            .read_line(&mut h)
-            .map_err(|e| e.to_string())?;
-        let h = h.trim_end();
+    let mut total = line.len();
+    loop {
+        if late() {
+            return Err(bad(408, "request headers took too long"));
+        }
+        let h = read_line(r, "header")?;
         if h.is_empty() {
             break;
         }
-        if let Some((k, v)) = h.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        total += h.len();
+        if headers.len() >= limits::HEADERS || total > limits::HEADER_BYTES {
+            return Err(bad(431, "too many or too large headers"));
         }
+        if h.starts_with([' ', '\t']) {
+            return Err(bad(400, "folded headers are not accepted"));
+        }
+        let (k, v) = h
+            .split_once(':')
+            .ok_or_else(|| bad(400, "header without a colon"))?;
+        if !is_token(k) {
+            return Err(bad(400, "malformed header name"));
+        }
+        let k = k.to_ascii_lowercase();
+        let v = v.trim().to_string();
+        if headers.contains_key(&k)
+            && matches!(
+                k.as_str(),
+                "content-length" | "authorization" | "host" | "content-type"
+            )
+        {
+            return Err(bad(400, format!("duplicate {k} header")));
+        }
+        headers.insert(k, v);
     }
-    let (path, query_text) = target.split_once('?').unwrap_or((&target, ""));
+    if headers.contains_key("transfer-encoding") {
+        return Err(bad(
+            411,
+            "chunked request bodies are not accepted: send Content-Length",
+        ));
+    }
+    let (path, query_text) = target.split_once('?').unwrap_or((target, ""));
     let mut query = BTreeMap::new();
-    for pair in query_text.split('&').filter(|p| !p.is_empty()) {
+    for pair in query_text.split('&').filter(|p| !p.is_empty()).take(64) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         query.insert(percent_decode(k), percent_decode(v));
     }
-    let length: usize = headers
-        .get("content-length")
-        .map(|v| v.parse().map_err(|_| "bad Content-Length"))
-        .transpose()?
-        .unwrap_or(0);
-    if length > MAX_BODY {
-        return Err("request body too large".into());
-    }
-    let mut body = vec![0u8; length];
-    reader.read_exact(&mut body).map_err(|e| e.to_string())?;
-    Ok(Request {
-        method,
+    let length: u64 = match headers.get("content-length") {
+        None => 0,
+        Some(v) if !v.is_empty() && v.len() <= 19 && v.bytes().all(|b| b.is_ascii_digit()) => {
+            v.parse().map_err(|_| bad(400, "bad Content-Length"))?
+        }
+        Some(_) => return Err(bad(400, "bad Content-Length")),
+    };
+    let mut req = Request {
+        method: method.to_string(),
         path: path.to_string(),
         query,
         headers,
-        body,
-    })
+        body: Vec::new(),
+        body_file: None,
+        local_peer: false,
+    };
+    if length as usize <= limits::BODY && length <= limits::BODY as u64 {
+        let mut body = vec![0u8; length as usize];
+        r.read_exact(&mut body)
+            .map_err(|e| bad(400, format!("reading the body: {e}")))?;
+        req.body = body;
+    } else {
+        let Some(dir) = spool else {
+            return Err(bad(
+                413,
+                format!("request body over {} bytes", limits::BODY),
+            ));
+        };
+        if length > limits::UPLOAD {
+            return Err(bad(413, format!("upload over {} bytes", limits::UPLOAD)));
+        }
+        std::fs::create_dir_all(dir).map_err(|e| bad(500, e.to_string()))?;
+        let file = dir.join(format!("upload-{}", crate::store::random_hex(8)));
+        let mut out = std::fs::File::create(&file).map_err(|e| bad(500, e.to_string()))?;
+        req.body_file = Some(file);
+        let copied = std::io::copy(&mut r.take(length), &mut out)
+            .map_err(|e| bad(400, format!("reading the upload: {e}")))?;
+        if copied != length {
+            return Err(bad(400, "connection closed inside the upload"));
+        }
+    }
+    Ok(req)
+}
+
+/// Read one request from a client socket with the header deadline applied.
+pub fn read_request(
+    stream: &TcpStream,
+    spool: Option<&std::path::Path>,
+) -> Result<Request, HttpError> {
+    let _ = stream.set_read_timeout(Some(limits::HEADER_TIME));
+    let mut reader = BufReader::new(stream);
+    let deadline = std::time::Instant::now() + limits::HEADER_TIME;
+    let mut req = parse_request(&mut reader, spool, Some(deadline))?;
+    req.local_peer = stream
+        .peer_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+    Ok(req)
 }
 
 pub fn reason(status: u16) -> &'static str {
@@ -119,6 +262,13 @@ pub fn reason(status: u16) -> &'static str {
         202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
+        403 => "Forbidden",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        505 => "HTTP Version Not Supported",
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",

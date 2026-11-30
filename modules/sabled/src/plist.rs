@@ -2,9 +2,19 @@
 //! write a binary plist (dicts, arrays, ASCII/UTF-16 strings, bools, integers).
 //! Data and dates are read as strings (base64 and ISO text).
 use crate::json::Json;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
+/// Limits: input size, nesting depth, and values produced (binary plists can
+/// share references, so a small file could otherwise expand exponentially).
+pub const MAX_BYTES: usize = 16 << 20;
+pub const MAX_DEPTH: usize = 32;
+pub const MAX_NODES: usize = 200_000;
+
 pub fn parse(data: &[u8]) -> Result<Json, String> {
+    if data.len() > MAX_BYTES {
+        return Err(format!("plist is over {MAX_BYTES} bytes"));
+    }
     if data.starts_with(b"bplist00") {
         Binary::new(data)?.root()
     } else {
@@ -15,6 +25,8 @@ pub fn parse(data: &[u8]) -> Result<Json, String> {
 }
 
 struct Binary<'a> {
+    nodes: Cell<usize>,
+    out: Cell<usize>,
     data: &'a [u8],
     offsets: Vec<usize>,
     refsize: usize,
@@ -47,6 +59,8 @@ impl<'a> Binary<'a> {
             .map(|i| be(&data[table + i * offsize..table + (i + 1) * offsize]) as usize)
             .collect();
         Ok(Self {
+            nodes: Cell::new(0),
+            out: Cell::new(0),
             data,
             offsets,
             refsize,
@@ -83,11 +97,39 @@ impl<'a> Binary<'a> {
             return Err("binary plist length is not an integer".into());
         }
         let n = 1usize << (m & 0xf);
-        Ok((self.uint(at + 2, n)? as usize, at + 2 + n))
+        if n > 8 {
+            return Err("binary plist length is too wide".into());
+        }
+        let len = self.uint(at + 2, n)?;
+        if len > self.data.len() as u64 {
+            return Err("binary plist length runs past the file".into());
+        }
+        Ok((len as usize, at + 2 + n))
+    }
+    /// Charge `bytes` of produced text against the output budget.
+    fn spend(&self, bytes: usize) -> Result<(), String> {
+        self.out.set(self.out.get() + bytes);
+        if self.out.get() > 4 * MAX_BYTES {
+            return Err("binary plist expands to too much text".into());
+        }
+        Ok(())
+    }
+    fn reference(&self, start: usize, i: usize) -> Result<usize, String> {
+        let at = i
+            .checked_mul(self.refsize)
+            .and_then(|o| o.checked_add(start))
+            .ok_or("binary plist reference overflow")?;
+        Ok(self.uint(at, self.refsize)? as usize)
     }
     fn object(&self, index: usize, depth: usize) -> Result<Json, String> {
-        if depth > 32 {
+        if depth > MAX_DEPTH {
             return Err("binary plist nests too deeply".into());
+        }
+        self.nodes.set(self.nodes.get() + 1);
+        if self.nodes.get() > MAX_NODES {
+            return Err(format!(
+                "binary plist expands to more than {MAX_NODES} values"
+            ));
         }
         let at = *self
             .offsets
@@ -121,15 +163,21 @@ impl<'a> Binary<'a> {
             }
             0x4 => {
                 let (len, start) = self.length(at, low)?;
+                self.spend(len * 2)?;
                 Json::Str(crate::codec::base64(self.slice(start, len)?))
             }
             0x5 => {
                 let (len, start) = self.length(at, low)?;
+                self.spend(len)?;
                 Json::Str(String::from_utf8_lossy(self.slice(start, len)?).into_owned())
             }
             0x6 => {
                 let (len, start) = self.length(at, low)?;
-                let b = self.slice(start, len * 2)?;
+                self.spend(len * 3)?;
+                let b = self.slice(
+                    start,
+                    len.checked_mul(2).ok_or("binary plist length overflow")?,
+                )?;
                 let units: Vec<u16> = b
                     .chunks(2)
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -140,7 +188,7 @@ impl<'a> Binary<'a> {
                 let (len, start) = self.length(at, low)?;
                 let mut items = Vec::new();
                 for i in 0..len {
-                    let r = self.uint(start + i * self.refsize, self.refsize)? as usize;
+                    let r = self.reference(start, i)?;
                     items.push(self.object(r, depth + 1)?);
                 }
                 Json::Arr(items)
@@ -149,8 +197,8 @@ impl<'a> Binary<'a> {
                 let (len, start) = self.length(at, low)?;
                 let mut map = BTreeMap::new();
                 for i in 0..len {
-                    let k = self.uint(start + i * self.refsize, self.refsize)? as usize;
-                    let v = self.uint(start + (len + i) * self.refsize, self.refsize)? as usize;
+                    let k = self.reference(start, i)?;
+                    let v = self.reference(start, len + i)?;
                     let key = match self.object(k, depth + 1)? {
                         Json::Str(s) => s,
                         _ => return Err("binary plist dict key is not a string".into()),
@@ -167,10 +215,11 @@ impl<'a> Binary<'a> {
 struct Xml<'a> {
     s: &'a str,
     i: usize,
+    nodes: usize,
 }
 impl<'a> Xml<'a> {
     fn new(s: &'a str) -> Self {
-        Self { s, i: 0 }
+        Self { s, i: 0, nodes: 0 }
     }
     fn rest(&self) -> &'a str {
         &self.s[self.i..]
@@ -217,8 +266,12 @@ impl<'a> Xml<'a> {
         self.value(first, 0)
     }
     fn value(&mut self, tag: &str, depth: usize) -> Result<Json, String> {
-        if depth > 32 {
+        if depth > MAX_DEPTH {
             return Err("XML plist nests too deeply".into());
+        }
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err(format!("XML plist has more than {MAX_NODES} values"));
         }
         let tag = tag.trim();
         Ok(match tag {

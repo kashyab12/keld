@@ -13,7 +13,8 @@ pub const USAGE: &str = "\
 sable: run iOS simulator apps on this host
 
 Quick start:
-  sable run FirstFrame.app            create/boot a device, install, launch
+  sable demo                          run the bundled example app (FirstFrame)
+  sable run MyApp.app                 create/boot a device, install, launch (.app, .zip, .ipa)
   sable screenshot shot.png           the screen, in points
   sable tap 100 400                   touch at (x, y) in points
   sable logs -f                       the app's output
@@ -43,6 +44,7 @@ Engine commands (inspect, run FILE ENGINE, bench, sim) are unchanged: see the Sa
 Exit status: 0 ok, 1 error, 2 usage, 3 not supported by this runtime yet.";
 
 const PRODUCT: &[&str] = &[
+    "demo",
     "runtime",
     "runtimes",
     "device",
@@ -280,11 +282,12 @@ impl Client {
                 "license_not_accepted" => "license_not_accepted",
                 _ => "error",
             };
-            return Err(ApiError::new(
-                status,
-                code,
-                e.str("message").unwrap_or(&text).to_string(),
-            ));
+            let mut err =
+                ApiError::new(status, code, e.str("message").unwrap_or(&text).to_string());
+            if let Some(h) = e.str("hint") {
+                err = err.hint(h);
+            }
+            return Err(err);
         }
         Ok(v)
     }
@@ -315,12 +318,17 @@ fn device_id(c: &Client, o: &Opts) -> Result<String, ApiError> {
     };
     match pick.as_slice() {
         [one] => Ok(one.str("id").unwrap_or("").to_string()),
-        [] => Err(ApiError::not_found(
-            "no devices yet: `sable run My.app` or `sable device create`",
-        )),
-        _ => Err(ApiError::invalid(
-            "several devices exist: pass --device NAME",
-        )),
+        [] => Err(ApiError::not_found("no devices yet")
+            .hint("start one: `sable demo` runs the example app; `sable run My.app` runs yours")),
+        many => Err(
+            ApiError::invalid("several devices exist: say which one").hint(format!(
+                "pass --device NAME (or set SABLE_DEVICE); devices: {}",
+                many.iter()
+                    .filter_map(|d| d.str("name"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        ),
     }
 }
 
@@ -392,7 +400,7 @@ pub fn run_app(app: &Path, device: Option<&str>, engine: Option<&str>, json: boo
             if json {
                 println!("{}", e.json().pretty());
             } else {
-                eprintln!("sable: {}: {}", e.code, e.message);
+                eprintln!("sable: {e}");
             }
             if e.code == "not_supported" { 3 } else { 1 }
         }
@@ -421,6 +429,29 @@ fn run_summary(v: &Json, addr: &str) -> String {
         d.get("screen").and_then(|s| s.num("height")).unwrap_or(0.0),
     ));
     s
+}
+
+/// The bundled FirstFrame.app: installed under share/sable/examples, or
+/// assembled from this source tree's committed SDK-free build.
+pub fn demo_app(paths: &Paths) -> Result<PathBuf, ApiError> {
+    if let Some(dir) = store::examples_dir() {
+        let app = dir.join("FirstFrame.app");
+        if app.join("Info.plist").is_file() {
+            return Ok(app);
+        }
+    }
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sable/fixtures");
+    let exe = fixtures.join("bin/firstframe/FirstFrame-Os-llvm");
+    let plist = fixtures.join("apps/FirstFrame/Info.bplist");
+    if !exe.is_file() || !plist.is_file() {
+        return Err(ApiError::not_found("the example app is not installed with this sable")
+            .hint("reinstall with scripts/install.sh, which puts it in share/sable/examples, or pass your own: `sable run My.app`"));
+    }
+    let app = paths.home.join("examples/FirstFrame.app");
+    std::fs::create_dir_all(&app).map_err(ApiError::internal)?;
+    std::fs::copy(&plist, app.join("Info.plist")).map_err(ApiError::internal)?;
+    std::fs::copy(&exe, app.join("FirstFrame")).map_err(ApiError::internal)?;
+    Ok(app)
 }
 
 /// `sable help`: the core usage plus every extension's lines.
@@ -454,7 +485,7 @@ pub fn dispatch(args: &[String]) -> i32 {
             if o.json {
                 println!("{}", e.json().pretty());
             } else {
-                eprintln!("sable: {}: {}", e.code, e.message);
+                eprintln!("sable: {e}");
             }
             if e.code == "not_supported" { 3 } else { 1 }
         }
@@ -525,7 +556,8 @@ fn run(o: &Opts) -> Result<(), Fail> {
                         listen,
                         token: o.flags.get("token").cloned(),
                     },
-                )?;
+                )
+                .map_err(|e| ApiError::new(1, "daemon_not_started", e))?;
                 Ok(())
             }
         },
@@ -809,8 +841,26 @@ fn run(o: &Opts) -> Result<(), Fail> {
             }
             Ok(())
         }
+        "demo" => {
+            let app = demo_app(&paths)?;
+            let (v, addr) = run_app_json(
+                &paths,
+                &app,
+                o.device.as_deref(),
+                o.flags.get("engine").map(String::as_str),
+            )?;
+            out(o, &v, |v| {
+                format!(
+                    "{}\n\nFirstFrame is red. Tap the left half for blue, the right half for green:\n  sable tap 100 400 && sable screenshot left.png\n  sable tap 300 400 && sable screenshot right.png",
+                    run_summary(v, &addr)
+                )
+            });
+            Ok(())
+        }
         "run" => {
-            let path = arg(o, 1, "app path (.app, .zip or .ipa)")?;
+            let path = o.pos.get(1).ok_or_else(|| {
+                Fail::Usage("missing the app path (.app, .zip or .ipa); `sable demo` runs the bundled example".into())
+            })?;
             let (v, addr) = run_app_json(
                 &paths,
                 Path::new(path),

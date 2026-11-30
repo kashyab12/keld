@@ -191,6 +191,28 @@ pub fn host_json() -> Json {
 
 /// Copy a tree, preserving symlinks and permissions. `skip` filters top-level names.
 pub fn copy_tree(src: &Path, dst: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<u64, String> {
+    copy_tree_with(src, dst, skip, None)
+}
+
+/// Like [`copy_tree`], but paths this user may not read are recorded in
+/// `unreadable` and skipped instead of failing the copy (an Apple runtime holds
+/// a few root-only directories under private/var that apps never need).
+pub fn copy_tree_lenient(
+    src: &Path,
+    dst: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    unreadable: &mut Vec<PathBuf>,
+) -> Result<u64, String> {
+    copy_tree_with(src, dst, skip, Some(unreadable))
+}
+
+fn copy_tree_with(
+    src: &Path,
+    dst: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    mut unreadable: Option<&mut Vec<PathBuf>>,
+) -> Result<u64, String> {
+    let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
     let mut bytes = 0u64;
     let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
     if meta.file_type().is_symlink() {
@@ -198,18 +220,36 @@ pub fn copy_tree(src: &Path, dst: &Path, skip: &dyn Fn(&Path) -> bool) -> Result
         let _ = std::fs::remove_file(dst);
         std::os::unix::fs::symlink(target, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     } else if meta.is_dir() {
+        let entries = match std::fs::read_dir(src) {
+            Ok(e) => e,
+            Err(e) if denied(&e) && unreadable.is_some() => {
+                unreadable.as_mut().unwrap().push(src.to_path_buf());
+                return Ok(0);
+            }
+            Err(e) => return Err(format!("{}: {e}", src.display())),
+        };
         std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-        for entry in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
             if skip(&path) {
                 continue;
             }
-            bytes += copy_tree(&path, &dst.join(entry.file_name()), skip)?;
+            bytes += copy_tree_with(
+                &path,
+                &dst.join(entry.file_name()),
+                skip,
+                unreadable.as_deref_mut(),
+            )?;
         }
     } else {
-        bytes += std::fs::copy(src, dst)
-            .map_err(|e| format!("{} -> {}: {e}", src.display(), dst.display()))?;
+        match std::fs::copy(src, dst) {
+            Ok(n) => bytes += n,
+            Err(e) if denied(&e) && unreadable.is_some() => {
+                unreadable.as_mut().unwrap().push(src.to_path_buf());
+            }
+            Err(e) => return Err(format!("{} -> {}: {e}", src.display(), dst.display())),
+        }
     }
     Ok(bytes)
 }

@@ -56,6 +56,11 @@ pub fn handle_message(d: &Arc<Daemon>, text: &str) -> Option<String> {
         Err(e) => return Some(rpc_error(&Json::Null, -32700, &e).to_string()),
     };
     if let Json::Arr(batch) = &msg {
+        if batch.len() > 32 {
+            return Some(
+                rpc_error(&Json::Null, -32600, "batches are limited to 32 messages").to_string(),
+            );
+        }
         let replies: Vec<Json> = batch.iter().filter_map(|m| handle_one(d, m)).collect();
         return (!replies.is_empty()).then(|| Json::Arr(replies).to_string());
     }
@@ -107,10 +112,7 @@ fn handle_one(d: &Arc<Daemon>, msg: &Json) -> Option<Json> {
                     .set("content", Json::Arr(content))
                     .set("isError", false),
                 Err(e) => Json::obj()
-                    .set(
-                        "content",
-                        Json::Arr(vec![text_item(&format!("{}: {}", e.code, e.message))]),
-                    )
+                    .set("content", Json::Arr(vec![text_item(&e.to_string())]))
                     .set("isError", true),
             }
         }

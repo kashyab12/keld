@@ -16,7 +16,8 @@ in through `sabled::ext`. See [cli.md](cli.md).
   you pass to `tap`.
 - **Devices** are addressed by id or name: `/v1/devices/phone-1/...`.
 - **Errors** look like `{"error": {"code", "message", "status"}}`. Codes:
-  `invalid_argument` (400), `unauthorized` (401), `not_found` (404),
+  `invalid_argument` / `bad_request` (400), `unauthorized` (401),
+  `forbidden` (403), `not_found` (404), `too_large` (413), `missing_tool` (412),
   `conflict` / `no_app` / `no_frame` / `runtime_not_ready` (409),
   `license_not_accepted` (412), `app_failed` (422, with the engine's last log
   lines), `not_supported` (501), `internal` (500).
@@ -25,10 +26,18 @@ in through `sabled::ext`. See [cli.md](cli.md).
   covers every later import, of a runtime or an SDK.
 - **`not_supported`** means the operation is defined but this device's runtime
   cannot do it yet. Retrying will not help. See [support-matrix.md](support-matrix.md).
-- **Auth.** On loopback no token is needed. On any other address every route
-  except `/v1/health` needs `Authorization: Bearer $SABLE_TOKEN`, or `?token=`
-  for `<img>` and WebSocket clients. Without `SABLE_TOKEN` the daemon writes a
-  random token to `$SABLE_HOME/token`.
+- **Auth.** On loopback no token is needed. On any other address the daemon
+  will not start without one: set `SABLE_TOKEN` (16+ characters), or pass
+  `--token generate` to write a random one to `$SABLE_HOME/token`. Every
+  route except `/v1/health` then needs `Authorization: Bearer TOKEN`, or
+  `?token=` for `<img>` and WebSocket clients.
+- **Host paths.** Requests that name a file on the daemon's host (`path` in an
+  install, a runtime import, `/v1/run`) are accepted only from loopback peers.
+  Remote clients upload a `.zip` or `.ipa` body instead.
+- **Limits.** JSON bodies are capped at 1 MiB, uploads at 4 GiB (spooled to
+  disk), and headers at 64 and 32 KiB. Chunked request bodies are refused: send
+  `Content-Length`. The full table is in [security.md](security.md).
+- **Hints.** Every error carries a `hint` saying what to do next.
 
 ## Routes
 

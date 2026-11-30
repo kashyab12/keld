@@ -6,8 +6,13 @@ at the end, working on Sable's code.
 
 ## Driving apps
 
+If `sable` is not installed, install it with
+`curl -fsSL https://raw.githubusercontent.com/kashyab12/keld/main/scripts/install.sh | sh`.
+`sable demo` then runs the bundled example app in one command.
+
 Connect over MCP (`sable mcp` on stdio, or `POST http://127.0.0.1:7480/mcp`) or
-use the `sable` CLI. Both start the daemon when it isn't running.
+use the `sable` CLI. Both start the daemon when it isn't running. CLI commands
+take `--json` for machine-readable output.
 
 Loop:
 
@@ -29,6 +34,18 @@ Conventions:
   `open_url` all return it. `list_phones` shows each phone's `capabilities`.
 - **`app_failed`** carries the engine's last log lines. Usually the app uses
   something the runtime lacks. Read them before you relaunch.
+
+Debugging: every error has a stable `code`, a `message` saying what failed and
+why, and a `hint` naming the next step. The CLI prints the hint on its own
+`hint:` line, and MCP puts it in the tool error's text. CLI exit status: 0 ok,
+1 error, 2 usage, 3 not supported.
+
+1. `get_logs` (CLI: `sable logs`) shows the app's stdout and stderr, the
+   engine's last word and Sable's `[sabled] launch` / `exited` lines.
+2. `list_phones` (CLI: `sable device ls --json`) shows whether the app is
+   running, its frame count and exit status, and what the phone can do.
+3. `frames_presented` / `settled` on a tap say whether the app redrew. A tap
+   that presents no frame means the app is not handling input.
 
 Runtimes: the built-in `sable-profile` runs apps written against Sable's
 UIKit subset (the example is FirstFrame: red screen, tap left for blue, tap

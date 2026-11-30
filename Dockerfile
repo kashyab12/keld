@@ -5,9 +5,9 @@
 # files. To use Apple's real iOS runtime, mount it or import it at first start
 # (see docs/deploy.md); never bake an imported runtime into an image you share.
 #
-#   docker build -t sable .
-#   docker run --rm -p 127.0.0.1:7480:7480 -e SABLE_TOKEN=dev sable
-#   docker exec <ctr> sable run /usr/local/share/sable/examples/FirstFrame.app
+#   docker build -t sable https://github.com/kashyab12/keld.git
+#   docker run -d --name sable -p 127.0.0.1:7480:7480 sable
+#   docker exec sable sable demo
 ARG RUST_VERSION=1.93.1
 FROM rust:${RUST_VERSION}-bookworm AS build
 WORKDIR /src
@@ -23,6 +23,9 @@ RUN cargo build --release --locked -p sable \
  && cp modules/sable/fixtures/bin/firstframe/FirstFrame-Os-llvm /out/share/sable/examples/FirstFrame.app/FirstFrame
 
 FROM debian:bookworm-slim
+# xz is the one tool a .xip import needs (Sable reads xar, pbzx and cpio itself).
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends xz-utils \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/bin/ /usr/local/bin/
 COPY --from=build /out/share/ /usr/local/share/
 RUN useradd --uid 10001 --create-home --home-dir /home/sable sable \
@@ -33,6 +36,7 @@ ENV SABLE_HOME=/data \
     SABLE_PROFILE_DIR=/usr/local/share/sable/profile
 VOLUME /data
 EXPOSE 7480
-# Beyond loopback sabled requires a bearer token: set SABLE_TOKEN, or read the
-# generated one from /data/token.
-CMD ["sabled", "--listen", "0.0.0.0:7480"]
+# Beyond loopback sabled refuses to start without a bearer token. By default it
+# generates one into /data/token (`docker exec sable cat /data/token`); the CLI
+# inside the container reads it from there. Set SABLE_TOKEN to choose your own.
+CMD ["sabled", "--listen", "0.0.0.0:7480", "--token", "generate"]

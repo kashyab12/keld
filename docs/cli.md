@@ -48,8 +48,14 @@ imported SDK or the host as a process. Do not add it as a crate.
 - Flags: `-d/--device NAME_OR_ID` (or `SABLE_DEVICE`), `--json` (one JSON
   document on stdout), `SABLE_HOME`, `SABLE_ADDR`, `SABLE_TOKEN`.
 - Exit status: 0 ok, 1 error, 2 usage, 3 not supported.
-- Errors are `sabled::error::ApiError`: a stable `code` plus a message. Use
-  `not_supported` (501) for anything defined but not working yet. Never fake it.
+- Errors are `sabled::error::ApiError`: a stable `code`, a message saying what
+  failed and why, and `.hint("...")` with the next step. Codes without a
+  specific hint get the default in `error::default_hint`. The CLI prints
+  `hint:` lines, and MCP and HTTP include the hint. Use `not_supported` (501)
+  for anything defined but not working yet. Never fake it.
+- Requests that name a host path (build a project at PATH, import an SDK)
+  should call the daemon's loopback-only rule (`sabled::daemon::local_paths(req)`)
+  when they come over HTTP. Remote clients upload an archive instead.
 - Talk to the daemon with `sabled::cli::Client::connect(&paths, true)`, which
   starts it when needed. Pure local work that may be long (imports, builds) can
   run in the CLI process without the daemon.
@@ -75,9 +81,13 @@ $SABLE_HOME/apple/
 ```
 
 - Gate every import with `apple::require_license(&paths, accept_flag)`.
-- Resolve the user's path with `apple::xcode_app(path, scratch)`: it takes an
-  `Xcode.app`, or a `.xip` that it expands (`xip` on macOS; `xar` + `pbzx` +
-  `cpio` on Linux).
+- For an `Xcode.app` directory, read from it in place (`apple::xcode_app`).
+  For a `.xip`, call `apple::extract_xip(paths, xip, &select)` with a selector
+  that maps archive paths (`Xcode.app/Contents/Developer/...`) to output paths
+  and returns `None` for everything else. Only the selected files are written,
+  so an SDK import writes gigabytes rather than the ~40 GB of a whole Xcode. It
+  needs only `xz` on any OS (Sable reads xar, pbzx and cpio itself) and prints
+  progress. `runtime::runtime_member` is the runtime's selector, as an example.
 - Each asset keeps a `<kind>.json` record with at least `id`, `kind`, `version`,
   `build`, `source`, `mode` (`copy` | `reference`) and `imported_at`.
   `apple::records(dir, "sdk.json")` lists them.
@@ -89,7 +99,7 @@ $SABLE_HOME/apple/
 
 | Command | Owner |
 |---|---|
-| `sable run APP`, `device`, `app`, `tap`, `long-press`, `swipe`, `type`, `key`, `button`, `screenshot`, `stream`, `logs` | sabled |
+| `sable demo`, `sable run APP`, `device`, `app`, `tap`, `long-press`, `swipe`, `type`, `key`, `button`, `screenshot`, `stream`, `logs` | sabled |
 | `sable runtime import\|ls\|rm` | sabled |
 | `sable daemon`, `mcp`, `info` | sabled |
 | `sable sdk import\|ls\|rm` | sable-build |

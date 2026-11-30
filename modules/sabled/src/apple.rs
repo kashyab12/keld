@@ -16,7 +16,6 @@ use crate::error::ApiError;
 use crate::json::Json;
 use crate::store::{self, Paths};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const LICENSE_NOTICE: &str = "\
 Apple's iOS Simulator runtime, iPhoneSimulator SDK, toolchain and the macOS host
@@ -79,49 +78,45 @@ impl Drop for Scratch {
     }
 }
 
-fn which(tool: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
-        .unwrap_or(false)
+/// Expand selected parts of an Xcode `.xip` into a fresh scratch directory
+/// (see [`crate::xip`]): `select` maps an archive path such as
+/// `Xcode.app/Contents/Developer/...` to an output path, or None to skip it.
+/// Progress goes to stderr. Needs only the `xz` tool.
+pub fn extract_xip(
+    paths: &Paths,
+    xip: &Path,
+    select: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Result<(Scratch, crate::xip::Stats), ApiError> {
+    let scratch = Scratch::new(paths)?;
+    let last = std::cell::Cell::new(0u64);
+    let started = std::time::Instant::now();
+    let progress = |done: u64, total: u64| {
+        let pct = done * 100 / total.max(1);
+        if pct >= last.get() + 5 || done == total {
+            last.set(pct);
+            eprintln!(
+                "  {pct:>3}% of {} ({:.0} s)",
+                xip.display(),
+                started.elapsed().as_secs_f64()
+            );
+        }
+    };
+    let stats = crate::xip::expand(xip, &scratch.0, select, &progress).map_err(|e| {
+        if e.contains("needs the xz tool") {
+            ApiError::new(412, "missing_tool", e)
+        } else {
+            ApiError::invalid(format!("{}: {e}", xip.display()))
+        }
+    })?;
+    Ok((scratch, stats))
 }
 
-/// Expand an Xcode .xip into `work`; returns the Xcode .app inside.
-/// macOS uses `xip`; Linux needs `xar`, `pbzx` and `cpio` on PATH.
+/// Expand a whole `.xip` into `work` (every file: tens of GB for Xcode);
+/// prefer [`extract_xip`] with a selector. Returns the Xcode .app inside.
 pub fn expand_xip(xip: &Path, work: &Path) -> Result<PathBuf, ApiError> {
-    std::fs::create_dir_all(work).map_err(ApiError::internal)?;
-    let status = if cfg!(target_os = "macos") {
-        Command::new("xip")
-            .arg("--expand")
-            .arg(xip)
-            .current_dir(work)
-            .status()
-    } else if which("xar") && which("pbzx") && which("cpio") {
-        Command::new("sh")
-            .arg("-c")
-            .arg("xar -xf \"$1\" -C \"$2\" && cd \"$2\" && pbzx -n Content | cpio -i --quiet && rm -f Content Metadata")
-            .arg("sh")
-            .arg(xip)
-            .arg(work)
-            .status()
-    } else {
-        return Err(ApiError::not_supported(
-            "expanding a .xip on Linux needs the xar, pbzx and cpio tools on PATH; or expand it on a Mac and import the Xcode.app",
-        ));
-    };
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            return Err(ApiError::invalid(format!(
-                "expanding {} failed: {s}",
-                xip.display()
-            )));
-        }
-        Err(e) => {
-            return Err(ApiError::internal(format!(
-                "running the .xip expander: {e}"
-            )));
-        }
-    }
+    let all = |p: &str| Some(PathBuf::from(p));
+    crate::xip::expand(xip, work, &all, &|_, _| {})
+        .map_err(|e| ApiError::invalid(format!("{}: {e}", xip.display())))?;
     std::fs::read_dir(work)
         .map_err(ApiError::internal)?
         .flatten()
@@ -131,7 +126,8 @@ pub fn expand_xip(xip: &Path, work: &Path) -> Result<PathBuf, ApiError> {
 }
 
 /// The Xcode.app a user pointed at: an Xcode .app directory, or a .xip
-/// (expanded into `work`). None when `path` is neither.
+/// (fully expanded into `work`; importers should use [`extract_xip`] with a
+/// selector instead). None when `path` is neither.
 pub fn xcode_app(path: &Path, work: &Path) -> Result<Option<PathBuf>, ApiError> {
     if path.extension().is_some_and(|e| e == "xip") {
         return expand_xip(path, work).map(Some);
