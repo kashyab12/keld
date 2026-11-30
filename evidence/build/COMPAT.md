@@ -8,8 +8,8 @@ branch, iOS 27.2 SDK). Candidates for the runtime-compatibility corpus; each has
 | App | Revision | Licence | Setup | `sable build` | What stops it |
 |---|---|---|---|---|---|
 | [IceCubesApp](https://github.com/Dimillian/IceCubesApp) (SwiftUI, 20+ local and remote packages, SwiftData, async/await) | 98098b9c4b59 | AGPL-3.0 | `cp IceCubesApp.xcconfig.template IceCubesApp.xcconfig` | **builds** (76 s, one system-color warning) | the build run exposed a missing SwiftData app group. With per-phone app groups, the same revision now loads server details and public conversations. [Runtime results](../../docs/support-matrix.md#app-compatibility) |
-| [NetNewsWire](https://github.com/Ranchero-Software/NetNewsWire) (UIKit, ObjC + Swift, 15 local packages, dynamic library products) | 43964754dcab | MIT | `buildscripts/gyb.py` generates `SecretKey.swift` | compiles the three-column storyboard and decodes the grayscale color | the symbol compiler reports no paths for the Regular-M glyph in `markAllAsRead2.svg`. The build stops before launch. |
-| [mastodon-ios](https://github.com/mastodon/mastodon-ios) (UIKit, Core Data, Combine) | f3dc8d37ad81 | GPL-3.0 | - | **builds** (209 s, two intent-related extensions skipped) | exits before the first frame while looking up `Theme/system/navigation.bar.background`. The full catalog contains the qualified name, but Apple’s `assetutil` rejects its rendition index (638 entries in a page with capacity 510). |
+| [NetNewsWire](https://github.com/Ranchero-Software/NetNewsWire) (UIKit, ObjC + Swift, 15 local packages, dynamic library products) | 43964754dcab | MIT | `buildscripts/gyb.py` generates `SecretKey.swift` | **builds** (49.73 s, four system-color warnings) | exits 133 before the first frame in WebKit’s `API::createExtension` while compiling a content rule list. |
+| [mastodon-ios](https://github.com/mastodon/mastodon-ios) (UIKit, Core Data, Combine) | f3dc8d37ad81 | GPL-3.0 | - | **builds** (182.24 s, two intent-related extensions skipped) | exits 139 before the first frame. BacklightServices tries to encode a display reference during UIKit motion-effect setup, and the XPC string path faults on a null pointer. |
 | [wikipedia-ios](https://github.com/wikimedia/wikipedia-ios) (UIKit, Core Data, binary xcframework) | 18bc98d389ea | MIT | `scripts/setup_bundle_id ci` | builds `WMFData`, including the generated `CDPage` | `WMFComponents` requires `TipKitMacros.ParameterMacro` |
 | [pocket-casts-ios](https://github.com/Automattic/pocket-casts-ios) (UIKit + SwiftUI, Firebase binary frameworks) | ddee3e46be32 | MPL-2.0 | - | passes package compilation | the watch target lists two missing generated files, `DerivedSources/ApiCredentials.swift` and `podcasts/Strings+Generated.swift` |
 | [DuckDuckGo iOS](https://github.com/duckduckgo/iOS) | 7b3f6010d27a | Apache-2.0 | - | resolve | lottie-spm's manifest: `#if os(Linux) #error("Linux is currently not supported")`; manifests are evaluated on the build host |
@@ -60,6 +60,50 @@ their original group hierarchy. UIKit loaded each catalog on Apple's iOS 27.2 Si
 | NetNewsWire, `fullScreenBackgroundColor` | Opaque white in both. Xcode retains the system color in extended gray. Sable writes a fixed sRGB white. | Both return gamma 2.2 gray with white 0 and alpha 1. |
 
 The largest component difference after conversion to sRGB was 1.1 × 10⁻⁸.
-The complete Mastodon catalog from the built app failed the separate `assetutil --info`
+In the earlier `c56bb81` run, the complete Mastodon catalog from the built app failed the separate `assetutil --info`
 check on the size of its `RENDITIONS` page. NetNewsWire's build stopped while compiling
 its symbol set, so neither full app supplied a first frame.
+
+## Complete catalogs on iOS 27.2
+
+The Linux image built both apps with paged BOM indexes and the NetNewsWire symbol-layout
+fix. Xcode 27.2’s `assetutil --info` read the catalogs from the built apps. UIKit loaded
+the same files on an iPhone 17 Pro simulator.
+
+| Complete catalog | Result |
+|---|---|
+| Mastodon package | 638 renditions, including two 319-entry rendition leaves. Tree traversal verified keys, separators and sibling links. UIKit found all 97 named colors in both appearances, all 31 symbols and 47 of 49 images. The navigation bar color matched Xcode in both appearances. |
+| NetNewsWire app | 140 renditions. UIKit found `markAllAsRead` as a symbol. At the default size and five explicit configurations, size, baseline and alignment insets matched Xcode. In the six 288 × 288 alpha masks, weighted overlap ranged from 99.62% to 99.999%. |
+
+Mastodon still has catalog differences. UIKit returned nil for `Asset/emptyStateMastodon`
+and `Asset/donationThankYou`. The dark `Colors/accent` value differed. Point sizes
+matched Xcode for 45 of 49 images and none of the 31 symbols under the default lookup.
+The Xcode reference had 750 renditions.
+
+Earlier dependency test runs failed an existing assertion that expected `COLR` immediately
+after the CSI header. The corrected test checks the on-disk `RLOC` tag after the two tagged
+values. The combined AssetKit suite passed all 46 tests.
+
+## Launches of the Linux-built apps
+
+The final Linux arm64 image used builder commit `0fa0006`, SDK 27.2 (24B8118) and
+fresh derived-data directories. The compatibility host ran the unedited products on
+an iPhone 17 Pro profile with the imported iOS 27.2 runtime (24B8117). On the same
+runtime a second signed app read the first app’s shared file and suite preference (42).
+
+- **Mastodon** passed the navigation-color lookup once Sable filled in the bundle
+  identifier missing from SwiftPM’s localization-only plist. The launch then faulted at
+  address zero (exit 139). The stack runs through UIKit’s motion-effect engine,
+  `-[BLSDisplayReference encodeWithXPCDictionary:]`, `xpc_dictionary_set_string`,
+  `xpc_string_create` and `strdup`. The build omitted MastodonIntent and WidgetExtension
+  because their generated intent types were unavailable.
+- **NetNewsWire** stopped in WebKit’s `API::createExtension + 332` (SIGTRAP, exit 133)
+  during `ContentRuleListStore::compileContentRuleListFile`. The log also records
+  `sandbox_extension_issue_file` returning 78 for the app and WebKit GPU directories.
+
+Both device records reported zero frames. No app interaction was possible. Stack symbols
+were resolved with Apple’s matching simulator shared cache. The launch binary on
+`graviton-clean-compat` was `/lab/target/release/sable`, SHA-256
+`567e547ec7cbcdb0df3e7db20da14a42a7a666999f35249f0d6489dde58aad47`.
+The build, launch and runtime logs are under `/lab/fb-color-18e6/out/mastodon-final/`
+and `/lab/fb-color-18e6/out/nnw-final/` on that host.
