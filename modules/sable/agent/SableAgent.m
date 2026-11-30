@@ -363,6 +363,18 @@ static CGRect sable_exclusion_area(void) {
         return r;
     }
     SableDevice d = sable_device();
+    if (!d.island && !d.home_button && !d.pad) {
+        // a notch: SpringBoard's rectangles for each sensor-bar class (the
+        // device type's profile.plist), measured in the Simulator (iOS 27.2):
+        // 01 iPhone 11 and XR, 02 X, XS and 11 Pro, 03-05 iPhone 12 to 16e
+        const char *cp = getenv("SIMULATOR_CAPABILITIES");
+        NSString *profile = cp ? [[@(cp) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"profile.plist"] : nil;
+        NSString *bar = profile ? [NSDictionary dictionaryWithContentsOfFile:profile][@"sensorBarImage"] : nil;
+        CGSize sz = [bar hasSuffix:@"_01"] ? CGSizeMake(227, 32) : [bar hasSuffix:@"_02"] ? CGSizeMake(209, 30) : CGSizeMake(161.33333333333334, 33.666666666666664);
+        if (bar || sable_portrait_insets().top > 20) r = CGRectMake((d.pw / d.scale - sz.width) / 2, 0, sz.width, sz.height);
+        sable_log([NSString stringWithFormat:@"exclusion area %@ (notch, %@)", NSStringFromCGRect(r), bar ?: @"no sensor bar class"]);
+        return r;
+    }
     if (!d.island) return r;
     dlopen("/System/Library/PrivateFrameworks/SpringBoardUIServices.framework/SpringBoardUIServices", RTLD_LAZY);
     Class c = objc_getClass("SBUISystemApertureLayoutMetrics");
@@ -1491,8 +1503,8 @@ static BOOL sable_band_setup(struct sable_band *b, size_t w, size_t h) {
 // for the screen (a split bar around the Dynamic Island, the classic one on
 // home-button phones, the iPad's) from the display's exclusion area; the
 // data (time, battery, Wi-Fi, cellular) is what the Simulator shows by
-// default. SABLE_STATUS_BAR=0 turns it off. SABLE_STATUS_TIME fixes the
-// clock ("9:41"); SABLE_STATUS_BATTERY (percent), SABLE_STATUS_CHARGING=1,
+// default, with the clock at 9:41 (SABLE_STATUS_TIME="H:MM", or "live").
+// SABLE_STATUS_BAR=0 turns it off. SABLE_STATUS_BATTERY (percent), SABLE_STATUS_CHARGING=1,
 // SABLE_STATUS_WIFI (bars, 0 none) and SABLE_STATUS_CELLULAR=0 (no
 // "no service" dots) change the rest.
 // It follows the app: hidden when the app hides it (and on phones in
@@ -1509,10 +1521,17 @@ static id sable_entry(const char *cls, NSDictionary *values) {
 // The clock, as the status bar's long time ("9:41 AM": home-button phones,
 // iPads) and short time ("9:41": the split bar beside the island). AM/PM
 // follow a narrow no-break space (U+202F), as Apple's formatters write it.
+// The clock is 9:41 unless SABLE_STATUS_TIME says otherwise ("live": the
+// time of day), as `simctl status_bar override` pins the Simulator's: frames
+// and screenshots stay the same from one minute to the next.
+static BOOL sable_clock_live(void) {
+    const char *t = getenv("SABLE_STATUS_TIME");
+    return t && !strcmp(t, "live");
+}
 static NSString *sable_clock(void) {
     NSString *t;
-    if (getenv("SABLE_STATUS_TIME")) {
-        t = @(getenv("SABLE_STATUS_TIME"));
+    if (!sable_clock_live()) {
+        t = getenv("SABLE_STATUS_TIME") && *getenv("SABLE_STATUS_TIME") ? @(getenv("SABLE_STATUS_TIME")) : @"9:41";
         if ([t rangeOfString:@"M"].location == NSNotFound) t = [t stringByAppendingString:@" AM"];
     } else {
         static NSDateFormatter *f;
@@ -1630,7 +1649,7 @@ static void sable_status_bar_setup(UIWindow *win) {
     [CATransaction flush];
     sable_status_bar = sb;
     sable_log([NSString stringWithFormat:@"status bar: %@ %@", NSStringFromCGRect(sb.frame), MSG(id)(sb, sel_registerName("visualProvider"))]);
-    if (!getenv("SABLE_STATUS_TIME")) {
+    if (sable_clock_live()) {
         // a frame when the minute changes, for the clock
         double now = CFAbsoluteTimeGetCurrent();
         CFRunLoopTimerRef t = CFRunLoopTimerCreateWithHandler(NULL, (floor(now / 60) + 1) * 60 + 0.05, 60, 0, 0, ^(CFRunLoopTimerRef timer) {

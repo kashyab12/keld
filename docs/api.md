@@ -69,6 +69,7 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `POST /v1/devices/{d}/type` | `{"text"}`: printable ASCII, tab, newline (US layout) | as tap, plus `characters` |
 | `POST /v1/devices/{d}/key` | `{"key"}`: return, delete, escape, tab, space, up, down, left, right, forward_delete, or one character | as tap |
 | `POST /v1/devices/{d}/button` | `{"button"}`: home, lock (volume: `not_supported`) | as tap |
+| `POST /v1/devices/{d}/status_bar` | `{"time"?, "battery"?, "charging"?, "wifi"?, "cellular"?, "clear"?}` | real runtime: the status bar the phone shows, like `simctl status_bar override`, from the app's next launch. `time` is "H:MM" (default "9:41") or "live" (the clock); `battery` 0-100 (default 100), `wifi` bars 0-3 (default 3), `charging` and `cellular` (the "no service" dots or "Carrier", default true) booleans; `clear` drops the settings. Stored with the phone (`status_bar` in its record) |
 | `POST /v1/devices/{d}/rotate` | `{"orientation"}` | real runtime: `portrait`, `landscape_left` (the device turned left), `landscape_right`, `portrait_upside_down`; landscape frames are wider than tall and points follow them. `not_supported` under sable-profile |
 | `POST /v1/devices/{d}/open_url` | | `not_supported` on every runtime today |
 | `GET /v1/devices/{d}/screenshot` | `format=png` (default), `jpeg`, `raw` (BGRA8), `json` (base64); `quality=`; the look options below | image; headers `X-Sable-Frame`, `X-Sable-Width`, `X-Sable-Height`, `X-Sable-Screen-Rect` (`x y w h` of the screen in the image, in points) |

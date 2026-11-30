@@ -156,6 +156,36 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
     }
 }
 
+/// The agent's status bar settings (SABLE_STATUS_*) from a phone's record.
+fn status_bar_env(record: &Json) -> Vec<(String, String)> {
+    let Some(sb) = record.get("status_bar") else {
+        return Vec::new();
+    };
+    let mut v = Vec::new();
+    if let Some(t) = sb.str("time") {
+        v.push(("SABLE_STATUS_TIME", t.to_string()));
+    }
+    for (k, e) in [
+        ("battery", "SABLE_STATUS_BATTERY"),
+        ("wifi", "SABLE_STATUS_WIFI"),
+    ] {
+        if let Some(n) = sb.num(k) {
+            v.push((e, (n as i64).to_string()));
+        }
+    }
+    for (k, e) in [
+        ("charging", "SABLE_STATUS_CHARGING"),
+        ("cellular", "SABLE_STATUS_CELLULAR"),
+    ] {
+        if let Some(b) = sb.bool(k) {
+            v.push((e, if b { "1" } else { "0" }.to_string()));
+        }
+    }
+    v.into_iter()
+        .map(|(k, val)| (format!("SIMCTL_CHILD_{k}"), val))
+        .collect()
+}
+
 fn require(caps: &Json, op: &str) -> Result<(), ApiError> {
     let c = caps.get(op).cloned().unwrap_or(Json::Null);
     if c.bool("supported") == Some(true) {
@@ -709,6 +739,57 @@ impl Daemon {
         Ok(j)
     }
 
+    /// The status bar a real-runtime phone shows, as `simctl status_bar
+    /// override` sets the Simulator's: `time` ("9:41", the default, or "live"
+    /// for the clock), `battery` (0-100), `charging`, `wifi` (bars 0-3) and
+    /// `cellular` (the "no service" dots or "Carrier"); `clear` drops the
+    /// overrides. Applied from the app's next launch.
+    pub fn set_status_bar(&self, id: &str, b: &Json) -> Result<Json, ApiError> {
+        let mut devices = self.devices.lock().unwrap();
+        let d = devices
+            .get_mut(id)
+            .ok_or_else(|| ApiError::not_found(format!("no device {id}")))?;
+        let mut sb = if b.bool("clear") == Some(true) {
+            Json::obj()
+        } else {
+            d.record
+                .get("status_bar")
+                .cloned()
+                .unwrap_or_else(Json::obj)
+        };
+        if let Json::Obj(map) = b {
+            for (k, v) in map {
+                match (k.as_str(), v) {
+                    ("clear", Json::Bool(_)) => {}
+                    ("time", Json::Str(t))
+                        if t == "live"
+                            || (!t.is_empty()
+                                && t.len() <= 16
+                                && t.chars().all(|c| c.is_ascii_graphic() || c == ' ')) =>
+                    {
+                        sb = sb.set("time", t.as_str())
+                    }
+                    ("battery", Json::Num(n)) if (0.0..=100.0).contains(n) => {
+                        sb = sb.set("battery", n.round())
+                    }
+                    ("wifi", Json::Num(n)) if (0.0..=3.0).contains(n) => {
+                        sb = sb.set("wifi", n.round())
+                    }
+                    ("charging" | "cellular", Json::Bool(x)) => sb = sb.set(k, *x),
+                    _ => {
+                        return Err(ApiError::invalid(format!(
+                            "status_bar: bad {k}: time is \"H:MM\" or \"live\", battery 0-100, wifi 0-3, charging and cellular true or false"
+                        )));
+                    }
+                }
+            }
+        }
+        d.record = d.record.clone().set("status_bar", sb);
+        store::write_json(&self.paths.device(id).join("device.json"), &d.record)
+            .map_err(ApiError::internal)?;
+        Ok(self.device_json(d))
+    }
+
     /// Render scale for a real-runtime device: 3 (the device's own, default)
     /// or 1 (points: about 6x less CPU per frame).
     pub fn set_device_scale(&self, id: &str, scale: f64) -> Result<Json, ApiError> {
@@ -1044,6 +1125,8 @@ impl Daemon {
                     .collect()
             })
             .unwrap_or_default();
+        let mut type_env = type_env;
+        type_env.extend(status_bar_env(record));
         let ring_path = ring_path(id, seq, run_dir);
         let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
             agent: a,
@@ -2616,6 +2699,7 @@ fn route(
                 ("GET", []) => ok(d.get_device(id)?),
                 ("DELETE", []) => ok(d.delete_device(id)?),
                 ("POST", ["boot"]) => ok(d.boot(id)?),
+                ("POST", ["status_bar"]) => ok(d.set_status_bar(id, &body_json(req)?)?),
                 ("POST", ["shutdown"]) => ok(d.shutdown(id)?),
                 ("GET", ["apps"]) => ok(d.list_apps(id)?),
                 ("POST", ["apps"]) => {
@@ -3172,3 +3256,35 @@ fn ring_path(id: &str, seq: impl std::fmt::Display, run_dir: &Path) -> PathBuf {
 }
 
 const DASHBOARD: &str = include_str!("dashboard.html");
+
+#[cfg(test)]
+mod status_bar_tests {
+    use super::*;
+
+    #[test]
+    fn status_bar_settings_become_the_agents_environment() {
+        assert!(status_bar_env(&Json::obj()).is_empty());
+        let rec = Json::obj().set(
+            "status_bar",
+            Json::obj()
+                .set("time", "live")
+                .set("battery", 42.0)
+                .set("wifi", 1.0)
+                .set("charging", true)
+                .set("cellular", false),
+        );
+        let mut env = status_bar_env(&rec);
+        env.sort();
+        let want: Vec<(String, String)> = [
+            ("SABLE_STATUS_BATTERY", "42"),
+            ("SABLE_STATUS_CELLULAR", "0"),
+            ("SABLE_STATUS_CHARGING", "1"),
+            ("SABLE_STATUS_TIME", "live"),
+            ("SABLE_STATUS_WIFI", "1"),
+        ]
+        .iter()
+        .map(|(k, v)| (format!("SIMCTL_CHILD_{k}"), v.to_string()))
+        .collect();
+        assert_eq!(env, want);
+    }
+}

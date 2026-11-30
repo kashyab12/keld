@@ -746,12 +746,21 @@ built on) in the app process, on top of the key window's layers:
 
 - UIKit picks the layout for the screen: `DynamicSplit` around the island,
   `LegacyPhone` on home-button phones, `RoundedPad` on iPads.
-- The data is what the Simulator shows by default: the clock, a full battery,
-  three Wi-Fi bars, four "no service" dots beside the island and "Carrier" on
-  home-button phones, and the date on iPads. `SABLE_STATUS_TIME` fixes the
-  clock; `SABLE_STATUS_BATTERY`, `SABLE_STATUS_CHARGING`, `SABLE_STATUS_WIFI`,
-  `SABLE_STATUS_CELLULAR=0` and `SABLE_STATUS_DATE` change the rest;
-  `SABLE_STATUS_BAR=0` turns it off.
+- The data is fixed, as `simctl status_bar override` fixes the Simulator's:
+  the clock at 9:41, a full battery, three Wi-Fi bars, four "no service" dots
+  beside the island and "Carrier" on home-button phones, and the date on
+  iPads. Frames and screenshots are then the same from one minute to the
+  next, which tests and frame comparisons rely on (the zygote and host-library
+  comparisons check whole frames). `SABLE_STATUS_TIME=live` shows the time of
+  day; `SABLE_STATUS_TIME`, `SABLE_STATUS_BATTERY`, `SABLE_STATUS_CHARGING`,
+  `SABLE_STATUS_WIFI`, `SABLE_STATUS_CELLULAR=0` and `SABLE_STATUS_DATE`
+  change it; `SABLE_STATUS_BAR=0` turns it off. Through sabled each phone has
+  its own (`POST /v1/devices/{d}/status_bar`, from the app's next launch).
+- Notched iPhones (no island) get SpringBoard's notch as their exclusion
+  area, from the device type's sensor-bar class (measured in the Simulator:
+  227×32 pt for iPhone 11 and XR, 209×30 for X, XS and 11 Pro, 161.33×33.67
+  for iPhone 12 to 16e). UIKit then lays the bar out split around it, as the
+  Simulator does (iPhone 11: `Split828`, status bar ink matched 66.2%).
 - SpringBoard's iOS 27 battery is the solid body UIKit draws in percentage
   mode, without the number: the agent asks for percentage mode and hides the
   number.

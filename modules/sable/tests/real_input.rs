@@ -492,7 +492,7 @@ fn real_runtime_rotates_end_to_end() {
     let (pw, ph) = screen_size(&d, &dev);
     assert!(pw < ph, "a phone starts in portrait: {pw}x{ph}");
     // the status bar (UIKit's, drawn by the agent as SpringBoard would): the
-    // clock left of the island is dark text on SandboxDemo's white
+    // clock, left of the island or notch, is dark text on SandboxDemo's white
     let (w, _, raw) = shot(&d, &dev, "format=raw");
     let dark = |raw: &[u8], w: i64, (x0, y0, x1, y1): (i64, i64, i64, i64)| {
         (y0..y1)
@@ -503,8 +503,12 @@ fn real_runtime_rotates_end_to_end() {
             })
             .count()
     };
-    let clock = (pw / 8, 14, pw * 3 / 8, 42);
-    assert!(dark(&raw, w, clock) > 30, "no status bar clock in portrait");
+    let clock = (pw / 20, 4, pw * 9 / 20, 44);
+    let ink = dark(&raw, w, clock);
+    assert!(
+        ink > 30,
+        "no status bar clock in portrait ({ink} dark pixels)"
+    );
     for side in ["landscape_left", "landscape_right"] {
         ok(
             &d,
@@ -564,4 +568,53 @@ fn real_runtime_rotates_end_to_end() {
     );
     let (w, h, _) = shot(&d, &dev, "format=raw");
     assert_eq!((w, h), (pw, ph), "back in portrait: {w}x{h}");
+
+    // the clock is 9:41 by default; a phone's status bar can be set, as with
+    // `simctl status_bar override`, from its app's next launch
+    let set = ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/status_bar"),
+        Some(Json::obj().set("time", "12:08")),
+    );
+    assert_eq!(
+        set.get("status_bar").and_then(|s| s.str("time")),
+        Some("12:08"),
+        "{}",
+        set.pretty()
+    );
+    let (s, _) = call(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/status_bar"),
+        Some(Json::obj().set("battery", 150.0)),
+    );
+    assert_eq!(s, 400, "a battery level over 100 is refused");
+    ok(
+        &d,
+        "POST",
+        "/v1/run",
+        Some(
+            Json::obj()
+                .set("path", e.apps.join("SandboxDemo.app").display().to_string())
+                .set("device", dev.as_str()),
+        ),
+    );
+    let (w2, _, again) = shot(&d, &dev, "format=raw");
+    let pick = |raw: &[u8], w: i64| -> Vec<u8> {
+        let (x0, y0, x1, y1) = clock;
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let i = ((y * w + x) * 4) as usize;
+                raw[i..i + 3].to_vec()
+            })
+            .collect()
+    };
+    assert!(dark(&again, w2, clock) > 30, "no clock after the override");
+    assert_ne!(
+        pick(&raw, w),
+        pick(&again, w2),
+        "the clock did not change to 12:08"
+    );
 }
