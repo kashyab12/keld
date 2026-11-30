@@ -596,6 +596,9 @@ def main():
     sn = sub.add_parser('snapshot')
     sn.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
     sn.add_argument('target', choices=['graviton', 'x86', 'metal'])
+    ss = sub.add_parser('simsweep', help='mac: the Simulator sweep alone, each N under a hard timeout')
+    ss.add_argument('--ns', default='1,2,4,6,8,10,12,14,16')
+    ss.add_argument('--timeout', type=int, default=1800, help='seconds per N')
     ap_ = sub.add_parser('apps')
     ap_.add_argument('--ref', default='main')
     ap_.add_argument('--target', choices=LINUX, help='copy to this box only (default: every Linux box that is up)')
@@ -626,6 +629,10 @@ def main():
                 down_linux(t)
         if o.target == 'all':
             down_mac(o)
+    elif o.op == 'simsweep':
+        sys.path.insert(0, str(Path(__file__).parent))
+        import mac
+        mac.sim_sweep(o, sys.modules[__name__])
     elif o.op in ('bar', 'video', 'apps'):
         import importlib
         sys.path.insert(0, str(Path(__file__).parent))
