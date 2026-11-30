@@ -963,6 +963,12 @@ fn csops(a: &[u64; 8], by_token: bool) -> Ret {
                 blob.extend_from_slice(e);
                 put_blob(&blob)
             }
+            5 => {
+                // CS_OPS_CDHASH
+                let n = (size as usize).min(20);
+                wr_bytes(addr, &p.identity.cdhash[..n]);
+                Ret::Ok(0)
+            }
             11 if !p.identity.identifier.is_empty() => {
                 put_blob(&super::codesign::identity_blob(&p.identity.identifier))
             }
@@ -981,7 +987,9 @@ fn csops(a: &[u64; 8], by_token: bool) -> Ret {
             Ret::Ok(0)
         }
         5 => {
-            wr_bytes(addr, &vec![0u8; size.min(20) as usize]);
+            // CS_OPS_CDHASH: the main executable's CodeDirectory hash
+            let n = (size as usize).min(20);
+            wr_bytes(addr, &super::codesign::own().cdhash[..n]);
             Ret::Ok(0)
         }
         7 => entitlements_blob(addr, size),

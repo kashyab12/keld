@@ -13,6 +13,8 @@ pub struct Identity {
     pub identifier: String,
     /// the entitlements plist (XML), empty when there are none
     pub entitlements: Vec<u8>,
+    /// the CodeDirectory hash (SHA-256, truncated to 20 bytes)
+    pub cdhash: [u8; 20],
 }
 
 fn u32le(b: &[u8], o: usize) -> Option<u32> {
@@ -93,7 +95,19 @@ pub fn parse(file: &[u8]) -> Identity {
                         };
                         let bo = bo as usize;
                         match (ty, u32be(sb, bo)) {
-                            (0, Some(0xfade_0c02)) if id.identifier.is_empty() => {
+                            (0 | 0x1000..=0x1004, Some(0xfade_0c02)) => {
+                                // a CodeDirectory (primary or alternate): the
+                                // SHA-256 one (hashType 2) gives the cdhash
+                                let len = u32be(sb, bo + 4).unwrap_or(0) as usize;
+                                if sb.get(bo + 37) == Some(&2) {
+                                    if let Some(cd) = sb.get(bo..bo + len) {
+                                        let h = crate::ui::sha256(cd);
+                                        id.cdhash.copy_from_slice(&h[..20]);
+                                    }
+                                }
+                                if !id.identifier.is_empty() {
+                                    continue;
+                                }
                                 // CodeDirectory: identOffset at +20
                                 if let Some(io) = u32be(sb, bo + 20) {
                                     let start = bo + io as usize;

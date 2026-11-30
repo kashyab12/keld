@@ -19,7 +19,7 @@
 //!
 //! A client says who it is when it connects: the bridge's hello carries the
 //! service name, then (NUL-separated) the phone's data directory, its pid,
-//! its signing identifier and its entitlements. A daemon answers csops and
+//! its signing identifier, its cdhash (hex) and its entitlements. A daemon answers csops and
 //! proc_info about that pid from it (codesign.rs), as XNU answers about a
 //! client from the kernel's record of its signature.
 
@@ -79,8 +79,9 @@ pub fn lookup(name: &str) -> Option<u32> {
     }
     // who is asking (see the module comment)
     let me = super::codesign::own();
+    let cdhash: String = me.cdhash.iter().map(|b| format!("{b:02x}")).collect();
     let hello = format!(
-        "{name}\0{}\0{}\0{}\0{}",
+        "{name}\0{}\0{}\0{}\0{cdhash}\0{}",
         std::env::var("SABLE_SIM_HOME").unwrap_or_default(),
         unsafe { sys::getpid() },
         me.identifier,
@@ -107,11 +108,19 @@ static PEERS: Mutex<Vec<Peer>> = Mutex::new(Vec::new());
 
 /// Record the client of `conn` from its hello; returns the service name.
 fn register_peer(conn: u32, hello: &str) -> String {
-    let mut f = hello.splitn(5, '\0');
+    let mut f = hello.splitn(6, '\0');
     let name = f.next().unwrap_or("").to_string();
     let home = f.next().unwrap_or("").to_string();
     let pid = f.next().and_then(|p| p.parse().ok()).unwrap_or(0);
     let identifier = f.next().unwrap_or("").to_string();
+    let hex = f.next().unwrap_or("");
+    let mut cdhash = [0u8; 20];
+    for (k, b) in cdhash.iter_mut().enumerate() {
+        *b = hex
+            .get(k * 2..k * 2 + 2)
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+            .unwrap_or(0);
+    }
     let entitlements = f.next().unwrap_or("").as_bytes().to_vec();
     if pid != 0 {
         let mut v = PEERS.lock().unwrap();
@@ -123,6 +132,7 @@ fn register_peer(conn: u32, hello: &str) -> String {
             identity: super::codesign::Identity {
                 identifier,
                 entitlements,
+                cdhash,
             },
         });
     }
