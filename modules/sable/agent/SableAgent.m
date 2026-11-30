@@ -2039,6 +2039,41 @@ static void sable_probe_mig_routines(void) {
     }
 }
 
+static BOOL sable_bool_no(id self, SEL _cmd) { return NO; }
+
+// Sable's keyboard is a hardware keyboard: keys arrive as HID usage-page 7
+// events (sable_inject_key). Report one as attached, as the Simulator does
+// with the Mac's keyboard connected: UIKit asks -[UIDevice
+// _isHardwareKeyboardAvailable] (backboardd's state; there is no backboardd).
+// Without it a focused text field brings up the software keyboard, which
+// iOS 26 builds inside the app as a window over the bottom of the screen:
+// Sable does not draw it, but it takes the touches there.
+static BOOL sable_bool_yes(id self, SEL _cmd) { return YES; }
+
+static void sable_hardware_keyboard(void) {
+    Method m = class_getInstanceMethod(objc_getClass("UIDevice"), sel_registerName("_isHardwareKeyboardAvailable"));
+    if (m) method_setImplementation(m, (IMP)sable_bool_yes);
+    else sable_log(@"probe: no -[UIDevice _isHardwareKeyboardAvailable]; the software keyboard may appear");
+}
+
+// No dictation runs under Sable (no assistant daemon), so its availability
+// never changes. UIKit's keyboard dock re-asks AssistantServices for it from
+// inside AssistantServices' own availability-changed callback; with no daemon
+// answering, the two feed each other and the main queue never drains (a
+// focused text field froze the app on iOS 26.5, 27.0 and 27.2 once those
+// callbacks were delivered). Say dictation is not functional, and let UIKit
+// ignore the availability-changed callbacks.
+static void sable_ignore_imp(id self, SEL _cmd, id arg) {}
+
+static void sable_no_dictation(void) {
+    int hooked = 0;
+    Method f = class_getClassMethod(objc_getClass("UIDictationController"), sel_registerName("dictationIsFunctional"));
+    if (f) { method_setImplementation(f, (IMP)sable_bool_no); hooked++; }
+    Method a = class_getInstanceMethod(objc_getClass("UIDictationConnection"), sel_registerName("dictationConnnectionDidChangeAvailability:"));
+    if (a) { method_setImplementation(a, (IMP)sable_ignore_imp); hooked++; }
+    if (hooked < 2) sable_log([NSString stringWithFormat:@"probe: dictation hooks found %d of 2", hooked]);
+}
+
 __attribute__((constructor)) static void sable_agent_init(void) {
     sable_log([NSString stringWithFormat:@"loaded at %.0f ms", sable_ms()]);
     sable_trace_getter();
@@ -2055,6 +2090,8 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     // before a fatalError). Xcode's console is a terminal: line-buffer, as there.
     setvbuf(stdout, NULL, _IOLBF, 0);
     sable_probe_mig_routines();
+    sable_no_dictation();
+    sable_hardware_keyboard();
     sable_local_contexts();
     sable_device_context();
     sable_config_display();
