@@ -31,6 +31,7 @@
 #include <mach/mach_time.h>
 #include <malloc/malloc.h>
 #include <pthread.h>
+#include <sys/sysctl.h>
 #include <stdatomic.h>
 
 static id sable_xpc_to_plist(xpc_object_t o);
@@ -1129,8 +1130,27 @@ static void sable_dump_layers_later(void) {
 // _initWithOptions: gets that context instead of a GL/Metal one, renders the
 // window's own CAContext (backdrops, filters and all), and reports the region
 // that changed since the last frame (updateBounds).
-static id sable_car;
-static void *sable_ogl;
+// Rendering is split into horizontal bands, one software CARenderer (with its
+// own CA::OGL::SWContext) per band, all rendering the same display context
+// into their rows of the frame buffer on their own threads: CA's software
+// rasterizer is single-threaded scanline code, and a full 3x frame is 3.2
+// million pixels. SABLE_RENDER_BANDS (default 4) sets the number of bands.
+#define SABLE_MAX_BANDS 16
+struct sable_band {
+    id car;
+    void *ogl;
+    size_t y0, y1;       // rows of the frame buffer it renders this frame
+    double ms;           // last render time
+    dispatch_semaphore_t go, done;
+};
+static struct sable_band sable_bands[SABLE_MAX_BANDS];
+static int sable_nbands;
+static uint8_t *sable_frame_pixels;
+static int sable_bands_used; // in the last frame
+// a band for every this many changed pixels (about 1 ms of rasterizing):
+// small changes stay on one thread
+static const double sable_band_min_pixels = 256 * 1024;
+static id sable_car; // band 0's renderer: set once the renderers exist
 static id sable_display_context;
 static double sable_next_frame = INFINITY; // when the compositor next needs a frame
 static double sable_last_frame;            // start of the last rendered frame
@@ -1145,23 +1165,12 @@ static id sable_window_context(UIWindow *win) {
     }
     return nil;
 }
-static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, double scale) {
+static void *sable_band_main(void *arg);
+static BOOL sable_band_setup(struct sable_band *b, size_t w, size_t h) {
     void *(*ogl_new)(const void *, void *, unsigned) = dlsym(RTLD_DEFAULT, "CARenderOGLNew");
     const void *callbacks = dlsym(RTLD_DEFAULT, "kCARenderSoftwareCallbacks");
-    void (*set_dest)(void *, void *, long, unsigned long, void *, long, int, int, int, int) =
-        dlsym(RTLD_DEFAULT, "CARenderSoftwareSetDestination");
     void (*set_flags)(void *, uint32_t) = dlsym(RTLD_DEFAULT, "CARenderOGLSetFeatureFlags");
     void (*set_cs)(void *, CGColorSpaceRef) = dlsym(RTLD_DEFAULT, "CARenderOGLSetColorSpace");
-    id ctx = sable_window_context(win);
-    if (!ogl_new || !callbacks || !set_dest || !ctx) {
-        @synchronized(objc_getClass("CAContext")) {
-            for (id c in sable_contexts)
-                sable_log([NSString stringWithFormat:@"ca renderer: context %@ id %u layer %@ (window layer %@)", c,
-                           MSG(unsigned)(c, sel_registerName("contextId")), MSG(id)(c, sel_registerName("layer")), win.layer]);
-        }
-        sable_log([NSString stringWithFormat:@"ca renderer: missing pieces (ogl_new %p callbacks %p set_dest %p context %@)", ogl_new, callbacks, set_dest, ctx]);
-        return NO;
-    }
     CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     id r = INIT(id)([objc_getClass("CARenderer") alloc], sel_registerName("_initWithOptions:"),
                     @{@"kCARendererColorSpace" : (__bridge id)srgb});
@@ -1175,7 +1184,27 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     if (set_cs) set_cs(ogl, *(CGColorSpaceRef *)(priv + 72) ?: srgb);
     *(uint16_t *)((char *)octx + 1480) |= (uint16_t)env_double("SABLE_CA_F1480", 4);
     if (set_flags) set_flags(ogl, *(uint32_t *)(priv + 88) | (uint32_t)env_double("SABLE_CA_FEATURES", 3)); // bit 0: top-down rows, bit 1: top-down textures
-    set_dest(ogl, pixels, (long)sable_stride, 32, NULL, 0, 0, 0, (int)w, (int)h);
+    // the destination (rows of the frame buffer) is set for each frame
+    if (b == &sable_bands[0]) MSG(void, id)(r, sel_registerName("setContext:"), sable_display_context);
+    MSG(void, CGRect)(r, sel_registerName("setBounds:"), CGRectMake(0, 0, w, h));
+    b->car = r;
+    b->ogl = ogl;
+    return YES;
+}
+static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, double scale) {
+    void *(*ogl_new)(const void *, void *, unsigned) = dlsym(RTLD_DEFAULT, "CARenderOGLNew");
+    const void *callbacks = dlsym(RTLD_DEFAULT, "kCARenderSoftwareCallbacks");
+    void *set_dest = dlsym(RTLD_DEFAULT, "CARenderSoftwareSetDestination");
+    id ctx = sable_window_context(win);
+    if (!ogl_new || !callbacks || !set_dest || !ctx) {
+        @synchronized(objc_getClass("CAContext")) {
+            for (id c in sable_contexts)
+                sable_log([NSString stringWithFormat:@"ca renderer: context %@ id %u layer %@ (window layer %@)", c,
+                           MSG(unsigned)(c, sel_registerName("contextId")), MSG(id)(c, sel_registerName("layer")), win.layer]);
+        }
+        sable_log([NSString stringWithFormat:@"ca renderer: missing pieces (ogl_new %p callbacks %p set_dest %p context %@)", ogl_new, callbacks, set_dest, ctx]);
+        return NO;
+    }
     // The display's side, as the system compositor does it: our own context
     // whose root scales points to pixels and hosts the app window's context.
     CALayer *root = [CALayer layer];
@@ -1193,37 +1222,126 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     id display = MSG(id)(objc_getClass("CAContext"), sel_registerName("localContext"));
     MSG(void, id)(display, sel_registerName("setLayer:"), root);
     [CATransaction flush];
-    MSG(void, id)(r, sel_registerName("setContext:"), display);
-    MSG(void, CGRect)(r, sel_registerName("setBounds:"), CGRectMake(0, 0, w, h));
     sable_display_context = display;
-    sable_car = r;
-    sable_ogl = ogl;
-    sable_log([NSString stringWithFormat:@"ca renderer: software CARenderer on context %@", ctx]);
+    int ncpu = 1;
+    size_t sz = sizeof ncpu;
+    sysctlbyname("hw.activecpu", &ncpu, &sz, NULL, 0);
+    int n = (int)env_double("SABLE_RENDER_BANDS", 8);
+    if (n > ncpu) n = ncpu;
+    if (n < 1) n = 1;
+    if (n > SABLE_MAX_BANDS) n = SABLE_MAX_BANDS;
+    sable_frame_pixels = pixels;
+    for (int i = 0; i < n; i++) {
+        struct sable_band *b = &sable_bands[i];
+        if (!sable_band_setup(b, w, h)) {
+            if (i == 0) return NO;
+            n = i;
+            break;
+        }
+        if (i > 0) {
+            b->go = dispatch_semaphore_create(0);
+            b->done = dispatch_semaphore_create(0);
+            pthread_t t;
+            pthread_attr_t at;
+            pthread_attr_init(&at);
+            pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INTERACTIVE, 0);
+            pthread_create(&t, &at, sable_band_main, b);
+            pthread_detach(t);
+        }
+    }
+    sable_nbands = n;
+    sable_car = sable_bands[0].car;
+    sable_log([NSString stringWithFormat:@"ca renderer: %d software CARenderer band%s on context %@", n, n == 1 ? "" : "s", ctx]);
     return YES;
 }
-// returns the changed rectangle in points (empty: nothing changed)
+// Band 0's CARenderer builds the frame's CA::Render::Update (only one update
+// may exist at a time: it links the render tree's shared layer nodes into a
+// list through the nodes themselves). Every band renders that same update,
+// which CA::OGL::Renderer::render takes as const, into its own rows: band
+// i > 0 lends it to its own CARenderer (private slot +80) for -render and
+// takes it back before -endFrame, replaying endFrame's context flush.
+static void *sable_update_of(id car) { return *(void **)(*(char **)((char *)(__bridge void *)car + 8) + 80); }
+static void sable_set_update_of(id car, void *u) { *(void **)(*(char **)((char *)(__bridge void *)car + 8) + 80) = u; }
+// A band renders rows [y0, y1): those rows of the frame buffer are its
+// destination, at (0, y0) in the renderer's pixel space, and they are its OGL
+// context's bounds (x, y, w, h as int32 at +0x288). CA::OGL::render fills
+// those from the update only while they are unset, and the software
+// rasterizer clips every polygon to them; the destination alone does not
+// limit the work.
+static void sable_band_target(struct sable_band *b) {
+    static void (*set_dest)(void *, void *, long, unsigned long, void *, long, int, int, int, int);
+    if (!set_dest) set_dest = dlsym(RTLD_DEFAULT, "CARenderSoftwareSetDestination");
+    int bh = (int)(b->y1 - b->y0);
+    set_dest(b->ogl, sable_frame_pixels + b->y0 * sable_stride, (long)sable_stride, 32, NULL, 0, 0, (int)b->y0, (int)sable_w, bh);
+    char *priv = *(char **)((char *)(__bridge void *)b->car + 8);
+    int32_t *bounds = (int32_t *)(*(char **)(priv + 24) + 0x288);
+    bounds[0] = 0;
+    bounds[1] = (int32_t)b->y0;
+    bounds[2] = (int32_t)sable_w;
+    bounds[3] = bh;
+}
+static void sable_band_draw(struct sable_band *b, void *update) {
+    double t0 = CACurrentMediaTime();
+    sable_band_target(b);
+    @autoreleasepool {
+        if (b == &sable_bands[0]) {
+            MSG(void)(b->car, sel_registerName("render"));
+        } else {
+            sable_set_update_of(b->car, update);
+            MSG(void)(b->car, sel_registerName("render"));
+            sable_set_update_of(b->car, NULL);
+            // -[CARenderer endFrame]: the OGL context's end of frame (vtable
+            // slot 63), "flush" unless private flag 0x200 is set
+            char *priv = *(char **)((char *)(__bridge void *)b->car + 8);
+            void *octx = *(void **)(priv + 24);
+            void (*end)(void *, bool) = (*(void (***)(void *, bool))octx)[504 / 8];
+            end(octx, !(*(uint16_t *)(priv + 112) & 0x200));
+        }
+    }
+    b->ms = 1000 * (CACurrentMediaTime() - t0);
+}
+static void *sable_band_main(void *arg) {
+    struct sable_band *b = arg;
+    pthread_setname_np("sable-render-band");
+    for (;;) {
+        dispatch_semaphore_wait(b->go, DISPATCH_TIME_FOREVER);
+        sable_band_draw(b, sable_update_of(sable_bands[0].car));
+        dispatch_semaphore_signal(b->done);
+    }
+    return NULL;
+}
+// returns the changed rectangle in pixels (empty: nothing changed)
 static CGRect sable_car_render(void) {
-    MSG(void, double, void *)(sable_car, sel_registerName("beginFrameAtTime:timeStamp:"), CACurrentMediaTime(), NULL);
-    {
-        static void (*allow)(void *, bool);
-        if (!allow) allow = dlsym(RTLD_DEFAULT, "CARenderUpdateSetAllowsHostedContexts");
-        char *priv = *(char **)((char *)(__bridge void *)sable_car + 8);
-        void *update = *(void **)(priv + 80);
-        if (allow && update) allow(update, true);
-    }
-    CGRect dirty = MSG(CGRect)(sable_car, sel_registerName("updateBounds"));
+    static void (*allow)(void *, bool);
+    static double (*next_time)(void *);
+    if (!allow) allow = dlsym(RTLD_DEFAULT, "CARenderUpdateSetAllowsHostedContexts");
+    if (!next_time) next_time = dlsym(RTLD_DEFAULT, "CARenderUpdateGetNextTime");
+    id car = sable_bands[0].car;
+    MSG(void, double, void *)(car, sel_registerName("beginFrameAtTime:timeStamp:"), CACurrentMediaTime(), NULL);
+    void *update = sable_update_of(car);
+    if (allow && update) allow(update, true);
+    CGRect dirty = MSG(CGRect)(car, sel_registerName("updateBounds"));
     if (!CGRectIsEmpty(dirty)) {
-        MSG(void, CGRect)(sable_car, sel_registerName("addUpdateRect:"), dirty);
-        MSG(void)(sable_car, sel_registerName("render"));
+        MSG(void, CGRect)(car, sel_registerName("addUpdateRect:"), dirty);
+        // the changed rows, split among k bands by area; band 0 draws on
+        // this thread, through its own CARenderer
+        CGRect px = CGRectIntegral(dirty);
+        size_t y0 = (size_t)fmax(0, CGRectGetMinY(px)), y1 = (size_t)fmin(sable_h, CGRectGetMaxY(px));
+        int k = (int)ceil(px.size.width * (y1 - y0) / sable_band_min_pixels);
+        if (k > sable_nbands) k = sable_nbands;
+        if (k > (int)(y1 - y0) / 16) k = (int)(y1 - y0) / 16;
+        if (k < 1) k = 1;
+        for (int i = 0; i < k; i++) {
+            sable_bands[i].y0 = y0 + (y1 - y0) * i / k;
+            sable_bands[i].y1 = y0 + (y1 - y0) * (i + 1) / k;
+        }
+        for (int i = 1; i < k; i++) dispatch_semaphore_signal(sable_bands[i].go);
+        sable_band_draw(&sable_bands[0], update);
+        for (int i = 1; i < k; i++) dispatch_semaphore_wait(sable_bands[i].done, DISPATCH_TIME_FOREVER);
+        sable_bands_used = k;
     }
-    {
-        static double (*next_time)(void *);
-        if (!next_time) next_time = dlsym(RTLD_DEFAULT, "CARenderUpdateGetNextTime");
-        char *priv = *(char **)((char *)(__bridge void *)sable_car + 8);
-        void *update = *(void **)(priv + 80);
-        sable_next_frame = next_time && update ? next_time(update) : INFINITY;
-    }
-    MSG(void)(sable_car, sel_registerName("endFrame"));
+    sable_next_frame = next_time && update ? next_time(update) : INFINITY;
+    MSG(void)(car, sel_registerName("endFrame"));
     return dirty;
 }
 
@@ -1370,6 +1488,20 @@ static void sable_start_test_scroll(void) {
 // Animations run in the compositor, not in the app: while CARenderer says a
 // next frame is due (nextFrameTime), render then, at most at the refresh rate.
 static void sable_render(void);
+// Frame grid slots: slot k is [k - 0.1, k + 0.9) periods, so a wakeup up to a
+// tenth of a period before its tick counts as that tick.
+static double sable_period(void) {
+    static double p;
+    if (!p) p = 1.0 / env_double("SABLE_REFRESH_RATE", 60);
+    return p;
+}
+static long sable_grid_slot(double t) { return (long)floor(t / sable_period() + 0.1); }
+// Input that arrived after the last frame is answered at once, off the grid,
+// once that frame is this old: a tap during an animation does not wait up to
+// a period for the next tick (a variable-refresh display does the same).
+static _Atomic double sable_input_arrived;
+static const double sable_input_min_gap = 0.004;
+static double sable_grid_tick(long slot) { return slot * sable_period(); }
 static void sable_schedule_next_frame(void) {
     static CFRunLoopTimerRef timer;
     // CARenderUpdateGetNextTime can report no next frame for a frame that
@@ -1387,8 +1519,11 @@ static void sable_schedule_next_frame(void) {
         sable_log([NSString stringWithFormat:@"next frame time %f (now %f)", next, CACurrentMediaTime()]);
     if (!(next < 1e30) || next <= 0) return;
     double now = CACurrentMediaTime();
-    // on the display's frame grid: one period after the last frame began
-    double at = fmax(next, sable_last_frame + 1.0 / env_double("SABLE_REFRESH_RATE", 60));
+    // On the display's frame grid (vsync): the first grid tick after the
+    // frame that was last rendered, never one period after it began. Timer
+    // wakeups are a little late; measured from the last frame, each late
+    // wakeup would push every later frame back (60 fps became 50-58).
+    double at = fmax(next, sable_grid_tick(sable_grid_slot(sable_last_frame) + 1));
     if (!timer) {
         timer = CFRunLoopTimerCreateWithHandler(NULL, 1e30, 1e30, 0, 0, ^(CFRunLoopTimerRef t) {
             @autoreleasepool { sable_render(); }
@@ -1447,19 +1582,22 @@ static void sable_render(void) {
             sable_car_setup(win, sable_pixels, sable_w, sable_h, scale);
         }
         if (sable_car) {
-            // at most one frame per display refresh
-            double period = 1.0 / env_double("SABLE_REFRESH_RATE", 60);
-            if (sable_frames && CACurrentMediaTime() - sable_last_frame < period * 0.9) {
-                sable_next_frame = sable_last_frame + period;
+            // at most one frame per display refresh (grid slot)
+            double now = CACurrentMediaTime();
+            BOOL input = sable_input_arrived > sable_last_frame && now - sable_last_frame >= sable_input_min_gap;
+            if (sable_frames && !input && sable_grid_slot(now) <= sable_grid_slot(sable_last_frame)) {
+                sable_next_frame = sable_grid_tick(sable_grid_slot(sable_last_frame) + 1);
                 sable_schedule_next_frame();
                 return;
             }
             double t0 = CACurrentMediaTime();
-            sable_last_frame = t0;
             CGRect dirty = sable_car_render();
+            // only a frame that changed something takes its grid slot
+            if (!CGRectIsEmpty(dirty) || !sable_frames) sable_last_frame = t0;
             double ms = 1000 * (CACurrentMediaTime() - t0);
             if (getenv("SABLE_AGENT_STATS") && !CGRectIsEmpty(dirty)) {
-                sable_log([NSString stringWithFormat:@"ca frame: dirty %@ in %.1f ms", NSStringFromCGRect(dirty), ms]);
+                sable_log([NSString stringWithFormat:@"ca frame: dirty %@ in %.1f ms (%d band%s) at %.4f", NSStringFromCGRect(dirty), ms,
+                           sable_bands_used, sable_bands_used == 1 ? "" : "s", t0]);
                 static double win_start;
                 static unsigned long win_frames;
                 double now = CACurrentMediaTime();
@@ -1860,6 +1998,8 @@ static void sable_after_input(void) {
 
 static void sable_dispatch_input(struct sable_input ev) {
     if (!ev.reserved[0]) ev.reserved[0] = mach_absolute_time();
+    sable_input_arrived = CACurrentMediaTime(); // the render path may answer it off the frame grid
+    if (getenv("SABLE_AGENT_TRACE_INPUT")) sable_log([NSString stringWithFormat:@"input kind %u phase %u at %.4f", ev.kind, ev.phase, (double)sable_input_arrived]);
     if (getenv("SABLE_AGENT_HOST")) sable_after_input();
     dispatch_async(dispatch_get_main_queue(), ^{
         switch (ev.kind) {

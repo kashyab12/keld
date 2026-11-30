@@ -7,12 +7,15 @@ Measures, with the agent's own timings (SABLE_AGENT_STATS=1 logs "ca frame: dirt
   full    SABLE_AGENT_TEST_ANIMATION=full (every frame is a full 3x frame): render ms p50/p99,
           presented fps, and the frame interval spread (jitter)
   small   SABLE_AGENT_TEST_ANIMATION=small: the same for a 60 pt square
-  taps    N idle copies, each tapped on a control that redraws (4 taps/s, 40 taps each):
-          touch-down to the next presented frame, p50/p99 over all copies
+  taps    N copies, each tapped on a control that redraws, 40 taps each, every tap on an idle
+          app (after 150 ms without a frame, at a random phase of the frame grid): touch-down
+          to the next presented frame (the tap's own change), p50/p99 over all copies. The
+          first tap after launch (UIKit's cold paths) is reported apart as first_tap_ms
 Prints one JSON object. Uses bar_remote.App (the same harness as `lab bar`).
 """
 import argparse
 import json
+import random
 import os
 import re
 import statistics
@@ -82,12 +85,30 @@ def taps(a, work, n):
     apps = [B.App(a, a.app_path, work, f'tap{n}-{i}', env_for(a, {})) for i in range(n)]
     up = B.wait_first(apps, a.launch_timeout * max(1, n / 8))
     time.sleep(a.settle)
+    # the first tap after launch runs UIKit's cold paths: reported apart, not in p50/p99
+    c0 = time.monotonic()
+    for x in up:
+        x.tap(*a.tap, hold=0.03)
+    time.sleep(1.0)
+    cold = [l for x in up for l in x.latencies(c0)[:1]]
     t0 = time.monotonic()
 
+    def quiet(x, gap=0.15, limit=1.5):
+        # until the app has presented nothing for `gap` s (the last tap's animations are over)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < limit:
+            with x.lock:
+                last = x.frame_times[-1] if x.frame_times else 0
+            if time.monotonic() - last >= gap:
+                return
+            time.sleep(0.01)
+
     def run(x):
+        rnd = random.Random(id(x))
         for _ in range(a.taps):
+            quiet(x)
+            time.sleep(rnd.uniform(0, 1 / 60))  # any phase of the display's frame grid
             x.tap(*a.tap, hold=0.03)
-            time.sleep(0.25 - 0.03)
     th = [threading.Thread(target=run, args=(x,)) for x in up]
     for t in th:
         t.start()
@@ -103,6 +124,7 @@ def taps(a, work, n):
     for x in apps:
         x.stop()
     return {'n': n, 'launched': len(up), 'taps': a.taps * len(up), 'answered': len(lat),
+            'first_tap_ms': {'p50': pct(cold, 0.5), 'max': pct(cold, 1.0)},
             'p50': pct(lat, 0.5), 'p90': pct(lat, 0.9), 'p99': pct(lat, 0.99), 'max': pct(lat, 1.0),
             'render_ms_p50': pct(fr, 0.5), 'render_ms_p99': pct(fr, 0.99)}
 
