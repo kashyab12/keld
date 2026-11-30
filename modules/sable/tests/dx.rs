@@ -236,7 +236,7 @@ fn firstframe_end_to_end_over_http_mcp_and_websocket() {
     // touch-down to the next presented frame
     assert!(
         tap.num("latency_ms")
-            .is_some_and(|l| l >= 0.0 && l < 10_000.0),
+            .is_some_and(|l| (0.0..10_000.0).contains(&l)),
         "{}",
         tap.pretty()
     );
@@ -257,7 +257,7 @@ fn firstframe_end_to_end_over_http_mcp_and_websocket() {
     assert_eq!(quick.bool("settled"), Some(false), "{}", quick.pretty());
     assert!(quick.num("frames_presented").is_some_and(|n| n >= 1.0));
     assert!(quick.num("latency_ms").is_some());
-    let f2 = screen_is(&d, &dev, BLUE);
+    screen_is(&d, &dev, BLUE);
 
     // Right half with a fresh screenshot in the reply (PNG, points).
     let tap = ok(
