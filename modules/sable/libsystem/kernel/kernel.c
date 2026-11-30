@@ -184,7 +184,26 @@ EXPORT kern_return_t mach_get_times(uint64_t *absolute, uint64_t *continuous,
 
 /* The commpage has no gettimeofday data here; callers fall back to the
  * system call when this reports failure. */
-EXPORT int __commpage_gettimeofday(struct timeval *tv) { (void)tv; return 1; }
+/* The time of day from the commpage's timestamp (0x120: tick, seconds,
+ * 64-bit fraction of a second, fraction per tick, ticks per second): 1 when
+ * the kernel has not published one or it is over a second old, so the caller
+ * makes the system call. */
+uint64_t mach_absolute_time(void);
+EXPORT int __commpage_gettimeofday(struct timeval *tv) {
+  volatile uint64_t *d = (volatile uint64_t *)(COMMPAGE_BASE + 0x120);
+  for (;;) {
+    uint64_t tick = d[0], sec = d[1], frac = d[2], scale = d[3], per_sec = d[4];
+    if (!tick) return 1;
+    uint64_t delta = mach_absolute_time() - tick;
+    if (delta >= per_sec) return 1;
+    if (d[0] != tick) continue; /* updated meanwhile */
+    uint64_t f = frac + delta * scale;
+    if (f < frac) sec++;
+    tv->tv_sec = (long)sec;
+    tv->tv_usec = (int)(((f >> 32) * 1000000ull) >> 32);
+    return 0;
+  }
+}
 
 EXPORT uint64_t _get_cpu_capabilities(void) {
   return *(volatile uint64_t *)COMMPAGE_CPU_CAPABILITIES64;

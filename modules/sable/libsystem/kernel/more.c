@@ -361,7 +361,7 @@ static kern_return_t netname_call(mach_port_t server, int id, const char *name, 
   sable_copy(m.b + off, &NDR_record, 8);
   off += 8;
   size_t n = 0;
-  while (n < 79 && name[n]) n++;
+  while (name && n < 79 && name[n]) n++;
   sable_copy(m.b + off, name, n);
   off += 80;
   m.h.msgh_bits |= MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);

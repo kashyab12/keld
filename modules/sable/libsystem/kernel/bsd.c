@@ -62,8 +62,34 @@ EXPORT int guarded_open_np(const char *path, const uint64_t *guard, unsigned gua
   va_end(ap);
   return (int)ret(sys5(SYS_guarded_open_np, path, guard, guardflags, flags, mode));
 }
+/* the kernel's openat_dprotected_np takes the authentication fd last */
+static long dprotected7(int fd, const char *path, int flags, int cls, int dpflags, int mode, int authfd) {
+  register long x0 __asm__("x0") = fd;
+  register long x1 __asm__("x1") = (long)path;
+  register long x2 __asm__("x2") = flags;
+  register long x3 __asm__("x3") = cls;
+  register long x4 __asm__("x4") = dpflags;
+  register long x5 __asm__("x5") = mode;
+  register long x6 __asm__("x6") = authfd;
+  register long x16 __asm__("x16") = SYS_openat_dprotected_np;
+  long cs;
+  __asm__ volatile("svc #0x80\n\tcset %[cs], cs"
+                   : "+r"(x0), [cs] "=r"(cs)
+                   : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x16)
+                   : "memory", "cc");
+  if (cs) {
+    errno = (int)x0;
+    return -1;
+  }
+  return x0;
+}
+/* an authenticated open never creates */
 EXPORT int openat_authenticated_np(int fd, const char *path, int flags, int authfd) {
-  return (int)ret(sys4(SYS_openat_authenticated_np, fd, path, flags, authfd));
+  if (flags & O_CREAT) {
+    errno = EINVAL;
+    return -1;
+  }
+  return (int)dprotected7(fd, path, flags, -1 /* PROTECTION_CLASS_DEFAULT */, 0x4 /* O_DP_AUTHENTICATE */, 0, authfd);
 }
 EXPORT int shm_open(const char *name, int oflag, ...) {
   va_list ap;
@@ -266,10 +292,23 @@ EXPORT int fs_snapshot_create(int dirfd, const char *name, uint32_t flags) {
 EXPORT int fs_snapshot_delete(int dirfd, const char *name, uint32_t flags) {
   return (int)ret(sys6(SYS_fs_snapshot, 0x02, dirfd, (long)name, 0, 0, flags));
 }
+/* snapshots are listed through getattrlistbulk */
 EXPORT int fs_snapshot_list(int dirfd, struct attrlist *al, void *buf, size_t size, uint32_t flags) {
-  (void)dirfd; (void)al; (void)buf; (void)size; (void)flags;
-  errno = ENOTSUP;
-  return -1;
+  if (flags) {
+    errno = EINVAL;
+    return -1;
+  }
+  return (int)ret(sys5(461 /* getattrlistbulk */, dirfd, al, buf, size, 0x40 /* FSOPT_LIST_SNAPSHOT */));
+}
+
+/* the kernel maps the kdebug typefilter once; this returns its address */
+static void *volatile typefilter;
+EXPORT void *kdebug_typefilter(void) {
+  if (!typefilter) {
+    uint64_t addr = 0, size = 0;
+    if (sys2(177 /* kdebug_typefilter */, &addr, &size).err == 0 && addr) typefilter = (void *)(uintptr_t)addr;
+  }
+  return typefilter;
 }
 
 /* personas: Sable has none */
@@ -699,5 +738,5 @@ EXPORT int openat_dprotected_np(int fd, const char *path, int flags, int cls, in
   va_start(ap, dpflags);
   int mode = mode_arg(flags, ap);
   va_end(ap);
-  return (int)ret(sys6(SYS_openat_dprotected_np, fd, (long)path, flags, cls, dpflags, mode));
+  return (int)dprotected7(fd, path, flags, cls, dpflags, mode, -1 /* AUTH_OPEN_NOAUTHFD */);
 }

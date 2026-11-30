@@ -167,7 +167,7 @@ EXPORT mach_msg_return_t mach_msg_server_once(boolean_t (*demux)(mach_msg_header
   if (kr) { mach_vm_deallocate(mach_task_self_, req, size); return kr; }
   mach_msg_header_t *in = (mach_msg_header_t *)(uintptr_t)req;
   mach_msg_header_t *out = (mach_msg_header_t *)(uintptr_t)rep;
-  mach_msg_return_t mr = mach_msg(in, MACH_RCV_MSG | (options & ~MACH_SEND_MSG), 0,
+  mach_msg_return_t mr = mach_msg(in, MACH_RCV_MSG | (options & 0x0f000000 /* trailer elements */), 0,
                                   (mach_msg_size_t)size, rcv_name, 0, 0);
   if (mr == MACH_MSG_SUCCESS) {
     (void)demux(in, out);

@@ -519,7 +519,6 @@ _guarded_open_dprotected_np bsd 484
 _guarded_writev_np bsd 487
 _host_create_mach_voucher_trap mach 70
 _host_self mach 29
-_kdebug_typefilter bsd 177
 _lio_listio bsd 320
 _lstat64 bsd 340
 _mach_vm_reclaim_update_kernel_accounting mach 63

@@ -352,7 +352,7 @@ static mach_msg_return_t server_loop(boolean_t (*demux)(mach_msg_header_t *, mac
   mach_msg_header_t *in = (void *)(uintptr_t)a, *out = (void *)(uintptr_t)b;
   mach_msg_return_t mr;
   for (;;) {
-    mr = mach_msg(in, MACH_RCV_MSG | (options & 0xff000000), 0, (mach_msg_size_t)size, rcv, 0, 0);
+    mr = mach_msg(in, MACH_RCV_MSG | (options & 0x0f000000), 0, (mach_msg_size_t)size, rcv, 0, 0);
     if (mr != MACH_MSG_SUCCESS) break;
     (void)demux(in, out);
     if (MACH_PORT_VALID(out->msgh_remote_port)) {
