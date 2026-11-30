@@ -273,6 +273,7 @@ static void sable_link_add(id self, SEL _cmd, NSRunLoop *rl, NSRunLoopMode mode)
             ((void (*)(id, SEL, id))objc_msgSend)(s->target, s->selector, weakSelf);
             sable_request_frame();
         });
+    if (st->paused) CFRunLoopTimerSetNextFireDate(t, 1e30);
     CFRunLoopAddTimer(rl.getCFRunLoop, t, (__bridge CFStringRef)mode);
     [st->timers addObject:(__bridge_transfer id)t];
     st->scheduled = self;
@@ -306,7 +307,14 @@ static void sable_link_invalidate(id self, SEL _cmd) {
 
 static void sable_link_remove(id self, SEL _cmd, NSRunLoop *rl, NSRunLoopMode mode) { sable_link_invalidate(self, _cmd); }
 static BOOL sable_link_paused(id self, SEL _cmd) { return sable_link_state(self)->paused; }
-static void sable_link_set_paused(id self, SEL _cmd, BOOL p) { sable_link_state(self)->paused = p; }
+static void sable_link_set_paused(id self, SEL _cmd, BOOL p) {
+    // a paused link must not wake its run loop 60 times a second
+    SableLinkState *st = sable_link_state(self);
+    if (st->paused == p) return;
+    st->paused = p;
+    CFAbsoluteTime next = p ? 1e30 : CFAbsoluteTimeGetCurrent() + st->duration;
+    for (id t in st->timers) CFRunLoopTimerSetNextFireDate((__bridge CFRunLoopTimerRef)t, next);
+}
 static double sable_link_timestamp(id self, SEL _cmd) { return sable_link_state(self)->timestamp; }
 static double sable_link_target_timestamp(id self, SEL _cmd) { return sable_link_state(self)->targetTimestamp; }
 static double sable_link_duration(id self, SEL _cmd) { return sable_link_state(self)->duration; }
@@ -428,14 +436,35 @@ static void sable_render(void) {
                                           kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
         CGColorSpaceRelease(cs);
     }
+    static unsigned long renders;
+    static double render_s, since;
+    double t0 = CACurrentMediaTime();
+    if (getenv("SABLE_AGENT_STATS")) {
+        if (!since) since = t0;
+        if (t0 - since >= 10) {
+            sable_log([NSString stringWithFormat:@"stats: %lu renders, %lu frames presented, %.1f ms per render, %.0f%% of a core rendering",
+                       renders, sable_frames, renders ? 1000 * render_s / renders : 0, 100 * render_s / (t0 - since)]);
+            renders = 0;
+            render_s = 0;
+            since = t0;
+        }
+    }
+    renders++;
     memset(sable_pixels, 0, sable_w * sable_h * 4);
     CGContextSaveGState(sable_ctx);
     // UIKit's coordinate system: origin top-left, points scaled to pixels
     CGContextTranslateCTM(sable_ctx, 0, sable_h);
     CGContextScaleCTM(sable_ctx, scale, -scale);
+    // An explicit transaction: rendering must not leave an implicit one open
+    // (CoreAnimation would wake the run loop to commit it, and the next
+    // BeforeWaiting would render again, forever).
+    [CATransaction begin];
     [win.layer renderInContext:sable_ctx];
+    [CATransaction commit];
     CGContextRestoreGState(sable_ctx);
-    if (sable_frames && !memcmp(sable_pixels, sable_last, sable_w * sable_h * 4)) return;
+    BOOL same = sable_frames && !memcmp(sable_pixels, sable_last, sable_w * sable_h * 4);
+    render_s += CACurrentMediaTime() - t0;
+    if (same) return;
     memcpy(sable_last, sable_pixels, sable_w * sable_h * 4);
     long n = sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)(sable_w * 4));
     sable_frames++;
