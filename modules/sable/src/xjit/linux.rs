@@ -181,7 +181,10 @@ fn initial_stack(args: &[String], l: &Loaded) -> Result<u64, String> {
 pub fn run(path: &str, args: &[String]) -> Result<i32, String> {
     let elf = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let l = load(&elf)?;
-    let jit = Jit::new(Options::from_env())?;
+    let jit = Jit::new(Options {
+        identity: true,
+        ..Options::from_env()
+    })?;
     let p = Arc::new(Process {
         jit,
         brk: std::sync::Mutex::new((l.brk, l.brk)),

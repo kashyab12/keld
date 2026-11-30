@@ -44,6 +44,7 @@ pub fn run(image: &Image, budget: u64) -> Result<(u8, Vec<u8>), String> {
     map(&mut m, STACK_BASE, STACK_SIZE)?;
     let jit = Jit::new(Options {
         count: true,
+        identity: true,
         ..Options::from_env()
     })?;
     let mut st = State {

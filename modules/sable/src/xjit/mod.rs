@@ -284,6 +284,9 @@ mod runtime {
         pub interp_all: bool,
         /// Maximum guest instructions per block.
         pub max_block: usize,
+        /// Guest addresses are host addresses (mem_base = 0): frees R15 for a
+        /// guest register.
+        pub identity: bool,
     }
 
     impl Default for Options {
@@ -293,6 +296,7 @@ mod runtime {
                 count: false,
                 interp_all: false,
                 max_block: 200,
+                identity: false,
             }
         }
     }
@@ -458,7 +462,7 @@ mod runtime {
                 .unwrap_or(512)
                 << 20;
             let mut cache = CodeCache::new(size)?;
-            let (entry_code, exit_off) = translate::trampolines();
+            let (entry_code, exit_off) = translate::trampolines(opts.identity);
             let entry = cache.alloc(entry_code.len())?;
             cache.write(entry, &entry_code);
             let exit = entry + exit_off;
@@ -526,6 +530,11 @@ mod runtime {
                 code[*field..field + 8].copy_from_slice(&(base + site).to_le_bytes());
             }
             inner.cache.write(at, &code);
+            if let Some(dir) = std::env::var_os("SABLE_XJIT_DUMP") {
+                // Debug: raw x86 of each block, named by guest PC and host address.
+                let path = std::path::Path::new(&dir).join(format!("{pc:x}-{base:x}.bin"));
+                let _ = std::fs::write(path, &code);
+            }
             inner.blocks.insert(pc, at);
             inner.translated += 1;
             inner.guest_insns += block.guest_len as u64;
@@ -599,6 +608,25 @@ mod runtime {
                 }
             }
         }
+    }
+
+    /// Map `[addr, addr+len)` RW at exactly that address (test harnesses).
+    pub fn map_fixed(addr: u64, len: usize) -> Result<(), String> {
+        let start = addr & !0xfff;
+        let end = (addr + len as u64).next_multiple_of(0x1000);
+        if map_anon(start, (end - start) as usize, 0x22 | 0x10_0000) != start {
+            return Err(format!(
+                "map_fixed {start:#x}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+    /// Unmap a range mapped with [`map_fixed`].
+    pub fn unmap_range(addr: u64, len: usize) {
+        let start = addr & !0xfff;
+        let end = (addr + len as u64).next_multiple_of(0x1000);
+        unmap(start, (end - start) as usize);
     }
 
     /// A flat guest address space for tests and fixtures: `size` bytes of

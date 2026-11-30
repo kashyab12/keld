@@ -23,16 +23,36 @@ pub(crate) const MAP: [(u8, u8); 9] = [
 const R11: u8 = x86::R11;
 const R15: u8 = x86::R15;
 
-const fn host_table() -> [u8; 32] {
+/// With guest addresses equal to host addresses (Linux runner, Darwin), R15
+/// needs no memory base and holds X30 (LR).
+pub(crate) const MAP_ID: [(u8, u8); 10] = [
+    (0, x86::RBX),
+    (1, x86::RSI),
+    (2, x86::RDI),
+    (8, x86::R8),
+    (19, x86::R9),
+    (20, x86::R10),
+    (9, x86::R12),
+    (29, x86::R13),
+    (31, x86::R14),
+    (30, x86::R15),
+];
+
+const fn host_table(map: &[(u8, u8)]) -> [u8; 32] {
     let mut t = [0xffu8; 32];
     let mut i = 0;
-    while i < MAP.len() {
-        t[MAP[i].0 as usize] = MAP[i].1;
+    while i < map.len() {
+        t[map[i].0 as usize] = map[i].1;
         i += 1;
     }
     t
 }
-const HOST: [u8; 32] = host_table();
+const HOST: [u8; 32] = host_table(&MAP);
+const HOST_ID: [u8; 32] = host_table(&MAP_ID);
+
+fn map_for(identity: bool) -> &'static [(u8, u8)] {
+    if identity { &MAP_ID } else { &MAP }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Target {
@@ -52,7 +72,7 @@ pub(crate) struct Block {
 
 /// Entry and exit trampolines. Returns (code, exit offset).
 /// entry(state: RDI, code: RSI) -> EAX.
-pub(crate) fn trampolines() -> (Vec<u8>, usize) {
+pub(crate) fn trampolines(identity: bool) -> (Vec<u8>, usize) {
     let mut a = Asm::default();
     for r in [x86::RBX, RBP, x86::R12, x86::R13, x86::R14, R15] {
         a.push(r);
@@ -60,11 +80,13 @@ pub(crate) fn trampolines() -> (Vec<u8>, usize) {
     a.alu_ri(Alu::Sub, true, RSP, 8);
     a.mov_rr(true, RBP, x86::RDI);
     a.mov_rr(true, R11, x86::RSI);
-    load_mapped(&mut a);
-    a.mov_rm(true, R15, Mem::base(RBP, OFF_MEM_BASE));
+    load_mapped(&mut a, identity);
+    if !identity {
+        a.mov_rm(true, R15, Mem::base(RBP, OFF_MEM_BASE));
+    }
     a.jmp_r(R11);
     let exit = a.len();
-    store_mapped(&mut a);
+    store_mapped(&mut a, identity);
     a.alu_ri(Alu::Add, true, RSP, 8);
     for r in [R15, x86::R14, x86::R13, x86::R12, RBP, x86::RBX] {
         a.pop(r);
@@ -77,13 +99,13 @@ fn goff(r: u8) -> i32 {
     if r == 31 { OFF_SP } else { i32::from(r) * 8 }
 }
 
-fn load_mapped(a: &mut Asm) {
-    for (g, h) in MAP {
+fn load_mapped(a: &mut Asm, identity: bool) {
+    for &(g, h) in map_for(identity) {
         a.mov_rm(true, h, Mem::base(RBP, goff(g)));
     }
 }
-fn store_mapped(a: &mut Asm) {
-    for (g, h) in MAP {
+fn store_mapped(a: &mut Asm, identity: bool) {
+    for &(g, h) in map_for(identity) {
         a.mov_mr(true, Mem::base(RBP, goff(g)), h);
     }
 }
@@ -221,11 +243,17 @@ struct Tr<'o> {
     word: u32,
     /// Host EFLAGS hold the guest NZCV image right now.
     flags_live: bool,
+    /// (code offset right after the store, host source, guest register) of the
+    /// last spill to State, for the reload peephole.
+    last_put: Option<(usize, u8, u8)>,
     /// The current instruction's flag result must be stored to State.
     store_flags: bool,
 }
 
 pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block, String> {
+    if opts.identity && mem_base != 0 {
+        return Err("xjit: identity-mapped translator used with a memory base".into());
+    }
     let mut words = Vec::new();
     let mut at = pc;
     loop {
@@ -255,13 +283,14 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
     let mut t = Tr {
         a: Asm::default(),
         opts,
-        identity: mem_base == 0,
+        identity: opts.identity,
         abs_jumps: Vec::new(),
         self_addrs: Vec::new(),
         stubs: Vec::new(),
         pc,
         word: 0,
         flags_live: false,
+        last_put: None,
         store_flags: true,
     };
     if opts.count {
@@ -296,19 +325,36 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
 
 impl Tr<'_> {
     // ---------- infrastructure ----------
-    fn host(r: u8, sp: bool) -> Option<u8> {
+    fn host(&self, r: u8, sp: bool) -> Option<u8> {
         if r == 31 && !sp {
             return None;
         }
-        let h = HOST[r as usize];
+        let h = if self.identity {
+            HOST_ID[r as usize]
+        } else {
+            HOST[r as usize]
+        };
         (h != 0xff).then_some(h)
     }
     /// Load guest register `r` (ZR if 31 and !sp) into host `dst`; 32-bit loads
     /// zero-extend. Never touches EFLAGS.
     fn get(&mut self, dst: u8, r: u8, sp: bool, w: bool) {
+        if let Some((end, src, reg)) = self.last_put
+            && end == self.a.len()
+            && !self.a.labels.contains(&end)
+            && reg == r
+            && !(r == 31 && !sp)
+            && self.host(r, sp).is_none()
+        {
+            // The value was just stored from `src`: reuse it instead of reloading.
+            if dst != src || !w {
+                self.a.mov_rr(w, dst, src);
+            }
+            return;
+        }
         if r == 31 && !sp {
             self.a.mov_ri_keep_flags(dst, 0);
-        } else if let Some(h) = Self::host(r, sp) {
+        } else if let Some(h) = self.host(r, sp) {
             self.a.mov_rr(w, dst, h);
         } else {
             self.a.mov_rm(w, dst, Mem::base(RBP, goff(r)));
@@ -319,13 +365,14 @@ impl Tr<'_> {
         if r == 31 && !sp {
             return;
         }
-        if let Some(h) = Self::host(r, sp) {
+        if let Some(h) = self.host(r, sp) {
             self.a.mov_rr(w, h, src);
         } else {
             if !w {
                 self.a.mov_rr(false, src, src);
             }
             self.a.mov_mr(true, Mem::base(RBP, goff(r)), src);
+            self.last_put = Some((self.a.len(), src, r));
         }
     }
     /// A source operand for an ALU op (ZR materialised into `scratch`).
@@ -333,7 +380,7 @@ impl Tr<'_> {
         if r == 31 && !sp {
             self.a.mov_ri_keep_flags(scratch, 0);
             Rm::Reg(scratch)
-        } else if let Some(h) = Self::host(r, sp) {
+        } else if let Some(h) = self.host(r, sp) {
             Rm::Reg(h)
         } else {
             Rm::Mem(Mem::base(RBP, goff(r)))
@@ -433,13 +480,13 @@ impl Tr<'_> {
     }
     /// Run this instruction in the helper interpreter.
     fn helper(&mut self) {
-        store_mapped(&mut self.a);
+        store_mapped(&mut self.a, self.identity);
         self.a.mov_rr(true, x86::RDI, RBP);
         self.a.mov_ri(x86::RSI, u64::from(self.word));
         self.a.mov_ri(RDX, self.pc);
         self.a.mov_ri(RAX, interp::xjit_helper as *const () as u64);
         self.a.call_r(RAX);
-        load_mapped(&mut self.a);
+        load_mapped(&mut self.a, self.identity);
         self.exit_if_nonzero_eax();
         self.flags_live = false;
     }
@@ -453,7 +500,7 @@ impl Tr<'_> {
     }
     /// Base register of a guest address in a host register (no copy if mapped).
     fn base_reg(&mut self, rn: u8, scratch: u8) -> u8 {
-        if let Some(h) = Self::host(rn, true) {
+        if let Some(h) = self.host(rn, true) {
             h
         } else {
             self.a.mov_rm(true, scratch, Mem::base(RBP, goff(rn)));
@@ -495,7 +542,7 @@ impl Tr<'_> {
                 } else {
                     self.pc.wrapping_add(imm as u64)
                 };
-                if let Some(h) = Self::host(rd, false) {
+                if let Some(h) = self.host(rd, false) {
                     self.a.mov_ri_keep_flags(h, value);
                 } else {
                     self.a.mov_ri_keep_flags(RAX, value);
@@ -510,7 +557,7 @@ impl Tr<'_> {
                 let op = if sub { Alu::Sub } else { Alu::Add };
                 if !s
                     && rd == rn
-                    && let Some(h) = Self::host(rd, true)
+                    && let Some(h) = self.host(rd, true)
                 {
                     if imm != 0 {
                         self.a.alu_ri(op, sf, h, imm);
@@ -521,7 +568,7 @@ impl Tr<'_> {
                 }
                 if !s && imm == 0 {
                     // MOV to/from SP
-                    if let Some(hd) = Self::host(rd, true) {
+                    if let Some(hd) = self.host(rd, true) {
                         self.get(hd, rn, true, sf);
                     } else {
                         self.get(RAX, rn, true, sf);
@@ -530,7 +577,7 @@ impl Tr<'_> {
                     return;
                 }
                 self.get(RAX, rn, true, sf);
-                if !s && let Some(hd) = Self::host(rd, true) {
+                if !s && let Some(hd) = self.host(rd, true) {
                     // LEA keeps it to one instruction and doesn't touch flags.
                     let disp = if sub { -imm } else { imm };
                     self.a.lea(sf, hd, Mem::base(RAX, disp));
@@ -589,7 +636,7 @@ impl Tr<'_> {
                         if !sf {
                             v &= 0xffff_ffff;
                         }
-                        if let Some(h) = Self::host(rd, false) {
+                        if let Some(h) = self.host(rd, false) {
                             self.a.mov_ri_keep_flags(h, v);
                         } else if rd != 31 {
                             if (v as i64) >= i32::MIN as i64 && (v as i64) <= i32::MAX as i64 {
@@ -604,7 +651,7 @@ impl Tr<'_> {
                         if rd == 31 {
                             return;
                         }
-                        if Self::host(rd, false).is_none() {
+                        if self.host(rd, false).is_none() {
                             // 16-bit store into the in-memory register.
                             self.a.mov_ri_keep_flags(RAX, (w >> 5) as u64 & 0xffff);
                             self.a
@@ -751,7 +798,7 @@ impl Tr<'_> {
             }
             if opc == 1 && !invert && amount == 0 && rn == 31 {
                 // MOV
-                if let Some(hd) = Self::host(rd, false) {
+                if let Some(hd) = self.host(rd, false) {
                     self.get(hd, rm, false, sf);
                 } else {
                     self.get(RAX, rm, false, sf);
@@ -799,7 +846,7 @@ impl Tr<'_> {
             if !s
                 && amount == 0
                 && rd == rn
-                && let Some(hd) = Self::host(rd, false)
+                && let Some(hd) = self.host(rd, false)
             {
                 let src = self.operand(rm, false, RCX);
                 self.alu(op, sf, hd, src);
@@ -1194,7 +1241,7 @@ impl Tr<'_> {
             let target = self
                 .pc
                 .wrapping_add((sext(u64::from((w >> 5) & 0x7ffff), 19) << 2) as u64);
-            if let Some(h) = Self::host(rt, false) {
+            if let Some(h) = self.host(rt, false) {
                 self.a.test_rr(sf, h, h);
             } else if rt == 31 {
                 self.a.alu_rr(Alu::Xor, false, RAX, RAX);
@@ -1214,7 +1261,7 @@ impl Tr<'_> {
             let target = self
                 .pc
                 .wrapping_add((sext(u64::from((w >> 5) & 0x3fff), 14) << 2) as u64);
-            let r = if let Some(h) = Self::host(rt, false) {
+            let r = if let Some(h) = self.host(rt, false) {
                 h
             } else {
                 self.get(RAX, rt, false, true);
@@ -1401,7 +1448,7 @@ impl Tr<'_> {
 
     /// Integer load of 1<<size bytes from `m` into guest `rt`.
     fn load_int(&mut self, m: Mem, rt: u8, size: u32, signed: bool, wide: bool) {
-        let dst = Self::host(rt, false).unwrap_or(RAX);
+        let dst = self.host(rt, false).unwrap_or(RAX);
         let rm = Rm::Mem(m);
         match (size, signed) {
             (0, false) => self.a.movzx8_rm(dst, rm),
@@ -1419,7 +1466,7 @@ impl Tr<'_> {
     }
 
     fn store_int(&mut self, m: Mem, rt: u8, size: u32, release: bool) {
-        let src = match Self::host(rt, false) {
+        let src = match self.host(rt, false) {
             Some(h) => h,
             None => {
                 self.get(RAX, rt, false, true);
