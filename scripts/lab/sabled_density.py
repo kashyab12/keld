@@ -219,7 +219,7 @@ def main():
     ap.add_argument('--batch', type=int, default=0)
     ap.add_argument('--settle', type=float, default=20)
     ap.add_argument('--seconds', type=float, default=30)
-    ap.add_argument('--trap', help='SABLE_TRAP for the daemon (direct)')
+    ap.add_argument('--trap', help='SABLE_TRAP for the daemon (signal, direct; default: the engine default)')
     ap.add_argument('--plain', action='store_true', help='SABLE_ZYGOTE=0: no fork server')
     ap.add_argument('--stop-below', type=float, default=50, help='stop stepping once the median falls under this fps')
     ap.add_argument('--sable', default='/lab/target/release/sable')
@@ -235,7 +235,7 @@ def main():
             best = max(best, n)
         if row['fps_median'] < a.stop_below:
             break
-    print(json.dumps({'max_n_at_60fps': best, 'vcpus': os.cpu_count(), 'trap': a.trap or 'signal',
+    print(json.dumps({'max_n_at_60fps': best, 'vcpus': os.cpu_count(), 'trap': a.trap or 'default',
                       'zygote': not a.plain}), flush=True)
 
 
