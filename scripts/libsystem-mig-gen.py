@@ -16,7 +16,7 @@ DISP = {"COPY_SEND": 19, "MAKE_SEND": 20, "MOVE_SEND": 17, "MAKE_SEND_ONCE": 21,
 OOL_ELEM = {("kmod_control", "data"): 1, ("kext_request", "request_data"): 1, ("mach_port_construct", "options"): 24,
             ("task_set_emulation_vector", "emulation_vector"): 8, ("task_register_dyld_image_infos", "dyld_images"): 40,
             ("task_unregister_dyld_image_infos", "dyld_images"): 40, ("vm_write", "data"): 1, ("mach_vm_write", "data"): 1}
-DISP_OVERRIDE = {("clock_alarm", "alarm_port"): "MAKE_SEND_ONCE"}
+DISP_OVERRIDE = {("clock_alarm", "alarm_port"): "MAKE_SEND_ONCE", ("task_resume2", "suspend_token"): "MOVE_SEND_ONCE"}
 # interfaces whose destination is a user's port, not a kernel object
 USER_PORT_SUBSYSTEMS = {"exc", "clock_reply"}
 
@@ -85,7 +85,9 @@ def gen(r, sizes):
             out.append(f"  sable_copy({at}, &NDR_record, 8);")
         elif t == "mach_msg_port_descriptor_t":
             disp = DISP_OVERRIDE.get((r["name"], n)) or (pmap.get(n, {}).get("disp")) or "COPY_SEND"
-            dv = f"(uint32_t){n}Poly" if disp == "POLY" else str(DISP[disp])
+            if n + "Poly" in pmap:
+                disp = "POLY"
+            dv = f"((uint32_t){n}Poly & 0xff)" if disp == "POLY" else str(DISP[disp])
             val = f"*(const uint32_t *){n}" if "*" in pmap.get(n, {}).get("type", "") else f"(uint32_t){n}"
             out.append(f"  {{ uint32_t w[3] = {{{val}, 0, ({dv}) << 16}}; sable_copy({at}, w, 12); }}")
         elif t == "mach_msg_ool_descriptor_t":
@@ -129,7 +131,11 @@ def gen(r, sizes):
             out.append(f"  {{ uint32_t c = 0; while (c < 1023 && ((const char *){n[:-3]})[c]) c++; c++; sable_copy({at}, &c, 4); }}")
         else:
             out.append(f"  /* {n}: not an argument */")
-    bits = f"MACH_MSGH_BITS({DISP.get(params[0]['disp'] or 'COPY_SEND', 19)}, {0 if r['simple'] else 21})"
+    ddisp = DISP_OVERRIDE.get((r["name"], dest)) or params[0]["disp"] or "COPY_SEND"
+    if dest + "Poly" in pmap:
+        ddisp = "POLY"
+    dbits = f"((uint32_t){dest}Poly & 0xff)" if ddisp == "POLY" else str(DISP[ddisp])
+    bits = f"MACH_MSGH_BITS({dbits}, {0 if r['simple'] else 21})"
     if ndesc:
         bits += " | MACH_MSGH_BITS_COMPLEX"
     out.append(f"  m.h.msgh_bits = {bits};")
@@ -188,8 +194,29 @@ def gen(r, sizes):
     return text.split("\n")
 
 
+# On LP64 the vm_* calls of vm_map.defs are the mach_vm.defs routines under
+# their old names (the 32-bit vm_map subsystem takes 32-bit addresses).
+VM_ALIAS = {"vm_region_64": "mach_vm_region", "vm_region_recurse_64": "mach_vm_region_recurse",
+            "vm_map_page_query": "mach_vm_page_query", "vm_map_64": "mach_vm_map"}
+
+
+def lp64_aliases(rs):
+    by = {r["name"]: r for r in rs}
+    out = []
+    for r in rs:
+        if r["sub"] != "vm_map":
+            out.append(r)
+            continue
+        m = by.get(VM_ALIAS.get(r["name"], "mach_" + r["name"]))
+        if m and m["sub"] == "mach_vm" and len(m["params"]) == len(r["params"]):
+            out.append(dict(m, name=r["name"], export=r["export"], sub="vm_map"))
+        else:
+            out.append(r)
+    return out
+
+
 def main():
-    rs = load()
+    rs = lp64_aliases(load())
     have = existing()
     # parameter C types: pointer or the size the probe found for the type
     sizes_file = os.path.join(DIR, "mig.types")

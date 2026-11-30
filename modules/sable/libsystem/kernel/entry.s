@@ -61,3 +61,24 @@ ___vfork:
 	mov	x0, #0
 2:	ret
 1:	b	___sable_cerror
+
+// int syscall(int number, ...) and quad_t __syscall(quad_t number, ...):
+// the indirect system call (0); the variadic arguments are on the stack and
+// go to x1..x7.
+	.globl _syscall
+	.p2align 2
+_syscall:
+	ldp	x1, x2, [sp]
+	ldp	x3, x4, [sp, #16]
+	ldp	x5, x6, [sp, #32]
+	ldr	x7, [sp, #48]
+	mov	x16, #0
+	svc	#0x80
+	b.cs	1f
+	ret
+1:	b	___sable_cerror
+
+	.globl ___syscall
+	.p2align 2
+___syscall:
+	b	_syscall

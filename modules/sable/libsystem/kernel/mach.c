@@ -189,15 +189,20 @@ EXPORT mach_msg_return_t mach_msg_server_once(boolean_t (*demux)(mach_msg_header
   return mr;
 }
 
-/* mach_msg_priority_t: relative priority, QoS and override QoS bytes */
-EXPORT uint32_t mach_msg_priority_encode(int override_qos, int qos, int relpri) {
-  if (!qos && !override_qos) return 0;
-  return ((uint32_t)(uint8_t)relpri) | ((uint32_t)(qos & 0xff) << 8) |
-         ((uint32_t)(override_qos & 0xff) << 16);
+/* mach_msg_priority_t: bits 8-15 relative priority minus one, 16-19 QoS,
+ * 20-23 override QoS; a QoS outside 1..6 encodes and decodes as none, and
+ * the relative priority only goes with a QoS */
+static bool qos_ok(uint32_t q) { return q >= 1 && q <= 6; }
+EXPORT uint32_t mach_msg_priority_encode(uint32_t override_qos, uint32_t qos, int relpri) {
+  uint32_t p = qos_ok(override_qos) ? override_qos << 20 : 0;
+  if (qos_ok(qos)) p |= qos << 16 | (uint32_t)(uint8_t)(relpri - 1) << 8;
+  return p;
 }
-EXPORT int mach_msg_priority_relpri(uint32_t p) { return (int8_t)(p & 0xff); }
-EXPORT int mach_msg_priority_qos(uint32_t p) { return (int)((p >> 8) & 0xff); }
-EXPORT int mach_msg_priority_overide_qos(uint32_t p) { return (int)((p >> 16) & 0xff); }
+EXPORT uint32_t mach_msg_priority_qos(uint32_t p) { return qos_ok((p >> 16) & 0xf) ? (p >> 16) & 0xf : 0; }
+EXPORT int mach_msg_priority_relpri(uint32_t p) {
+  return mach_msg_priority_qos(p) ? (int8_t)((p >> 8) & 0xff) + 1 : 0;
+}
+EXPORT uint32_t mach_msg_priority_overide_qos(uint32_t p) { return qos_ok((p >> 20) & 0xf) ? (p >> 20) & 0xf : 0; }
 
 /* ---- vouchers: libdispatch owns them and installs its functions with
  * __libkernel_voucher_init; without them messages carry no voucher ---- */
@@ -257,9 +262,14 @@ EXPORT mach_port_t mig_get_special_reply_port(void) {
   }
   return p;
 }
+/* which: 0 both rights, 1 the receive right, 2 the send right */
 EXPORT kern_return_t thread_destruct_special_reply_port(mach_port_t port, int which) {
-  (void)which;
-  return mach_port_destruct(mach_task_self_, port, 0, 0);
+  switch (which) {
+  case 0: return mach_port_destruct(mach_task_self_, port, -1, 0);
+  case 1: return mach_port_destruct(mach_task_self_, port, 0, 0);
+  case 2: return mach_port_deallocate(mach_task_self_, port);
+  default: return KERN_INVALID_ARGUMENT;
+  }
 }
 EXPORT void mig_dealloc_special_reply_port(mach_port_t port) {
   tsd_set(TSD_MACH_SPECIAL_REPLY, 0);
@@ -385,7 +395,7 @@ EXPORT kern_return_t host_page_size(mach_port_t host, vm_size_t *size) {
 }
 EXPORT kern_return_t host_get_atm_diagnostic_flag(mach_port_t host, uint32_t *flag) {
   (void)host;
-  *flag = *(volatile uint32_t *)(COMMPAGE_BASE + 0x048);
+  *flag = *(volatile uint32_t *)(COMMPAGE_BASE + 0x104);
   return KERN_SUCCESS;
 }
 EXPORT kern_return_t host_check_multiuser_mode(mach_port_t host, uint32_t *mode) {
@@ -452,73 +462,33 @@ EXPORT kern_return_t mach_eventlink_signal_wait_until(mach_port_t e, uint64_t *c
 
 /* ---- error strings ---- */
 
-static const char *const kern_errors[] = {
-  "(os/kern) successful", "(os/kern) invalid address", "(os/kern) protection failure",
-  "(os/kern) no space available", "(os/kern) invalid argument", "(os/kern) failure",
-  "(os/kern) resource shortage", "(os/kern) not receiver", "(os/kern) no access",
-  "(os/kern) memory failure", "(os/kern) memory error", "(os/kern) already in set",
-  "(os/kern) not in set", "(os/kern) name exists", "(os/kern) aborted",
-  "(os/kern) invalid name", "(os/kern) invalid task", "(os/kern) invalid right",
-  "(os/kern) invalid value", "(os/kern) urefs overflow", "(os/kern) invalid capability",
-  "(os/kern) right exists", "(os/kern) invalid host", "(os/kern) memory present",
-  "(os/kern) memory data moved", "(os/kern) memory restart copy", "(os/kern) invalid processor set",
-  "(os/kern) policy limit", "(os/kern) invalid policy", "(os/kern) invalid object",
-  "(os/kern) already waiting", "(os/kern) default set", "(os/kern) exception protected",
-  "(os/kern) invalid ledger", "(os/kern) invalid memory control", "(os/kern) invalid security",
-  "(os/kern) not depressed", "(os/kern) object terminated", "(os/kern) lock set destroyed",
-  "(os/kern) lock unstable", "(os/kern) lock owned by another", "(os/kern) lock owned by self",
-  "(os/kern) semaphore destroyed", "(os/kern) RPC terminated", "(os/kern) terminate orphan",
-  "(os/kern) let orphan continue", "(os/kern) service not supported", "(os/kern) remote node down",
-  "(os/kern) not waiting", "(os/kern) operation timed out", "(os/kern) code signing error",
-  "(os/kern) policy is static", "(os/kern) insufficient input buffer size", "(os/kern) denied",
-  "(os/kern) missing kc", "(os/kern) invalid kc", "(os/kern) not found",
-};
-
-EXPORT const char *mach_error_string(kern_return_t kr) {
-  if (kr >= 0 && (unsigned)kr < sizeof(kern_errors) / sizeof(kern_errors[0])) return kern_errors[kr];
-  switch (kr) {
-  case MIG_TYPE_ERROR: return "(ipc/mig) type check error";
-  case MIG_REPLY_MISMATCH: return "(ipc/mig) wrong reply message ID";
-  case MIG_REMOTE_ERROR: return "(ipc/mig) server detected error";
-  case MIG_BAD_ID: return "(ipc/mig) bad request message ID";
-  case MIG_BAD_ARGUMENTS: return "(ipc/mig) server found wrong arguments";
-  case MIG_NO_REPLY: return "(ipc/mig) no reply should be sent";
-  case MIG_EXCEPTION: return "(ipc/mig) server raised exception";
-  case MIG_ARRAY_TOO_LARGE: return "(ipc/mig) user specified array not large enough";
-  case MIG_SERVER_DIED: return "(ipc/mig) server died";
-  case MACH_SEND_INVALID_DEST: return "(ipc/send) invalid destination port";
-  case MACH_SEND_TIMED_OUT: return "(ipc/send) timed out";
-  case MACH_SEND_INTERRUPTED: return "(ipc/send) interrupted";
-  case MACH_RCV_INVALID_NAME: return "(ipc/rcv) invalid name";
-  case MACH_RCV_TIMED_OUT: return "(ipc/rcv) timed out";
-  case MACH_RCV_TOO_LARGE: return "(ipc/rcv) message too large";
-  case MACH_RCV_INTERRUPTED: return "(ipc/rcv) interrupted";
-  case MACH_RCV_PORT_DIED: return "(ipc/rcv) port died";
-  default: return "(unknown) unknown error code";
-  }
-}
-EXPORT const char *mach_error_type(kern_return_t kr) {
-  (void)kr;
-  return "(unknown/unknown)";
-}
-
+const char *mach_error_string(kern_return_t);
+const char *mach_error_type(kern_return_t);
 int write(int, const void *, size_t);
+/* "STR TEXT\n" on stderr in one write; a NULL STR prints as empty */
 EXPORT void mach_error(const char *str, kern_return_t kr) {
   const char *e = mach_error_string(kr);
-  char hex[16];
-  int n = 0;
-  unsigned v = (unsigned)kr;
-  hex[n++] = '(';
-  hex[n++] = '0';
-  hex[n++] = 'x';
-  for (int s = 28; s >= 0; s -= 4) hex[n++] = "0123456789abcdef"[(v >> s) & 15];
-  hex[n++] = ')';
-  hex[n++] = '\n';
-  write(2, str, sable_strlen(str));
-  write(2, " ", 1);
-  write(2, e, sable_strlen(e));
-  write(2, " ", 1);
-  write(2, hex, (size_t)n);
+  char buf[512];
+  size_t n = 0;
+  for (const char *p = str ? str : ""; *p && n < sizeof(buf) - 2; p++) buf[n++] = *p;
+  buf[n++] = ' ';
+  if (e) {
+    for (const char *p = e; *p && n < sizeof(buf) - 1; p++) buf[n++] = *p;
+  } else {
+    /* no text: the type, then the code in hex */
+    const char *t = mach_error_type(kr);
+    for (const char *p = t ? t : "(?/?)"; *p && n < sizeof(buf) - 16; p++) buf[n++] = *p;
+    buf[n++] = ' ';
+    buf[n++] = ' ';
+    buf[n++] = '(';
+    unsigned v = (unsigned)kr;
+    int s = 28;
+    while (s > 0 && !((v >> s) & 15)) s -= 4;
+    for (; s >= 0; s -= 4) buf[n++] = "0123456789abcdef"[(v >> s) & 15];
+    buf[n++] = ')';
+  }
+  buf[n++] = '\n';
+  write(2, buf, n);
 }
 
 /* ---- for the generated MIG stubs (mig_gen.c) ---- */
@@ -591,3 +561,53 @@ EXPORT kern_return_t mach_notify_dead_name(mach_port_t notify, mach_port_name_t 
 
 kern_return_t host_get_io_main(mach_port_t host, mach_port_t *port);
 EXPORT kern_return_t host_get_io_master(mach_port_t host, mach_port_t *port) { return host_get_io_main(host, port); }
+
+/* The kernel's interface for the registered ports is three inline ports
+ * (_kernelrpc_mach_ports_register3 / lookup3, same message ids). */
+kern_return_t __sable_mig_rpc(mach_msg_header_t *m, mach_msg_size_t max, int reply_id, int mq);
+EXPORT kern_return_t mach_ports_register(mach_port_t task, mach_port_t *ports, mach_msg_type_number_t count) {
+  if (count > 3) return KERN_INVALID_ARGUMENT;
+  union { mach_msg_header_t h; unsigned char b[64 + 76]; } __attribute__((aligned(8))) m;
+  sable_bzero(&m, sizeof(m));
+  uint32_t c = 3;
+  sable_copy(m.b + 24, &c, 4);
+  for (unsigned i = 0; i < 3; i++) {
+    uint32_t d[3] = {i < count ? ports[i] : 0, 0, (uint32_t)MACH_MSG_TYPE_COPY_SEND << 16};
+    sable_copy(m.b + 28 + 12 * i, d, 12);
+  }
+  m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE) | MACH_MSGH_BITS_COMPLEX;
+  m.h.msgh_remote_port = task;
+  m.h.msgh_id = 3403;
+  m.h.msgh_size = 64;
+  return __sable_mig_rpc(&m.h, sizeof(m), 3503, 0);
+}
+EXPORT kern_return_t mach_ports_lookup(mach_port_t task, mach_port_t **ports, mach_msg_type_number_t *count) {
+  union { mach_msg_header_t h; unsigned char b[64 + 76]; } __attribute__((aligned(8))) m;
+  sable_bzero(&m, sizeof(m));
+  m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+  m.h.msgh_remote_port = task;
+  m.h.msgh_id = 3404;
+  m.h.msgh_size = 24;
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3504, 0);
+  if (kr) return kr;
+  mach_vm_address_t a = 0;
+  kr = mach_vm_allocate(mach_task_self_, &a, 3 * sizeof(mach_port_t), 1);
+  if (kr) return kr;
+  mach_port_t *out = (mach_port_t *)(uintptr_t)a;
+  for (unsigned i = 0; i < 3; i++) sable_copy(&out[i], m.b + 28 + 12 * i, 4);
+  *ports = out;
+  *count = 3;
+  return KERN_SUCCESS;
+}
+kern_return_t mach_port_kobject(mach_port_t, mach_port_t, natural_t *, mach_vm_address_t *);
+/* the old name: mach_port_kobject with 32-bit results */
+EXPORT kern_return_t mach_port_kernel_object(mach_port_t task, mach_port_t name, unsigned *type, unsigned *addr) {
+  natural_t t = 0;
+  mach_vm_address_t a = 0;
+  kern_return_t kr = mach_port_kobject(task, name, &t, &a);
+  if (kr == KERN_SUCCESS) {
+    *type = t;
+    *addr = (unsigned)a;
+  }
+  return kr;
+}

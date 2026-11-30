@@ -126,11 +126,45 @@ EXPORT int ioctl(int fd, unsigned long request, ...) {
 EXPORT int kill(pid_t pid, int sig) { return (int)ret(sys3(SYS_kill, pid, sig, 1)); }
 
 typedef uint32_t sigset_t;
-EXPORT int sigsuspend(const sigset_t *mask) { return (int)ret(sys1(SYS_sigsuspend, *mask)); }
-EXPORT int sigsuspend$NOCANCEL(const sigset_t *mask) { return (int)ret(sys1(SYS_sigsuspend_nocancel, *mask)); }
+/* a NULL mask is the empty set */
+EXPORT int sigsuspend(const sigset_t *mask) { return (int)ret(sys1(SYS_sigsuspend, mask ? *mask : 0)); }
+EXPORT int sigsuspend$NOCANCEL(const sigset_t *mask) {
+  return (int)ret(sys1(SYS_sigsuspend_nocancel, mask ? *mask : 0));
+}
 
+/* as madvise: -1 and errno */
 EXPORT int posix_madvise(void *addr, size_t len, int advice) {
-  return ret_err(sys3(SYS_madvise, addr, len, advice));
+  return (int)ret(sys3(SYS_madvise, addr, len, advice));
+}
+
+/* mmap checks what POSIX requires before the call, and asks the kernel for
+ * the UNIX03 checks (an aligned offset) */
+#define MAP_SHARED 0x1
+#define MAP_PRIVATE 0x2
+#define MAP_UNIX03 0x40000
+EXPORT void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+  if (len == 0 || !(flags & (MAP_SHARED | MAP_PRIVATE))) {
+    errno = EINVAL;
+    return (void *)-1;
+  }
+  return (void *)ret(sys6(SYS_mmap, (long)addr, (long)len, prot, flags | MAP_UNIX03, fd, off));
+}
+
+/* the selectors interface (the older call is gone from the kernel) */
+/* Syscall rejection is a development-kernel feature: a release kernel's
+ * ENOTSUP leaves the process as it was, which the call reports as success
+ * (as the Simulator's library does). A count past 32 bits is E2BIG. */
+EXPORT int debug_syscall_reject_config(const void *selectors, size_t count, uint64_t flags) {
+  if (count > 0xffffffffu) {
+    errno = E2BIG;
+    return -1;
+  }
+  struct sys_ret r = sys3(548, selectors, count, flags);
+  if (r.err == ENOTSUP) return 0;
+  return (int)ret(r);
+}
+EXPORT int debug_syscall_reject(const void *selectors, size_t count) {
+  return debug_syscall_reject_config(selectors, count, 0);
 }
 
 EXPORT int pthread_getugid_np(uid_t *uid, gid_t *gid) { return (int)ret(sys2(286, uid, gid)); }
@@ -148,7 +182,9 @@ struct attrlist { uint16_t bitmapcount, reserved; uint32_t commonattr, volattr, 
 #define UTIME_NOW (-1)
 #define UTIME_OMIT (-2)
 int __gettimeofday(struct timeval *, void *);
-EXPORT int utimensat(int fd, const char *path, const struct timespec times[2], int flags) {
+/* the attribute list and buffer for times[2] (access, modification); returns
+ * the buffer's entry count, 0 when both are UTIME_OMIT, -1 on error */
+static int times_attrs(const struct timespec times[2], struct attrlist *al, struct timespec buf[2]) {
   struct timespec now, t[2];
   struct timeval tv;
   if (__gettimeofday(&tv, NULL) != 0) return -1;
@@ -156,22 +192,33 @@ EXPORT int utimensat(int fd, const char *path, const struct timespec times[2], i
   now.tv_nsec = (long)tv.tv_usec * 1000;
   t[0] = times ? times[0] : now;
   t[1] = times ? times[1] : now;
-  struct attrlist al;
-  sable_bzero(&al, sizeof(al));
-  al.bitmapcount = 5;
-  struct timespec buf[2];
+  sable_bzero(al, sizeof(*al));
+  al->bitmapcount = 5;
   int n = 0;
   if (t[1].tv_nsec != UTIME_OMIT) {
-    al.commonattr |= 0x00000400; /* ATTR_CMN_MODTIME */
+    al->commonattr |= 0x00000400; /* ATTR_CMN_MODTIME */
     buf[n++] = t[1].tv_nsec == UTIME_NOW ? now : t[1];
   }
   if (t[0].tv_nsec != UTIME_OMIT) {
-    al.commonattr |= 0x00001000; /* ATTR_CMN_ACCTIME */
+    al->commonattr |= 0x00001000; /* ATTR_CMN_ACCTIME */
     buf[n++] = t[0].tv_nsec == UTIME_NOW ? now : t[0];
   }
-  if (!n) return 0;
+  return n;
+}
+EXPORT int utimensat(int fd, const char *path, const struct timespec times[2], int flags) {
+  struct attrlist al;
+  struct timespec buf[2];
+  int n = times_attrs(times, &al, buf);
+  if (n <= 0) return n;
   unsigned opts = (flags & 0x20) ? 0x1 : 0; /* AT_SYMLINK_NOFOLLOW -> FSOPT_NOFOLLOW */
   return (int)ret(sys6(SYS_setattrlistat, fd, (long)path, (long)&al, (long)buf, n * (long)sizeof(buf[0]), opts));
+}
+EXPORT int futimens(int fd, const struct timespec times[2]) {
+  struct attrlist al;
+  struct timespec buf[2];
+  int n = times_attrs(times, &al, buf);
+  if (n <= 0) return n;
+  return (int)ret(sys5(229 /* fsetattrlist */, fd, &al, buf, n * (long)sizeof(buf[0]), 0));
 }
 
 /* select(2) on Darwin: fd sets are limited unless _DARWIN_UNLIMITED_SELECT */
@@ -193,7 +240,7 @@ EXPORT int csr_get_active_config(uint32_t *config) {
 struct iopol { int scope, type, policy; };
 EXPORT int getiopolicy_np(int type, int scope) {
   struct iopol p = {scope, type, 0};
-  struct sys_ret r = sys2(SYS_iopolicysys, 0 /* IOPOL_CMD_GET */, &p);
+  struct sys_ret r = sys2(SYS_iopolicysys, 1 /* IOPOL_CMD_GET */, &p);
   if (r.err) {
     errno = r.err;
     return -1;
@@ -202,14 +249,10 @@ EXPORT int getiopolicy_np(int type, int scope) {
 }
 EXPORT int setiopolicy_np(int type, int scope, int policy) {
   struct iopol p = {scope, type, policy};
-  return (int)ret(sys2(SYS_iopolicysys, 1 /* IOPOL_CMD_SET */, &p));
+  return (int)ret(sys2(SYS_iopolicysys, 2 /* IOPOL_CMD_SET */, &p));
 }
 
-EXPORT int __carbon_delete(const char *path) {
-  (void)path;
-  errno = ENOTSUP;
-  return -1;
-}
+EXPORT int __carbon_delete(const char *path) { return (int)ret(sys1(226 /* delete */, path)); }
 
 EXPORT int reboot_np(int howto, const char *msg) {
   (void)howto; (void)msg;
@@ -398,6 +441,7 @@ struct spawnattr {
   int qos, binpref_count;
   int binpref[4];
   bool use_sec_transition_shims, use_sanitizers;
+  unsigned char field[48][32]; /* the other attributes, raw (more.c) */
 };
 struct spawn_actions { int count; };
 
@@ -461,6 +505,31 @@ EXPORT int posix_spawnattr_set_use_sec_transition_shims_np(void **attr, uint32_t
 EXPORT int posix_spawnattr_set_use_sanitizers_np(void **attr, bool use) {
   if (!attr || !*attr) return EINVAL;
   ATTR(attr)->use_sanitizers = use;
+  return 0;
+}
+/* get or set attribute `field` of n bytes (more.c's accessors) */
+EXPORT int __sable_spawnattr_field(void **attr, int field, void *v, size_t n, bool get) {
+  if (!attr || !*attr) return EINVAL;
+  struct spawnattr *a = ATTR(attr);
+  void *p;
+  switch (field) {
+  case 0: p = &a->flags; break;
+  case 1: p = &a->sigdefault; break;
+  case 2: p = &a->sigmask; break;
+  case 43: { /* binpref: count, then up to 4 */
+    if (!get) return EINVAL;
+    int *o = v;
+    o[0] = a->binpref_count;
+    for (int i = 0; i < 4; i++) o[1 + i] = a->binpref[i];
+    return 0;
+  }
+  default:
+    if (field < 0 || field >= 48 || n > 32) return EINVAL;
+    p = a->field[field];
+  }
+  if (!v) return 0;
+  if (get) sable_copy(v, p, n);
+  else sable_copy(p, v, n);
   return 0;
 }
 /* set by libpthread's posix_spawnattr_set_qos_class_np */

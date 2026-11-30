@@ -211,7 +211,6 @@ _mkfifoat bsd 553
 _mknod bsd 14
 _mknodat bsd 554
 _mlock bsd 203
-_mmap bsd 197
 _mprotect bsd 74
 _mremap_encrypted bsd 489
 _msync bsd 65
@@ -497,8 +496,6 @@ _chroot bsd 61
 _clock_sleep mach 62
 _connectx bsd 447
 _debug_control_port_for_pid mach 96
-_debug_syscall_reject bsd 547
-_debug_syscall_reject_config bsd 548
 _disconnectx bsd 448
 _exchangedata bsd 223
 _fdatasync bsd 187
@@ -605,3 +602,6 @@ _vfs_purge bsd 455
 _vm_pressure_monitor bsd 296
 _waitid bsd 173
 _waitid$NOCANCEL bsd 416
+# removed system calls: the kernel answers SIGSYS, as for Apple's stubs
+_quota bsd 149
+_setquota bsd 148

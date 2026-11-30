@@ -1445,24 +1445,6 @@ EXPORT kern_return_t mach_port_dnrequest_info(uint32_t task, uint32_t name, void
   return KERN_SUCCESS;
 }
 
-EXPORT kern_return_t mach_port_kernel_object(uint32_t task, uint32_t name, void * object_type, void * object_addr) {
-  union { mach_msg_header_t h; unsigned char b[120]; } __attribute__((aligned(8))) m;
-  sable_bzero(&m, sizeof(m));
-  long d = 0; (void)d;
-  sable_copy(m.b + 24 + d, &NDR_record, 8);
-  { __typeof__(name) v = name; sable_copy(m.b + 32 + d, &v, 4); }
-  m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
-  m.h.msgh_remote_port = task;
-  m.h.msgh_id = 3225;
-  m.h.msgh_size = (mach_msg_size_t)(36 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3325, 0);
-  if (kr) return kr;
-  d = 0;
-  sable_copy(object_type, m.b + 36 + d, 4);
-  sable_copy(object_addr, m.b + 40 + d, 4);
-  return KERN_SUCCESS;
-}
-
 EXPORT kern_return_t mach_port_get_context(uint32_t task, uint32_t name, void * context) {
   union { mach_msg_header_t h; unsigned char b[120]; } __attribute__((aligned(8))) m;
   sable_bzero(&m, sizeof(m));
@@ -1686,40 +1668,6 @@ EXPORT kern_return_t task_threads(uint32_t target_task, void * act_list, void * 
   d = 0;
   { uint64_t a; sable_copy(&a, m.b + 28 + d, 8); *(void **)act_list = (void *)(uintptr_t)a; }
   sable_copy(act_listCnt, m.b + 52 + d, 4);
-  return KERN_SUCCESS;
-}
-
-EXPORT kern_return_t mach_ports_register(uint32_t target_task, void * init_port_set, uint32_t init_port_setCnt) {
-  union { mach_msg_header_t h; unsigned char b[132]; } __attribute__((aligned(8))) m;
-  sable_bzero(&m, sizeof(m));
-  long d = 0; (void)d;
-  { uint32_t c = 1; sable_copy(m.b + 24 + d, &c, 4); }
-  { uint64_t a = (uint64_t)(uintptr_t)init_port_set; uint32_t w[2] = {(2u << 24) | (19u << 16) | (1u << 8), (uint32_t)init_port_setCnt}; sable_copy(m.b + 28 + d, &a, 8); sable_copy(m.b + 28 + d + 8, w, 8); }
-  sable_copy(m.b + 44 + d, &NDR_record, 8);
-  { __typeof__(init_port_setCnt) v = init_port_setCnt; sable_copy(m.b + 52 + d, &v, 4); }
-  m.h.msgh_bits = MACH_MSGH_BITS(19, 21) | MACH_MSGH_BITS_COMPLEX;
-  m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3403;
-  m.h.msgh_size = (mach_msg_size_t)(56 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3503, 0);
-  if (kr) return kr;
-  d = 0;
-  return KERN_SUCCESS;
-}
-
-EXPORT kern_return_t mach_ports_lookup(uint32_t target_task, void * init_port_set, void * init_port_setCnt) {
-  union { mach_msg_header_t h; unsigned char b[132]; } __attribute__((aligned(8))) m;
-  sable_bzero(&m, sizeof(m));
-  long d = 0; (void)d;
-  m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
-  m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3404;
-  m.h.msgh_size = (mach_msg_size_t)(24 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3504, 0);
-  if (kr) return kr;
-  d = 0;
-  { uint64_t a; sable_copy(&a, m.b + 28 + d, 8); *(void **)init_port_set = (void *)(uintptr_t)a; }
-  sable_copy(init_port_setCnt, m.b + 52 + d, 4);
   return KERN_SUCCESS;
 }
 
@@ -2299,7 +2247,7 @@ EXPORT kern_return_t task_resume2(uint32_t suspend_token) {
   union { mach_msg_header_t h; unsigned char b[112]; } __attribute__((aligned(8))) m;
   sable_bzero(&m, sizeof(m));
   long d = 0; (void)d;
-  m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
+  m.h.msgh_bits = MACH_MSGH_BITS(18, 21);
   m.h.msgh_remote_port = suspend_token;
   m.h.msgh_id = 3437;
   m.h.msgh_size = (mach_msg_size_t)(24 + d);
@@ -3341,9 +3289,9 @@ EXPORT kern_return_t vm_region(uint32_t target_task, void * address, void * size
   sable_copy(m.b + 44 + d, infoCnt, 4);
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3800;
+  m.h.msgh_id = 4816;
   m.h.msgh_size = (mach_msg_size_t)(48 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3900, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4916, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(object_name, m.b + 28 + d, 4);
@@ -3364,9 +3312,9 @@ EXPORT kern_return_t vm_inherit(uint32_t target_task, uint64_t address, uint64_t
   { __typeof__(new_inheritance) v = new_inheritance; sable_copy(m.b + 48 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3804;
+  m.h.msgh_id = 4803;
   m.h.msgh_size = (mach_msg_size_t)(52 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3904, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4903, 0);
   if (kr) return kr;
   d = 0;
   return KERN_SUCCESS;
@@ -3381,9 +3329,9 @@ EXPORT kern_return_t vm_read(uint32_t target_task, uint64_t address, uint64_t si
   { __typeof__(size) v = size; sable_copy(m.b + 40 + d, &v, 8); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3805;
+  m.h.msgh_id = 4804;
   m.h.msgh_size = (mach_msg_size_t)(48 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3905, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4904, 0);
   if (kr) return kr;
   d = 0;
   { uint64_t a; sable_copy(&a, m.b + 28 + d, 8); *(void **)data = (void *)(uintptr_t)a; }
@@ -3400,9 +3348,9 @@ EXPORT kern_return_t vm_read_list(uint32_t target_task, void * data_list, uint32
   { __typeof__(count) v = count; sable_copy(m.b + 4128 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3806;
+  m.h.msgh_id = 4805;
   m.h.msgh_size = (mach_msg_size_t)(4132 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3906, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4905, 0);
   if (kr) return kr;
   d = 0;
   return KERN_SUCCESS;
@@ -3419,9 +3367,9 @@ EXPORT kern_return_t vm_write(uint32_t target_task, uint64_t address, uint64_t d
   { __typeof__(dataCnt) v = dataCnt; sable_copy(m.b + 60 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21) | MACH_MSGH_BITS_COMPLEX;
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3807;
+  m.h.msgh_id = 4806;
   m.h.msgh_size = (mach_msg_size_t)(64 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3907, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4906, 0);
   if (kr) return kr;
   d = 0;
   return KERN_SUCCESS;
@@ -3437,9 +3385,9 @@ EXPORT kern_return_t vm_copy(uint32_t target_task, uint64_t source_address, uint
   { __typeof__(dest_address) v = dest_address; sable_copy(m.b + 48 + d, &v, 8); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3808;
+  m.h.msgh_id = 4807;
   m.h.msgh_size = (mach_msg_size_t)(56 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3908, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4907, 0);
   if (kr) return kr;
   d = 0;
   return KERN_SUCCESS;
@@ -3455,9 +3403,9 @@ EXPORT kern_return_t vm_read_overwrite(uint32_t target_task, uint64_t address, u
   { __typeof__(data) v = data; sable_copy(m.b + 48 + d, &v, 8); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3809;
+  m.h.msgh_id = 4808;
   m.h.msgh_size = (mach_msg_size_t)(56 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3909, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4908, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(outsize, m.b + 36 + d, 8);
@@ -3474,9 +3422,9 @@ EXPORT kern_return_t vm_msync(uint32_t target_task, uint64_t address, uint64_t s
   { __typeof__(sync_flags) v = sync_flags; sable_copy(m.b + 48 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3810;
+  m.h.msgh_id = 4809;
   m.h.msgh_size = (mach_msg_size_t)(52 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3910, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4909, 0);
   if (kr) return kr;
   d = 0;
   return KERN_SUCCESS;
@@ -3492,9 +3440,9 @@ EXPORT kern_return_t vm_behavior_set(uint32_t target_task, uint64_t address, uin
   { __typeof__(new_behavior) v = new_behavior; sable_copy(m.b + 48 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3811;
+  m.h.msgh_id = 4810;
   m.h.msgh_size = (mach_msg_size_t)(52 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3911, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4910, 0);
   if (kr) return kr;
   d = 0;
   return KERN_SUCCESS;
@@ -3518,9 +3466,9 @@ EXPORT kern_return_t vm_map(uint32_t target_task, void * address, uint64_t size,
   { __typeof__(inheritance) v = inheritance; sable_copy(m.b + 96 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21) | MACH_MSGH_BITS_COMPLEX;
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3812;
+  m.h.msgh_id = 4811;
   m.h.msgh_size = (mach_msg_size_t)(100 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3912, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4911, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(address, m.b + 36 + d, 8);
@@ -3538,9 +3486,9 @@ EXPORT kern_return_t vm_machine_attribute(uint32_t target_task, uint64_t address
   sable_copy(m.b + 52 + d, value, 4);
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3813;
+  m.h.msgh_id = 4812;
   m.h.msgh_size = (mach_msg_size_t)(56 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3913, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4912, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(value, m.b + 36 + d, 4);
@@ -3563,9 +3511,9 @@ EXPORT kern_return_t vm_remap(uint32_t target_task, void * target_address, uint6
   { __typeof__(inheritance) v = inheritance; sable_copy(m.b + 88 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21) | MACH_MSGH_BITS_COMPLEX;
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3814;
+  m.h.msgh_id = 4813;
   m.h.msgh_size = (mach_msg_size_t)(92 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3914, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4913, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(target_address, m.b + 36 + d, 8);
@@ -3620,9 +3568,9 @@ EXPORT kern_return_t vm_map_page_query(uint32_t target_map, uint64_t offset, voi
   { __typeof__(offset) v = offset; sable_copy(m.b + 32 + d, &v, 8); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_map;
-  m.h.msgh_id = 3817;
+  m.h.msgh_id = 4814;
   m.h.msgh_size = (mach_msg_size_t)(40 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3917, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4914, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(disposition, m.b + 36 + d, 4);
@@ -3675,9 +3623,9 @@ EXPORT kern_return_t vm_region_recurse(uint32_t target_task, void * address, voi
   sable_copy(m.b + 44 + d, infoCnt, 4);
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3821;
+  m.h.msgh_id = 4815;
   m.h.msgh_size = (mach_msg_size_t)(48 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3921, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4915, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(address, m.b + 36 + d, 8);
@@ -3698,9 +3646,9 @@ EXPORT kern_return_t vm_region_recurse_64(uint32_t target_task, void * address, 
   sable_copy(m.b + 44 + d, infoCnt, 4);
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3822;
+  m.h.msgh_id = 4815;
   m.h.msgh_size = (mach_msg_size_t)(48 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3922, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4915, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(address, m.b + 36 + d, 8);
@@ -3740,9 +3688,9 @@ EXPORT kern_return_t vm_region_64(uint32_t target_task, void * address, void * s
   sable_copy(m.b + 44 + d, infoCnt, 4);
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3824;
+  m.h.msgh_id = 4816;
   m.h.msgh_size = (mach_msg_size_t)(48 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3924, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4916, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(object_name, m.b + 28 + d, 4);
@@ -3793,9 +3741,9 @@ EXPORT kern_return_t vm_map_64(uint32_t target_task, void * address, uint64_t si
   { __typeof__(inheritance) v = inheritance; sable_copy(m.b + 96 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21) | MACH_MSGH_BITS_COMPLEX;
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3826;
+  m.h.msgh_id = 4811;
   m.h.msgh_size = (mach_msg_size_t)(100 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3926, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4911, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(address, m.b + 36 + d, 8);
@@ -3834,9 +3782,9 @@ EXPORT kern_return_t vm_remap_new(uint32_t target_task, void * target_address, u
   { __typeof__(inheritance) v = inheritance; sable_copy(m.b + 96 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21) | MACH_MSGH_BITS_COMPLEX;
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3832;
+  m.h.msgh_id = 4821;
   m.h.msgh_size = (mach_msg_size_t)(100 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3932, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4921, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(target_address, m.b + 36 + d, 8);
@@ -3859,9 +3807,9 @@ EXPORT kern_return_t vm_reallocate(uint32_t target_task, uint64_t src, uint64_t 
   { __typeof__(flags) v = flags; sable_copy(m.b + 76 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3833;
+  m.h.msgh_id = 4829;
   m.h.msgh_size = (mach_msg_size_t)(80 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3933, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4929, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(dst, m.b + 36 + d, 8);
@@ -4675,7 +4623,7 @@ EXPORT kern_return_t clock_alarm_reply(uint32_t alarm_port, uint32_t alarm_portP
   { __typeof__(alarm_code) v = alarm_code; sable_copy(m.b + 32 + d, &v, 4); }
   { __typeof__(alarm_type) v = alarm_type; sable_copy(m.b + 36 + d, &v, 4); }
   { __typeof__(alarm_time) v = alarm_time; sable_copy(m.b + 40 + d, &v, 8); }
-  m.h.msgh_bits = MACH_MSGH_BITS(19, 0);
+  m.h.msgh_bits = MACH_MSGH_BITS(((uint32_t)alarm_portPoly & 0xff), 0);
   m.h.msgh_remote_port = alarm_port;
   m.h.msgh_id = 3125107;
   m.h.msgh_size = (mach_msg_size_t)(48 + d);
@@ -4935,7 +4883,7 @@ EXPORT kern_return_t _kernelrpc_mach_port_request_notification(uint32_t task, ui
   sable_bzero(&m, sizeof(m));
   long d = 0; (void)d;
   { uint32_t c = 1; sable_copy(m.b + 24 + d, &c, 4); }
-  { uint32_t w[3] = {(uint32_t)notify, 0, (18) << 16}; sable_copy(m.b + 28 + d, w, 12); }
+  { uint32_t w[3] = {(uint32_t)notify, 0, (((uint32_t)notifyPoly & 0xff)) << 16}; sable_copy(m.b + 28 + d, w, 12); }
   sable_copy(m.b + 40 + d, &NDR_record, 8);
   { __typeof__(name) v = name; sable_copy(m.b + 48 + d, &v, 4); }
   { __typeof__(msgid) v = msgid; sable_copy(m.b + 52 + d, &v, 4); }
@@ -4956,7 +4904,7 @@ EXPORT kern_return_t _kernelrpc_mach_port_insert_right(uint32_t task, uint32_t n
   sable_bzero(&m, sizeof(m));
   long d = 0; (void)d;
   { uint32_t c = 1; sable_copy(m.b + 24 + d, &c, 4); }
-  { uint32_t w[3] = {(uint32_t)poly, 0, ((uint32_t)polyPoly) << 16}; sable_copy(m.b + 28 + d, w, 12); }
+  { uint32_t w[3] = {(uint32_t)poly, 0, (((uint32_t)polyPoly & 0xff)) << 16}; sable_copy(m.b + 28 + d, w, 12); }
   sable_copy(m.b + 40 + d, &NDR_record, 8);
   { __typeof__(name) v = name; sable_copy(m.b + 48 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21) | MACH_MSGH_BITS_COMPLEX;
@@ -5522,9 +5470,9 @@ EXPORT kern_return_t _kernelrpc_vm_read(uint32_t target_task, uint64_t address, 
   { __typeof__(size) v = size; sable_copy(m.b + 40 + d, &v, 8); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3805;
+  m.h.msgh_id = 4804;
   m.h.msgh_size = (mach_msg_size_t)(48 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3905, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4904, 0);
   if (kr) return kr;
   d = 0;
   { uint64_t a; sable_copy(&a, m.b + 28 + d, 8); *(void **)data = (void *)(uintptr_t)a; }
@@ -5550,9 +5498,9 @@ EXPORT kern_return_t _kernelrpc_vm_map(uint32_t target_task, void * address, uin
   { __typeof__(inheritance) v = inheritance; sable_copy(m.b + 96 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21) | MACH_MSGH_BITS_COMPLEX;
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3812;
+  m.h.msgh_id = 4811;
   m.h.msgh_size = (mach_msg_size_t)(100 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3912, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4911, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(address, m.b + 36 + d, 8);
@@ -5575,9 +5523,9 @@ EXPORT kern_return_t _kernelrpc_vm_remap(uint32_t target_task, void * target_add
   { __typeof__(inheritance) v = inheritance; sable_copy(m.b + 88 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21) | MACH_MSGH_BITS_COMPLEX;
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3814;
+  m.h.msgh_id = 4813;
   m.h.msgh_size = (mach_msg_size_t)(92 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3914, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4913, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(target_address, m.b + 36 + d, 8);
@@ -5596,9 +5544,9 @@ EXPORT kern_return_t _kernelrpc_vm_purgable_control(uint32_t target_task, uint64
   sable_copy(m.b + 44 + d, state, 4);
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3830;
+  m.h.msgh_id = 4818;
   m.h.msgh_size = (mach_msg_size_t)(48 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3930, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4918, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(state, m.b + 36 + d, 4);
@@ -5623,9 +5571,9 @@ EXPORT kern_return_t _kernelrpc_vm_remap_new(uint32_t target_task, void * target
   { __typeof__(inheritance) v = inheritance; sable_copy(m.b + 96 + d, &v, 4); }
   m.h.msgh_bits = MACH_MSGH_BITS(19, 21) | MACH_MSGH_BITS_COMPLEX;
   m.h.msgh_remote_port = target_task;
-  m.h.msgh_id = 3832;
+  m.h.msgh_id = 4821;
   m.h.msgh_size = (mach_msg_size_t)(100 + d);
-  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 3932, 0);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 4921, 0);
   if (kr) return kr;
   d = 0;
   sable_copy(target_address, m.b + 36 + d, 8);
