@@ -117,8 +117,11 @@ compiler).
    simulator. The app compiles against the resulting modules (search paths,
    clang module maps and package macro plugins taken from SwiftPM's own
    compile command) and links the package objects directly, as Xcode does.
-   Resource bundles are copied in, with their asset catalogs, storyboards and
-   string catalogs compiled. Binary `.xcframework`s are linked and, when
+   Sable discovers asset catalogs, string catalogs, storyboards, xibs and Core
+   Data models in package targets, including undeclared resources. It generates
+   Swift classes for models with code generation enabled, including models in
+   processed resource folders. Each package's compiled resources ship in its
+   SwiftPM bundle, where the package can load them using `Bundle.module`. Binary `.xcframework`s are linked and, when
    dynamic, embedded.
 5. **Per target**: run-script phases before sources; generate asset symbols
    (`GeneratedAssetSymbols.swift`); `swiftc` (batch + incremental with an
@@ -185,7 +188,8 @@ Supported:
   custom placeholders; top-level views, gesture recognizers, bar button
   items, custom objects).
 - Controllers: view, table view, collection view, navigation (bar, toolbar,
-  large titles, hidden bars) and tab bar controllers; navigation items (title,
+  large titles, hidden bars), tab bar and split view controllers (two or three
+  columns, display mode and split behavior). Navigation items (title,
   prompt, left/right/back bar button items, large title mode); tab bar items
   (title, image, selected image, system items, badge).
 - Storyboard references (`viewControllerPlaceholder`): to another
@@ -236,7 +240,7 @@ Supported:
 
 Not supported (reported as an error naming the element):
 
-- custom collection view layout classes in the storyboard, split view, page
+- custom collection view layout classes in the storyboard, page
   view, AVKit and SwiftUI hosting controller scenes, view controllers inside
   xibs, unwind segues (skipped with no template);
 - attributed strings (their plain characters are used), symbol image

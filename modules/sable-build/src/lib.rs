@@ -20,6 +20,7 @@ pub mod infoplist;
 pub mod mcp;
 pub mod nib;
 pub mod pbx;
+pub mod pkgres;
 pub mod plistw;
 pub mod png;
 pub mod prebuild;

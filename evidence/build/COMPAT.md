@@ -7,11 +7,11 @@ branch, iOS 27.2 SDK). Candidates for the runtime-compatibility corpus; each has
 
 | App | Revision | Licence | Setup | `sable build` | What stops it |
 |---|---|---|---|---|---|
-| [IceCubesApp](https://github.com/Dimillian/IceCubesApp) (SwiftUI, 20+ local and remote packages, SwiftData, async/await) | 98098b9c4b59 | AGPL-3.0 | `cp IceCubesApp.xcconfig.template IceCubesApp.xcconfig` | **builds** (39.5 s, no warnings) | launches on Sable, then SwiftData stops: "Unable to find App Group Container in Entitlements" (runtime: app group containers) |
-| [NetNewsWire](https://github.com/Ranchero-Software/NetNewsWire) (UIKit, ObjC + Swift, 15 local packages, dynamic library products) | 43964754dcab | MIT | `buildscripts/gyb.py` generates `SecretKey.swift` | compiles and links | storyboard `splitViewController` scene (NIB compiler gap) |
-| [mastodon-ios](https://github.com/mastodon/mastodon-ios) (UIKit, Core Data, Combine) | f3dc8d37ad81 | GPL-3.0 | - | packages | Xcode-only package resource rules: string catalogs not declared as resources, so no `Bundle.module` |
-| [wikipedia-ios](https://github.com/wikimedia/wikipedia-ios) (UIKit, Core Data, binary xcframework) | 7303093a5cc4 | MIT | `scripts/setup_bundle_id ci` | packages | Xcode-only package resource rules: a Core Data model in a package with generated classes (`CDPage`) |
-| [pocket-casts-ios](https://github.com/Automattic/pocket-casts-ios) (UIKit + SwiftUI, Firebase binary frameworks) | ddee3e46be32 | MPL-2.0 | - | packages | Xcode-only package resource rules: an ObjC package target's Core Data model (`SWIFTPM_MODULE_BUNDLE`) |
+| [IceCubesApp](https://github.com/Dimillian/IceCubesApp) (SwiftUI, 20+ local and remote packages, SwiftData, async/await) | 98098b9c4b59 | AGPL-3.0 | `cp IceCubesApp.xcconfig.template IceCubesApp.xcconfig` | **builds** (76 s, one system-color warning) | exits during launch in SwiftData with "Unable to find App Group Container in Entitlements" (runtime: app group containers) |
+| [NetNewsWire](https://github.com/Ranchero-Software/NetNewsWire) (UIKit, ObjC + Swift, 15 local packages, dynamic library products) | 43964754dcab | MIT | `buildscripts/gyb.py` generates `SecretKey.swift` | compiles and links, including the three-column storyboard | asset compiler expects a red component in the grayscale variant of `fullScreenBackgroundColor.colorset` |
+| [mastodon-ios](https://github.com/mastodon/mastodon-ios) (UIKit, Core Data, Combine) | f3dc8d37ad81 | GPL-3.0 | - | **builds** (94 s, two intent-related extensions skipped) | launch exits while looking up `Theme/system/navigation.bar.background`. The compiled catalog contains the unqualified name. |
+| [wikipedia-ios](https://github.com/wikimedia/wikipedia-ios) (UIKit, Core Data, binary xcframework) | 18bc98d389ea | MIT | `scripts/setup_bundle_id ci` | builds `WMFData`, including the generated `CDPage` | `WMFComponents` requires `TipKitMacros.ParameterMacro` |
+| [pocket-casts-ios](https://github.com/Automattic/pocket-casts-ios) (UIKit + SwiftUI, Firebase binary frameworks) | ddee3e46be32 | MPL-2.0 | - | passes package compilation | the watch target lists two missing generated files, `DerivedSources/ApiCredentials.swift` and `podcasts/Strings+Generated.swift` |
 | [DuckDuckGo iOS](https://github.com/duckduckgo/iOS) | 7b3f6010d27a | Apache-2.0 | - | resolve | lottie-spm's manifest: `#if os(Linux) #error("Linux is currently not supported")`; manifests are evaluated on the build host |
 
 Fixed on the way (each found by one of these apps):
@@ -36,14 +36,13 @@ Fixed on the way (each found by one of these apps):
   (NetNewsWire); `unzip` and `dsymutil` in the image (wikipedia, Pocket Casts, NetNewsWire);
 - Xcode header maps: the project's headers by bare name in bridging headers (NetNewsWire).
 
-Open build gaps, by how many of these apps they stop:
+The clean rerun at `c44bead` used a fresh derived-data directory for each app and reused the host SDK and module cache.
+Mastodon's localization bundle contains compiled English string tables. Its Core Data bundle
+contains `CoreData.momd`. Its asset bundle includes a 61,400-byte regular font file.
+A standalone SwiftPM app with an undeclared string catalog looked up
+a translated value with `Bundle.module` and presented a frame on Sable's iOS 27.2 runtime.
 
-1. Xcode-only resource rules for Swift packages (3 apps): Xcode treats string catalogs, Core Data
-   models (with generated classes), asset catalogs, storyboards and xibs in a package target as
-   resources even when undeclared; `swift build` (on macOS too) does not, so such packages build
-   only in Xcode. Needs sable to apply those rules itself (or a SwiftPM with Xcode's file rules)
-   and generate Core Data classes for package models.
-2. Manifests that refuse Linux (1 app): evaluated on the build host, `#if os(Linux)` is true.
-3. `splitViewController` storyboard scenes (1 app).
-4. After a file is added to a local package, the incremental package build stayed stale until
-   `--clean` (seen once with NetNewsWire's generated SecretKey.swift).
+NetNewsWire's `Main.storyboardc` contains `RootSplitViewController.nib`. The three child
+controllers, their titles and the split settings matched the corresponding keys from ibtool.
+
+An earlier NetNewsWire run needed `--clean` after adding a file to a local package.
