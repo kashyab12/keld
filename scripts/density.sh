@@ -44,7 +44,10 @@ cp /usr/lib/system/libsystem_kernel.dylib /usr/lib/system/libsystem_platform.dyl
    /usr/lib/system/libsystem_pthread.dylib "$WORK/hostlib/"
 EXE=$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")
 
-docker run --rm --platform linux/arm64 \
+# SIMCTL_CHILD_* variables (agent settings such as SABLE_SCREEN_SCALE) pass through
+PASS=$(env | sed -n 's/^\(SIMCTL_CHILD_[A-Za-z0-9_]*\)=.*/-e \1/p' | tr '\n' ' ')
+# shellcheck disable=SC2086
+docker run --rm --platform linux/arm64 $PASS \
   -v "$REPO":/src -w /src \
   -v "$WORK/target":/target -e CARGO_TARGET_DIR=/target \
   -v "$ROOT":/sim/root:ro \

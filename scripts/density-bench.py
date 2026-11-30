@@ -119,9 +119,10 @@ def main():
     ap.add_argument("--taps", type=int, default=10)
     ap.add_argument("--launch-timeout", type=float, default=240)
     ap.add_argument("--idle", type=float, default=20, help="seconds of idle measurement")
+    ap.add_argument("--settle", type=float, default=30, help="seconds after the last first frame before measuring idle")
     ap.add_argument("--work", default="/tmp/sable-density")
     a = ap.parse_args()
-    a.exit_after = int(a.launch_timeout + a.idle + a.taps * 2 + 60)
+    a.exit_after = int(a.launch_timeout + a.settle + a.idle + a.taps * 2 + 60)
     tx, ty = (float(v) for v in a.tap.split(","))
 
     avail_before = meminfo_available_kb()
@@ -133,7 +134,7 @@ def main():
         time.sleep(0.2)
     launched = [x for x in apps if x.first_frame is not None]
     all_up = time.monotonic() - t0
-    time.sleep(3)  # let launch work settle
+    time.sleep(a.settle)  # post-launch work (caches, fonts, SwiftUI warm-up) settles
 
     # idle: nothing on screen changes
     c0 = {x.i: cpu_seconds(x.proc.pid) for x in launched}
