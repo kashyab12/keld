@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tarfile
 import io
+import time
 import urllib.request
 
 HERE = Path(__file__).resolve().parent
@@ -103,9 +104,14 @@ def candidates(have):
 
 
 def try_download(st, c):
-    """xcodebuild -downloadPlatform for one candidate; True if it installed."""
-    out = mac.sh(lab, st, f'xcodebuild -downloadPlatform iOS -buildVersion {shlex.quote(c["version"])} '
-                          f'-architectureVariant arm64 2>&1 | grep -v "%" | tail -2', check=False).decode()
+    """xcodebuild -downloadPlatform for one candidate; True if it installed. A
+    busy Mac's CoreSimulator service sometimes refuses the first connection."""
+    for attempt in (1, 2):
+        out = mac.sh(lab, st, f'xcodebuild -downloadPlatform iOS -buildVersion {shlex.quote(c["version"])} '
+                              f'-architectureVariant arm64 2>&1 | grep -v "%" | tail -2', check=False).decode()
+        if 'Unable to connect' not in out or attempt == 2:
+            break
+        time.sleep(60)
     lab.log(f'download iOS {c["version"]} ({c["build"]}): {out.strip().splitlines()[-1] if out.strip() else "?"}')
     return 'not available' not in out and 'error' not in out.lower()
 
@@ -141,7 +147,7 @@ def ship_common(st, lst):
                     'for d in /Library/Developer/CoreSimulator/Profiles/DeviceTypes ' + mac.DEV +
                     '/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/DeviceTypes; do '
                     '[ -d "$d" ] && for t in "$d"/iP*.simdevicetype; do n=$(basename "$t"); mkdir -p ~/lab/built/devicetypes/"$n"/Contents; '
-                    'cp -R "$t"/Contents/Resources "$t"/Contents/Info.plist ~/lab/built/devicetypes/"$n"/Contents/ 2>/dev/null; done; done')
+                    'cp -R "$t"/Contents/Resources "$t"/Contents/Info.plist ~/lab/built/devicetypes/"$n"/Contents/ 2>/dev/null; done; done; true')
     lab.remote(lst, 'rm -rf /lab/apple/devicetypes /lab/apple/versions && mkdir -p /lab/apple/versions/ship')
     mac.to_linux(lab, st, BOX, f'{h}/lab/built/devicetypes', '/lab/apple')
     mac.to_linux(lab, st, BOX, f'{h}/lab/built/agent', '/lab/apple/versions/ship')
@@ -181,6 +187,19 @@ def fetch_rows(lst, dest):
     return dest / 'rows'
 
 
+def ci_ingress(open_):
+    """A CI runner's address changes every run: open SSH from it on the lab's own
+    security groups (tag Owner=fin:lab) at the start, close it again at the end."""
+    ip = lab.my_ip() + '/32'
+    groups = lab.aws('ec2', 'describe-security-groups', '--filters', 'Name=tag:Owner,Values=' + lab.OWNER)['SecurityGroups']
+    for g in groups:
+        has = any(r['CidrIp'] == ip for p in g.get('IpPermissions', []) for r in p.get('IpRanges', []))
+        if open_ and not has and g['GroupName'] in ('keld-lab-mac',):
+            lab.aws('ec2', 'authorize-security-group-ingress', '--group-id', g['GroupId'], '--protocol', 'tcp', '--port', '22', '--cidr', ip)
+        if not open_ and has:
+            lab.aws('ec2', 'revoke-security-group-ingress', '--group-id', g['GroupId'], '--protocol', 'tcp', '--port', '22', '--cidr', ip)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--ref', default='main')
@@ -189,12 +208,23 @@ def main():
     ap.add_argument('--no-new', action='store_true', help='do not look for new runtimes')
     ap.add_argument('--only', default='', help='these builds only (comma-separated)')
     ap.add_argument('--work', default=os.environ.get('MAKO_THREAD_SCRATCH_DIR', '/tmp'))
+    ap.add_argument('--ci', action='store_true', help='open SSH from this machine on the lab groups for the run, close it after')
     o = ap.parse_args()
     date = datetime.date.today().isoformat()
     st = lab.load('mac')
     if not st.get('instance'):
         print('no lab Mac host (lab up mac)', file=sys.stderr)
         return 2
+    if o.ci:
+        ci_ingress(True)
+    try:
+        return night(o, st, date)
+    finally:
+        if o.ci:
+            ci_ingress(False)
+
+
+def night(o, st, date):
     lab.sync('mac', type('O', (), {'ref': o.ref, 'apple': False})())
     mac.provision(lab, st)
     mac.build_apps(lab, st)
