@@ -809,20 +809,24 @@ pub fn build_for_xcode(
     out.all.swift_flags.extend(swift);
     out.all.cc_flags.extend(cc);
     collect_outputs(env, &scratch, &["SableDeps"], &mut out)?;
-    compile_bundles(env, &mut out)?;
+    compile_bundles(env, &scratch, None, &mut out)?;
     out.products = products.into_iter().map(|p| p.0).collect();
     Ok(out)
 }
 
 /// Resource bundles from SwiftPM contain raw asset catalogs, storyboards and
 /// string catalogs on Linux; compile them in place as Xcode would.
-fn compile_bundles(env: &Env, out: &mut Outputs) -> Result<(), ApiError> {
+fn compile_bundles(
+    env: &Env,
+    scratch: &Path,
+    root_package: Option<&Path>,
+    out: &mut Outputs,
+) -> Result<(), ApiError> {
     let staged = env.derived.join("SourcePackages/bundles");
     let mut result = Vec::new();
     for b in &out.all.resource_bundles {
         let dest = staged.join(fsutil::file_name(b));
-        fsutil::remove(&dest)?;
-        fsutil::copy_tree(b, &dest, &|_| false)?;
+        crate::pkgres::stage_bundle(b, &dest, scratch, root_package)?;
         let mut items = Vec::new();
         let mut remove = Vec::new();
         for entry in std::fs::read_dir(&dest)
@@ -1036,7 +1040,12 @@ pub fn build_package_app(
         swift_build(&env, mirrors.get(&dir).unwrap_or(&dir), args)?;
         let mut out = Outputs::default();
         collect_outputs(&env, &scratch, &[], &mut out)?;
-        compile_bundles(&env, &mut out)?;
+        compile_bundles(
+            &env,
+            &scratch,
+            Some(mirrors.get(&dir).unwrap_or(&dir)),
+            &mut out,
+        )?;
         warnings.extend(out.warnings.clone());
         let yaml_args = compile_args(
             &scratch,

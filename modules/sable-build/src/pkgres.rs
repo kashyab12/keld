@@ -389,9 +389,243 @@ pub fn apply(
     Ok(map)
 }
 
+/// SwiftPM preserves the text of resource symlinks while moving them into a
+/// bundle. Keep links that still work there. For relocated files, use SwiftPM's
+/// copy command to recover the source, including for entries in a copied folder.
+pub fn stage_bundle(
+    bundle: &Path,
+    dest: &Path,
+    scratch: &Path,
+    root_package: Option<&Path>,
+) -> Result<(), ApiError> {
+    if !bundle
+        .symlink_metadata()
+        .map_err(fsutil::io(bundle))?
+        .is_dir()
+    {
+        return Err(ApiError::invalid(format!(
+            "{}: expected a resource bundle directory",
+            bundle.display()
+        )));
+    }
+    fsutil::remove(dest)?;
+    fsutil::copy_tree(bundle, dest, &|_| false)?;
+    let staged = dest.canonicalize().map_err(fsutil::io(dest))?;
+    let mut relocated = Vec::new();
+    let mut retained = Vec::new();
+    for link in fsutil::walk_files(&staged)
+        .into_iter()
+        .filter(|p| p.is_symlink())
+    {
+        let target = std::fs::read_link(&link).map_err(fsutil::io(&link))?;
+        let parent = link.parent().unwrap();
+        // A relative link may point to another link that we will repair below.
+        let rel = parent.strip_prefix(&staged).unwrap().join(&target);
+        if !target.is_absolute()
+            && rel
+                .components()
+                .try_fold(0usize, |n, c| match c {
+                    std::path::Component::ParentDir => n.checked_sub(1),
+                    std::path::Component::Normal(_) => Some(n + 1),
+                    _ => Some(n),
+                })
+                .is_some()
+            && parent.join(&target).symlink_metadata().is_ok()
+        {
+            retained.push(link);
+        } else {
+            relocated.push(link);
+        }
+    }
+    if !relocated.is_empty() {
+        let plan = read_json(&bundle.parent().unwrap().join("description.json"))?;
+        let mut packages = resolved_package_roots(scratch)?;
+        packages.extend(root_package.map(Path::to_owned));
+        for link in relocated {
+            let output = bundle.join(link.strip_prefix(&staged).unwrap());
+            let source = copy_source(&plan, &output, bundle).ok_or_else(|| {
+                ApiError::invalid(format!(
+                    "{}: no SwiftPM copy input for relocated resource link",
+                    output.display()
+                ))
+            })?;
+            let Some(package) = packages
+                .iter()
+                .filter(|p| source.starts_with(p))
+                .max_by_key(|p| p.components().count())
+            else {
+                return Err(ApiError::invalid(format!(
+                    "{}: copy input {} is outside the resolved packages",
+                    output.display(),
+                    source.display()
+                )));
+            };
+            let file = source.canonicalize().map_err(|e| {
+                ApiError::invalid(format!(
+                    "cannot resolve package resource {}: {e}",
+                    source.display()
+                ))
+            })?;
+            let root = package.canonicalize().map_err(fsutil::io(package))?;
+            if !file.starts_with(root) || !file.is_file() {
+                return Err(ApiError::invalid(format!(
+                    "{}: resource link must resolve to a file in {} (resolved to {})",
+                    source.display(),
+                    package.display(),
+                    file.display()
+                )));
+            }
+            fsutil::remove(&link)?;
+            std::fs::copy(&file, &link).map_err(fsutil::io(&source))?;
+        }
+    }
+    for link in retained {
+        let target = link.canonicalize().map_err(|e| {
+            ApiError::invalid(format!(
+                "cannot resolve bundled resource link {}: {e}",
+                link.display()
+            ))
+        })?;
+        if !target.starts_with(&staged) || link.starts_with(&target) {
+            return Err(ApiError::invalid(format!(
+                "{}: resource link escapes its bundle or links to an ancestor",
+                link.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Roots recorded by SwiftPM, independent of a resource's own symlink target.
+fn resolved_package_roots(scratch: &Path) -> Result<Vec<PathBuf>, ApiError> {
+    let path = scratch.join("workspace-state.json");
+    if !path.try_exists().map_err(fsutil::io(&path))? {
+        // A standalone package can have resources and no dependencies.
+        return Ok(Vec::new());
+    }
+    let state = read_json(&path)?;
+    let mut packages = Vec::new();
+    for dep in state
+        .get("object")
+        .and_then(|o| o.get("dependencies"))
+        .map(Json::as_array)
+        .unwrap_or_default()
+    {
+        let Some(state) = dep.get("state") else {
+            continue;
+        };
+        let root = match state.str("name") {
+            Some("sourceControlCheckout") => dep
+                .str("subpath")
+                .map(|p| scratch.join("checkouts").join(p)),
+            Some("fileSystem") => state.str("path").map(PathBuf::from),
+            _ => None,
+        };
+        packages.extend(root);
+    }
+    Ok(packages)
+}
+
+fn read_json(path: &Path) -> Result<Json, ApiError> {
+    Json::parse(&fsutil::read_text(path)?)
+        .map_err(|e| ApiError::invalid(format!("{}: {e}", path.display())))
+}
+
+fn copy_source(plan: &Json, output: &Path, bundle: &Path) -> Option<PathBuf> {
+    let commands = plan.get("copyCommands")?;
+    for path in output.ancestors().take_while(|p| p.starts_with(bundle)) {
+        if let Some(command) = commands.get(path.to_str()?) {
+            let [input] = command.get("inputs")?.as_array() else {
+                return None;
+            };
+            let source = PathBuf::from(input.str("name")?);
+            let suffix = output.strip_prefix(path).ok()?;
+            return Some(if suffix.as_os_str().is_empty() {
+                source
+            } else {
+                source.join(suffix)
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_relocated_package_links_from_swiftpm_copy_inputs() {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("sable-package-links-{}", std::process::id()));
+        let scratch = tmp.join("swiftpm");
+        let package = scratch.join("checkouts/Example");
+        let resources = package.join("Sources/Resources");
+        let bundle = scratch.join("debug/Example.bundle");
+        let dest = tmp.join("staged/Example.bundle");
+        let file = "PrivacyInfo.xcprivacy";
+        fsutil::write(&package.join("Shared").join(file), "original").unwrap();
+        fsutil::mkdirs(&resources).unwrap();
+        symlink("../../Shared/PrivacyInfo.xcprivacy", resources.join(file)).unwrap();
+        fsutil::mkdirs(&bundle).unwrap();
+        symlink("../../Shared/PrivacyInfo.xcprivacy", bundle.join(file)).unwrap();
+        // A second alias points to the relocated file. Preserve that valid layout.
+        symlink(file, bundle.join("Alias")).unwrap();
+        let copied = resources.join("Tree");
+        fsutil::write(&copied.join("A/data"), "data").unwrap();
+        symlink("A", copied.join("Current")).unwrap();
+        symlink(
+            "../../../Shared/PrivacyInfo.xcprivacy",
+            copied.join("Shared"),
+        )
+        .unwrap();
+        fsutil::copy_tree(&copied, &bundle.join("Tree"), &|_| false).unwrap();
+        let mut commands = Json::obj();
+        for (output, input) in [
+            (bundle.join(file), resources.join(file)),
+            (bundle.join("Tree"), copied),
+        ] {
+            let command = Json::obj().set(
+                "inputs",
+                vec![Json::obj().set("name", input.to_str().unwrap())],
+            );
+            commands = commands.set(output.to_str().unwrap(), command);
+        }
+        fsutil::write(
+            &scratch.join("debug/description.json"),
+            Json::obj().set("copyCommands", commands).pretty(),
+        )
+        .unwrap();
+        fsutil::write(&scratch.join("workspace-state.json"),
+            r#"{"object":{"dependencies":[{"subpath":"Example","state":{"name":"sourceControlCheckout"}}]}}"#).unwrap();
+        // Start with a product left behind by the old staging rule.
+        fsutil::copy_tree(&bundle, &dest, &|_| false).unwrap();
+        for text in ["original", "updated"] {
+            fsutil::write(&package.join("Shared").join(file), text).unwrap();
+            stage_bundle(&bundle, &dest, &scratch, None).unwrap();
+            assert!(dest.join(file).symlink_metadata().unwrap().is_file());
+            assert!(dest.join("Alias").is_symlink());
+            assert_eq!(fsutil::read_text(&dest.join("Alias")).unwrap(), text);
+            assert_eq!(fsutil::read_text(&dest.join("Tree/Shared")).unwrap(), text);
+            assert!(dest.join("Tree/Current").is_symlink());
+            assert_eq!(
+                fsutil::read_text(&dest.join("Tree/Current/data")).unwrap(),
+                "data"
+            );
+        }
+        // A relocated link cannot select files outside its own package, even
+        // when another package or a file on the host happens to have that name.
+        let source = resources.join(file);
+        let outside = tmp.join(file);
+        fsutil::write(&outside, "outside").unwrap();
+        for target in [&outside, &resources.join("missing"), &source] {
+            fsutil::remove(&source).unwrap();
+            symlink(target, &source).unwrap();
+            assert!(stage_bundle(&bundle, &dest, &scratch, None).is_err());
+        }
+        assert_eq!(fsutil::read_text(&outside).unwrap(), "outside");
+        fsutil::remove(&tmp).unwrap();
+    }
 
     #[test]
     fn finds_undeclared_xcode_resources_and_patches_the_manifest() {
