@@ -206,6 +206,12 @@ fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64))
             })
             .unwrap_or(0)
     };
+    // the guest's last words, for a failure message (qualify-report.py symbolizes them)
+    let tail = || {
+        let text = std::fs::read_to_string(dir.join("stderr")).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(60)..].join("\n")
+    };
     let settle = |after: usize, child: &mut std::process::Child| {
         let start = Instant::now();
         let (mut n, mut changed) = (count(), Instant::now());
@@ -220,10 +226,18 @@ fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64))
                 return n;
             }
             if let Ok(Some(st)) = child.try_wait() {
-                panic!("{} exited ({st}) with {n} frames", exe.display());
+                panic!(
+                    "{} exited ({st}) with {n} frames; stderr:\n{}",
+                    exe.display(),
+                    tail()
+                );
             }
         }
-        panic!("{}: no settled frame after {after} frames", exe.display());
+        panic!(
+            "{}: no settled frame after {after} frames; stderr:\n{}",
+            exe.display(),
+            tail()
+        );
     };
     let n1 = settle(0, &mut child);
     let mut input = input.join().unwrap().expect("open the input FIFO");

@@ -97,9 +97,18 @@ PT_W=$((PW / SCALE)); PT_H=$((PH / SCALE))
 TAP_X=$((PT_W / 2 + 50)); TAP_Y=$((PT_H * 449 / 874))
 printf '{"type":"touch","phase":"began","x":%s,"y":%s}\n{"type":"touch","phase":"ended","x":%s,"y":%s}\n' \
   $TAP_X $TAP_Y $TAP_X $TAP_Y > "$OUT/tap.jsonl"
-shot() { # file: the main display (the first, "primary", on a device with several)
+shot1() { # file: the main display (the first, "primary", on a device with several)
   xcrun simctl io "$DEVICE" screenshot "$1" >/dev/null 2>&1 ||
     xcrun simctl io "$DEVICE" screenshot --display=1 "$1" >/dev/null 2>&1 || true
+}
+shot() { # file: once two screenshots 1 s apart agree (a busy Mac draws late)
+  shot1 "$1"
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    sleep 1
+    shot1 "$1.next"
+    if cmp -s "$1" "$1.next"; then rm -f "$1.next"; return; fi
+    mv "$1.next" "$1"
+  done
 }
 real() { # app bundle-id
   app=$1; bid=$2; d=$OUT/$app; mkdir -p "$d"
