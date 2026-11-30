@@ -7,7 +7,9 @@
 //!          pixels (w = 0: the whole frame)
 //!   BASE+1 wait_event(record32*) -> kind (1 began, 2 ended, 3 quit, 0 no input)
 //!   BASE+2 log(cstring)
-//!   BASE+3 display(width_px, height_px, scale * 1000): the screen the app
+//!   BASE+3 wait_input(record128*, capacity) -> kind (crate::input: touches with
+//!          phases and up to 5 fingers, HID keys, buttons, orientation; 3 quit)
+//!   BASE+4 display(width_px, height_px, scale * 1000): the screen the app
 //!          runs on (from its device type), for input bounds
 //!
 //! Frames go to the shared-memory frame ring (`--frame-ring`/`--frame-notify`,
@@ -85,6 +87,10 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
     let opts = opts.as_ref();
     let mut st = STATE.lock().unwrap();
     st.presented += 1;
+    if st.presented == 1 {
+        super::prof::mark("first frame");
+        super::prof::dump("first frame");
+    }
     let n = st.presented;
     if let (Some(path), Some(notify)) = (
         opts.and_then(|o| o.ring.clone()),
@@ -189,6 +195,83 @@ fn wait_event(rec: u64, frame: &Frame) -> Ret {
     }
 }
 
+/// Landscape swaps the input bounds (set when an orientation event passes).
+static LANDSCAPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn screen_points() -> (f64, f64) {
+    let env = |k: &str, d: f64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(d)
+    };
+    // the agent's display() (from the device type), else SABLE_SCREEN_*
+    let (pw, ph, s) = DISPLAY.lock().unwrap().unwrap_or((
+        env("SABLE_SCREEN_WIDTH", 1206.0),
+        env("SABLE_SCREEN_HEIGHT", 2622.0),
+        env("SABLE_SCREEN_SCALE", 3.0),
+    ));
+    let (w, h) = (pw / s, ph / s);
+    if LANDSCAPE.load(std::sync::atomic::Ordering::Relaxed) {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+
+/// The richer input call (crate::input). Blocks until a valid event arrives;
+/// malformed lines are logged and skipped. Returns 3 (quit) at end of input.
+fn wait_input(rec: u64, cap: u64) -> Ret {
+    use crate::input::{self, Input};
+    if cap < input::RECORD as u64 {
+        return Ret::Raw(u64::MAX);
+    }
+    let path = OPTIONS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|o| o.input.clone());
+    let Some(path) = path else { return Ret::Raw(0) };
+    loop {
+        let mut st = INPUT.lock().unwrap();
+        if st.reader.is_none() {
+            match std::fs::File::open(&path) {
+                Ok(f) => st.reader = Some(std::io::BufReader::new(f)),
+                Err(e) => {
+                    log(&format!("agent: cannot open input {path}: {e}"));
+                    return Ret::Raw(0);
+                }
+            }
+        }
+        let mut line = String::new();
+        let n = {
+            use std::io::Read;
+            st.reader
+                .as_mut()
+                .unwrap()
+                .take(input::MAX_LINE as u64 + 2)
+                .read_line(&mut line)
+                .unwrap_or(0)
+        };
+        if n == 0 {
+            return Ret::Raw(3);
+        }
+        let (w, h) = screen_points();
+        match input::parse(&line, w, h) {
+            Ok(ev) => {
+                if let Input::Orientation(o) = ev {
+                    LANDSCAPE.store(o >= 3, std::sync::atomic::Ordering::Relaxed);
+                }
+                st.sequence += 1;
+                wr_bytes(rec, &ev.record(st.sequence));
+                crate::trace!("agent: input {ev:?}");
+                return Ret::Raw(ev.kind() as u64);
+            }
+            Err(e) => log(&format!("agent: {e}")),
+        }
+    }
+}
+
 pub fn call(n: u64, frame: &mut Frame) -> Ret {
     let a: [u64; 8] = std::array::from_fn(|i| frame.x(i));
     super::note("agent", n as i64, true);
@@ -196,10 +279,19 @@ pub fn call(n: u64, frame: &mut Frame) -> Ret {
         0 => present(a[0], a[1], a[2], a[3], [a[4], a[5], a[6], a[7]]),
         1 => wait_event(a[0], frame),
         2 => {
-            log(&format!("agent: {}", read_cstr(a[0])));
+            if super::prof::TIMING.load(std::sync::atomic::Ordering::Relaxed) {
+                log(&format!(
+                    "agent: +{:.1} ms {}",
+                    super::prof::elapsed_ms(),
+                    read_cstr(a[0])
+                ));
+            } else {
+                log(&format!("agent: {}", read_cstr(a[0])));
+            }
             Ret::Raw(0)
         }
-        3 => {
+        3 => wait_input(a[0], a[1]),
+        4 => {
             if a[0] > 0 && a[1] > 0 && a[2] > 0 {
                 *DISPLAY.lock().unwrap() = Some((a[0] as f64, a[1] as f64, a[2] as f64 / 1000.0));
             }

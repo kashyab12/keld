@@ -31,6 +31,18 @@ pub fn check_in(name: &str) -> u32 {
         .or_insert_with(|| mach::new_port(Kind::Receive))
 }
 
+/// Whether a bootstrap lookup of `name` succeeds under Sable (including
+/// services the guest checked in itself, such as an in-process render server).
+pub fn provided(name: &str) -> bool {
+    SINKS.contains(&name)
+        || PROVIDED.contains(&name)
+        || CHECKED_IN
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|m| m.contains_key(name))
+}
+
 pub fn lookup(name: &str) -> Option<u32> {
     if let Some(p) = CHECKED_IN
         .lock()

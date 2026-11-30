@@ -1,0 +1,9 @@
+[package]
+name = "sabled"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Sable's product layer: device daemon, HTTP/JSON API, MCP server and CLI"
+repository = "https://github.com/kashyab12/keld"
+
+[dependencies]

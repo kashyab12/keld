@@ -31,11 +31,13 @@ pub mod loader;
 pub mod mach;
 pub mod mem;
 pub mod names;
+pub mod prof;
 pub mod services;
 pub mod socket;
 pub mod sys;
 pub mod thread;
 pub mod trap;
+pub mod zygote;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -120,8 +122,9 @@ macro_rules! trace {
 
 /// Describe a guest address as image+offset.
 pub fn describe(addr: u64) -> String {
-    let space = mem::SPACE.lock();
-    let Ok(space) = space else {
+    // try_lock: this also runs from the fault handler, which may have
+    // interrupted a holder of the lock
+    let Ok(space) = mem::SPACE.try_lock() else {
         return format!("{addr:#x}");
     };
     match space.find(addr) {
@@ -181,6 +184,7 @@ fn fault(sig: i32, info: *mut u8, frame: &mut trap::Frame) -> ! {
         log(&s);
         write_inventory();
     }
+    zygote::report_exit(128 + sig);
     unsafe { sys::_exit(128 + sig) }
 }
 
@@ -203,7 +207,9 @@ pub static TRACE_BT: AtomicBool = AtomicBool::new(false);
 pub static BT_CALLS: OnceLock<Vec<i64>> = OnceLock::new();
 
 fn readable(addr: u64) -> bool {
-    let space = mem::SPACE.lock().unwrap();
+    let Ok(space) = mem::SPACE.try_lock() else {
+        return false;
+    };
     space.find(addr).is_some_and(|(_, r)| r.prot & 1 != 0)
 }
 
@@ -239,6 +245,8 @@ pub fn write_inventory() {
 }
 
 pub fn exit(code: i32) -> ! {
+    prof::dump("exit");
+    zygote::report_exit(code);
     write_inventory();
     unsafe { sys::_exit(code) }
 }
@@ -246,6 +254,22 @@ pub fn exit(code: i32) -> ! {
 /// Called from the signal trampoline with host TLS restored. Returns the
 /// thread pointer to restore for the guest.
 pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64) -> u64 {
+    if sig == sys::SIGPROF {
+        let st = CUR.with(|t| {
+            t.try_borrow()
+                .map(|t| {
+                    (
+                        t.port != 0,
+                        t.in_call.then_some((t.call, t.call_pc)),
+                        if t.in_call { t.call_fp } else { frame.x(29) },
+                        t.stack,
+                    )
+                })
+                .unwrap_or((true, Some((0, 0)), 0, (0, 0)))
+        });
+        prof::sample(frame.pc(), st.1, st.0, st.2, st.3);
+        return guest_tp;
+    }
     if sig == sys::SIGUSR2 {
         // thread_get_state sample: guest registers, or the call this thread is blocked in
         let tid = unsafe { sys::gettid() };
@@ -395,12 +419,55 @@ pub fn rd_bytes(addr: u64, len: usize) -> &'static [u8] {
 
 /// `sable sim [--root DIR] [--trace] EXE [ARGS...]`
 pub fn main(args: &[String]) -> i32 {
+    prof::start();
     let mut root = std::env::var("SABLE_SIM_ROOT").unwrap_or_default();
     let mut trace = std::env::var("SABLE_TRACE").is_ok_and(|v| v == "1");
     let mut agent_lib: Option<String> = None;
+    let mut zygote_dir: Option<String> = None;
+    // arguments a template is built from, and per-launch settings
+    let mut template_args: Vec<String> = vec![];
+    let mut launch: Vec<(String, String)> = vec![];
     let mut i = 0;
     while i < args.len() {
+        let per_launch = matches!(
+            args[i].as_str(),
+            "--frame-ring" | "--frame-notify" | "--frame-slots" | "--frames" | "--input"
+        );
+        if per_launch {
+            let v = args.get(i + 1).cloned().unwrap_or_default();
+            let abs = if v.starts_with('/') || args[i] == "--frame-slots" {
+                v.clone()
+            } else {
+                std::env::current_dir()
+                    .map(|d| d.join(&v).to_string_lossy().into_owned())
+                    .unwrap_or(v.clone())
+            };
+            let k = match args[i].as_str() {
+                "--frame-ring" => "ring",
+                "--frame-notify" => "notify",
+                "--frame-slots" => "slots",
+                "--frames" => "frames",
+                _ => "input",
+            };
+            launch.push((k.into(), abs));
+        } else if args[i].starts_with("--")
+            && !matches!(args[i].as_str(), "--zygote" | "--zygote-serve")
+        {
+            template_args.push(args[i].clone());
+            if matches!(args[i].as_str(), "--root" | "--device-type" | "--agent") {
+                template_args.push(args.get(i + 1).cloned().unwrap_or_default());
+            }
+        }
         match args[i].as_str() {
+            "--zygote" => {
+                // launch through a fork server for this app (darwin/zygote.rs)
+                zygote_dir = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--zygote-serve" => {
+                *zygote::SERVE.lock().unwrap() = args.get(i + 1).cloned();
+                i += 2;
+            }
             "--root" => {
                 root = args.get(i + 1).cloned().unwrap_or_default();
                 i += 2;
@@ -486,6 +553,23 @@ pub fn main(args: &[String]) -> i32 {
         }
     }
     let rest = &args[i..];
+    template_args.extend(rest.iter().cloned());
+    if let (Some(dir), false) = (&zygote_dir, rest.is_empty() || root.is_empty()) {
+        if std::env::var("SABLE_TIMING").is_ok_and(|v| v == "1") {
+            launch.push(("timing".into(), "1".into()));
+        }
+        if let Ok(p) = std::env::var("SABLE_PROFILE") {
+            launch.push(("profile".into(), p));
+        }
+        if let Ok(v) = std::env::var("SABLE_EXIT_AFTER") {
+            launch.push(("exit_after".into(), v));
+        }
+        let t0 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros());
+        launch.push(("t0_us".into(), t0.to_string()));
+        return zygote::client(dir, &template_args, &launch);
+    }
     if rest.is_empty() || root.is_empty() {
         eprintln!(
             "usage: sable sim --root RUNTIME_ROOT [--trace] [--device-type DIR.simdevicetype] [--agent DYLIB] [--frame-ring F --frame-notify FIFO [--frame-slots N] | --frames DIR] [--input FIFO] EXECUTABLE [ARGS...]"
@@ -510,9 +594,11 @@ pub fn main(args: &[String]) -> i32 {
     if let Ok(v) = std::env::var("SABLE_BT_CALLS") {
         let _ = BT_CALLS.set(v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
     }
+    let template = zygote::serving();
     if let Some(secs) = std::env::var("SABLE_EXIT_AFTER")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
+        .filter(|_| !template)
     {
         // for apps that never exit: stop after N seconds (inventory written), status 124
         thread::spawn_host("exit-after", move || {
@@ -524,6 +610,7 @@ pub fn main(args: &[String]) -> i32 {
     if let Some(secs) = std::env::var("SABLE_WATCHDOG")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
+        .filter(|_| !template)
     {
         thread::spawn_host("watchdog", move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));

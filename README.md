@@ -14,6 +14,13 @@ dyld. Foundation command-line tools match the real Simulator's output byte for
 byte; UIKit and SwiftUI apps reach `UIApplicationMain`'s run loop. See
 [docs/real-runtime.md](docs/real-runtime.md).
 
+**Use it:** `sable run FirstFrame.app`, then `sable screenshot` and `sable tap X Y`,
+or connect an agent with `sable mcp`. One daemon (`sabled`) manages many devices
+on a host and serves an HTTP/JSON API, MJPEG/WebSocket streams and MCP. It runs
+unprivileged in a container on arm64 and x86_64.
+[Quick start](docs/quickstart.md) · [AGENTS.md](AGENTS.md) · [API](docs/api.md) ·
+[what works today](docs/support-matrix.md) · [deploying](docs/deploy.md).
+
 **Current stage:** original freestanding iOS Simulator-targeted assembly and
 compiled C executables, including writable arrays, stack frames, nested calls and
 explicitly supplied original dynamic libraries. A restricted eager linker handles

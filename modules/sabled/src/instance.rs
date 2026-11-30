@@ -1,0 +1,699 @@
+//! One running app: an engine process plus the channels the daemon drives it
+//! through. For the profile backend these are the input FIFO (JSON-lines touch
+//! events) and the shared-memory frame ring with its notify FIFO, exactly the
+//! interface `scripts/firstframe-driver.py` and `scripts/fleet` use.
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// The FirstFrame UI profile: fixed 390x844 points at scale 1, BGRA8.
+pub const PROFILE_WIDTH: usize = 390;
+pub const PROFILE_HEIGHT: usize = 844;
+const RING_HEADER: u64 = 4096;
+const RING_SLOTS: u32 = 4;
+
+#[cfg(target_os = "macos")]
+type ModeT = u16;
+#[cfg(not(target_os = "macos"))]
+type ModeT = u32;
+unsafe extern "C" {
+    fn mkfifo(path: *const std::ffi::c_char, mode: ModeT) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+const SIGTERM: i32 = 15;
+
+pub fn make_fifo(path: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_file(path);
+    let c =
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: a valid NUL-terminated path; mkfifo has no other preconditions.
+    if unsafe { mkfifo(c.as_ptr(), 0o600) } != 0 {
+        return Err(format!(
+            "mkfifo {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Opening a FIFO read-write never blocks and keeps it open for both ends.
+fn open_fifo(path: &Path) -> Result<File, String> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))
+}
+
+#[derive(Clone)]
+pub struct Frame {
+    pub number: u64,
+    pub width: usize,
+    pub height: usize,
+    /// Pixels per point.
+    pub scale: usize,
+    pub bgra: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Progress {
+    frames: u64,
+    exited: Option<String>,
+    /// Bumped on every touch event (for overlays that follow fingers).
+    touch_seq: u64,
+}
+
+/// Fingers as Sable sent them, for drawing touches (screen points).
+#[derive(Default)]
+struct Touches {
+    active: Vec<(f64, f64)>,
+    /// The last gesture: its final points and path.
+    last: Vec<(f64, f64)>,
+    trail: Vec<(f64, f64)>,
+    ended: Option<Instant>,
+}
+
+/// How long a lifted finger's circle fades out in live video.
+const TOUCH_FADE: Duration = Duration::from_millis(300);
+
+pub struct Instance {
+    pub bundle_id: String,
+    pub pid: u32,
+    pub started: SystemTime,
+    pub backend: &'static str,
+    pub log: PathBuf,
+    /// Device pixels per point of the frames this app presents.
+    pub scale: usize,
+    child: Mutex<Option<Child>>,
+    input: Option<Mutex<File>>,
+    /// Whether {"type":"quit"} ends the app (profile); otherwise SIGTERM.
+    quit_by_input: bool,
+    ring_path: Option<PathBuf>,
+    ring: std::sync::OnceLock<Ring>,
+    progress: Mutex<Progress>,
+    changed: Condvar,
+    events: Mutex<u64>,
+    /// Set when sabled stops the app (terminate, relaunch, shutdown).
+    stopping: std::sync::atomic::AtomicBool,
+    touches: Mutex<Touches>,
+}
+
+/// An open frame ring and its geometry (ui::FrameRing's header).
+struct Ring {
+    file: File,
+    path: PathBuf,
+    width: usize,
+    height: usize,
+    stride: usize,
+    slots: u64,
+}
+
+pub struct ProfileLaunch<'a> {
+    pub engine_bin: &'a Path,
+    pub engine: &'a str,
+    pub executable: &'a Path,
+    pub info_bplist: &'a Path,
+    pub providers: &'a Path,
+    pub run_dir: &'a Path,
+    pub ring_path: PathBuf,
+    pub log: &'a Path,
+    pub budget: u64,
+}
+
+/// What Sable's in-process agent needs to give a real-runtime app a screen
+/// and input (`sable sim --agent ... --frame-ring ... --input ...`).
+pub struct AgentSetup<'a> {
+    pub agent: &'a Path,
+    pub device_type: Option<&'a Path>,
+    pub run_dir: &'a Path,
+    pub ring_path: PathBuf,
+    /// Screen in device pixels and pixels per point.
+    pub width_px: u32,
+    pub height_px: u32,
+    pub scale: u32,
+}
+
+pub struct SimLaunch<'a> {
+    pub engine_bin: &'a Path,
+    pub root: &'a Path,
+    pub host_libs: &'a Path,
+    pub cache: &'a Path,
+    pub home: &'a Path,
+    pub executable: &'a Path,
+    pub log: &'a Path,
+    pub env: Vec<(String, String)>,
+    pub agent: Option<AgentSetup<'a>>,
+}
+
+fn log_files(log: &Path) -> Result<(Stdio, Stdio), String> {
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(|e| format!("{}: {e}", log.display()))?;
+    let g = f.try_clone().map_err(|e| e.to_string())?;
+    Ok((Stdio::from(f), Stdio::from(g)))
+}
+
+fn log_line(log: &Path, line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// The FIFOs a launch talks through: input (events in) and notify (frames out).
+struct Channels {
+    input_path: PathBuf,
+    notify_path: PathBuf,
+    input: File,
+    notify: File,
+}
+fn channels(run_dir: &Path) -> Result<Channels, String> {
+    std::fs::create_dir_all(run_dir).map_err(|e| e.to_string())?;
+    let input_path = run_dir.join("input.fifo");
+    let notify_path = run_dir.join("notify.fifo");
+    make_fifo(&input_path)?;
+    make_fifo(&notify_path)?;
+    Ok(Channels {
+        input: open_fifo(&input_path)?,
+        notify: open_fifo(&notify_path)?,
+        input_path,
+        notify_path,
+    })
+}
+
+impl Instance {
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        bundle_id: &str,
+        backend: &'static str,
+        log: &Path,
+        mut cmd: Command,
+        channels: Option<Channels>,
+        ring_path: Option<PathBuf>,
+        scale: usize,
+        quit_by_input: bool,
+    ) -> Result<Arc<Instance>, String> {
+        let (out, err) = log_files(log)?;
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .map_err(|e| format!("spawn {:?}: {e}", cmd.get_program()))?;
+        let (input, notify) = match channels {
+            Some(c) => (Some(Mutex::new(c.input)), Some(c.notify)),
+            None => (None, None),
+        };
+        let instance = Arc::new(Instance {
+            bundle_id: bundle_id.to_string(),
+            pid: child.id(),
+            started: SystemTime::now(),
+            backend,
+            log: log.to_path_buf(),
+            scale,
+            child: Mutex::new(Some(child)),
+            input,
+            quit_by_input,
+            ring_path,
+            ring: std::sync::OnceLock::new(),
+            progress: Mutex::new(Progress::default()),
+            changed: Condvar::new(),
+            events: Mutex::new(0),
+            stopping: std::sync::atomic::AtomicBool::new(false),
+            touches: Mutex::new(Touches::default()),
+        });
+        let sentinel = match &notify {
+            Some(n) => Some(n.try_clone().map_err(|e| e.to_string())?),
+            None => None,
+        };
+        Self::spawn_waiter(&instance, sentinel);
+        if let Some(notify) = notify {
+            // Frames: each notify line is "n slot [sha]"; "exit" is our sentinel.
+            let reader = Arc::clone(&instance);
+            std::thread::spawn(move || {
+                for line in BufReader::new(notify).lines() {
+                    let Ok(line) = line else { break };
+                    if line == "exit" {
+                        break;
+                    }
+                    if let Some(n) = line.split(' ').next().and_then(|n| n.parse::<u64>().ok()) {
+                        let _ = reader.open_ring();
+                        let mut p = reader.progress.lock().unwrap();
+                        p.frames = p.frames.max(n);
+                        reader.changed.notify_all();
+                    }
+                }
+            });
+        }
+        Ok(instance)
+    }
+
+    pub fn launch_profile(bundle_id: &str, p: ProfileLaunch) -> Result<Arc<Instance>, String> {
+        let frames = p.run_dir.join("frames");
+        std::fs::create_dir_all(&frames).map_err(|e| e.to_string())?;
+        let ch = channels(p.run_dir)?;
+        let mut cmd = Command::new(p.engine_bin);
+        cmd.arg("run")
+            .arg(p.executable)
+            .arg(p.engine)
+            .arg(p.budget.to_string())
+            .arg("--main");
+        for lib in ["UIKit", "Foundation", "libobjc", "libSystem"] {
+            cmd.arg("--lib")
+                .arg(p.providers.join(format!("{lib}.dylib")));
+        }
+        cmd.arg("--info-plist")
+            .arg(p.info_bplist)
+            .arg("--input")
+            .arg(&ch.input_path)
+            .arg("--frames")
+            .arg(&frames)
+            .arg("--frame-ring")
+            .arg(&p.ring_path)
+            .arg("--frame-notify")
+            .arg(&ch.notify_path)
+            .arg("--frame-slots")
+            .arg(RING_SLOTS.to_string());
+        log_line(
+            p.log,
+            &format!(
+                "[sabled] launch {bundle_id}: {} (engine {})",
+                p.executable.display(),
+                p.engine
+            ),
+        );
+        Self::start(
+            bundle_id,
+            "profile",
+            p.log,
+            cmd,
+            Some(ch),
+            Some(p.ring_path),
+            1,
+            true,
+        )
+    }
+
+    pub fn launch_sim(bundle_id: &str, s: SimLaunch) -> Result<Arc<Instance>, String> {
+        std::fs::create_dir_all(s.home).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(s.cache).map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(s.engine_bin);
+        cmd.arg("sim").arg("--root").arg(s.root);
+        let mut ch = None;
+        let mut ring_path = None;
+        let mut scale = 1;
+        if let Some(a) = &s.agent {
+            let c = channels(a.run_dir)?;
+            if let Some(dt) = a.device_type {
+                cmd.arg("--device-type").arg(dt);
+            }
+            cmd.arg("--agent")
+                .arg(a.agent)
+                .arg("--frame-ring")
+                .arg(&a.ring_path)
+                .arg("--frame-notify")
+                .arg(&c.notify_path)
+                .arg("--frame-slots")
+                .arg(RING_SLOTS.to_string())
+                .arg("--input")
+                .arg(&c.input_path);
+            // The screen: Sable's display services read SABLE_SCREEN_*, the
+            // agent (in the guest) reads the same names through SIMCTL_CHILD_.
+            for (k, v) in [
+                ("SABLE_SCREEN_WIDTH", a.width_px),
+                ("SABLE_SCREEN_HEIGHT", a.height_px),
+                ("SABLE_SCREEN_SCALE", a.scale),
+            ] {
+                cmd.env(k, v.to_string())
+                    .env(format!("SIMCTL_CHILD_{k}"), v.to_string());
+            }
+            ring_path = Some(a.ring_path.clone());
+            scale = a.scale.max(1) as usize;
+            ch = Some(c);
+        }
+        cmd.arg(s.executable)
+            .env("SABLE_SIM_HOST_LIBS", s.host_libs)
+            .env("SABLE_SIM_CACHE", s.cache)
+            .env("SABLE_SIM_HOME", s.home);
+        for (k, v) in &s.env {
+            cmd.env(k, v);
+        }
+        log_line(
+            s.log,
+            &format!(
+                "[sabled] launch {bundle_id}: {} (real iOS runtime at {}{})",
+                s.executable.display(),
+                s.root.display(),
+                if s.agent.is_some() {
+                    ", with Sable's agent"
+                } else {
+                    ", headless: no agent"
+                }
+            ),
+        );
+        Self::start(
+            bundle_id,
+            "ios-simulator",
+            s.log,
+            cmd,
+            ch,
+            ring_path,
+            scale,
+            false,
+        )
+    }
+
+    /// Open the frame ring once its creator has written the header.
+    fn open_ring(&self) -> Option<&Ring> {
+        if let Some(r) = self.ring.get() {
+            return Some(r);
+        }
+        let path = self.ring_path.as_ref()?;
+        let file = File::open(path).ok()?;
+        let mut h = [0u8; 28];
+        file.read_exact_at(&mut h, 0).ok()?;
+        if &h[..8] != b"SABLRING" {
+            return None;
+        }
+        let word = |at: usize| u32::from_le_bytes(h[at..at + 4].try_into().unwrap()) as usize;
+        let (width, height, stride, slots) = (word(12), word(16), word(20), word(24));
+        if width == 0 || height == 0 || stride < width * 4 || slots == 0 || slots > 64 {
+            return None;
+        }
+        let _ = self.ring.set(Ring {
+            file,
+            path: path.clone(),
+            width,
+            height,
+            stride,
+            slots: slots as u64,
+        });
+        self.ring.get()
+    }
+
+    fn spawn_waiter(instance: &Arc<Instance>, mut sentinel: Option<File>) {
+        let me = Arc::clone(instance);
+        std::thread::spawn(move || {
+            let status = loop {
+                let polled = {
+                    let mut guard = me.child.lock().unwrap();
+                    match guard.as_mut() {
+                        Some(c) => c.try_wait().map_err(|e| e.to_string()),
+                        None => Err("child handle lost".into()),
+                    }
+                };
+                match polled {
+                    Ok(Some(status)) => break describe_status(status),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(e) => break e,
+                }
+            };
+            if let Some(s) = sentinel.as_mut() {
+                let _ = s.write_all(b"exit\n");
+            }
+            let status = if me.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                format!("stopped by sabled (terminate or a new launch), {status}")
+            } else {
+                status
+            };
+            if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(&me.log) {
+                let _ = writeln!(log, "[sabled] {} exited: {status}", me.bundle_id);
+            }
+            let mut p = me.progress.lock().unwrap();
+            p.exited = Some(status);
+            me.changed.notify_all();
+        });
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.progress.lock().unwrap().frames
+    }
+    pub fn exited(&self) -> Option<String> {
+        self.progress.lock().unwrap().exited.clone()
+    }
+    /// Whether this app presents frames (it has a frame ring).
+    pub fn has_frames(&self) -> bool {
+        self.ring_path.is_some()
+    }
+    /// Whether this app takes input events.
+    pub fn takes_input(&self) -> bool {
+        self.input.is_some()
+    }
+
+    /// Wait until at least `n` frames were presented, the app exits, or timeout.
+    pub fn wait_frames(&self, n: u64, timeout: Duration) -> u64 {
+        let deadline = Instant::now() + timeout;
+        let mut p = self.progress.lock().unwrap();
+        while p.frames < n && p.exited.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            p = self.changed.wait_timeout(p, deadline - now).unwrap().0;
+        }
+        p.frames
+    }
+
+    /// The newest presented frame, read consistently from the ring.
+    pub fn latest_frame(&self) -> Result<Frame, String> {
+        let ring = self
+            .open_ring()
+            .ok_or("the app has not presented a frame yet")?;
+        for _ in 0..8 {
+            let n = self.frames();
+            if n == 0 {
+                return Err("the app has not presented a frame yet".into());
+            }
+            let slot = (n - 1) % ring.slots;
+            let size = ring.stride * ring.height;
+            let header_at = 64 + 8 * slot;
+            let mut tag = [0u8; 8];
+            ring.file
+                .read_exact_at(&mut tag, header_at)
+                .map_err(|e| e.to_string())?;
+            let before = u64::from_le_bytes(tag);
+            let mut raw = vec![0u8; size];
+            ring.file
+                .read_exact_at(&mut raw, RING_HEADER + slot * size as u64)
+                .map_err(|e| e.to_string())?;
+            ring.file
+                .read_exact_at(&mut tag, header_at)
+                .map_err(|e| e.to_string())?;
+            if before == u64::from_le_bytes(tag) && before >= n {
+                let bgra = if ring.stride == ring.width * 4 {
+                    raw
+                } else {
+                    raw.chunks(ring.stride)
+                        .flat_map(|r| r[..ring.width * 4].to_vec())
+                        .collect()
+                };
+                return Ok(Frame {
+                    number: before,
+                    width: ring.width,
+                    height: ring.height,
+                    scale: self.scale,
+                    bgra,
+                });
+            }
+        }
+        Err("frame ring kept changing while reading".into())
+    }
+
+    /// Track a touch line (ours: "touch" with phase and x/y or touches).
+    fn note_touch(&self, line: &str) {
+        let Ok(v) = crate::json::Json::parse(line) else {
+            return;
+        };
+        if v.str("type") != Some("touch") {
+            return;
+        }
+        let points: Vec<(f64, f64)> = match (v.get("touches"), v.num("x"), v.num("y")) {
+            (Some(t), _, _) => t
+                .as_array()
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        p.as_array().first()?.as_f64()?,
+                        p.as_array().get(1)?.as_f64()?,
+                    ))
+                })
+                .collect(),
+            (None, Some(x), Some(y)) => vec![(x, y)],
+            _ => return,
+        };
+        let mut t = self.touches.lock().unwrap();
+        match v.str("phase") {
+            Some("began") => {
+                t.trail.clear();
+                t.active = points.clone();
+                t.ended = None;
+            }
+            Some("moved") => t.active = points.clone(),
+            _ => {
+                t.active.clear();
+                t.ended = Some(Instant::now());
+            }
+        }
+        if t.trail.len() < 400 {
+            t.trail.push(points[0]);
+        }
+        t.last = points;
+        drop(t);
+        let mut p = self.progress.lock().unwrap();
+        p.touch_seq += 1;
+        self.changed.notify_all();
+    }
+
+    /// Fingers to draw in live video now: down ones, and lifted ones fading.
+    pub fn live_touches(&self) -> Vec<crate::frame::Touch> {
+        let t = self.touches.lock().unwrap();
+        if !t.active.is_empty() {
+            return t
+                .active
+                .iter()
+                .map(|&(x, y)| crate::frame::Touch { x, y, alpha: 1.0 })
+                .collect();
+        }
+        match t.ended {
+            Some(e) if e.elapsed() < TOUCH_FADE => {
+                let a = 1.0 - e.elapsed().as_secs_f64() / TOUCH_FADE.as_secs_f64();
+                t.last
+                    .iter()
+                    .map(|&(x, y)| crate::frame::Touch { x, y, alpha: a })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The most recent gesture, for a still screenshot: where its fingers
+    /// ended, plus a faint trail for drags.
+    pub fn recent_touches(&self) -> Vec<crate::frame::Touch> {
+        let t = self.touches.lock().unwrap();
+        let mut v: Vec<crate::frame::Touch> = Vec::new();
+        if t.trail.len() > 2 {
+            let step = (t.trail.len() / 24).max(1);
+            v.extend(
+                t.trail
+                    .iter()
+                    .step_by(step)
+                    .map(|&(x, y)| crate::frame::Touch { x, y, alpha: 0.25 }),
+            );
+        }
+        let now: &Vec<(f64, f64)> = if t.active.is_empty() {
+            &t.last
+        } else {
+            &t.active
+        };
+        v.extend(
+            now.iter()
+                .map(|&(x, y)| crate::frame::Touch { x, y, alpha: 1.0 }),
+        );
+        v
+    }
+
+    /// Whether a lifted finger is still fading (live video keeps drawing).
+    pub fn touches_animating(&self) -> bool {
+        let t = self.touches.lock().unwrap();
+        !t.active.is_empty() || t.ended.is_some_and(|e| e.elapsed() < TOUCH_FADE)
+    }
+
+    /// Wait until a new frame or touch event, or `timeout`. Returns (frames, touch_seq).
+    pub fn wait_change(&self, frames: u64, touch_seq: u64, timeout: Duration) -> (u64, u64) {
+        let deadline = Instant::now() + timeout;
+        let mut p = self.progress.lock().unwrap();
+        while p.frames <= frames && p.touch_seq <= touch_seq && p.exited.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            p = self.changed.wait_timeout(p, deadline - now).unwrap().0;
+        }
+        (p.frames, p.touch_seq)
+    }
+
+    /// Send JSON-lines input events.
+    pub fn send_events(&self, lines: &[String]) -> Result<(), String> {
+        let input = self
+            .input
+            .as_ref()
+            .ok_or("this app takes no input events")?;
+        if let Some(status) = self.exited() {
+            return Err(format!("the app is not running ({status})"));
+        }
+        let mut f = input.lock().unwrap();
+        for line in lines {
+            f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+            f.write_all(b"\n").map_err(|e| e.to_string())?;
+        }
+        *self.events.lock().unwrap() += lines.len() as u64;
+        drop(f);
+        for line in lines {
+            self.note_touch(line);
+        }
+        Ok(())
+    }
+
+    /// Ask the app to quit (profile: the quit event; otherwise SIGTERM), then
+    /// SIGKILL after `grace`.
+    pub fn terminate(&self, grace: Duration) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if self.exited().is_none() {
+            if let (true, Some(input)) = (self.quit_by_input, &self.input) {
+                let _ = input.lock().unwrap().write_all(b"{\"type\":\"quit\"}\n");
+            } else {
+                // SAFETY: plain syscall on our own child's pid.
+                unsafe { kill(self.pid as i32, SIGTERM) };
+            }
+            let deadline = Instant::now() + grace;
+            let mut p = self.progress.lock().unwrap();
+            while p.exited.is_none() && Instant::now() < deadline {
+                p = self
+                    .changed
+                    .wait_timeout(p, deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                    .0;
+            }
+            let running = p.exited.is_none();
+            drop(p);
+            if running {
+                if let Some(c) = self.child.lock().unwrap().as_mut() {
+                    let _ = c.kill();
+                }
+                self.wait_frames(u64::MAX, Duration::from_secs(5));
+            }
+        }
+        if let Some(r) = self.ring.get() {
+            let _ = std::fs::remove_file(&r.path);
+        }
+    }
+}
+
+fn describe_status(status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(0), _) => "exit 0".into(),
+        (Some(125), _) => "exit 125: Sable rejected the app".into(),
+        (Some(c), _) => format!("exit {c}"),
+        (None, Some(s)) => format!("killed by signal {s}"),
+        _ => "unknown".into(),
+    }
+}
+
+/// Last non-empty lines of a log, for error messages.
+pub fn log_tail(path: &Path, lines: usize) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    all[all.len().saturating_sub(lines)..].join("\n")
+}

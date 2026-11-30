@@ -1,0 +1,196 @@
+{
+ "meta": {
+  "target": "mac",
+  "instance_type": "mac-m4.metal",
+  "usd_per_hour": 1.23,
+  "region": "us-east-2",
+  "commit": "7197815c79494503900bb1baccf89d777ed3fbfa",
+  "measured_at": "2026-11-30T03:48:27+00:00"
+ },
+ "extra": {
+  "simulator": "launch SandboxDemo 1 0.999\nlaunch SandboxDemo 2 0.602\nlaunch SandboxDemo 3 0.52\nlaunch UIKitTemplate 1 0.252\nlaunch UIKitTemplate 2 0.254\nlaunch UIKitTemplate 3 0.276\nboot_s 29.05\nphone_footprint_mb 1586 TOTAL\nphone_processes 289\n",
+  "markdown": [
+   "## The real Simulator on the same Mac",
+   "",
+   "Host: Apple M4, 24 GB, 10 cores, macOS 26.7.3, Xcode 27.2; load { 7.58 16.48 12.12 }. Sable above ran in a Lima VM (vz, 8 vCPUs, 16 GiB) on this host.",
+   "",
+   "```",
+   "launch SandboxDemo 1 0.999\nlaunch SandboxDemo 2 0.602\nlaunch SandboxDemo 3 0.52\nlaunch UIKitTemplate 1 0.252\nlaunch UIKitTemplate 2 0.254\nlaunch UIKitTemplate 3 0.276\nboot_s 29.05\nphone_footprint_mb 1586 TOTAL\nphone_processes 289",
+   "```",
+   ""
+  ]
+ },
+ "result": {
+  "host": {
+   "uname": "6.8.0-147-generic",
+   "machine": "aarch64",
+   "cpus": 8,
+   "mem_gb": 15.6,
+   "loadavg_start": [
+    "0.40",
+    "0.95",
+    "0.57"
+   ],
+   "page_size": 4096,
+   "runtime": "24B8117",
+   "cpu": "0x000",
+   "loadavg_end": [
+    "0.80",
+    "0.98",
+    "0.64"
+   ]
+  },
+  "device": "iPhone 18 Pro",
+  "density_animation": "small",
+  "apps": [
+   {
+    "app": "SandboxDemo",
+    "cold_launch_s": {
+     "runs": [
+      2.534
+     ],
+     "median": 2.534
+    },
+    "warm_launch_s": {
+     "runs": [
+      0.366,
+      0.433
+     ],
+     "median": 0.399,
+     "best": 0.366
+    },
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2373
+     ],
+     "identical_pct": 99.7794,
+     "within8_pct": 99.8744,
+     "mean_abs": 0.0347
+    },
+    "idle_cpu_pct": 5.8,
+    "memory": {
+     "rss_mb": 353.5,
+     "pss_mb": 352.1,
+     "uss_mb": 352.0,
+     "private_dirty_mb": 49.1
+    },
+    "tap_to_frame_ms": {
+     "n": 20,
+     "p50": 10.5,
+     "p99": 72.5,
+     "max": 72.5
+    },
+    "fps_continuous": {
+     "fps": 32.4,
+     "input_rate_hz": 30,
+     "cpu_pct": 57.8
+    },
+    "fps_animation_small": {
+     "fps": 49.8,
+     "cpu_pct": 38.2
+    },
+    "fps_animation_full": {
+     "fps": 57.8,
+     "cpu_pct": 49.6
+    }
+   },
+   {
+    "app": "UIKitTemplate",
+    "cold_launch_s": {
+     "runs": [
+      0.379
+     ],
+     "median": 0.379
+    },
+    "warm_launch_s": {
+     "runs": [
+      0.251,
+      0.242
+     ],
+     "median": 0.246,
+     "best": 0.242
+    },
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2622
+     ],
+     "identical_pct": 100.0,
+     "within8_pct": 100.0,
+     "mean_abs": 0.0
+    },
+    "idle_cpu_pct": 5.0,
+    "memory": {
+     "rss_mb": 250.9,
+     "pss_mb": 249.4,
+     "uss_mb": 249.4,
+     "private_dirty_mb": 25.3
+    },
+    "fps_animation_small": {
+     "fps": 57.2,
+     "cpu_pct": 46.4
+    },
+    "fps_animation_full": {
+     "fps": 56.6,
+     "cpu_pct": 45.8
+    }
+   }
+  ],
+  "density": {
+   "app": "SandboxDemo",
+   "rows": [
+    {
+     "n": 1,
+     "launched": 1,
+     "all_first_frames_s": 0.4,
+     "launch_s_median": 0.397,
+     "fps_median": 59.0,
+     "fps_min": 59.0,
+     "tap_ms_p50": 11.0,
+     "tap_ms_p99": 17.3,
+     "cpu_pct_per_app": 55.2,
+     "pss_mb_median": 374.9,
+     "uss_mb_median": 374.8,
+     "pss_mb_total": 374.9,
+     "mem_available_drop_mb": 88.4,
+     "loadavg": [
+      "0.75",
+      "0.98",
+      "0.63"
+     ]
+    },
+    {
+     "n": 2,
+     "launched": 1,
+     "all_first_frames_s": 0.35,
+     "launch_s_median": 0.354,
+     "fps_median": 59.0,
+     "fps_min": 59.0,
+     "tap_ms_p50": 12.4,
+     "tap_ms_p99": 16.8,
+     "cpu_pct_per_app": 55.6,
+     "pss_mb_median": 376.8,
+     "uss_mb_median": 376.7,
+     "pss_mb_total": 376.8,
+     "mem_available_drop_mb": 77.3,
+     "loadavg": [
+      "0.79",
+      "0.98",
+      "0.63"
+     ]
+    }
+   ],
+   "max_n_30fps": 1,
+   "max_n_60fps": 0
+  }
+ }
+}
