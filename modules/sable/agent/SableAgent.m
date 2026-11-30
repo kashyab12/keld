@@ -50,6 +50,14 @@ static long sable_call(long n, long a0, long a1, long a2, long a3) {
     return x0;
 }
 
+#include <sys/time.h>
+// milliseconds since `sable sim` started (SABLE_T0_US), for the launch timeline
+static double sable_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    const char *t0 = getenv("SABLE_T0_US");
+    return t0 ? ((double)tv.tv_sec * 1e6 + tv.tv_usec - atof(t0)) / 1000.0 : -1;
+}
 static double env_double(const char *k, double d) {
     const char *v = getenv(k);
     return v ? atof(v) : d;
@@ -62,6 +70,11 @@ static id cls(const char *name) {
 }
 
 #define MSG(ret, ...) ((ret(*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
+// -init… through objc_msgSend: the receiver ([X alloc]) is consumed and the
+// result is returned retained, as ARC expects of the init family. A plain MSG
+// cast makes ARC release the alloc'd object again, which over-releases it
+// whenever an initializer returns a different (cached) object.
+#define INIT(...) ((id __attribute__((ns_returns_retained)) (*)(id __attribute__((ns_consumed)), SEL, ##__VA_ARGS__))objc_msgSend)
 
 static id sable_display_configuration_build(double pw, double ph, double scale);
 static id sable_display_configuration(double pw, double ph, double scale) {
@@ -75,9 +88,9 @@ static id sable_display_configuration_build(double pw, double ph, double scale) 
     // configuration and reshape it into a UIKit main-like display.
     id base = MSG(id, id)(cls("FBSDisplayConfiguration"), sel_registerName("_virtualDisplayConfigurationWithIdentifier:"), @"sable-main-display");
     sable_log([NSString stringWithFormat:@"virtual display %@", base]);
-    id builder = MSG(id, id)([cls("FBSDisplayConfigurationBuilder") alloc], sel_registerName("initWithConfiguration:"), base);
+    id builder = INIT(id)([cls("FBSDisplayConfigurationBuilder") alloc], sel_registerName("initWithConfiguration:"), base);
     MSG(void)(builder, sel_registerName("setUIKitMainLike"));
-    id mode = MSG(id, unsigned long, unsigned long, unsigned long, double, double, long, long, long, BOOL, long)(
+    id mode = INIT(unsigned long, unsigned long, unsigned long, double, double, long, long, long, BOOL, long)(
         [cls("FBSDisplayMode") alloc],
         sel_registerName("_initWithWidth:height:preferredScale:scaleOverride:refreshRate:gamut:hdr:rotation:virtual:validityCheck:"),
         (unsigned long)pw, (unsigned long)ph, (unsigned long)scale, 0.0, 60.0, (long)env_double("SABLE_DISPLAY_GAMUT", 1), 0, 0, NO, 0);
@@ -96,14 +109,14 @@ static id sable_display_configuration_build(double pw, double ph, double scale) 
     // virtual display as an external, rectangular, non-rotating screen.
     // Rebuild it with the identity of the device's built-in main display
     // (type main, display 1, as the Simulator reports it).
-    id ident = MSG(id, long, BOOL, unsigned, long, unsigned, int, BOOL, id, BOOL, BOOL, id)(
+    id ident = INIT(long, BOOL, unsigned, long, unsigned, int, BOOL, id, BOOL, BOOL, id)(
         [cls("FBSDisplayIdentity") alloc],
         sel_registerName("_initWithType:UIKitMainLike:displayID:connectionType:connectionSeed:pid:external:uniqueIdentifier:secure:alwaysConnected:root:"),
         0, YES, 1, 0, 0, 0, NO, nil, NO, YES, nil);
     SEL full = sel_registerName("_initWithIdentity:hardwareIdentifier:name:deviceName:seed:comparable:tags:currentMode:preferredMode:otherModes:"
                                 "cloningSupported:overscanned:overscanCompensation:safeOverscanRatio:pixelSize:nativeBounds:bounds:pixelDensity:"
                                 "latency:originatingConfiguration:validityCheck:");
-    id main = ident ? MSG(id, id, id, id, id, unsigned, BOOL, long, id, id, id, BOOL, BOOL, long, CGSize, CGSize, CGRect, CGRect, id, double, id, long)(
+    id main = ident ? INIT(id, id, id, id, unsigned, BOOL, long, id, id, id, BOOL, BOOL, long, CGSize, CGSize, CGRect, CGRect, id, double, id, long)(
                           [cls("FBSDisplayConfiguration") alloc], full, ident, nil, @"LCD", @"primary", 1, NO, 0, mode, mode, [NSSet set], NO, NO, 0,
                           CGSizeMake(0.9, 0.9), CGSizeMake(pw, ph), native, bounds, nil, 0.0, nil, 0)
                     : nil;
@@ -123,12 +136,12 @@ static id sable_current_process_imp(id self, SEL _cmd) {
 static void sable_runningboard(void) {
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"unknown";
     id identity = MSG(id, id)(cls("RBSProcessIdentity"), sel_registerName("identityForEmbeddedApplicationIdentifier:"), bundleID);
-    id pid = MSG(id, int)([cls("RBSProcessIdentifier") alloc], sel_registerName("initWithPid:"), getpid());
+    id pid = INIT(int)([cls("RBSProcessIdentifier") alloc], sel_registerName("initWithPid:"), getpid());
     id instance = MSG(id, id, id)(cls("RBSProcessInstance"), sel_registerName("instanceWithIdentifier:identity:"), pid, identity);
     id bs = MSG(id)(cls("BSProcessHandle"), sel_registerName("processHandle"));
     id token = MSG(id)(bs, sel_registerName("auditToken"));
     NSString *exe = NSBundle.mainBundle.executablePath;
-    sable_current_process = MSG(id, id, id, id, unsigned char, id, id, BOOL)(
+    sable_current_process = INIT(id, id, id, unsigned char, id, id, BOOL)(
         [cls("RBSProcessHandle") alloc],
         sel_registerName("initWithInstance:auditToken:bundleData:manageFlags:beforeTranslocationBundlePath:executablePath:cache:"),
         instance, token, nil, 0, nil, exe, NO);
@@ -138,14 +151,37 @@ static void sable_runningboard(void) {
 }
 
 // --- 0. local CoreAnimation contexts ---
-static id sable_remote_as_local(id self, SEL _cmd, id options) {
-    return MSG(id, id)(self, sel_registerName("localContextWithOptions:"), options);
+// The app's contexts, weakly held: their commit ids tell the renderer
+// whether anything changed since the last frame.
+static NSHashTable *sable_contexts;
+static id sable_keep_context(id ctx) {
+    @synchronized(objc_getClass("CAContext")) {
+        if (!sable_contexts) sable_contexts = [NSHashTable weakObjectsHashTable];
+        if (ctx) [sable_contexts addObject:ctx];
+    }
+    return ctx;
 }
-static id sable_remote_as_local0(id self, SEL _cmd) {
-    return MSG(id)(self, sel_registerName("localContext"));
+// sum of the live contexts' commit ids: changes whenever one of them commits
+static unsigned long sable_commit_seed(void) {
+    unsigned long seed = 0;
+    @synchronized(objc_getClass("CAContext")) {
+        for (id c in sable_contexts) seed += MSG(unsigned)(c, sel_registerName("commitId")) + ((unsigned long)(__bridge void *)c >> 4);
+    }
+    return seed;
 }
+static id (*sable_local_opts_orig)(id, SEL, id);
+static id (*sable_local_orig)(id, SEL);
+static id sable_local_opts(id self, SEL _cmd, id options) {
+    return sable_keep_context(sable_local_opts_orig(self, sel_registerName("localContextWithOptions:"), options));
+}
+static id sable_local0(id self, SEL _cmd) { return sable_keep_context(sable_local_orig(self, sel_registerName("localContext"))); }
+static id sable_remote_as_local(id self, SEL _cmd, id options) { return sable_local_opts(self, _cmd, options); }
+static id sable_remote_as_local0(id self, SEL _cmd) { return sable_local0(self, _cmd); }
 static void sable_local_contexts(void) {
     Class ca = objc_getClass("CAContext");
+    sable_local_opts_orig = (id (*)(id, SEL, id))method_setImplementation(
+        class_getClassMethod(ca, sel_registerName("localContextWithOptions:")), (IMP)sable_local_opts);
+    sable_local_orig = (id (*)(id, SEL))method_setImplementation(class_getClassMethod(ca, sel_registerName("localContext")), (IMP)sable_local0);
     method_setImplementation(class_getClassMethod(ca, sel_registerName("remoteContextWithOptions:")), (IMP)sable_remote_as_local);
     method_setImplementation(class_getClassMethod(ca, sel_registerName("remoteContext")), (IMP)sable_remote_as_local0);
 }
@@ -173,7 +209,7 @@ static id sable_launch_display_context(void) {
     id edge = [objc_getClass("UISApplicationSupportDisplayEdgeInfo") new];
     Insets p = sable_portrait_insets(), l = sable_landscape_insets(), per = {sable_periphery_top(), 0, 0, 0};
     id (^ui)(Insets) = ^id(Insets i) {
-        return MSG(id, double, double, double, double)([objc_getClass("UISApplicationSupportDisplayEdgeInsetsWrapper") alloc],
+        return INIT(double, double, double, double)([objc_getClass("UISApplicationSupportDisplayEdgeInsetsWrapper") alloc],
                                                        sel_registerName("initWithTop:left:bottom:right:"), i.top, i.left, i.bottom, i.right);
     };
     MSG(void, id)(edge, sel_registerName("setSafeAreaInsetsPortrait:"), ui(p));
@@ -182,7 +218,7 @@ static id sable_launch_display_context(void) {
     MSG(void, id)(edge, sel_registerName("setSafeAreaInsetsLandscapeRight:"), ui(l));
     MSG(void, id)(edge, sel_registerName("setPeripheryInsets:"), ui(per));
     MSG(void, id)(edge, sel_registerName("setHomeAffordanceOverlayAllowance:"), @(sable_home_affordance_allowance()));
-    id m = MSG(id, id)([objc_getClass("UISMutableDisplayContext") alloc], sel_registerName("initWithDisplayConfiguration:"), display);
+    id m = INIT(id)([objc_getClass("UISMutableDisplayContext") alloc], sel_registerName("initWithDisplayConfiguration:"), display);
     MSG(void, id)(m, sel_registerName("setDisplayEdgeInfo:"), edge);
     MSG(void, unsigned long)(m, sel_registerName("setArtworkSubtype:"), (unsigned long)env_double("SABLE_ARTWORK_SUBTYPE", ph));
     MSG(void, unsigned long)(m, sel_registerName("setUserInterfaceStyle:"), 1);
@@ -405,6 +441,20 @@ static void sable_display_links(void) {
     }
 }
 
+
+// +[CADisplay displays] asks CARenderServer for the display list and polls
+// (usleep) for about 5 s before giving up when there is none: that was most of
+// a launch. There is no render server here by design, so answer at once.
+static id sable_no_displays(id self, SEL _cmd) { return @[]; }
+static id sable_no_display(id self, SEL _cmd) { return nil; }
+static void sable_cadisplay(void) {
+    Class c = objc_getClass("CADisplay");
+    Method m = class_getClassMethod(c, sel_registerName("displays"));
+    if (m) method_setImplementation(m, (IMP)sable_no_displays);
+    m = class_getClassMethod(c, sel_registerName("mainDisplay"));
+    if (m) method_setImplementation(m, (IMP)sable_no_display);
+}
+
 // --- 2. CPU frames ---
 static size_t sable_w, sable_h;
 static uint8_t *sable_pixels, *sable_last;
@@ -436,14 +486,25 @@ static void sable_render(void) {
                                           kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
         CGColorSpaceRelease(cs);
     }
+    // Render only when the window's CAContext committed since the last render:
+    // display link ticks and other wakeups that change nothing cost nothing.
+    static unsigned long last_seed;
+    static unsigned long skipped;
+    {
+        unsigned long seed = sable_commit_seed();
+        if (sable_frames && seed == last_seed && !getenv("SABLE_AGENT_ALWAYS_RENDER")) {
+            skipped++;
+            return;
+        }
+    }
     static unsigned long renders;
     static double render_s, since;
     double t0 = CACurrentMediaTime();
     if (getenv("SABLE_AGENT_STATS")) {
         if (!since) since = t0;
         if (t0 - since >= 10) {
-            sable_log([NSString stringWithFormat:@"stats: %lu renders, %lu frames presented, %.1f ms per render, %.0f%% of a core rendering",
-                       renders, sable_frames, renders ? 1000 * render_s / renders : 0, 100 * render_s / (t0 - since)]);
+            sable_log([NSString stringWithFormat:@"stats: %lu renders (%lu skipped: no commit in %lu contexts), %lu frames presented, %.1f ms per render, %.0f%% of a core rendering",
+                       renders, skipped, (unsigned long)sable_contexts.count, sable_frames, renders ? 1000 * render_s / renders : 0, 100 * render_s / (t0 - since)]);
             renders = 0;
             render_s = 0;
             since = t0;
@@ -461,6 +522,7 @@ static void sable_render(void) {
     [CATransaction begin];
     [win.layer renderInContext:sable_ctx];
     [CATransaction commit];
+    last_seed = sable_commit_seed(); // after our own (empty) commit
     CGContextRestoreGState(sable_ctx);
     BOOL same = sable_frames && !memcmp(sable_pixels, sable_last, sable_w * sable_h * 4);
     render_s += CACurrentMediaTime() - t0;
@@ -469,7 +531,7 @@ static void sable_render(void) {
     long n = sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)(sable_w * 4));
     sable_frames++;
     if (sable_frames == 1) {
-        sable_log([NSString stringWithFormat:@"first frame presented (#%ld, %zux%zu)", n, sable_w, sable_h]);
+        sable_log([NSString stringWithFormat:@"first frame presented at %.0f ms (#%ld, %zux%zu)", sable_ms(), n, sable_w, sable_h]);
         if (getenv("SABLE_AGENT_DUMP")) {
             UIWindowScene *ws = win.windowScene;
             id fbs = MSG(id)(ws, sel_registerName("_FBSScene"));
@@ -628,6 +690,7 @@ static void sable_start_input(void) {
 }
 
 static void sable_host_scene(void) {
+    sable_log([NSString stringWithFormat:@"run loop reached at %.0f ms", sable_ms()]);
     if (!dlopen("/System/Library/PrivateFrameworks/FrontBoard.framework/FrontBoard", RTLD_NOW)) {
         sable_log([NSString stringWithFormat:@"cannot load FrontBoard: %s", dlerror()]);
         return;
@@ -673,7 +736,7 @@ static void sable_host_scene(void) {
     MSG(void, CGRect)(settings, sel_registerName("setStatusBarAvoidanceFrame:"), CGRectMake(163, 0, 76, sb));
     MSG(void, double)(settings, sel_registerName("setHomeAffordanceOverlayAllowance:"), sable_home_affordance_allowance());
     MSG(void, long)(settings, sel_registerName("setUserInterfaceStyle:"), 1); // light
-    id corners = MSG(id, double)([cls("BSCornerRadiusConfiguration") alloc], sel_registerName("initWithCornerRadius:"),
+    id corners = INIT(double)([cls("BSCornerRadiusConfiguration") alloc], sel_registerName("initWithCornerRadius:"),
                                  env_double("SABLE_CORNER_RADIUS", 62));
     MSG(void, id)(settings, sel_registerName("setCornerRadiusConfiguration:"), corners);
     MSG(void, BOOL)(settings, sel_registerName("setCanShowAlerts:"), YES);
@@ -687,7 +750,7 @@ static void sable_host_scene(void) {
                                                                          options:0 format:NULL error:NULL];
         xpc_object_t x = profile ? sable_plist_to_xpc(profile[@"settings"]) : NULL;
         Class sc = NSClassFromString(profile[@"settingsClass"]);
-        id captured = x && sc ? MSG(id, xpc_object_t)([sc alloc], sel_registerName("initWithXPCDictionary:"), x) : nil;
+        id captured = x && sc ? INIT(xpc_object_t)([sc alloc], sel_registerName("initWithXPCDictionary:"), x) : nil;
         if (captured) {
             id m = [captured mutableCopy];
             if ([m respondsToSelector:sel_registerName("setDisplayConfiguration:")])
@@ -707,7 +770,7 @@ static void sable_host_scene(void) {
 
     id manager = MSG(id)(cls("FBSceneManager"), sel_registerName("sharedInstance"));
     id scene = MSG(id, id, id)(manager, sel_registerName("createSceneWithDefinition:initialParameters:"), def, params);
-    sable_log([NSString stringWithFormat:@"created scene %@", scene]);
+    sable_log([NSString stringWithFormat:@"created scene at %.0f ms", sable_ms()]);
     // createSceneWithDefinition:initialParameters: activates the scene itself
     sable_log(@"scene activated");
     sable_start_frames();
@@ -896,7 +959,7 @@ static void sable_trace_getter(void) {
 }
 
 __attribute__((constructor)) static void sable_agent_init(void) {
-    sable_log(@"loaded");
+    sable_log([NSString stringWithFormat:@"loaded at %.0f ms", sable_ms()]);
     sable_trace_getter();
     if (!getenv("SABLE_AGENT_HOST")) {
         // On the real Simulator (for comparisons) the agent only observes
@@ -907,6 +970,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
         return;
     }
     sable_local_contexts();
+    sable_cadisplay();
     sable_display_links();
     sable_display_corners();
     sable_launch_context();

@@ -545,6 +545,26 @@ Two bugs found while measuring, both fixed:
 Still to do for density: render only damaged regions, cap the frame rate, and
 choose the output scale per client.
 
+### Against the bar (docs/bar.md)
+
+Measured with commit 99b8c38 on the shared Mac (load average 250–660 during
+these runs, mostly other work). Times are upper bounds. Cold means the VM's
+page cache was dropped first.
+
+| Target | Bar | Measured | Status |
+|---|---|---|---|
+| Cold start to first frame | < 1 s | UIKitTemplate 2.86 s, SandboxDemo 1.41 s | not met |
+| Warm launch | < 300 ms | SandboxDemo 0.58 s, UIKitTemplate 1.19 s (best runs 0.39–0.5 s) | not met |
+| Frame rate under continuous input | ≥ 60 fps | not measured: no drag input yet. A changed 3× frame renders in 21–23 ms, which caps it near 45 fps on one core | not met |
+| Tap → changed frame, p99 | < 16 ms | N=1: p50 46 ms, p99 143 ms; N=8: p50 53 ms, p99 1.39 s | not met |
+| Private memory per instance | < 100 MB | USS 49–51 MB (PSS 75 MB at N=8) | met |
+| Pixels vs the real Simulator | small, explained | 99.71% identical in the content area, 100% for UIKitTemplate; differences explained above | met |
+
+Where launch time goes, warm: dyld_sim mapping and binding about 0.3–0.8 s,
+then `UIApplicationMain` about 0.05–0.1 s, scene creation 0.07–0.2 s, and
+the first render 0.02–0.13 s. Before the CADisplay fix, 5 s of every launch
+was QuartzCore polling for a render server that isn't there.
+
 ## Not verified
 
 - Only the iOS 27.2 (24B8117) runtime, only OrbStack's Linux 7.0 arm64 VM on
