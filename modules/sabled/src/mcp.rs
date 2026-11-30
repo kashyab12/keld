@@ -233,11 +233,14 @@ pub fn shot(d: &Daemon, id: &str, args: &Json) -> Result<Vec<Json>, ApiError> {
 
 /// `out` as text, then a fresh screenshot unless `screenshot: false`.
 pub fn with_shot(d: &Daemon, id: &str, args: &Json, out: Json) -> Result<Vec<Json>, ApiError> {
-    let mut content = vec![text_item(&out.to_string())];
-    if args.bool("screenshot").unwrap_or(true) {
-        content.extend(shot(d, id, args)?.into_iter().skip(1));
+    if !args.bool("screenshot").unwrap_or(true) {
+        return Ok(vec![text_item(&out.to_string())]);
     }
-    Ok(content)
+    let mut s = shot(d, id, args)?;
+    // the action's result, with the screenshot's metadata (screen_in_image when framed)
+    let meta = Json::parse(s[0].str("text").unwrap_or("{}")).unwrap_or_else(|_| Json::obj());
+    s[0] = text_item(&out.set("screenshot", meta).to_string());
+    Ok(s)
 }
 
 fn num(args: &Json, key: &str) -> Result<f64, ApiError> {

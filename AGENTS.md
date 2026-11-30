@@ -13,7 +13,10 @@ is at `share/sable/examples/FirstFrame.app` under the install prefix
 (`/usr/local` or `~/.local`), or `/usr/local/share/sable/examples` in the image.
 
 Connect over MCP (`sable mcp` on stdio, or `POST http://127.0.0.1:7480/mcp`) or
-use the `sable` CLI. Both start the daemon when it isn't running. CLI commands
+use the `sable` CLI. `sable mcp` and the CLI start the daemon when it isn't
+running; an HTTP client needs it running first (`sable daemon status` starts
+nothing, any other CLI command such as `sable device ls` does). The address is
+`SABLE_ADDR` (default `127.0.0.1:7480`); `sable run` prints it. CLI commands
 take `--json` for machine-readable output.
 
 Loop:

@@ -1080,8 +1080,25 @@ fn run(o: &Opts) -> Result<(), Fail> {
                         v.str("build").unwrap_or(""),
                         v.str("mode").unwrap_or("")
                     );
+                    match (v.str("agent"), v.str("agent_problem")) {
+                        (Some(a), _) => s.push_str(&format!("\n  agent: {a} (frames and input)")),
+                        (None, Some(p)) => s.push_str(&format!("\n  agent: none: {p}")),
+                        _ => {}
+                    }
+                    if let Some(n) = v.num("device_types_imported") {
+                        s.push_str(&format!(
+                            "\n  device types: {n} imported (`sable devicetype ls`); default {}",
+                            v.str("default_device_type").unwrap_or("-")
+                        ));
+                    }
                     if let Some(p) = v.str("problem") {
                         s.push_str(&format!("\nnot ready: {p}"));
+                    } else {
+                        s.push_str(&format!(
+                            "\nnext: sable device create phone --type '{}' --runtime 'iOS {}'",
+                            v.str("default_device_type").unwrap_or("iPhone 17 Pro"),
+                            v.str("version").unwrap_or("")
+                        ));
                     }
                     s
                 });

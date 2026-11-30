@@ -1242,10 +1242,15 @@ impl Daemon {
             let after = app.wait_frames(expected, INPUT_TIMEOUT);
             (after, after >= expected)
         } else {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            // Text input redraws in bursts with pauses (the field, then the
+            // label it updates), so key events wait for a longer quiet spell.
+            let keys = lines.iter().any(|(l, _)| l.contains("\"key\""));
+            let quiet = Duration::from_millis(if keys { 900 } else { 400 });
+            let deadline =
+                std::time::Instant::now() + Duration::from_secs(if keys { 8 } else { 5 });
             let mut seen = app.frames();
             loop {
-                let n = app.wait_frames(seen + 1, Duration::from_millis(400));
+                let n = app.wait_frames(seen + 1, quiet);
                 if n == seen || app.exited().is_some() {
                     break (n, true);
                 }
@@ -1266,11 +1271,34 @@ impl Daemon {
                 REAL_APP_FAILED_HINT
             }));
         }
-        // Busy without drawing: the app's main thread is likely stuck.
-        let busy = match (cpu0, app.cpu_seconds()) {
-            (Some(a), Some(b)) => (b - a) / t0.elapsed().as_secs_f64().max(0.05),
+        // Busy without drawing: the app's main thread may be stuck. Some work
+        // is slow but finishes (the first focus of a text field loads the
+        // keyboard machinery), so give it 3 s more before warning.
+        let busy_since = |c0: Option<f64>, t: std::time::Instant| match (c0, app.cpu_seconds()) {
+            (Some(a), Some(b)) => (b - a) / t.elapsed().as_secs_f64().max(0.05),
             _ => 0.0,
         };
+        let mut busy = busy_since(cpu0, t0);
+        let mut after = after;
+        if app.backend != "profile" && after == before && busy > 0.8 && app.exited().is_none() {
+            let (c1, t1) = (app.cpu_seconds(), std::time::Instant::now());
+            let n = app.wait_frames(before + 1, Duration::from_secs(3));
+            if n > before {
+                // it drew after all: let it settle as above
+                let mut seen = n;
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let m = app.wait_frames(seen + 1, Duration::from_millis(400));
+                    if m == seen || std::time::Instant::now() > deadline || app.exited().is_some() {
+                        break;
+                    }
+                    seen = m;
+                }
+                after = seen;
+            } else {
+                busy = busy_since(c1, t1);
+            }
+        }
         let warning = (app.backend != "profile" && after == before && busy > 0.8).then(|| {
             format!(
                 "the app presented no new frame while using {:.0}% of a CPU core: its main thread looks stuck (input is delivered but not drawn). This is a known engine problem, most often after typing and then swiping. Relaunch the app (`sable app launch {}`, MCP launch_app) to recover; `sable logs` shows what it last did.",

@@ -728,6 +728,17 @@ pub fn log_diagnosis(path: &Path) -> String {
         .lines()
         .filter(|l| !l.trim().is_empty() && !is_engine_noise(l))
         .collect();
+    // register dumps, stack frames and object descriptions say little on their own
+    let detail = |l: &str| {
+        let t = l.trim_start();
+        l.starts_with(char::is_whitespace)
+            || t.starts_with("frame 0x")
+            || (t.starts_with('x') && t.contains("=0x"))
+            || t == "{"
+            || t == "}"
+            || t.starts_with("[sable-agent]")
+    };
+    let app_line = |l: &str| !l.starts_with('[') && !detail(l);
     const KEYS: &[&str] = &[
         "fatal error",
         "terminating app",
@@ -738,26 +749,44 @@ pub fn log_diagnosis(path: &Path) -> String {
         "error:",
         "exception",
         "signal ",
-        "dyld",
         "library not loaded",
     ];
-    let mut key: Vec<&str> = Vec::new();
-    for l in &lines {
+    let is_key = |l: &str| {
         let low = l.to_ascii_lowercase();
-        if KEYS.iter().any(|k| low.contains(k))
-            && !key.contains(l)
-            && !l.starts_with("[sabled] launch")
-        {
-            key.push(l);
+        !l.starts_with("[sabled]") && !detail(l) && KEYS.iter().any(|k| low.contains(k))
+    };
+    let mut what: Vec<&str> = Vec::new();
+    if let Some(first) = lines.iter().position(|l| is_key(l)) {
+        // the app's own lines just before the failure often say why
+        let mut ctx: Vec<&str> = lines[..first]
+            .iter()
+            .rev()
+            .take_while(|l| app_line(l))
+            .take(3)
+            .copied()
+            .collect();
+        ctx.reverse();
+        what.extend(ctx);
+        for l in &lines[first..] {
+            if is_key(l) && !what.contains(l) {
+                what.push(l);
+            }
         }
     }
-    let key = &key[key.len().saturating_sub(4)..];
-    let tail = &lines[lines.len().saturating_sub(4)..];
+    let what = &what[..what.len().min(6)];
+    let plain: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !detail(l) && !what.contains(l))
+        .collect();
+    let tail = &plain[plain.len().saturating_sub(3)..];
     let mut out = String::new();
-    if !key.is_empty() {
+    if !what.is_empty() {
         out.push_str("What failed:\n");
-        out.push_str(&key.join("\n"));
-        out.push_str("\nLast lines:\n");
+        out.push_str(&what.join("\n"));
+        if !tail.is_empty() {
+            out.push_str("\nLast lines:\n");
+        }
     }
     out.push_str(&tail.join("\n"));
     out
@@ -767,4 +796,31 @@ pub fn log_tail(path: &Path, lines: usize) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+#[cfg(test)]
+mod diagnosis_tests {
+    #[test]
+    fn leads_with_the_app_lines_and_the_failure() {
+        let dir = std::env::temp_dir().join(format!("sable-diag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("app.log");
+        std::fs::write(
+            &log,
+            "[sabled] launch old\nold line\n[sabled] launch dev.x: /a/X (real iOS runtime)\n[sable-agent] loaded at 333 ms\n\
+             forecast: configuration error: ForecastServer is missing from Info.plist\n\
+             X/X.swift:16: Fatal error: ForecastServer is not configured\n\
+             [sable 7] unimplemented mach -11 (_kernelrpc_mach_vm_purgable_control_trap)\n\
+             [sable 7] guest signal 5 code 1 at pc=0x1\nx0=0x1 x1=0x2\n  frame 0x10000397c (X+0x397c)\n[sabled] dev.x exited: exit 133\n",
+        )
+        .unwrap();
+        let d = super::log_diagnosis(&log);
+        assert_eq!(
+            d,
+            "What failed:\nforecast: configuration error: ForecastServer is missing from Info.plist\n\
+             X/X.swift:16: Fatal error: ForecastServer is not configured\n[sable 7] guest signal 5 code 1 at pc=0x1\n\
+             Last lines:\n[sabled] launch dev.x: /a/X (real iOS runtime)\n[sabled] dev.x exited: exit 133"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
