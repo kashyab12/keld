@@ -13,6 +13,8 @@ sable xjit prog.elf [args]           # static aarch64 Linux ELF (threads, futex,
 sable run fixture.macho xjit         # freestanding Mach-O fixtures
 SABLE_XJIT_DISPATCH=exit|cache       # reference (unchained) or production dispatch
 SABLE_XJIT_STATS=1 / SABLE_XJIT_HELPER_STATS=1 / SABLE_XJIT_DUMP=dir   # diagnostics
+SABLE_XJIT_PERFMAP=1                 # /tmp/perf-PID.map: host code -> guest PC
+sable sim ...                        # Apple's iOS runtime on x86_64 (section 5)
 ```
 
 ## 1. What the frameworks use (measured)
@@ -151,24 +153,88 @@ coremark 21.0 → 14.1 s, zlib 12.4 → 9.2 s, json 18.5 → 13.9 s, from block-
 register allocation, native RBIT/MRS FPCR/saturating SIMD, deferred flags,
 superblocks with out-of-line side-exit write-back, and direct LEA/CMP/CSEL forms.
 
-## 5. Not done yet / what the real runtime on x86 still needs
+## 5. The Darwin personality on xjit (`sable sim` on x86_64)
 
-- **Darwin personality on x86.** `src/darwin` runs guest code natively on
-  arm64: seccomp-trapped `svc` with registers in the Linux arm64 signal frame
-  (`trap::Frame`), thread entry through `trap::enter(GuestRegs)`, raw aarch64
-  Linux syscall numbers in `sys.rs`, and the TPIDRRO rewrite. On x86 the same
-  handlers can run from xjit's `Exit::Svc` with a `Frame` backed by `State`
-  (registers are already in memory). Thread creation (`bsdthread_create`,
-  workqueue) maps to `Jit::run` on new host threads, as the Linux runner does.
-  `sys.rs` needs x86-64 numbers, and SIGUSR2 PC sampling must read `State.pc`.
-  No guest instruction rewriting is needed: `mrs TPIDRRO_EL0` reads
-  `State.tpidrro`.
-- **Precise guest faults.** A bad guest access is a host SIGSEGV. Delivering it
-  to the guest needs a host-PC → guest-PC side table.
-- **Code invalidation.** Translations are never discarded. Unmapping or
-  remapping guest code (dlclose, JITs) needs page-granular invalidation.
-- **Throughput.** Call-heavy code pays block-local loads and stores at every
-  `bl`/`ret`; a return-address predictor and cross-block register passing are
-  the next levers.
-- AVX2 paths, FCMLA/FMLAL, SHA, native CRC32C, `UCVTF` 64-bit and the FP16
-  arithmetic forms run through the helper or are missing.
+`sable sim` runs Apple's real iOS runtime on x86_64 Linux through xjit, with
+no guest rewriting and no macOS files at build time. The darwin layer stays
+engine-agnostic: one trap interface, two backings.
+
+- **Trap seam.** `darwin/trap.rs` (arm64: seccomp-trapped `svc`, registers in
+  the signal frame) and `darwin/trap_xjit.rs` (x86_64) export the same API:
+  `GuestRegs`, `Frame` (x/sp/pc/pstate/carry/fault address), `enter`,
+  `install_handlers`, `install_altstack`, `after_fork`, `code_changed`. On
+  x86 every guest thread loops in `Jit::run`; `svc #0x80` returns
+  `Exit::Svc` and goes to the same `dispatch` with a `Frame` over xjit's
+  `State`. `mrs TPIDRRO_EL0` reads `State::tpidrro` (the TSD) in the
+  translator. `darwin/sys.rs` has a `nr` module per host arch, and an x86
+  `stat` layout conversion.
+- **Signals.** Thread sampling (SIGUSR2), SIGPROF and the watchdog snapshot
+  guest registers from the host context. A signal in translated code takes
+  the guest PC from the block's host→guest PC table and the pinned registers
+  from the ucontext.
+- **Precise faults.** Each block records (host offset, guest PC, live-register
+  mask) per memory instruction. `Jit::guest_pc(rip)` finds the exact guest
+  instruction of a faulting host PC.
+- **Top-byte ignore.** Arm64 EL0 ignores pointer tag bytes (Swift, ObjC),
+  but x86-64 raises #GP for non-canonical addresses. A GPF (`si_code` 128) in
+  translated code re-runs that one instruction in the interpreter, which
+  strips the tag, and resumes after it (`xjit::tbi_fixup`). The oracle installs
+  the same handler; `scripts/xjit-oracle.py --self-check xjit-interp` covers
+  tagged loads, stores and pairs, which Unicorn does not model.
+- **Code invalidation.** Unmapping or re-mapping guest code calls
+  `code_changed`. Blocks overlapping the range (ordered by-PC index) have
+  their entry NOP patched into a jump to a dead stub, and an epoch clears
+  every thread's indirect table. A forked child gets a private copy of the
+  code cache (`privatize`).
+- **Return-address prediction.** `BL`/`BLR` push the guest return address on
+  a per-thread shadow stack and use a host `CALL`. `RET` compares and returns
+  directly on a match, otherwise it takes the indirect table (`SABLE_XJIT_RAS=0`
+  disables it). zlib was not re-measured against qemu-user after this change.
+
+### Real runtime on c7i (2026-11-30)
+
+`scripts/lab/lab.py bar x86`, c7i.4xlarge (Xeon Platinum 8488C, 16 vCPUs),
+iOS runtime 24B8117, iPhone 18 Pro device type. Full numbers:
+[evidence/lab/2026-11-30-x86.md](../evidence/lab/2026-11-30-x86.md).
+
+- Milestone-1 tools produce output identical to the Simulator. UIKitTemplate
+  and SandboxDemo render pixels equal to Graviton's (UIKitTemplate 100%,
+  SandboxDemo 99.78% identical to the real Simulator, the same as native).
+- Two fixes found by profiling on the box:
+  1. `mk_timer` spawned a host thread per arm (about 165/s under a display
+     link); the mmap/munmap churn turned into TLB shootdowns that took 65% of
+     the CPU. One timer thread now serves all timers. This also helps arm64.
+  2. CoreAnimation's software compositing ran every integer vector op through
+     the helper. Native SSE4.1 forms for shift-immediate, three-different,
+     pairwise-long, MLA/MLS, XTN/SQXTUN/SQXTN and UZP/ZIP/TRN
+     (`translate/int_native.rs`) raised UIKitTemplate's full-screen animation
+     from 1.7 to 36 fps.
+
+| metric (N=1) | target | x86 c7i.4xlarge, xjit (3af634e) | arm64 c8g.4xlarge, native (main c7f9b60) | before the two fixes (x86, 2a2ab56) |
+|---|---|---:|---:|---:|
+| SandboxDemo cold / warm launch | < 1 s / < 300 ms | 9.24 / 3.89 s | 4.29 / 0.73 s | 10.35 / 4.75 s |
+| UIKitTemplate cold / warm launch | < 1 s / < 300 ms | 5.41 / 1.43 s | 3.15 / 0.43 s | 5.41 / 1.58 s |
+| SandboxDemo animation small / full | >= 60 fps | 57.0 / 2.4 fps | 59.6 / 55.4 fps | 52.8 / 0.7 fps |
+| UIKitTemplate animation small / full | >= 60 fps | 58.6 / 36.1 fps | 59.6 / 59.7 fps | 58.6 / 1.6 fps |
+| SandboxDemo under 30 taps/s | >= 60 fps | 7.7 fps | 30.1 fps | 4.0 fps |
+| SandboxDemo tap → frame p50 / p99 | p99 < 16 ms | 16.5 / 147 ms | 27.6 / 52.6 ms | 32.2 / 190 ms |
+| Density, max N at 30 fps (small animation + taps) | - | 4 | 16 (also 16 at 60 fps) | 0 |
+
+The bar is not met on x86 yet. Launch is 2.2–5.3x native and the
+full-screen SandboxDemo kernel is far off (section 6). Where the hot code is
+translated natively (UIKitTemplate full-screen), xjit reaches 36 fps against
+native's 60, about 1.65x.
+
+## 6. Not done yet
+
+- **SandboxDemo's full-screen kernel** is FP vector shading: `FMLA`/`FMUL` by
+  element, `FCMGT`, `FCVTZU`, scalar `DUP`, `USHL`, plus `DC ZVA`. All of these
+  still run in the helper (about 95M `FMLA` by-element calls in 30 s).
+  Native forms with the NaN slow path are next. `SABLE_XJIT_HELPER_STATS=1`
+  lists the hot encodings, and `SABLE_XJIT_PERFMAP=1` writes
+  `/tmp/perf-PID.map` for guest-PC profiles.
+- **Launch** is dominated by translation (about 58k blocks for SandboxDemo).
+  A persistent translation cache per runtime build, or a cheaper first tier,
+  would address that.
+- **Throughput.** Cross-block register passing; AVX2 paths; FCMLA/FMLAL and
+  native CRC32C still go through the helper or are missing.

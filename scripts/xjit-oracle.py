@@ -240,6 +240,40 @@ def special_cases(rng, out):
         add(words, 'tbi_tagged_base')
         out[-1]['x'][20] = (DATA + 128) | rng.choice([0x5a, 0x01, 0x80, 0xff]) << 56
 
+    # Integer AdvSIMD forms translated natively (translate/int_native.rs), from
+    # CoreAnimation's compositing kernels: every size/Q/U, random registers,
+    # alone and as the kernel's sequence (so reg reuse across forms is covered).
+    def r5():
+        return rng.randrange(32)
+
+    def regs(w, m=True):
+        return w | r5() | r5() << 5 | (r5() << 16 if m else 0)
+    native = []
+    for _ in range(60):
+        q, u, sz = rng.randrange(2), rng.randrange(2), rng.randrange(4)
+        native.append(regs(0x0e209400 | q << 30 | u << 29 | sz << 22))  # MLA/MLS
+        for opc in (0, 1, 2, 3, 8, 10, 12):  # three different
+            native.append(regs(0x0e200000 | q << 30 | u << 29 | sz << 22 | opc << 12))
+        for opc in (2, 6, 18, 20):  # [SU]ADDLP/ADALP, XTN/SQXTUN/SQXTN
+            native.append(regs(0x0e200800 | q << 30 | u << 29 | sz << 22 | opc << 12, False))
+        for opc in (1, 2, 3, 5, 6, 7):  # permutes
+            native.append(regs(0x0e000800 | q << 30 | sz << 22 | opc << 12))
+        immh = rng.choice([1, 2, 3, 4, 7, 8, 15])
+        immhb = immh << 3 | rng.randrange(8)
+        for opc in (0, 0x0a, 0x14):  # [SU]SHR, SHL, [SU]SHLL
+            native.append(regs(0x0f000400 | q << 30 | u << 29 | immhb << 16 | opc << 11, False))
+    for w in native:
+        add([w], 'simd_int_native')
+    # (word, Rm is a register): USHLL, USHLL2, UMULL, UMULL2, UADDLP, UADDLP2,
+    # MLA, USHR .4s, UZP2 .8h, SHL .8h, SQXTUN
+    kernel = [(0x2f08a400, 0), (0x6f08a401, 0), (0x2e60c002, 1), (0x6e60c023, 1), (0x2e602844, 0),
+              (0x6e602865, 0), (0x4e609486, 1), (0x6f300447, 0), (0x4e4558e8, 1), (0x4f105509, 0),
+              (0x2e612aaa, 0)]
+    for _ in range(150):
+        k = [(w & ~(0x1f << 5) & ~(0x1f << 16 if rm else 0)) | rng.randrange(8) << 5 | (rng.randrange(8) << 16 if rm else 0)
+             for w, rm in kernel]
+        add(k, 'simd_int_kernel')
+
     # The SwiftUI sequence that exposed a bug: three tagged LDPs and a tagged
     # LDR off x4 (tag in bits 63:62), stores to the stack, register moves.
     swift = [0xa9416497, 0xa942709a, 0xa9432089, 0xa90027e8, 0xf940209b, 0xaa1703e0, 0xaa1303e1,
