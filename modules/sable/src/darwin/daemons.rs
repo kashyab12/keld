@@ -20,6 +20,10 @@
 //! The launcher's record supplies the phone home and executable. The broker
 //! identifies the connecting process with Linux SO_PEERCRED and gives the
 //! daemon its peer's identity over the broker control socket.
+//!
+//! SABLE_TEST_DAEMON=LABEL:SERVICE:PROGRAM adds a daemon that is not in the
+//! runtime (PROGRAM is a host path), for tests such as tests/kernel.rs's
+//! two-process bridge fixture.
 
 use super::sys::{self, nr};
 use std::collections::HashMap;
@@ -304,6 +308,8 @@ pub struct Daemon {
     pub program: String,
     pub env: Vec<(String, String)>,
     pub services: Vec<String>,
+    /// `program` is a host path (SABLE_TEST_DAEMON), not one in the runtime
+    pub host_path: bool,
 }
 
 /// The runtime's launch daemons (System/Library/LaunchDaemons/*.plist).
@@ -352,6 +358,20 @@ pub fn launch_daemons(root: &str) -> Vec<Daemon> {
                 program,
                 env,
                 services,
+                host_path: false,
+            });
+        }
+    }
+    if let Ok(t) = std::env::var("SABLE_TEST_DAEMON") {
+        let mut f = t.splitn(3, ':');
+        if let (Some(label), Some(service), Some(program)) = (f.next(), f.next(), f.next()) {
+            out.push(Daemon {
+                label: label.into(),
+                program: program.into(),
+                // the guest knows it is the daemon side
+                env: vec![("SABLE_TEST_DAEMON".into(), label.into())],
+                services: vec![service.into()],
+                host_path: true,
             });
         }
     }
@@ -569,7 +589,11 @@ fn start(
         .arg(root)
         .arg("--bridge-fd")
         .arg(theirs.to_string())
-        .arg(format!("{root}{}", d.program))
+        .arg(if d.host_path {
+            d.program.clone()
+        } else {
+            format!("{root}{}", d.program)
+        })
         .env("SABLE_SIM_HOME", dhome)
         .env("SABLE_DAEMON_SOCK", sock)
         .stdin(std::process::Stdio::null())

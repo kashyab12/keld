@@ -11,6 +11,13 @@
 //! places Sable does not count (MIG replies, bootstrap lookups,
 //! mach_thread_self), and libdispatch treats a failed mach_port_deallocate
 //! as a crash, so operations on them stay lenient (KERN_SUCCESS).
+//!
+//! A proxy for a port in another Sable process (`Kind::Remote`, bridge.rs)
+//! that came in a message is tracked too: its send references are counted
+//! here, and when the last goes (deallocate, mod_refs, mach_port_destroy, a
+//! message carrying it destroyed unreceived) the name goes and the bridge
+//! gives the rights back to the port's owner (`bridge::proxy_released`),
+//! whose no-senders count then falls as XNU's would.
 
 use super::mach::{
     KERN_INVALID_NAME, KERN_INVALID_RIGHT, KERN_SUCCESS, Kind, MSG_CV, Port, Space, with,
@@ -73,14 +80,39 @@ fn post(s: &mut Space, port: u32, id: u32, body: Option<u32>) {
 fn wake() {
     MSG_CV.notify_all();
     super::kq::poke();
+    flush_released();
+}
+
+/// Tracked proxies whose last send right went, and receive rights that were
+/// destroyed, for the bridge (told outside the port-space lock).
+static RELEASED: std::sync::Mutex<Vec<(u32, Kind)>> = std::sync::Mutex::new(Vec::new());
+static DESTROYED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Tell the bridge: released proxies give their rights back to the ports'
+/// owners, and peers holding rights to destroyed ports learn they died.
+pub fn flush_released() {
+    let v = std::mem::take(&mut *RELEASED.lock().unwrap());
+    for (name, kind) in v {
+        super::bridge::proxy_released(name, kind);
+    }
+    let v = std::mem::take(&mut *DESTROYED.lock().unwrap());
+    for name in v {
+        super::bridge::destroyed(name);
+    }
 }
 
 /// No send rights left anywhere and a no-senders request: notify (once).
+/// A tracked proxy with no send rights left is released instead.
 fn maybe_no_senders(s: &mut Space, name: u32) {
     let Some(p) = s.ports.get_mut(&name) else {
         return;
     };
     if !p.tracked || p.srefs > 0 || p.transit > 0 {
+        return;
+    }
+    if let Kind::Remote { .. } = p.kind {
+        let p = s.ports.remove(&name).unwrap();
+        RELEASED.lock().unwrap().push((name, p.kind));
         return;
     }
     if let Some(notify) = p.nsreq.take() {
@@ -109,6 +141,9 @@ pub fn destroy_receive(s: &mut Space, name: u32) {
     }
     let p = s.ports.get_mut(&name).unwrap();
     let queued: Vec<Vec<u8>> = p.queue.drain(..).map(|m| m.bytes).collect();
+    if holds_receive(&p.kind) {
+        DESTROYED.lock().unwrap().push(name);
+    }
     if !p.tracked {
         s.ports.remove(&name);
         release_queue(s, queued);
@@ -367,6 +402,7 @@ pub fn insert_right(name: u32, poly: u32, disp: u32) -> u32 {
             return KERN_SUCCESS;
         }
         match disp {
+            20 if !holds_receive(&p.kind) => return KERN_INVALID_RIGHT,
             20 => {
                 // MAKE_SEND
                 p.srefs += 1;
@@ -518,6 +554,111 @@ pub fn send_right_in(s: &mut Space, name: u32) {
             p.srefs += 1;
         }
     }
+}
+
+// ---- the bridge's proxies (bridge.rs) ----
+
+/// A send right to a proxy arrives from the peer in a message about to be
+/// queued: tracked from now on, in transit until the message is received.
+pub fn proxy_in(name: u32) {
+    with(|s| {
+        if let Some(p) = s.ports.get_mut(&name) {
+            p.tracked = true;
+            p.transit += 1;
+        }
+    });
+}
+
+/// A send right of a tracked proxy goes back to its port's owner in a
+/// message (disposition as the sender gave it). True if it moved (so the
+/// owner counts it back). A proxy left with no rights is gone afterwards:
+/// `taken` gets it, for the caller to release after the message is sent.
+pub fn proxy_out(name: u32, disp: u32, taken: &mut Option<Kind>) -> bool {
+    with(|s| {
+        let Some(p) = s.ports.get_mut(&name) else {
+            return false;
+        };
+        if !p.tracked || disp != 17 || p.srefs == 0 {
+            return false;
+        }
+        p.srefs -= 1;
+        if p.srefs == 0 && p.transit == 0 {
+            *taken = s.ports.remove(&name).map(|p| p.kind);
+        }
+        true
+    })
+}
+
+/// mach_port_destroy on a tracked proxy: all its send rights go.
+pub fn proxy_destroy(name: u32) -> bool {
+    let r = with(|s| match s.ports.get_mut(&name) {
+        Some(p) if p.tracked && matches!(p.kind, Kind::Remote { .. }) => {
+            p.srefs = 0;
+            p.transit = 0;
+            maybe_no_senders(s, name);
+            true
+        }
+        _ => false,
+    });
+    wake();
+    r
+}
+
+/// A tracked proxy's port is gone: it becomes a dead name as a local port's
+/// send rights do (ports.rs destroy_receive), with its dead-name requests
+/// notified. False for an untracked proxy (the bridge handles those).
+pub fn proxy_died(name: u32) -> bool {
+    let r = with(|s| match s.ports.get(&name) {
+        Some(p) if p.tracked && matches!(p.kind, Kind::Remote { .. }) => {
+            destroy_receive(s, name);
+            true
+        }
+        _ => false,
+    });
+    wake();
+    r
+}
+
+/// The receive right of `name` leaves for another process: the send rights
+/// still here (references and in local messages), which the new owner
+/// counts. The name stays as a proxy if any remain (its dead-name requests
+/// stay with it), and goes otherwise. An untracked port's rights are
+/// unknown: one, and the name stays.
+pub fn move_out(name: u32) -> u32 {
+    with(|s| {
+        let Some(p) = s.ports.get_mut(&name) else {
+            return 0;
+        };
+        if !p.tracked {
+            return 1;
+        }
+        let count = p.srefs + p.transit;
+        p.nsreq = None;
+        if count == 0 {
+            s.ports.remove(&name);
+        }
+        count
+    })
+}
+
+/// A receive right moved here from another process, whose side holds
+/// `count` send rights to it. Its make-send count starts again at 0, as
+/// XNU's does when a receive right moves (ipc_port_clear_receiver).
+pub fn moved_in(name: u32, count: u32) {
+    with(|s| {
+        if let Some(p) = s.ports.get_mut(&name) {
+            p.tracked = true;
+            p.mscount = 0;
+            p.transit = count;
+        }
+    });
+}
+
+/// A message that came from the peer could not be queued: the send rights
+/// it carries go as if it was destroyed unreceived.
+pub fn drop_message(m: &[u8]) {
+    with(|s| release_queue(s, vec![m.to_vec()]));
+    wake();
 }
 
 /// mach_port_get_set_status(task, set) -> members.

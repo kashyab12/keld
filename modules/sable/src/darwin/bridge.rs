@@ -18,14 +18,19 @@
 //!                that one (`moved: true`), forwarding what was queued on it.
 //! OOL memory travels by value; OOL port arrays element by element.
 //!
-//! Rights accounting joins ports.rs: send rights a peer holds to one of our
-//! tracked ports count as in transit (made, copied or moved out; given back,
-//! or gone with the connection), and a receive right that moves here is a
-//! tracked port whose peer holds one send right until it gives it back or
-//! its connection closes. So the no-senders notification fires as XNU's
-//! would, once the last sender anywhere is gone (that is how a daemon
-//! learns that a client went away). Dead-name requests on proxies are kept
-//! here: a proxy dies with its port over there or with its connection.
+//! Rights accounting joins ports.rs. Send rights a peer holds to one of our
+//! tracked ports count as in transit there (`exported`, per connection):
+//! made, copied or moved out to the peer, or held by it when the port's
+//! receive right moved here (Moved carries that count). They come back when the peer moves one back, when its proxy's
+//! last send reference goes (a Release frame with the rights that proxy
+//! received, so rights still on the wire stay counted), and when the
+//! connection closes. A proxy that came in a message is tracked in ports.rs
+//! (user references, dead-name requests, a dead name when its port dies).
+//! So the no-senders notification fires as XNU's would, once the last
+//! sender anywhere is gone (that is how a daemon learns that a client went
+//! away). A daemon's service port, looked up through the broker, stays an
+//! untracked proxy: launchd would hold a send right to it anyway, and its
+//! dead-name requests are kept here.
 
 use super::mach::{self, Kind};
 use super::sys::{self, nr};
@@ -37,6 +42,8 @@ const F_HELLO: u8 = 1;
 const F_PORT: u8 = 2;
 const F_MSG: u8 = 3;
 const F_DEAD: u8 = 4;
+/// a proxy's last send reference went: (moved, peer's name, rights it got)
+const F_RELEASE: u8 = 5;
 
 const R_NULL: u8 = 0;
 const R_MINE: u8 = 1;
@@ -56,6 +63,9 @@ struct Conn {
     /// receive rights the peer moved here: its old name -> our port
     moved_in: HashMap<u32, u32>,
     moved_in_rev: HashMap<u32, u32>,
+    /// our tracked proxies -> send rights they received from the peer (and
+    /// did not move back): what their Release gives back
+    got: HashMap<u32, u32>,
     alive: bool,
 }
 
@@ -217,10 +227,24 @@ fn encode_right(out: &mut Vec<u8>, conn: u32, name: u32, sdisp: u32) {
             peer,
             moved,
         }) if c == conn && disp != 16 => {
+            // a moved send right goes back: the owner counts it back, and a
+            // proxy left with none is released after this message
+            let mut taken = None;
+            if super::ports::proxy_out(name, sdisp, &mut taken) {
+                with(|s| {
+                    if let Some(g) = s.conns.get_mut(&conn).and_then(|c| c.got.get_mut(&name)) {
+                        *g = g.saturating_sub(1);
+                    }
+                });
+            }
+            if let Some(kind) = taken {
+                AFTER.with(|a| a.borrow_mut().push((name, kind)));
+            }
             push(out, if moved { R_YOURS_MOVED } else { R_YOURS }, peer)
         }
         Some(_) if disp == 16 => {
-            // the receive right leaves: what was queued goes with it
+            // the receive right leaves: what was queued goes with it, and so
+            // do the send rights still here, counted
             let queued = mach::rekind(
                 name,
                 Kind::Remote {
@@ -230,14 +254,20 @@ fn encode_right(out: &mut Vec<u8>, conn: u32, name: u32, sdisp: u32) {
                 },
             )
             .unwrap_or_default();
-            mach::with(|s| {
-                if let Some(p) = s.ports.get_mut(&name) {
-                    // a proxy now: its accounting is the new owner's
-                    p.tracked = false;
-                    p.nsreq = None;
-                    p.dnreqs.clear();
-                }
-            });
+            let count = super::ports::move_out(name);
+            if count > 0 && mach::kind_of(name).is_some() {
+                // a proxy now, holding those rights
+                mach::with(|s| {
+                    if let Some(p) = s.ports.get_mut(&name) {
+                        p.tracked = true;
+                    }
+                });
+                with(|s| {
+                    if let Some(c) = s.conns.get_mut(&conn) {
+                        c.got.insert(name, count);
+                    }
+                });
+            }
             with(|s| {
                 s.exported.remove(&name);
                 if let Some(c) = s.conns.get_mut(&conn) {
@@ -248,6 +278,7 @@ fn encode_right(out: &mut Vec<u8>, conn: u32, name: u32, sdisp: u32) {
                 }
             });
             push(out, R_MOVED, name);
+            out.extend(count.to_le_bytes());
             if !queued.is_empty() {
                 // after this message, in order (the receiver knows the port by then)
                 PENDING.lock().unwrap().push((conn, name, queued));
@@ -285,79 +316,214 @@ fn encode_right(out: &mut Vec<u8>, conn: u32, name: u32, sdisp: u32) {
     }
 }
 
+thread_local! {
+    /// Proxies a message being encoded on this thread used up: released
+    /// after the message is on the wire, so the owner counts the moved
+    /// rights back first.
+    static AFTER: std::cell::RefCell<Vec<(u32, Kind)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Messages that were queued on a port whose receive right just moved:
 /// (connection, our old name, messages in the form we would have received).
 static PENDING: Mutex<Vec<(u32, u32, Vec<Vec<u8>>)>> = Mutex::new(Vec::new());
 
-/// Our name for a right the peer sent (tag, peer's number, the sender's
-/// disposition).
-fn decode_right(conn: u32, tag: u8, n: u32, sdisp: u8) -> u32 {
-    match tag {
+/// One right as the peer named it, read off the wire.
+struct WireRight {
+    tag: u8,
+    n: u32,
+    /// the disposition the receiver holds
+    disp: u8,
+    /// the disposition the sender gave
+    sdisp: u8,
+    /// Moved: the send rights the sender's side still holds
+    moved: u32,
+}
+
+fn read_right(r: &mut Rd) -> Option<WireRight> {
+    let (tag, n, disp, sdisp) = (r.u8()?, r.u32()?, r.u8()?, r.u8()?);
+    let moved = if tag == R_MOVED { r.u32()? } else { 0 };
+    Some(WireRight {
+        tag,
+        n,
+        disp,
+        sdisp,
+        moved,
+    })
+}
+
+/// A send right of our port `name` the peer held comes back to us (moved),
+/// or it gives back `n` of them (released): fewer in transit there.
+fn take_back(conn: u32, name: u32, n: u32) -> u32 {
+    with(|s| {
+        let Some(e) = s.exported.get_mut(&name) else {
+            return 0;
+        };
+        let Some(c) = e.get_mut(&conn) else {
+            return 0;
+        };
+        let k = n.min(*c);
+        *c -= k;
+        if *c == 0 {
+            e.remove(&conn);
+            if e.is_empty() {
+                s.exported.remove(&name);
+            }
+            // it holds no proxy for it any more: nothing to tell when it dies
+            if let Some(h) = s.holders.get_mut(&name) {
+                h.retain(|x| *x != conn);
+                if h.is_empty() {
+                    s.holders.remove(&name);
+                }
+            }
+        }
+        k
+    })
+}
+
+/// Our name for a right the peer sent.
+fn decode_right(conn: u32, w: &WireRight) -> u32 {
+    let n = w.n;
+    let send = matches!(w.sdisp, 17 | 19 | 20);
+    match w.tag {
         R_NULL => n,
         R_DEAD => mach::new_port(Kind::DeadName),
-        R_YOURS => {
-            // one of our ports comes back: a moved send right was counted
-            // in transit already; a copied or made one is a new one
-            match sdisp {
-                17 => {
-                    with(|s| {
-                        if let Some(c) = s.exported.get_mut(&n).and_then(|e| e.get_mut(&conn)) {
-                            *c = c.saturating_sub(1);
-                        }
-                    });
+        R_YOURS | R_YOURS_MOVED => {
+            let name = if w.tag == R_YOURS {
+                n
+            } else {
+                match with(|s| s.conns.get(&conn).and_then(|c| c.moved_in.get(&n).copied())) {
+                    Some(p) => p,
+                    None => return 0,
                 }
-                19 | 20 => super::ports::remote_rights(n, 1),
+            };
+            if matches!(mach::kind_of(name), Some(Kind::Remote { .. })) {
+                // our proxy for a port whose receive right we moved there:
+                // a send right to it arrives, as for Mine
+                if send {
+                    proxy_got(conn, name);
+                }
+                return name;
+            }
+            // one of our ports comes back: a moved send right was counted in
+            // transit already (now in this message); a copied one is new
+            match w.sdisp {
+                17 => {
+                    take_back(conn, name, 1);
+                }
+                19 | 20 => super::ports::remote_rights(name, 1),
                 _ => {}
             }
-            n
+            name
         }
-        R_YOURS_MOVED => with(|s| {
-            s.conns
-                .get(&conn)
-                .and_then(|c| c.moved_in.get(&n).copied())
-                .unwrap_or(0)
-        }),
         R_MINE => {
-            if let Some(p) = with(|s| {
+            let known = with(|s| {
                 s.conns
                     .get(&conn)
                     .and_then(|c| c.proxy_for.get(&n).copied())
-            }) {
-                if mach::kind_of(p).is_some() {
-                    return p;
-                }
+            })
+            .filter(|p| matches!(mach::kind_of(*p), Some(Kind::Remote { .. })));
+            let p = known.unwrap_or_else(|| {
+                let p = mach::new_port(Kind::Remote {
+                    conn,
+                    peer: n,
+                    moved: false,
+                });
+                with(|s| {
+                    if let Some(c) = s.conns.get_mut(&conn) {
+                        c.proxy_for.insert(n, p);
+                    }
+                });
+                p
+            });
+            // a send right: counted on the proxy, given back when it goes
+            // (a daemon's service port stays lenient)
+            if send && !LENIENT.lock().unwrap().contains(&p) {
+                proxy_got(conn, p);
             }
-            let p = mach::new_port(Kind::Remote {
-                conn,
-                peer: n,
-                moved: false,
-            });
-            with(|s| {
-                if let Some(c) = s.conns.get_mut(&conn) {
-                    c.proxy_for.insert(n, p);
-                }
-            });
             p
         }
         R_MOVED => {
+            let count = w.moved;
             let p = mach::new_port(Kind::Receive);
-            mach::with(|s| {
-                if let Some(x) = s.ports.get_mut(&p) {
-                    // ours now, counted exactly; the peer holds one send right
-                    x.tracked = true;
-                    x.mscount = 1;
-                    x.transit = 1;
-                }
-            });
+            // ours now, counted exactly: the peer's side holds `count` send rights
+            super::ports::moved_in(p, count);
             with(|s| {
                 if let Some(c) = s.conns.get_mut(&conn) {
                     c.moved_in.insert(n, p);
-                    c.moved_in_rev.insert(p, n);
+                    if count > 0 {
+                        // it still has the name (a proxy for this port)
+                        c.moved_in_rev.insert(p, n);
+                    }
+                }
+                if count > 0 {
+                    s.exported.entry(p).or_default().insert(conn, count);
                 }
             });
             p
         }
         _ => 0,
+    }
+}
+
+/// A send right to our proxy `p` arrives from the peer in a message.
+fn proxy_got(conn: u32, p: u32) {
+    super::ports::proxy_in(p);
+    with(|s| {
+        if let Some(c) = s.conns.get_mut(&conn) {
+            *c.got.entry(p).or_default() += 1;
+        }
+    });
+}
+
+/// Proxies for daemons' service ports (from `connect`): never counted or
+/// released.
+static LENIENT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// A tracked proxy's last send right went (ports.rs): give the rights it
+/// received back to the port's owner.
+pub fn proxy_released(name: u32, kind: Kind) {
+    let Kind::Remote { conn, peer, moved } = kind else {
+        return;
+    };
+    let got = with(|s| {
+        s.notify.retain(|(p, _), _| *p != name);
+        let c = s.conns.get_mut(&conn)?;
+        if c.proxy_for.get(&peer) == Some(&name) {
+            c.proxy_for.remove(&peer);
+        }
+        c.got.remove(&name)
+    });
+    crate::trace!(
+        "bridge: proxy {name:#x} released ({got:?} rights to {peer:#x} on connection {conn})"
+    );
+    if let Some(n) = got.filter(|n| *n > 0) {
+        let mut p = vec![moved as u8];
+        p.extend(peer.to_le_bytes());
+        p.extend(n.to_le_bytes());
+        conn_send(conn, F_RELEASE, &p);
+    }
+}
+
+/// The peer's proxy for our port went: the rights it got come back.
+fn released(conn: u32, moved: bool, n: u32, count: u32) {
+    let name = if moved {
+        // its name for a receive right that moved here: gone from its side
+        let p = with(|s| {
+            let c = s.conns.get_mut(&conn)?;
+            let p = c.moved_in.remove(&n)?;
+            c.moved_in_rev.remove(&p);
+            Some(p)
+        });
+        match p {
+            Some(p) => p,
+            None => return,
+        }
+    } else {
+        n
+    };
+    let k = take_back(conn, name, count);
+    if k > 0 {
+        super::ports::remote_rights(name, -(k as i32));
     }
 }
 
@@ -440,20 +606,30 @@ fn decode_msg(conn: u32, p: &[u8]) -> Option<(u32, Vec<u8>)> {
     let peer = r.u32()?;
     let rbits = r.u32()?;
     let id = r.u32()?;
-    let dest = decode_right(conn, if moved { R_YOURS_MOVED } else { R_YOURS }, peer, 0);
-    let (ltag, lname, ldisp, lsd) = (r.u8()?, r.u32()?, r.u8()?, r.u8()?);
-    let reply = decode_right(conn, ltag, lname, lsd);
+    let dest = decode_right(
+        conn,
+        &WireRight {
+            tag: if moved { R_YOURS_MOVED } else { R_YOURS },
+            n: peer,
+            disp: 0,
+            sdisp: 0,
+            moved: 0,
+        },
+    );
+    let lw = read_right(&mut r)?;
+    let ldisp = lw.disp;
+    let reply = decode_right(conn, &lw);
     let count = r.u32()? as usize;
     let mut descs = Vec::new();
     for _ in 0..count {
         let ty = r.u8()?;
         match ty {
             0 => {
-                let (tag, n, disp, sd) = (r.u8()?, r.u32()?, r.u8()?, r.u8()?);
-                let name = decode_right(conn, tag, n, sd);
+                let w = read_right(&mut r)?;
+                let name = decode_right(conn, &w);
                 let mut d = vec![0u8; 12];
                 d[0..4].copy_from_slice(&name.to_le_bytes());
-                d[10] = disp;
+                d[10] = w.disp;
                 d[11] = 0;
                 descs.push(d);
             }
@@ -482,9 +658,9 @@ fn decode_msg(conn: u32, p: &[u8]) -> Option<(u32, Vec<u8>)> {
                 let mut names = Vec::with_capacity(n);
                 let mut disp = 17;
                 for _ in 0..n {
-                    let (tag, x, dd, sd) = (r.u8()?, r.u32()?, r.u8()?, r.u8()?);
-                    disp = dd;
-                    names.push(decode_right(conn, tag, x, sd));
+                    let w = read_right(&mut r)?;
+                    disp = w.disp;
+                    names.push(decode_right(conn, &w));
                 }
                 let mut d = vec![0u8; 16];
                 if n > 0 {
@@ -534,14 +710,29 @@ fn decode_msg(conn: u32, p: &[u8]) -> Option<(u32, Vec<u8>)> {
 /// mach_msg to a proxy: send it over its connection.
 pub fn forward(conn: u32, peer: u32, moved: bool, name: u32, m: &[u8]) -> u32 {
     let Some(p) = encode_msg(conn, peer, moved, m) else {
+        release_after();
         return 0x1000_0007; // MACH_SEND_INVALID_HEADER
     };
-    if !conn_send(conn, F_MSG, &p) {
+    if !send_encoded(conn, &p) {
         crate::trace!("bridge: send to {name:#x} on closed connection {conn}");
         return mach::MACH_SEND_INVALID_DEST;
     }
     flush_pending();
     0
+}
+
+/// Send an encoded message, then release the proxies it used up.
+fn send_encoded(conn: u32, p: &[u8]) -> bool {
+    let sent = conn_send(conn, F_MSG, p);
+    release_after();
+    sent
+}
+
+fn release_after() {
+    let after = AFTER.with(|a| std::mem::take(&mut *a.borrow_mut()));
+    for (px, kind) in after {
+        proxy_released(px, kind);
+    }
 }
 
 /// Forward what was queued on ports whose receive right moved.
@@ -561,8 +752,11 @@ fn flush_pending() {
             s[0..4].copy_from_slice(&nbits.to_le_bytes());
             s[8..12].copy_from_slice(&old.to_le_bytes());
             s[12..16].copy_from_slice(&reply.to_le_bytes());
-            if let Some(p) = encode_msg(conn, old, true, &s) {
-                conn_send(conn, F_MSG, &p);
+            match encode_msg(conn, old, true, &s) {
+                Some(p) => {
+                    send_encoded(conn, &p);
+                }
+                None => release_after(),
             }
         }
     }
@@ -582,6 +776,7 @@ pub fn attach(fd: u64) -> u32 {
                 proxy_for: HashMap::new(),
                 moved_in: HashMap::new(),
                 moved_in_rev: HashMap::new(),
+                got: HashMap::new(),
                 alive: true,
             },
         )
@@ -613,7 +808,12 @@ pub fn serve(conn: u32, sender: Option<[u32; 8]>, on_hello: impl Fn(&str) -> Opt
             },
             F_DEAD if p.len() >= 4 => {
                 let n = u32::from_le_bytes(p[0..4].try_into().unwrap());
-                let proxy = with(|s| s.conns.get_mut(&conn).and_then(|c| c.proxy_for.remove(&n)));
+                let proxy = with(|s| {
+                    let c = s.conns.get_mut(&conn)?;
+                    let px = c.proxy_for.remove(&n)?;
+                    c.got.remove(&px);
+                    Some(px)
+                });
                 if let Some(px) = proxy {
                     died(px);
                 } else if matches!(mach::kind_of(n), Some(Kind::Remote { conn: c, moved: true, .. }) if c == conn)
@@ -621,6 +821,11 @@ pub fn serve(conn: u32, sender: Option<[u32; 8]>, on_hello: impl Fn(&str) -> Opt
                     // a receive right we moved there, by our own name
                     died(n);
                 }
+            }
+            F_RELEASE if p.len() >= 9 => {
+                let n = u32::from_le_bytes(p[1..5].try_into().unwrap());
+                let count = u32::from_le_bytes(p[5..9].try_into().unwrap());
+                released(conn, p[0] != 0, n, count);
             }
             _ => {}
         }
@@ -632,15 +837,21 @@ fn deliver(dest: u32, m: Vec<u8>, sender: Option<std::sync::Arc<[u32; 8]>>) {
     match mach::kind_of(dest) {
         Some(Kind::Remote { .. }) | Some(Kind::DeadName) | None => {
             crate::trace!("bridge: message for {dest:#x} has nowhere to go");
+            super::ports::drop_message(&m);
         }
         Some(_) => {
-            mach::enqueue_from(dest, m, sender);
+            if let Err(m) = mach::enqueue(dest, m, sender) {
+                super::ports::drop_message(&m);
+            }
         }
     }
 }
 
 /// A proxy's port is gone: it becomes a dead name.
 fn died(px: u32) {
+    if super::ports::proxy_died(px) {
+        return;
+    }
     mach::rekind(px, Kind::DeadName);
     let to = with(|s| s.notify.remove(&(px, NOTIFY_DEAD_NAME)));
     if let Some(n) = to {
@@ -684,9 +895,6 @@ fn closed(conn: u32) {
             super::ports::remote_rights(name, -(n as i32));
         }
     }
-    for p in c.moved_in.values() {
-        super::ports::remote_rights(*p, -1);
-    }
     // proxies whose receive right moved there die with it
     let moved_out: Vec<u32> = mach::with(|s| {
         s.ports
@@ -712,13 +920,18 @@ fn notify(to: u32, id: u32, value: u32) {
     m[12..16].copy_from_slice(&to.to_le_bytes());
     m[20..24].copy_from_slice(&id.to_le_bytes());
     crate::trace!("bridge: notification {id} to {to:#x} ({value:#x})");
-    mach::enqueue(to, m);
+    let _ = mach::enqueue(to, m, None);
 }
 
 /// mach_port_request_notification on a proxy: a dead-name request is kept
 /// here (ports.rs keeps the rest).
 pub fn request_notification(name: u32, msgid: u32, _sync: u32, notify_port: u32) {
-    if msgid != NOTIFY_DEAD_NAME || !matches!(mach::kind_of(name), Some(Kind::Remote { .. })) {
+    let untracked_proxy = mach::with(|s| {
+        s.ports
+            .get(&name)
+            .is_some_and(|p| matches!(p.kind, Kind::Remote { .. }) && !p.tracked)
+    });
+    if msgid != NOTIFY_DEAD_NAME || !untracked_proxy {
         return;
     }
     with(|s| {
@@ -743,6 +956,7 @@ pub fn destroyed(name: u32) {
                 c.moved_in.remove(&old);
                 moved.push((*id, old));
             }
+            c.moved_in.retain(|_, v| *v != name);
             c.proxy_for.retain(|_, v| *v != name);
         }
         (conns, moved)
@@ -780,12 +994,21 @@ pub fn connect(sock: &str, service: &str) -> Option<u32> {
     let conn = attach(fd);
     let reply = read_frame(fd);
     let port = match reply {
-        Some((F_PORT, p)) if p.len() >= 7 && p[0] == R_MINE => Some(decode_right(
-            conn,
-            R_MINE,
-            u32::from_le_bytes(p[1..5].try_into().unwrap()),
-            p[6],
-        )),
+        Some((F_PORT, p)) if p.len() >= 7 && p[0] == R_MINE => {
+            let n = u32::from_le_bytes(p[1..5].try_into().unwrap());
+            let px = mach::new_port(Kind::Remote {
+                conn,
+                peer: n,
+                moved: false,
+            });
+            with(|s| {
+                if let Some(c) = s.conns.get_mut(&conn) {
+                    c.proxy_for.insert(n, px);
+                }
+            });
+            LENIENT.lock().unwrap().push(px);
+            Some(px)
+        }
         _ => None,
     };
     if port.is_none() {

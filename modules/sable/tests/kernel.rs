@@ -5,7 +5,8 @@
 //! (or a lab box), as for tests/real_runtime.rs:
 //!   SABLE_SIM_ROOT      the simulator RuntimeRoot
 //!   SABLE_SIM_FIXTURES  directory with wlstress, wqstress and wqidle
-//!                       (fixtures/sim/stress/*.c)
+//!                       (fixtures/sim/stress/*.c) and bridge_tool
+//!                       (fixtures/sim/bridge_tool.m)
 //!   SABLE_SIM_APPS, SABLE_SIM_AGENT, SABLE_SIM_DEVICE_TYPE
 //!                       for the animation soak
 //!   SABLE_SIM_XCTEST    directory with KernelTests.xctest
@@ -56,12 +57,23 @@ fn run_tool(
     args: &[&str],
     limit: Duration,
 ) -> (Option<i32>, String, String) {
+    run_tool_env(root, exe, args, &[], limit)
+}
+
+fn run_tool_env(
+    root: &Path,
+    exe: &Path,
+    args: &[&str],
+    env: &[(&str, String)],
+    limit: Duration,
+) -> (Option<i32>, String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sable"))
         .arg("sim")
         .arg("--root")
         .arg(root)
         .arg(exe)
         .args(args)
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -237,6 +249,44 @@ fn xctest_bundle_reports_what_the_simulator_reports() {
         Some(1),
         "xctest exits 1 for the deliberate failure"
     );
+}
+
+/// Mach rights between two Sable processes over the bridge (bridge.rs) as
+/// between two processes on the real Simulator (bridge_tool.expected): the
+/// peer, a daemon the broker starts, gives send rights back when it
+/// deallocates them, so no-senders fires then and not when the connection
+/// closes; two copies merge into one name; a right moved back keeps its
+/// name; a destroyed port leaves a dead name with its notification;
+/// receive rights move with the send rights left behind counted (and the
+/// name gone when none are), and a proxy deallocated or destroyed here is
+/// a sender gone over there. Four runs, each the Simulator's output.
+#[test]
+fn rights_cross_the_bridge_as_between_simulator_processes() {
+    let Some((root, exe)) = tool("bridge_tool") else {
+        return;
+    };
+    let expected = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/sim/bridge_tool.expected"),
+    )
+    .unwrap();
+    let env = [
+        ("SABLE_DAEMON_SERVICES", "com.sable.test.bridge".to_string()),
+        (
+            "SABLE_TEST_DAEMON",
+            format!("bridgepeer:com.sable.test.bridge:{}", exe.display()),
+        ),
+    ];
+    for run in 0..4 {
+        let (code, out, err) = run_tool_env(&root, &exe, &[], &env, Duration::from_secs(120));
+        assert!(
+            code == Some(0),
+            "bridge_tool run {run}: exit {code:?}\nstdout: {out}\nstderr:\n{err}"
+        );
+        assert_eq!(
+            out, expected,
+            "bridge_tool run {run}: differs from the real Simulator"
+        );
+    }
 }
 
 /// The runtime's own command-line tools (xmllint, tidy, truncate, defaults,
