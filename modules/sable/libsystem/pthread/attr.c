@@ -3,7 +3,8 @@
 #include "pthread_internal.h"
 
 #define A(attr) ((struct pthread_attr_impl *)(attr))
-#define CHECK(attr) do { if (!(attr) || A(attr)->sig != PTHREAD_ATTR_SIG) return EINVAL; } while (0)
+/* no NULL check: a NULL attribute faults, as in Apple's library */
+#define CHECK(attr) do { if (A(attr)->sig != PTHREAD_ATTR_SIG) return EINVAL; } while (0)
 
 /* ---- attributes ---- */
 
@@ -201,11 +202,10 @@ EXPORT int pthread_key_init_np(int key, destructor_t dtor) {
   key_used[key] = 1;
   return 0;
 }
-EXPORT void *pthread_getspecific(unsigned long key) {
-  return key < PTHREAD_KEYS_MAX ? tsd_get((int)key) : NULL;
-}
+/* unchecked, as the inline TSD read is */
+EXPORT void *pthread_getspecific(unsigned long key) { return sable_tsd()[key]; }
 EXPORT int pthread_setspecific(unsigned long key, const void *value) {
-  if (key >= PTHREAD_KEYS_MAX || (key >= PTHREAD_DYNAMIC_KEY_FIRST && !key_used[key])) return EINVAL;
+  if (key == 0 || key >= PTHREAD_KEYS_MAX || (key >= PTHREAD_DYNAMIC_KEY_FIRST && !key_used[key])) return EINVAL;
   tsd_set((int)key, (void *)value);
   return 0;
 }
@@ -312,7 +312,7 @@ EXPORT void *pthread_override_qos_class_start_np(pthread_t t, unsigned cls, int 
 }
 EXPORT int pthread_override_qos_class_end_np(void *ov) {
   struct override *o = ov;
-  if (!o || o->sig != 0x4f565244) return EINVAL;
+  if (o->sig != 0x4f565244) __builtin_trap(); /* not an override: a client bug */
   __bsdthread_ctl(BSDTHREAD_CTL_QOS_OVERRIDE_END, o->port, (uintptr_t)o, 0);
   o->sig = 0;
   return 0;
@@ -342,15 +342,12 @@ EXPORT int _pthread_workqueue_asynchronous_override_add(mach_port_t port, uint32
   return r == -1 ? errno : 0;
 }
 EXPORT int pthread_qos_max_parallelism(unsigned cls, unsigned long flags) {
-  int q = qos_from_class(cls);
-  if (!q) {
-    errno = EINVAL;
-    return -1;
-  }
-  return __bsdthread_ctl(BSDTHREAD_CTL_QOS_MAX_PARALLELISM, (uintptr_t)q, flags, 0);
+  /* QOS_PARALLELISM_COUNT_LOGICAL is the one caller flag; an unknown class
+   * counts as unspecified */
+  return __bsdthread_ctl(BSDTHREAD_CTL_QOS_MAX_PARALLELISM, (uintptr_t)qos_from_class(cls), flags & 0x1, 0);
 }
 EXPORT int pthread_time_constraint_max_parallelism(unsigned long flags) {
-  return __bsdthread_ctl(BSDTHREAD_CTL_QOS_MAX_PARALLELISM, 0, flags | 0x2 /* REALTIME */, 0);
+  return __bsdthread_ctl(BSDTHREAD_CTL_QOS_MAX_PARALLELISM, 0, (flags & 0x1) | 0x2 /* REALTIME */, 0);
 }
 EXPORT int __pthread_workqueue_setkill(int enable) {
   return __bsdthread_ctl(BSDTHREAD_CTL_WORKQ_ALLOW_KILL, (uintptr_t)enable, 0, 0);
@@ -476,7 +473,9 @@ EXPORT int _pthread_workloop_destroy(uint64_t id) {
 
 /* workgroup function table (os_workgroup); kept for the runtime to read */
 static const void *workgroup_functions;
+NORETURN void pthread_crash(const char *msg);
 EXPORT int pthread_install_workgroup_functions_np(const void *fns) {
+  if (*(const int *)fns == 0 || *(const unsigned *)fns > 16) pthread_crash("BUG IN CLIENT OF LIBPTHREAD: bad workgroup functions\n");
   workgroup_functions = fns;
   return 0;
 }

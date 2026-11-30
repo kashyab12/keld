@@ -141,11 +141,12 @@ struct simple_msg { const void *buf; size_t len; };
 EXPORT int _os_log_simple_parse(const struct simple_msg *m, size_t len, void *out) {
   (void)out;
   if (!m) return 94; /* EBADMSG */
+  TOUCH(m);
   (void)len;
   return EINVAL;
 }
 EXPORT int _os_log_simple_parse_identifiers(const struct simple_msg *m, void *out) { TOUCH(m); (void)out; return EINVAL; }
-EXPORT int _os_log_simple_parse_message(const struct simple_msg *m, void *out) { TOUCH(m); (void)out; return EINVAL; }
+EXPORT int _os_log_simple_parse_message(const struct simple_msg *m, void *out) { (void)m; TOUCH(out); return EINVAL; }
 EXPORT int _os_log_simple_parse_timestamp(const struct simple_msg *m, void *out) { TOUCH(m); (void)out; return EINVAL; }
 EXPORT int _os_log_simple_parse_subsystem(const struct simple_msg *m, void *out) { TOUCH(m); (void)out; return 0; }
 EXPORT int _os_log_simple_parse_type(const struct simple_msg *m, void *out) { TOUCH(m); (void)out; return 0; }

@@ -4,7 +4,16 @@
 // jmp_buf (192 bytes; sigjmp_buf 196), this library's own layout:
 //   0 x19..x28, 80 x29, 88 x30, 96 sp, 104 mask-saved flag,
 //   112 d8..d15, 176 signal mask
+// fp, lr and sp are stored XORed with the process's pointer-munge token
+// (TSD slot 7), as Apple's are, so a forged or stale buffer does not jump
+// anywhere useful.
 	.text
+
+.macro MUNGE_TOKEN
+	mrs	x10, tpidrro_el0
+	bic	x10, x10, #7
+	ldr	x10, [x10, #56]
+.endm
 
 .macro SAVE_REGS
 	stp	x19, x20, [x0]
@@ -12,8 +21,12 @@
 	stp	x23, x24, [x0, #32]
 	stp	x25, x26, [x0, #48]
 	stp	x27, x28, [x0, #64]
-	stp	x29, x30, [x0, #80]
+	MUNGE_TOKEN
+	eor	x11, x29, x10
+	eor	x12, x30, x10
+	stp	x11, x12, [x0, #80]
 	mov	x9, sp
+	eor	x9, x9, x10
 	str	x9, [x0, #96]
 	stp	d8, d9, [x0, #112]
 	stp	d10, d11, [x0, #128]
@@ -27,8 +40,12 @@
 	ldp	x23, x24, [x0, #32]
 	ldp	x25, x26, [x0, #48]
 	ldp	x27, x28, [x0, #64]
-	ldp	x29, x30, [x0, #80]
+	MUNGE_TOKEN
+	ldp	x11, x12, [x0, #80]
+	eor	x29, x11, x10
+	eor	x30, x12, x10
 	ldr	x9, [x0, #96]
+	eor	x9, x9, x10
 	mov	sp, x9
 	ldp	d8, d9, [x0, #112]
 	ldp	d10, d11, [x0, #128]
@@ -161,20 +178,10 @@ _sys_icache_invalidate:
 	isb
 3:	ret
 
-// void sys_dcache_flush(void *start, size_t len)
+// void sys_dcache_flush(void *start, size_t len): the data cache is
+// coherent with every agent user code talks to; order the writes.
 	.globl _sys_dcache_flush
 	.p2align 2
 _sys_dcache_flush:
-	cbz	x1, 2f
-	mov	x9, x30
-	bl	Lline_size
-	mov	x30, x9
-	add	x2, x0, x1
-	sub	x7, x6, #1
-	bic	x7, x0, x7
-1:	dc	civac, x7
-	add	x7, x7, x6
-	cmp	x7, x2
-	b.lo	1b
 	dsb	sy
-2:	ret
+	ret

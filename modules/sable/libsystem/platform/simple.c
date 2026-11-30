@@ -184,7 +184,7 @@ EXPORT void _simple_sfree(sbuf *b) {
   mach_vm_deallocate(mach_task_self_, (uintptr_t)b, PAGE16K);
 }
 EXPORT char *_simple_string(sbuf *b) {
-  if (b->heap) *b->cur = 0;
+  *b->cur = 0;
   return b->buf;
 }
 EXPORT void _simple_sresize(sbuf *b) {
@@ -235,8 +235,7 @@ EXPORT void _simple_dprintf(int fd, const char *fmt, ...) {
   va_end(ap);
 }
 EXPORT void _simple_put(sbuf *b, int fd) {
-  char *s = _simple_string(b);
-  sys3(SYS_write, fd, s, strlen(s));
+  sys3(SYS_write, fd, b->buf, b->cur - b->buf);
 }
 EXPORT void _simple_putline(sbuf *b, int fd) {
   char *s = _simple_string(b);
@@ -247,7 +246,6 @@ EXPORT void _simple_putline(sbuf *b, int fd) {
 }
 
 EXPORT const char *_simple_getenv(const char *envp[], const char *var) {
-  if (!envp) return NULL;
   size_t n = strlen(var);
   for (const char **e = envp; *e; e++) {
     const char *s = *e;
@@ -274,7 +272,7 @@ EXPORT void _simple_asl_msg_set(sbuf *b, const char *key, const char *val) {
 }
 struct sockaddr_un { uint8_t len, family; char path[104]; };
 EXPORT void _simple_asl_send(sbuf *b) {
-  if (!b) return;
+  (void)*(volatile char *)b->cur;
   struct sys_ret s = sys3(97 /* socket */, 1 /* AF_UNIX */, 2 /* SOCK_DGRAM */, 0);
   if (s.err) return;
   struct sockaddr_un a;
@@ -289,6 +287,7 @@ EXPORT void _simple_asl_send(sbuf *b) {
   sys1(SYS_close, s.v);
 }
 EXPORT void _simple_asl_log_prog(int level, const char *facility, const char *message, const char *prog) {
+  (void)*(volatile const char *)message;
   sbuf *b = _simple_asl_msg_new();
   if (!b) return;
   char lv[2] = {(char)('0' + (level & 7)), 0};
@@ -308,8 +307,11 @@ EXPORT void _simple_asl_set_prog(const char *prog) { (void)prog; }
 /* os_log's simple path sends to logd, which Sable does not run: the
  * message is formatted and dropped, as when logd is unreachable. */
 EXPORT void _os_log_simple(uint8_t type, const char *subsystem, ...) {
-  (void)type; (void)subsystem;
+  (void)type;
+  (void)*(volatile const char *)subsystem;
 }
 EXPORT void _os_log_simple_shim(uint8_t type, const char *subsystem, const char *message) {
-  (void)type; (void)subsystem; (void)message;
+  (void)type;
+  (void)*(volatile const char *)subsystem;
+  (void)*(volatile const char *)message;
 }

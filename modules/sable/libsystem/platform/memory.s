@@ -23,6 +23,8 @@ __platform_memmove:
 __platform_memcpy:
 	mov	x3, x0
 	cbz	x2, 9f
+	cmp	x0, x1
+	b.eq	9f			// same place: nothing to move
 	sub	x4, x0, x1
 	cmp	x4, x2
 	b.lo	5f			// dst inside [src, src+n): copy backwards

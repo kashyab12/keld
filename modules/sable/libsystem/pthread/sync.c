@@ -136,10 +136,12 @@ EXPORT int pthread_mutex_destroy(struct mutex *m) {
   return 0;
 }
 EXPORT int pthread_mutex_getprioceiling(const struct mutex *m, int *c) {
+  if (m->sig != PTHREAD_MUTEX_SIG) return EINVAL;
   *c = (int)m->prioceiling;
   return 0;
 }
 EXPORT int pthread_mutex_setprioceiling(struct mutex *m, int c, int *old) {
+  if (m->sig != PTHREAD_MUTEX_SIG) return EINVAL;
   if (old) *old = (int)m->prioceiling;
   m->prioceiling = (uint32_t)c;
   return 0;
@@ -154,7 +156,7 @@ EXPORT int pthread_mutexattr_init(struct mutexattr *a) {
   a->prioceiling = 0;
   return 0;
 }
-#define ACHECK(a) do { if (!(a) || (a)->sig != PTHREAD_MUTEXATTR_SIG) return EINVAL; } while (0)
+#define ACHECK(a) do { if ((a)->sig != PTHREAD_MUTEXATTR_SIG) return EINVAL; } while (0)
 EXPORT int pthread_mutexattr_destroy(struct mutexattr *a) {
   ACHECK(a);
   a->sig = 0;
@@ -230,8 +232,9 @@ static bool cond_ready(struct cond *c) {
   return c->sig == PTHREAD_COND_SIG;
 }
 
+/* an attribute object that is not one is ignored */
 EXPORT int pthread_cond_init(struct cond *c, const struct condattr *a) {
-  if (a && a->sig != PTHREAD_CONDATTR_SIG) return EINVAL;
+  if (a && a->sig != PTHREAD_CONDATTR_SIG) a = NULL;
   c->seq = 0;
   c->waiters = 0;
   c->mutex = NULL;
@@ -292,12 +295,14 @@ static int cond_wait(struct cond *c, struct mutex *m, uint64_t timeout_ns) {
 EXPORT int pthread_cond_wait(struct cond *c, struct mutex *m) { return cond_wait(c, m, 0); }
 EXPORT int pthread_cond_wait$NOCANCEL(struct cond *c, struct mutex *m) { return cond_wait_impl(c, m, 0, false); }
 EXPORT int pthread_cond_timedwait_relative_np(struct cond *c, struct mutex *m, const struct timespec *rel) {
+  if (!cond_ready(c) || !mutex_ready(m)) return EINVAL;
   if (!rel || rel->tv_nsec < 0 || rel->tv_nsec >= 1000000000) return EINVAL;
   if (rel->tv_sec < 0 || (rel->tv_sec == 0 && rel->tv_nsec == 0)) return ETIMEDOUT;
   uint64_t ns = (uint64_t)rel->tv_sec * 1000000000ull + (uint64_t)rel->tv_nsec;
   return cond_wait(c, m, ns);
 }
 EXPORT int pthread_cond_timedwait(struct cond *c, struct mutex *m, const struct timespec *abs) {
+  if (!cond_ready(c) || !mutex_ready(m)) return EINVAL;
   if (!abs || abs->tv_nsec < 0 || abs->tv_nsec >= 1000000000) return EINVAL;
   struct timeval now;
   __gettimeofday(&now, NULL);
@@ -306,6 +311,7 @@ EXPORT int pthread_cond_timedwait(struct cond *c, struct mutex *m, const struct 
   return cond_wait(c, m, (uint64_t)ns);
 }
 EXPORT int pthread_cond_timedwait$NOCANCEL(struct cond *c, struct mutex *m, const struct timespec *abs) {
+  if (!cond_ready(c) || !mutex_ready(m)) return EINVAL;
   if (!abs || abs->tv_nsec < 0 || abs->tv_nsec >= 1000000000) return EINVAL;
   struct timeval now;
   __gettimeofday(&now, NULL);
@@ -338,7 +344,6 @@ EXPORT int pthread_condattr_init(struct condattr *a) {
   return 0;
 }
 EXPORT int pthread_condattr_destroy(struct condattr *a) {
-  if (a->sig != PTHREAD_CONDATTR_SIG) return EINVAL;
   a->sig = 0;
   return 0;
 }
@@ -457,7 +462,6 @@ EXPORT int pthread_rwlockattr_init(struct rwlockattr *a) {
   return 0;
 }
 EXPORT int pthread_rwlockattr_destroy(struct rwlockattr *a) {
-  if (a->sig != PTHREAD_RWLOCKATTR_SIG) return EINVAL;
   a->sig = 0;
   return 0;
 }
@@ -481,15 +485,16 @@ EXPORT void pthread_dependency_init_np(struct dependency *d, pthread_t owner, vo
   d->state = 0;
   d->value = NULL;
 }
+/* any thread fulfills; only the owner waits */
 EXPORT void pthread_dependency_fulfill_np(struct dependency *d, void *value) {
-  if (d->owner != self_port())
-    pthread_crash("BUG IN CLIENT OF LIBPTHREAD: Fulfilling a dependency not owned by current thread\n");
   d->value = value;
   uint32_t old = __atomic_exchange_n(&d->state, 1, __ATOMIC_SEQ_CST);
   if (old == 1) pthread_crash("BUG IN CLIENT OF LIBPTHREAD: Fulfilling a dependency twice\n");
   if (old == 2) ulock_wake(UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, (void *)&d->state, 0);
 }
 EXPORT void *pthread_dependency_wait_np(struct dependency *d) {
+  if (d->owner != self_port())
+    pthread_crash("BUG IN CLIENT OF LIBPTHREAD: Waiting on a dependency not owned by current thread\n");
   for (;;) {
     uint32_t s = __atomic_load_n(&d->state, ACQ);
     if (s == 1) return d->value;

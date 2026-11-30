@@ -26,3 +26,121 @@ skip _sfi_set_class_offtime acts outside the test process
 skip _system_set_sfi_window acts outside the test process
 skip _proc_set_dirty acts outside the test process
 skip _sync acts outside the test process
+# Initializers libSystem calls once, and thread entry points the kernel
+# enters with its own register convention: not callable as functions.
+skip ___libkernel_init library initializer
+skip ___libkernel_init_late library initializer
+skip ___libkernel_init_after_boot_tasks library initializer
+skip ___libkernel_platform_init library initializer
+skip ___libplatform_init library initializer
+skip ___pthread_init library initializer
+skip ___pthread_late_init library initializer
+skip __pthread_start thread entry point
+skip __pthread_wqthread thread entry point
+skip _thread_start thread entry point
+skip _start_wqthread thread entry point
+skip ___chkstk_darwin stack probe (size in x9)
+skip ____chkstk_darwin stack probe (size in x9)
+skip _thread_chkstk_darwin stack probe (size in x9)
+# Functions without a result: x0 after them is whatever was left there.
+void _mig_dealloc_reply_port
+void _mig_dealloc_special_reply_port
+void _mig_put_reply_port
+void ___inc_remove_counter
+void __init_cpu_capabilities
+void _mach_msg_destroy
+void _os_unfair_lock_assert_owner
+void _os_unfair_lock_assert_not_owner
+void __os_nospin_lock_unlock
+void _os_unfair_lock_unlock
+void _os_unfair_lock_lock
+void _os_unfair_recursive_lock_lock_with_options
+void _os_unfair_recursive_lock_unlock
+void __simple_dprintf
+void __simple_vdprintf
+void __simple_put
+void __simple_putline
+void __simple_sfree
+void __simple_asl_send
+void __simple_asl_log
+void __simple_asl_log_prog
+void __simple_asl_msg_set
+void __os_log_simple
+void __os_log_simple_shim
+void _pthread_jit_write_protect_np
+void _pthread_dependency_init_np
+void _pthread_dependency_fulfill_np
+void _cthread_yield
+void __pthread_mutex_enable_legacy_mode
+void __pthread_fork_child_postinit
+void __pthread_clear_qos_tsd
+void __pthread_atfork_prepare_handlers
+void __pthread_atfork_parent_handlers
+void __pthread_atfork_child_handlers
+void __pthread_atfork_prepare
+void __pthread_atfork_parent
+void __pthread_fork_prepare
+void __pthread_fork_parent
+void _pthread_yield_np
+void _pthread_testcancel
+void _pthread_exit_if_canceled
+void ___pthread_exit_if_canceled
+void __pthread_exit_if_canceled
+void _work_interval_instance_clear
+void _work_interval_instance_free
+void _work_interval_instance_set_start
+void _work_interval_instance_set_deadline
+void _work_interval_instance_set_finish
+void _work_interval_instance_set_complexity
+void _panic_init
+void _mach_right_send_release
+void _mach_right_send_once_consume
+void _mach_right_recv_destruct
+void _mig_allocate
+void _OSMemoryBarrier
+void _OSSpinLockUnlock
+void _OSSpinLockLock
+void __OSSpinLockLockSlow
+void _spin_lock
+void _spin_unlock
+void __spin_lock
+void __spin_unlock
+void _OSAtomicEnqueue
+void _OSAtomicFifoEnqueue
+void _os_lock_lock
+void _os_lock_unlock
+void __os_once
+void ___os_once_reset
+void _sys_icache_invalidate
+void _sys_dcache_flush
+void __platform_bzero
+void _bzero
+void _memset_pattern4
+void _memset_pattern8
+void _memset_pattern16
+void __platform_memset_pattern4
+void __platform_memset_pattern8
+void __platform_memset_pattern16
+void __pthread_set_self
+void _pthread_cleanup_push
+void _pthread_cleanup_pop
+void _mach_error
+void _makecontext
+void __pthread_yield_to_enqueuer_4dispatch
+void __pthread_qos_override_end_direct
+void _voucher_mach_msg_revert
+void _voucher_mach_msg_clear
+# Values that are clocks or counters
+time _mach_absolute_time
+time _mach_approximate_time
+time _mach_continuous_time
+time _mach_continuous_approximate_time
+time _mach_absolute_time_kernel
+time _mach_continuous_time_kernel
+time _mach_boottime_usec
+time _mach_get_times
+time _kdebug_timestamp
+time _kdebug_timestamp_from_continuous
+time _os_log_simple_now
+time ___get_remove_counter
+time _vm_pressure_monitor

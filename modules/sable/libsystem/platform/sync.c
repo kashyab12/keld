@@ -215,7 +215,10 @@ EXPORT void os_unfair_lock_lock_no_tsd(ulock_t *l, uint32_t options, uint32_t se
 }
 EXPORT void os_unfair_lock_unlock_no_tsd(ulock_t *l, uint32_t self) {
   uint32_t old = __atomic_exchange_n(&l->v, 0, REL);
-  if (old != self) ulock_wake(UL_UNFAIR_LOCK, (void *)&l->v, 0);
+  if (old == self) return;
+  if ((old | NOWAITERS) != (self | NOWAITERS))
+    crash("BUG IN CLIENT OF LIBPLATFORM: Unlock of an os_unfair_lock not owned by current thread\n");
+  ulock_wake(UL_UNFAIR_LOCK, (void *)&l->v, 0);
 }
 EXPORT bool os_unfair_lock_trylock(ulock_t *l) { return lock_try(l); }
 EXPORT void os_unfair_lock_unlock(ulock_t *l) { lock_release(l); }
@@ -304,7 +307,11 @@ EXPORT void _os_once(volatile long *pred, void *ctxt, os_function_t fn) {
     ulock_wait(UL_COMPARE_AND_WAIT, (void *)pred, 2, 0);
   }
 }
-EXPORT void __os_once_reset(volatile long *pred) { *pred = 0; }
+/* only a finished once can be reset */
+EXPORT void __os_once_reset(volatile long *pred) {
+  if (*pred != ~0l) crash("BUG IN CLIENT OF LIBPLATFORM: Resetting an os_once that is not done\n");
+  *pred = 0;
+}
 
 /* ---- os_alloc_once: a zeroed allocation per key, made once ---- */
 

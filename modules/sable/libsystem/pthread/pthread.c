@@ -136,7 +136,7 @@ EXPORT uint32_t _pthread_qos_class_encode_workqueue(int queue_priority, unsigned
   return pp_make(q[queue_priority], 0, (uint32_t)flags);
 }
 EXPORT uint32_t _pthread_sched_pri_encode(int pri, unsigned long flags) {
-  return (uint32_t)flags | PP_SCHED_PRI | (uint32_t)pri;
+  return ((uint32_t)flags & PP_FLAGS_MASK) | PP_SCHED_PRI | (uint32_t)pri;
 }
 EXPORT int _pthread_sched_pri_decode(uint32_t pp, unsigned long *flags) {
   if (flags) *flags = pp & PP_FLAGS_MASK & ~PP_SCHED_PRI;
@@ -493,6 +493,7 @@ EXPORT pthread_t pthread_main_thread_np(void) { return G.main; }
  * the thread itself records it */
 EXPORT mach_port_t pthread_mach_thread_np(pthread_t t) {
   if (t == pthread_self()) return (mach_port_t)(uintptr_t)tsd_get(TSD_MACH_THREAD_SELF);
+  if (!pthread_valid(t)) return MACH_PORT_NULL;
   mach_port_t p = t->kport;
   return p ? p : (mach_port_t)(uintptr_t)t->tsd[TSD_MACH_THREAD_SELF];
 }
@@ -522,8 +523,17 @@ EXPORT int pthread_threadid_np(pthread_t t, uint64_t *id) {
   *id = t->thread_id;
   return 0;
 }
-EXPORT void *pthread_get_stackaddr_np(pthread_t t) { return (void *)t->stack_top; }
-EXPORT size_t pthread_get_stacksize_np(pthread_t t) { return t->stack_top - t->stack_bottom; }
+/* a thread that is not one: ESRCH in place of an address (and, for the
+ * size of a non-NULL one, the default stack size), as Apple's answers */
+EXPORT void *pthread_get_stackaddr_np(pthread_t t) {
+  if (t != pthread_self() && !pthread_valid(t)) return (void *)(uintptr_t)ESRCH;
+  return (void *)t->stack_top;
+}
+EXPORT size_t pthread_get_stacksize_np(pthread_t t) {
+  if (!t) return ESRCH;
+  if (t != pthread_self() && !pthread_valid(t)) return 0x80000;
+  return t->stack_top - t->stack_bottom;
+}
 EXPORT int pthread_get_stack_np(pthread_t t, void **addr, size_t *size) {
   *addr = (void *)t->stack_top;
   *size = t->stack_top - t->stack_bottom;
@@ -533,7 +543,8 @@ EXPORT size_t pthread_get_guardsize_np(pthread_t t) { return t->guardsize; }
 EXPORT int pthread_current_stack_contains_np(const void *addr, size_t len) {
   pthread_t self = pthread_self();
   uintptr_t a = (uintptr_t)addr;
-  return a >= self->stack_bottom && a + len <= self->stack_top && a + len >= a;
+  if (a + len < a) return -EINVAL;
+  return a >= self->stack_bottom && a + len <= self->stack_top;
 }
 EXPORT bool pthread_self_is_exiting_np(void) { return (pthread_self()->flags & F_EXITING) != 0; }
 EXPORT uintptr_t pthread_stack_frame_decode_np(uintptr_t frame, uintptr_t *ret) {
@@ -542,7 +553,10 @@ EXPORT uintptr_t pthread_stack_frame_decode_np(uintptr_t frame, uintptr_t *ret) 
   return f[0];
 }
 EXPORT int pthread_cpu_number_np(size_t *cpu) {
-  if (!cpu) return EINVAL;
+  if (!cpu) {
+    errno = EINVAL;
+    return EINVAL;
+  }
   uintptr_t v;
   __asm__ volatile("mrs %0, tpidr_el0" : "=r"(v)); /* Sable gives every CPU number as 0 */
   *cpu = v & 0xfff;
@@ -566,8 +580,8 @@ EXPORT int pthread_setname_np(const char *name) {
   return 0;
 }
 EXPORT int pthread_getname_np(pthread_t t, char *buf, size_t len) {
-  if (!len) return 0;
   if (t != pthread_self() && !pthread_valid(t)) return ESRCH;
+  if (!len) return 0;
   size_t n = sable_strlen(t->name);
   if (n >= len) n = len - 1;
   sable_copy(buf, t->name, n);
@@ -576,6 +590,7 @@ EXPORT int pthread_getname_np(pthread_t t, char *buf, size_t len) {
 }
 
 EXPORT int pthread_kill(pthread_t t, int sig) {
+  if (t != pthread_self() && !pthread_valid(t)) return ESRCH;
   if (sig < 0 || sig > 31) return EINVAL;
   mach_port_t port = pthread_mach_thread_np(t);
   struct sys_ret r = sys2(SYS_pthread_kill, port, sig);
@@ -583,7 +598,9 @@ EXPORT int pthread_kill(pthread_t t, int sig) {
 }
 EXPORT int __pthread_kill_np(mach_port_t port, int sig) { return sys2(SYS_pthread_kill, port, sig).err; }
 EXPORT int pthread_sigmask(int how, const uint32_t *set, uint32_t *oset) {
-  return sys3(SYS_pthread_sigmask, how, set, oset).err;
+  int e = sys3(SYS_pthread_sigmask, how, set, oset).err;
+  if (e) errno = e;
+  return e;
 }
 EXPORT int pthread_fchdir_np(int fd) {
   struct sys_ret r = sys1(SYS_pthread_fchdir, fd);

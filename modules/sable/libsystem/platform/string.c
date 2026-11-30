@@ -131,6 +131,7 @@ EXPORT char *strstr(const char *hay, const char *needle) {
 static void pattern(void *dst, const void *pat, size_t plen, size_t n) {
   unsigned char *d = dst;
   const unsigned char *p = pat;
+  (void)*(volatile const unsigned char *)p; /* the pattern is read first, as Apple's does */
   size_t i = 0;
   if (n >= plen) {
     sable_copy(d, p, plen);

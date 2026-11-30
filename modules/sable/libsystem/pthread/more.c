@@ -39,7 +39,7 @@ EXPORT const struct pthread_layout_offsets_s pthread_layout_offsets = {1, 0xe0, 
 
 EXPORT pthread_t _pthread_self(void) { return (pthread_t)tsd_get(TSD_SELF); }
 EXPORT void _pthread_set_self(pthread_t p) {
-  if (!p) pthread_crash("_pthread_set_self: no thread");
+  (void)*(volatile long *)p;
   _thread_set_tsd_base(&p->tsd[0]);
 }
 EXPORT int _pthread_is_threaded(void) { return __is_threaded; }
@@ -61,7 +61,7 @@ EXPORT int _pthread_workqueue_asynchronous_override_reset_all_self(void) {
 /* qos class and override in one word: the override class sits where a
  * relative priority would (stored minus one in the low byte) */
 EXPORT uint32_t _pthread_qos_class_and_override_encode(unsigned cls, unsigned override_cls) {
-  return _pthread_qos_class_encode(cls, (int)override_cls, 0);
+  return _pthread_qos_class_encode(cls, (int)override_cls, override_cls);
 }
 EXPORT unsigned _pthread_qos_class_and_override_decode(uint32_t v, unsigned *override_cls) {
   int rel = 0;
@@ -94,7 +94,7 @@ EXPORT int pthread_create_from_mach_thread(pthread_t *out, const pthread_attr_t 
 }
 EXPORT int pthread_create_with_workgroup_np(pthread_t *out, void *workgroup, const pthread_attr_t *attr,
                                             void *(*fun)(void *), void *arg) {
-  if (!workgroup || !*(void **)workgroup) __builtin_trap();
+  if (!*(void *volatile *)workgroup) __builtin_trap();
   return pthread_create(out, attr, fun, arg);
 }
 EXPORT int pthread_join$NOCANCEL(pthread_t t, void **value) { return pthread_join(t, value); }
@@ -112,11 +112,11 @@ EXPORT int pthread_setconcurrency(int n) {
 /* ---- introspection TSD access (only from a hook, for its thread) ---- */
 
 EXPORT void *pthread_introspection_getspecific_np(pthread_t t, unsigned long key) {
-  if (t != introspection_thread || key >= PTHREAD_KEYS_MAX) pthread_crash("introspection_getspecific: not in a hook");
+  if (!t || t != introspection_thread || key >= PTHREAD_KEYS_MAX) pthread_crash("introspection_getspecific: not in a hook");
   return t->tsd[key];
 }
 EXPORT void pthread_introspection_setspecific_np(pthread_t t, unsigned long key, const void *value) {
-  if (t != introspection_thread || key >= PTHREAD_KEYS_MAX) pthread_crash("introspection_setspecific: not in a hook");
+  if (!t || t != introspection_thread || key >= PTHREAD_KEYS_MAX) pthread_crash("introspection_setspecific: not in a hook");
   t->tsd[key] = (void *)value;
 }
 

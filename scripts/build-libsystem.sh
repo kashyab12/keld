@@ -20,7 +20,7 @@ if [ -z "${SABLE_LD:-}" ]; then
   host=$(rustc -vV | sed -n 's/^host: //p')
   SABLE_LD="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld -flavor darwin"
 fi
-CFLAGS="-target arm64-apple-ios17.0-simulator -O2 -ffreestanding -nostdinc -fno-builtin -fno-stack-protector
+CFLAGS="-target arm64-apple-ios17.0-simulator -march=armv8.1-a -O2 -ffreestanding -nostdinc -fno-builtin -fno-stack-protector
   -fno-common -fvisibility=hidden -fno-omit-frame-pointer -funwind-tables -Wall -Wextra -Werror
   -Wno-unused-parameter -Wno-incompatible-library-redeclaration -Wno-builtin-requires-header
   -Wno-dollar-in-identifier-extension -I$SRC/include"
