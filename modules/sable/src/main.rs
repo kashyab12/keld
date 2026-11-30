@@ -26,7 +26,10 @@ fn main() {
 }
 
 fn execute() -> Result<u8> {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     {
         let all: Vec<String> = std::env::args().collect();
         if all.get(1).map(String::as_str) == Some("sim") {

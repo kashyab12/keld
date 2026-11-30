@@ -57,6 +57,10 @@ pub(crate) struct Block {
     /// The block may read NZCV before writing it (predecessors that defer
     /// their flag store must save it before entering).
     pub reads_flags: bool,
+    /// (code offset, guest PC) at each instruction start, ascending.
+    pub pc_map: Vec<(u32, u64)>,
+    /// Offset of the stub an invalidated block's entry is redirected to.
+    pub dead_off: usize,
 }
 
 /// Entry and exit trampolines. Returns (code, exit offset).
@@ -258,6 +262,8 @@ struct Tr<'o> {
     block_pc: u64,
     /// A direct branch back to this block's start was emitted.
     self_loop: bool,
+    pc_map: Vec<(u32, u64)>,
+    dead_off: usize,
     /// Per instruction: its flag store is pending (kept in EFLAGS); the value
     /// says whether it must still be stored after the following b.cond.
     pending: Vec<Option<bool>>,
@@ -353,6 +359,8 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             loop_head: None,
             block_pc: pc,
             self_loop: false,
+            pc_map: Vec::new(),
+            dead_off: 0,
             pending: pending.clone(),
             pend_need: None,
             reads_flags_entry: reads_flags,
@@ -363,6 +371,9 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             flushed_at: None,
             store_flags: true,
         };
+        // Patchable entry: an 8-byte NOP that invalidation replaces, in one
+        // aligned 8-byte store, with a jump to the dead-block stub.
+        t.a.bytes(&[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]);
         if opts.count {
             let n = words.len() as i32;
             t.a.alu_rmi(Alu::Cmp, true, Rm::Mem(Mem::base(RBP, OFF_REMAINING)), n);
@@ -380,6 +391,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         let mut ended = false;
         for (i, &w) in words.iter().enumerate() {
             t.pc = pc + 4 * i as u64;
+            t.pc_map.push((t.a.len() as u32, t.pc));
             t.cur = i;
             t.word = w;
             t.store_flags = store[i];
@@ -390,6 +402,9 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             t.direct(pc + 4 * words.len() as u64);
         }
         t.emit_stubs();
+        t.dead_off = t.a.len();
+        t.set_pc(pc);
+        t.exit(reason::NEXT);
         t
     };
     // Pass 1 finds the unmapped guest registers this block uses; pass 2 gives
@@ -422,6 +437,8 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         self_addrs: t.self_addrs,
         guest_len: words.len(),
         reads_flags,
+        pc_map: t.pc_map,
+        dead_off: t.dead_off,
     })
 }
 

@@ -199,7 +199,11 @@ fn exec_inner(st: &mut State, w: u32, fl: &mut u32, qc: &mut bool) -> R<()> {
     if w & 0xdf00_0000 == 0x5e00_0000 || w & 0xdf00_0000 == 0x5f00_0000 {
         return scalar_simd(st, w, fl, qc);
     }
-    if w & 0xff20_0c00 == 0xce00_0000 || w & 0xffe0_0000 == 0xce60_0000 {
+    if w & 0xff80_8000 == 0xce00_0000
+        || w & 0xffe0_0000 == 0xce60_0000
+        || w & 0xffe0_0000 == 0xce80_0000
+        || w & 0xffff_f000 == 0xcec0_8000
+    {
         return sha3(st, w);
     }
     Err(Undefined)
@@ -2374,21 +2378,208 @@ fn aes(st: &mut State, w: u32) -> R<()> {
     Ok(())
 }
 
-fn sha(_st: &mut State, _w: u32) -> R<()> {
+fn w32(v: u128, i: u32) -> u32 {
+    (v >> (32 * i)) as u32
+}
+fn from32(e: [u32; 4]) -> u128 {
+    e.iter()
+        .enumerate()
+        .fold(0u128, |a, (i, &x)| a | (u128::from(x) << (32 * i)))
+}
+
+/// SHA-1 and SHA-256 (FEAT_SHA1, FEAT_SHA256), per the Arm pseudocode.
+fn sha(st: &mut State, w: u32) -> R<()> {
+    let d = (w & 31) as usize;
+    let n = ((w >> 5) & 31) as usize;
+    let m = ((w >> 16) & 31) as usize;
+    if w & 0xff20_8c00 == 0x5e00_0000 {
+        let (op1, op2, op3) = (st.v[d], st.v[n], st.v[m]);
+        let r = match (w >> 12) & 7 {
+            o @ 0..=2 => {
+                // SHA1C / SHA1P / SHA1M: X = Qd, Y = Sn, W = Vm
+                let mut x = [w32(op1, 0), w32(op1, 1), w32(op1, 2), w32(op1, 3)];
+                let mut y = w32(op2, 0);
+                for e in 0..4 {
+                    let (b, c, dd) = (x[1], x[2], x[3]);
+                    let t = match o {
+                        0 => (b & c) | (!b & dd),
+                        1 => b ^ c ^ dd,
+                        _ => (b & c) | (b & dd) | (c & dd),
+                    };
+                    y = y
+                        .wrapping_add(x[0].rotate_left(5))
+                        .wrapping_add(t)
+                        .wrapping_add(w32(op3, e));
+                    x[1] = x[1].rotate_left(30);
+                    // ROL(Y:X, 32)
+                    let top = x[3];
+                    x = [y, x[0], x[1], x[2]];
+                    y = top;
+                }
+                from32(x)
+            }
+            3 => {
+                // SHA1SU0
+                let t = (op2 << 64) | (op1 >> 64);
+                t ^ op1 ^ op3
+            }
+            4 | 5 => {
+                // SHA256H / SHA256H2
+                let part1 = (w >> 12) & 7 == 4;
+                let (xs, ys) = if part1 { (op1, op2) } else { (op2, op1) };
+                let mut x = [w32(xs, 0), w32(xs, 1), w32(xs, 2), w32(xs, 3)];
+                let mut y = [w32(ys, 0), w32(ys, 1), w32(ys, 2), w32(ys, 3)];
+                for e in 0..4 {
+                    let chs = (y[0] & y[1]) | (!y[0] & y[2]);
+                    let maj = (x[0] & x[1]) | (x[0] & x[2]) | (x[1] & x[2]);
+                    let s1 = y[0].rotate_right(6) ^ y[0].rotate_right(11) ^ y[0].rotate_right(25);
+                    let s0 = x[0].rotate_right(2) ^ x[0].rotate_right(13) ^ x[0].rotate_right(22);
+                    let t1 = y[3]
+                        .wrapping_add(s1)
+                        .wrapping_add(chs)
+                        .wrapping_add(w32(op3, e));
+                    x[3] = t1.wrapping_add(x[3]);
+                    y[3] = t1.wrapping_add(s0).wrapping_add(maj);
+                    // ROL(Y:X, 32)
+                    let (xt, yt) = (x[3], y[3]);
+                    x = [yt, x[0], x[1], x[2]];
+                    y = [xt, y[0], y[1], y[2]];
+                }
+                if part1 { from32(x) } else { from32(y) }
+            }
+            6 => {
+                // SHA256SU1
+                let t0 = (op3 << 96) | (op2 >> 32);
+                let mut r = [0u32; 4];
+                let sig = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
+                for (e, slot) in r.iter_mut().enumerate().take(2) {
+                    *slot = sig(w32(op3, 2 + e as u32))
+                        .wrapping_add(w32(op1, e as u32))
+                        .wrapping_add(w32(t0, e as u32));
+                }
+                for e in 2..4 {
+                    r[e] = sig(r[e - 2])
+                        .wrapping_add(w32(op1, e as u32))
+                        .wrapping_add(w32(t0, e as u32));
+                }
+                from32(r)
+            }
+            _ => return Err(Undefined),
+        };
+        st.v[d] = r;
+        return Ok(());
+    }
+    if w & 0xff3e_0c00 == 0x5e28_0800 {
+        let (op1, op2) = (st.v[d], st.v[n]);
+        let r = match (w >> 12) & 31 {
+            0 => u128::from(w32(op2, 0).rotate_left(30)), // SHA1H
+            1 => {
+                // SHA1SU1
+                let t = op1 ^ (op2 >> 32);
+                let mut r = [0u32; 4];
+                for (e, slot) in r.iter_mut().enumerate() {
+                    *slot = w32(t, e as u32).rotate_left(1);
+                }
+                r[3] ^= w32(t, 0).rotate_left(2);
+                from32(r)
+            }
+            2 => {
+                // SHA256SU0
+                let t = (op2 << 96) | (op1 >> 32);
+                let mut r = [0u32; 4];
+                for (e, slot) in r.iter_mut().enumerate() {
+                    let x = w32(t, e as u32);
+                    *slot = (x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3))
+                        .wrapping_add(w32(op1, e as u32));
+                }
+                from32(r)
+            }
+            _ => return Err(Undefined),
+        };
+        st.v[d] = r;
+        return Ok(());
+    }
     Err(Undefined)
 }
+
+/// FEAT_SHA3 and FEAT_SHA512.
 fn sha3(st: &mut State, w: u32) -> R<()> {
-    // EOR3, BCAX, RAX1, XAR (FEAT_SHA3) - the common three-way logic ops.
     let d = (w & 31) as usize;
     let n = ((w >> 5) & 31) as usize;
     let m = ((w >> 16) & 31) as usize;
     let a = ((w >> 10) & 31) as usize;
-    match w & 0xffe0_8000 {
-        0xce00_0000 => st.v[d] = st.v[n] ^ st.v[m] ^ st.v[a],
-        0xce20_0000 => st.v[d] = st.v[n] ^ (st.v[m] & !st.v[a]),
-        _ => return Err(Undefined),
+    let lo = |v: u128| v as u64;
+    let hi = |v: u128| (v >> 64) as u64;
+    let pack = |h: u64, l: u64| (u128::from(h) << 64) | u128::from(l);
+    if w & 0xffe0_8000 == 0xce00_0000 {
+        st.v[d] = st.v[n] ^ st.v[m] ^ st.v[a]; // EOR3
+        return Ok(());
     }
-    Ok(())
+    if w & 0xffe0_8000 == 0xce20_0000 {
+        st.v[d] = st.v[n] ^ (st.v[m] & !st.v[a]); // BCAX
+        return Ok(());
+    }
+    if w & 0xffe0_0000 == 0xce80_0000 {
+        // XAR: (Vn ^ Vm) ROR imm6 per 64-bit lane
+        let r = (w >> 10) & 63;
+        let x = st.v[n] ^ st.v[m];
+        st.v[d] = pack(hi(x).rotate_right(r), lo(x).rotate_right(r));
+        return Ok(());
+    }
+    if w & 0xffff_fc00 == 0xcec0_8000 {
+        // SHA512SU0
+        let (wv, x) = (st.v[d], st.v[n]);
+        let sig = |v: u64| v.rotate_right(1) ^ v.rotate_right(8) ^ (v >> 7);
+        st.v[d] = pack(
+            hi(wv).wrapping_add(sig(lo(x))),
+            lo(wv).wrapping_add(sig(hi(wv))),
+        );
+        return Ok(());
+    }
+    if w & 0xffe0_f000 == 0xce60_8000 {
+        let (x, y, wv) = (st.v[n], st.v[m], st.v[d]);
+        let r = match (w >> 10) & 3 {
+            0 => {
+                // SHA512H
+                let s1 = |v: u64| v.rotate_right(14) ^ v.rotate_right(18) ^ v.rotate_right(41);
+                let h = ((hi(y) & lo(x)) ^ (!hi(y) & hi(x)))
+                    .wrapping_add(s1(hi(y)))
+                    .wrapping_add(hi(wv));
+                let tmp = h.wrapping_add(lo(y));
+                let l = ((tmp & hi(y)) ^ (!tmp & lo(x)))
+                    .wrapping_add(s1(tmp))
+                    .wrapping_add(lo(wv));
+                pack(h, l)
+            }
+            1 => {
+                // SHA512H2
+                let s0 = |v: u64| v.rotate_right(28) ^ v.rotate_right(34) ^ v.rotate_right(39);
+                let h = ((lo(x) & hi(y)) ^ (lo(x) & lo(y)) ^ (hi(y) & lo(y)))
+                    .wrapping_add(s0(lo(y)))
+                    .wrapping_add(hi(wv));
+                let l = ((h & lo(y)) ^ (h & hi(y)) ^ (hi(y) & lo(y)))
+                    .wrapping_add(s0(h))
+                    .wrapping_add(lo(wv));
+                pack(h, l)
+            }
+            2 => {
+                // SHA512SU1
+                let sig = |v: u64| v.rotate_right(19) ^ v.rotate_right(61) ^ (v >> 6);
+                pack(
+                    hi(wv).wrapping_add(sig(hi(x))).wrapping_add(hi(y)),
+                    lo(wv).wrapping_add(sig(lo(x))).wrapping_add(lo(y)),
+                )
+            }
+            _ => {
+                // RAX1
+                let (p, q) = (st.v[n], st.v[m]);
+                pack(hi(p) ^ hi(q).rotate_left(1), lo(p) ^ lo(q).rotate_left(1))
+            }
+        };
+        st.v[d] = r;
+        return Ok(());
+    }
+    Err(Undefined)
 }
 
 // ------------------------------------------------------------------

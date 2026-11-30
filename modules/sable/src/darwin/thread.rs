@@ -92,6 +92,7 @@ pub fn guest_tids() -> Vec<i32> {
 /// In a forked child: only the calling (main) thread exists, with a new
 /// Linux thread id.
 pub fn after_fork() {
+    trap::after_fork();
     let tid = unsafe { sys::gettid() };
     *TIDS.lock().unwrap() = vec![tid];
     super::cur(|t| t.linux_tid = tid);

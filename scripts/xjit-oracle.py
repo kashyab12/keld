@@ -92,6 +92,12 @@ GROUPS = [
     ('simd_scalar_by_element', 0x5f000000, 0xdf000400, None),
     ('simd_scalar_dup', 0x5e000400, 0xdfe08400, None),
     ('simd_aes', 0x4e284800, 0xffffcc00, None),
+    ('crypto_sha_3reg', 0x5e000000, 0xff208c00, None),
+    ('crypto_sha_2reg', 0x5e280800, 0xff3e0c00, None),
+    ('crypto_sha512', 0xce608000, 0xffe0f000, None),
+    ('crypto_sha512su0', 0xcec08000, 0xfffffc00, None),
+    ('crypto_sha3_logic', 0xce000000, 0xff808000, None),
+    ('crypto_xar', 0xce800000, 0xffe00000, None),
     ('fp_1src', 0x1e204000, 0x5f207c00, None),
     ('fp_2src', 0x1e200800, 0x5f200c00, None),
     ('fp_3src', 0x1f000000, 0x5f000000, None),
@@ -283,6 +289,7 @@ UNIMPLEMENTED = [
     (0x2e00c400, 0xbf20e400), (0x2e00e400, 0xbf20ec00), (0x2f001000, 0xbf009400),
     (0x0e20ec00, 0xbf60fc00), (0x0ea0ec00, 0xbfe0fc00), (0x2e20cc00, 0xbf60fc00),
     (0x0f800000, 0xbfc0b400), (0x2f808000, 0xbfc0b400),
+    (0xce400000, 0xffe08000),  # SM3SS1 (FEAT_SM3)
 ]
 # Unallocated in the Arm ARM but accepted by Unicorn: modified immediate o2=1, op=1.
 UNALLOCATED = [(0x2f000c00, 0xbff80c00)]

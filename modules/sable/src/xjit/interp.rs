@@ -751,13 +751,20 @@ fn dp1(st: &mut State, w: u32) -> R<()> {
 }
 
 // ---------- system ----------
-const CNTFRQ: u64 = 24_000_000;
+/// The guest's generic timer frequency (Apple silicon's 24 MHz).
+pub const CNTFRQ: u64 = 24_000_000;
 
-fn counter() -> u64 {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    (t.as_nanos() * u128::from(CNTFRQ) / 1_000_000_000) as u64
+/// CNTVCT_EL0: CLOCK_MONOTONIC in CNTFRQ ticks.
+pub fn counter() -> u64 {
+    let mut ts = [0i64; 2];
+    // SAFETY: clock_gettime into a local timespec.
+    unsafe { clock_gettime(1, ts.as_mut_ptr()) };
+    let ns = ts[0] as u128 * 1_000_000_000 + ts[1] as u128;
+    (ns * u128::from(CNTFRQ) / 1_000_000_000) as u64
+}
+
+unsafe extern "C" {
+    fn clock_gettime(clock: i32, ts: *mut i64) -> i32;
 }
 
 fn branch_sys(st: &mut State, w: u32, pc: u64) -> R<Flow> {

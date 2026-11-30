@@ -36,6 +36,11 @@ pub mod services;
 pub mod socket;
 pub mod sys;
 pub mod thread;
+#[cfg(target_arch = "aarch64")]
+pub mod trap;
+/// x86-64: the same interface over xjit (guest code is translated).
+#[cfg(target_arch = "x86_64")]
+#[path = "trap_xjit.rs"]
 pub mod trap;
 pub mod zygote;
 

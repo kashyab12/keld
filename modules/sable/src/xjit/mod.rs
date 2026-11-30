@@ -42,7 +42,7 @@ pub struct State {
     pub flags: u64,
     pub fpcr: u64,
     pub fpsr: u64,
-    _pad0: u64,
+    pub _pad0: u64,
     pub v: [u128; 32],
     pub tpidr: u64,
     pub tpidrro: u64,
@@ -426,6 +426,40 @@ mod runtime {
         fn offset_of(&self, addr: u64) -> usize {
             (addr - self.rx as u64) as usize
         }
+        /// Atomically replace 8 aligned code bytes.
+        fn patch_u64(&mut self, at: usize, v: u64) {
+            assert!(at.is_multiple_of(8) && at + 8 <= self.size);
+            // SAFETY: aligned in-bounds store into the RW view.
+            unsafe { (self.rw.add(at) as *mut u64).write_volatile(v) };
+        }
+        /// Re-back both views with a new memfd holding a copy of the code.
+        fn privatize(&mut self) -> Result<(), String> {
+            if self.single {
+                return Ok(());
+            }
+            // SAFETY: plain syscalls on our own mappings; only this thread
+            // exists in a freshly forked child.
+            unsafe {
+                let fd = syscall(319, c"sable-xjit".as_ptr(), 1i64) as i32;
+                if fd < 0 || ftruncate(fd, self.size as i64) != 0 {
+                    return Err("xjit: memfd after fork".into());
+                }
+                let tmp = mmap(std::ptr::null_mut(), self.size, 3, 1, fd, 0);
+                if tmp as isize == -1 {
+                    close(fd);
+                    return Err("xjit: map after fork".into());
+                }
+                std::ptr::copy_nonoverlapping(self.rw, tmp.cast(), self.used);
+                munmap(tmp, self.size);
+                let rw = mmap(self.rw.cast(), self.size, 3, 0x11, fd, 0);
+                let rx = mmap(self.rx.cast(), self.size, 5, 0x11, fd, 0);
+                close(fd);
+                if rw as isize == -1 || rx as isize == -1 {
+                    return Err("xjit: remap after fork".into());
+                }
+            }
+            Ok(())
+        }
         /// Atomically retarget a 4-aligned rel32 field.
         fn patch_rel32(&mut self, field: usize, target: usize) {
             assert!(field.is_multiple_of(4));
@@ -450,9 +484,23 @@ mod runtime {
         }
     }
 
+    struct BlockInfo {
+        at: usize,
+        end: usize,
+        guest_len: usize,
+        dead_off: usize,
+        pc_map: Vec<(u32, u64)>,
+    }
+
+    /// Bumped by every invalidation; each thread clears its indirect table
+    /// when it sees a new value.
+    static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     struct Inner {
         cache: CodeCache,
         blocks: HashMap<u64, (usize, bool)>,
+        /// By code offset: host-PC -> guest-PC maps and guest extents.
+        infos: std::collections::BTreeMap<usize, BlockInfo>,
         entry: usize,
         exit: usize,
         tramp_end: usize,
@@ -512,6 +560,7 @@ mod runtime {
                 inner: Mutex::new(Inner {
                     cache,
                     blocks: HashMap::new(),
+                    infos: std::collections::BTreeMap::new(),
                     entry,
                     exit,
                     tramp_end: entry + entry_code.len(),
@@ -524,10 +573,78 @@ mod runtime {
             }))
         }
 
+        /// The guest PC of the instruction whose translation contains host
+        /// address `rip` (signal handlers: never blocks, None if busy or not
+        /// translated code).
+        pub fn guest_pc(&self, rip: u64) -> Option<u64> {
+            let inner = self.inner.try_lock().ok()?;
+            let rx = inner.cache.rx as u64;
+            if rip < rx || rip >= rx + inner.cache.used as u64 {
+                return None;
+            }
+            let off = (rip - rx) as usize;
+            let (_, b) = inner.infos.range(..=off).next_back()?;
+            if off >= b.end {
+                return None;
+            }
+            let i = b.pc_map.partition_point(|&(o, _)| o as usize <= off - b.at);
+            b.pc_map.get(i.checked_sub(1)?).map(|&(_, pc)| pc)
+        }
+
+        /// Is `rip` inside translated code?
+        pub fn in_code(&self, rip: u64) -> bool {
+            let Ok(inner) = self.inner.try_lock() else {
+                return false;
+            };
+            let rx = inner.cache.rx as u64;
+            rip >= rx && rip < rx + inner.cache.size as u64
+        }
+
+        /// Guest code in `[start, start+len)` changed or went away: every
+        /// block translated from it is redirected to its dead stub, which
+        /// re-enters the dispatcher for a fresh translation.
+        pub fn invalidate(&self, start: u64, len: u64) {
+            let mut inner = self.inner.lock().unwrap();
+            let end = start.saturating_add(len);
+            let dead: Vec<u64> = inner
+                .blocks
+                .keys()
+                .copied()
+                .filter(|&pc| {
+                    let at = inner.blocks[&pc].0;
+                    let n = inner.infos.get(&at).map_or(1, |b| b.guest_len) as u64;
+                    pc < end && pc + 4 * n > start
+                })
+                .collect();
+            if dead.is_empty() {
+                return;
+            }
+            for pc in dead {
+                let (at, _) = inner.blocks.remove(&pc).unwrap();
+                let Some(dead_off) = inner.infos.get(&at).map(|b| b.dead_off) else {
+                    continue;
+                };
+                let rel = (dead_off as i64 - 5) as i32;
+                let mut patch = [0x90u8; 8];
+                patch[0] = 0xe9;
+                patch[1..5].copy_from_slice(&rel.to_le_bytes());
+                inner.cache.patch_u64(at, u64::from_le_bytes(patch));
+            }
+            EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// In a forked child: give it a private copy of the code cache (the
+        /// memfd is shared with the parent and its other children).
+        pub fn after_fork(&self) -> Result<(), String> {
+            let mut inner = self.inner.lock().unwrap();
+            inner.cache.privatize()
+        }
+
         /// Drop every translation (no thread may be running guest code).
         pub fn reset(&self) {
             let mut inner = self.inner.lock().unwrap();
             inner.blocks.clear();
+            inner.infos.clear();
             // Code space is not reused: emulators of x86 (Rosetta) may not see
             // writes through the RW alias to code they already ran.
             let _ = inner.tramp_end;
@@ -572,10 +689,50 @@ mod runtime {
                 let _ = std::fs::write(path, &code);
             }
             inner.blocks.insert(pc, (at, block.reads_flags));
+            inner.infos.insert(
+                at,
+                BlockInfo {
+                    at,
+                    end: at + code.len(),
+                    guest_len: block.guest_len,
+                    dead_off: block.dead_off,
+                    pc_map: block.pc_map,
+                },
+            );
             inner.translated += 1;
             inner.guest_insns += block.guest_len as u64;
             let _ = self.exit_addr;
             Ok(at)
+        }
+
+        /// Clear this thread's indirect table after an invalidation.
+        fn check_epoch(&self, state: &mut State) {
+            let e = EPOCH.load(std::sync::atomic::Ordering::Acquire);
+            if state.scratch[5] != e {
+                state.scratch[5] = e;
+                if !state.ibtc.is_null() {
+                    // SAFETY: this thread's table.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(state.ibtc, IBTC_ENTRIES).fill([u64::MAX, 0])
+                    };
+                }
+            }
+        }
+
+        /// Host code for `state.pc`: the thread's table, else the shared map.
+        fn lookup(&self, state: &mut State) -> Result<u64, String> {
+            let index = ((state.pc >> 2) as usize) & (IBTC_ENTRIES - 1);
+            // SAFETY: this thread's table, IBTC_ENTRIES entries.
+            let entry = unsafe { *state.ibtc.add(index) };
+            if entry[0] == state.pc {
+                return Ok(entry[1]);
+            }
+            let mut inner = self.inner.lock().unwrap();
+            let at = self.block(&mut inner, state.pc, state.mem_base)?;
+            let code = inner.cache.rx_addr(at);
+            // SAFETY: as above.
+            unsafe { *state.ibtc.add(index) = [state.pc, code] };
+            Ok(code)
         }
 
         /// Run translated code from `state.pc` until something needs Rust.
@@ -598,17 +755,15 @@ mod runtime {
 
         fn run_inner(&self, state: &mut State) -> Result<Exit, String> {
             mxcsr_clear_flags();
-            let mut code = {
-                let mut inner = self.inner.lock().unwrap();
-                let at = self.block(&mut inner, state.pc, state.mem_base)?;
-                inner.cache.rx_addr(at)
-            };
+            self.check_epoch(state);
+            let mut code = self.lookup(state)?;
             loop {
                 // SAFETY: `code` is a published block; generated code accesses
                 // `state` and guest memory at mem_base + address only.
                 mxcsr_enter(state);
                 let why = unsafe { (self.entry_fn)(state, code) };
                 mxcsr_fold(state);
+                self.check_epoch(state);
                 if (reason::NEXT..=reason::INDIRECT).contains(&why) {
                     EXITS[(why - 1) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -616,18 +771,7 @@ mod runtime {
                     reason::NEXT => {
                         // Unchained dispatch: the per-thread table first, the
                         // shared map (under the lock) on a miss.
-                        let index = ((state.pc >> 2) as usize) & (IBTC_ENTRIES - 1);
-                        // SAFETY: this thread's table, IBTC_ENTRIES entries.
-                        let entry = unsafe { *state.ibtc.add(index) };
-                        if entry[0] == state.pc {
-                            code = entry[1];
-                        } else {
-                            let mut inner = self.inner.lock().unwrap();
-                            let at = self.block(&mut inner, state.pc, state.mem_base)?;
-                            code = inner.cache.rx_addr(at);
-                            // SAFETY: as above.
-                            unsafe { *state.ibtc.add(index) = [state.pc, code] };
-                        }
+                        code = self.lookup(state)?;
                     }
                     reason::LINK => {
                         let mut inner = self.inner.lock().unwrap();

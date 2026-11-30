@@ -214,6 +214,12 @@ extern "C" fn sable_darwin_signal_rust(sig: i32, info: *mut u8, uc: *mut u8, gue
     super::dispatch(sig, info, &mut frame, guest_tp)
 }
 
+/// Native execution shares nothing that a fork must privatize.
+pub fn after_fork() {}
+
+/// Native execution needs no translation invalidation (see mem::patch_exec).
+pub fn code_changed(_addr: u64, _len: u64) {}
+
 pub fn enter(regs: &GuestRegs) -> ! {
     unsafe { sable_darwin_enter(regs) }
 }

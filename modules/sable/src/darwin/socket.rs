@@ -131,9 +131,8 @@ pub fn call(n: u64, a: &[u64; 8]) -> Ret {
         104 | 98 | 409 => {
             let sa = addr_in(a[1], a[2]);
             let no = if n == 104 { nr::BIND } else { nr::CONNECT };
-            let r = lx(no, [a[0], sa.as_ptr() as u64, sa.len() as u64, 0, 0, 0]);
             // EINPROGRESS for non-blocking connect is 36 on Darwin (mapped in errno)
-            r
+            lx(no, [a[0], sa.as_ptr() as u64, sa.len() as u64, 0, 0, 0])
         }
         106 => lx(nr::LISTEN, [a[0], a[1], 0, 0, 0, 0]),
         30 | 404 | 32 | 31 => {
