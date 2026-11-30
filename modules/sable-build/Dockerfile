@@ -35,6 +35,7 @@ RUN cd /tools && swift package resolve && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-bom-pages.patch && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-symbol-layout.patch && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-bitmap-scales.patch && \
+    patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-bitmap-layout.patch && \
     swift build -c release --product sable-actool --static-swift-stdlib && \
     cp "$(swift build -c release --show-bin-path)/sable-actool" /sable-actool
 

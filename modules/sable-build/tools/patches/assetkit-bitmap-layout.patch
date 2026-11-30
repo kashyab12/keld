@@ -1,0 +1,214 @@
+diff --git a/Sources/AssetKit/CAR/CSIWriter.swift b/Sources/AssetKit/CAR/CSIWriter.swift
+index b34c070..1971b27 100644
+--- a/Sources/AssetKit/CAR/CSIWriter.swift
++++ b/Sources/AssetKit/CAR/CSIWriter.swift
+@@ -12,14 +12,15 @@ enum CSIWriter {
+         if body.kind == .symbol {
+             return grayAlpha(body: body, scaleFactor: scaleFactor)
+         }
++        let stride = body.width * 4
+         let tvl = CSITVL.encode([
+             .bitmapDescriptor(width: body.width, height: body.height),
+             .destRect(width: body.width, height: body.height),
+             .sliceScale,
+             .bitmapFlag,
+-            .bytesPerRow(width: body.width),
++            .bytesPerRow(stride),
+         ])
+-        let payload = MLECBody.encode(width: body.width, height: body.height, pixelsBGRA: body.pixelsBGRA)
++        let payload = MLECBody.encode(pixels: body.pixelsBGRA, height: body.height, bytesPerRow: stride, bytesPerPixel: 4)
+
+         // Bit 4 (0x10): generic-image category; set for `.image`, cleared
+         // for `.appIcon`. Matches what UIImage(named:) walks for imageset
+@@ -65,9 +66,10 @@ enum CSIWriter {
+         var rest = ByteWriter()
+         rest.writeLE(UInt32(1004)); rest.writeLE(UInt32(8)); rest.writeLE(UInt32(0)); rest.writeLE(Float(1).bitPattern)
+         rest.writeLE(UInt32(1006)); rest.writeLE(UInt32(4)); rest.writeLE(UInt32(1))
+-        rest.writeLE(UInt32(1007)); rest.writeLE(UInt32(4)); rest.writeLE(body.width * 2)
++        let stride = body.width * 2
++        TVLEntry.bytesPerRow(stride).encode(into: &rest)
+         t.append(rest.data)
+-        let payload = MLECBody.encode(width: body.width, height: body.height, pixelsBGRA: body.grayAlpha, bytesPerPixel: 2)
++        let payload = MLECBody.encode(pixels: body.grayAlpha, height: body.height, bytesPerRow: stride, bytesPerPixel: 2)
+         let header = CSIHeader.encode(
+             renditionFlags: 0, width: body.width, height: body.height, scaleFactor: scaleFactor,
+             pixelFormat: CSIHeader.pixelFormatGA8, colorSpace: 2, layout: .packedImage,
+@@ -113,16 +115,15 @@ enum CSIWriter {
+             ga[o + 1] = body.pixelsBGRA[i + 3]
+             i += 4; o += 2
+         }
+-        var tvl = CSITVL.encode([
++        let stride = body.width * 2
++        let tvl = CSITVL.encode([
+             .bitmapDescriptor(width: body.width, height: body.height),
+             .destRect(width: body.width, height: body.height),
+             .sliceScale,
+             .bitmapFlag,
++            .bytesPerRow(stride),
+         ])
+-        var bpr = ByteWriter()
+-        bpr.writeLE(UInt32(1007)); bpr.writeLE(UInt32(4)); bpr.writeLE((body.width * 2 + 15) & ~15)
+-        tvl.append(bpr.data)
+-        let payload = MLECBody.encode(width: body.width, height: body.height, pixelsBGRA: ga, bytesPerPixel: 2)
++        let payload = MLECBody.encode(pixels: ga, height: body.height, bytesPerRow: stride, bytesPerPixel: 2)
+         let header = CSIHeader.encode(
+             renditionFlags: 0x04,
+             width: body.width,
+diff --git a/Sources/AssetKit/CAR/MLECBody.swift b/Sources/AssetKit/CAR/MLECBody.swift
+index b2f92c0..8d64e38 100644
+--- a/Sources/AssetKit/CAR/MLECBody.swift
++++ b/Sources/AssetKit/CAR/MLECBody.swift
+@@ -5,8 +5,8 @@ import Foundation
+ /// Layout verified against actool's reference Assets.car:
+ ///
+ ///   MLEC magic        4 bytes
+-///   compressionType   u32  (0 = raw, 3 = LZFSE)
+-///   bytesPerPixel     u32  (4 for BGRA8)
++///   flags             u32  (bit 0: chunked, bit 1: opaque)
++///   compression       u32  (4 = LZFSE)
+ ///   chunkCount        u32  (1 or 3)
+ ///   then chunkCount * KCBC chunks
+ ///
+@@ -23,24 +23,26 @@ import Foundation
+ /// single chunk covering the whole image. The 3-chunk split is mimicry
+ /// rather than a correctness requirement: CoreUI accepts both layouts.
+ enum MLECBody {
+-    static func encode(width: UInt32, height: UInt32, pixelsBGRA: [UInt8], bytesPerPixel: Int = 4) -> Data {
+-        let bytesPerRow = Int(width) * bytesPerPixel
++    static func encode(pixels: [UInt8], height: UInt32, bytesPerRow: UInt32, bytesPerPixel: Int) -> Data {
++        // Both BGRA8 and GA8 store alpha in the last byte of each pixel.
++        let opaque = stride(from: bytesPerPixel - 1, to: pixels.count, by: bytesPerPixel)
++            .allSatisfy { pixels[$0] == 255 }
+         let canChunkInThree = height % 3 == 0
+         let chunkCount: UInt32 = canChunkInThree ? 3 : 1
+         let rowsPerChunk = height / chunkCount
+
+         var chunks: [(rows: UInt32, payload: [UInt8])] = []
+         for i in 0..<Int(chunkCount) {
+-            let start = i * Int(rowsPerChunk) * bytesPerRow
+-            let end = start + Int(rowsPerChunk) * bytesPerRow
+-            let slice = Array(pixelsBGRA[start..<end])
++            let start = i * Int(rowsPerChunk) * Int(bytesPerRow)
++            let end = start + Int(rowsPerChunk) * Int(bytesPerRow)
++            let slice = Array(pixels[start..<end])
+             chunks.append((rows: rowsPerChunk, payload: LZFSE.encode(slice)))
+         }
+
+         var w = ByteWriter()
+         w.writeFourCC("MLEC")
+-        w.writeLE(UInt32(3))                    // compressionType = 3 (LZFSE)
+-        w.writeLE(UInt32(bytesPerPixel))        // bytesPerPixel (BGRA8 = 4, GA8 = 2)
++        w.writeLE(UInt32(opaque ? 3 : 1))       // chunked; opaque only when alpha can be skipped
++        w.writeLE(UInt32(4))                    // LZFSE, independent of pixel format
+         w.writeLE(chunkCount)
+
+         for chunk in chunks {
+diff --git a/Sources/AssetKit/CAR/TVLEntry.swift b/Sources/AssetKit/CAR/TVLEntry.swift
+index f2ddb68..44aa5b9 100644
+--- a/Sources/AssetKit/CAR/TVLEntry.swift
++++ b/Sources/AssetKit/CAR/TVLEntry.swift
+@@ -3,10 +3,7 @@ import Foundation
+ /// One entry in a CSI rendition's TVL (type-length-value) metadata section.
+ ///
+ /// CoreUI consumes a small fixed set of TVL types between the 184-byte CSI
+-/// header and the rendition body. Closed enum + exhaustive switch keeps the
+-/// type IDs and value layouts in one place; the alignment rule for
+-/// `.bytesPerRow` lives inside the enum (callers pass width, encoding
+-/// computes the 16-byte-aligned stride).
++/// header and the rendition body.
+ ///
+ /// Type IDs and value layouts derived from actool's reference Assets.car
+ /// (Xcode 26 / CoreUI 970). Without these entries, CoreUI can parse the
+@@ -30,10 +27,8 @@ enum TVLEntry {
+     /// bitmap-count / has-mipmap-stages flag.
+     case bitmapFlag
+
+-    /// Type 1007 (4-byte value): bytes per row, aligned up to 16. Caller
+-    /// passes the pixel width; encoding computes `width * 4` then rounds up
+-    /// to a 16-byte stride.
+-    case bytesPerRow(width: UInt32)
++    /// Type 1007: the row stride of the uncompressed bitmap payload.
++    case bytesPerRow(UInt32)
+
+     func encode(into w: inout ByteWriter) {
+         switch self {
+@@ -64,12 +59,10 @@ enum TVLEntry {
+             w.writeLE(UInt32(1006))
+             w.writeLE(UInt32(4))
+             w.writeLE(UInt32(1))
+-        case .bytesPerRow(let width):
++        case .bytesPerRow(let stride):
+             w.writeLE(UInt32(1007))
+             w.writeLE(UInt32(4))
+-            let bytesPerRow = width * 4
+-            let aligned = (bytesPerRow + 15) & ~15
+-            w.writeLE(aligned)
++            w.writeLE(stride)
+         }
+     }
+ }
+diff --git a/Tests/AssetKitTests/BitmapPayloadTests.swift b/Tests/AssetKitTests/BitmapPayloadTests.swift
+new file mode 100644
+index 0000000..9dfb420
+--- /dev/null
++++ b/Tests/AssetKitTests/BitmapPayloadTests.swift
+@@ -0,0 +1,59 @@
++import Foundation
++import Testing
++@testable import AssetKit
++
++@Suite("Compressed bitmap layout")
++struct BitmapPayloadTests {
++    @Test("An odd-width BGRA image retains partial alpha and each complete row")
++    func transparentBitmap() throws {
++        let pixels: [UInt8] = [
++            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255,
++            11, 21, 31, 255, 41, 51, 61, 255, 71, 81, 91, 255,
++            12, 22, 32, 255, 42, 52, 62, 127, 72, 82, 92, 255,
++        ]
++        let body = BitmapBody(width: 3, height: 3, pixelsBGRA: pixels, colorSpaceID: 1,
++                              kind: .image, renditionName: "odd.png")
++        let csi = CSIWriter.bitmap(name: "odd", body: body, scaleFactor: 300)
++        try check(csi, rowBytes: 12, rows: 3, pixels: pixels, opaque: false)
++
++        var opaque = body
++        opaque.pixelsBGRA[31] = 255
++        try check(CSIWriter.bitmap(name: "odd", body: opaque, scaleFactor: 300),
++                  rowBytes: 12, rows: 3, pixels: opaque.pixelsBGRA, opaque: true)
++    }
++
++    @Test("A GA8 symbol atlas uses LZFSE and retains its alpha channel")
++    func grayAlphaAtlas() throws {
++        let pixels: [UInt8] = [0, 0, 45, 128, 128, 255]
++        let body = PackedAtlasBody(width: 3, height: 1, grayAlpha: pixels, renditionName: "atlas")
++        try check(CSIWriter.packedAtlas(body: body, scaleFactor: 300),
++                  rowBytes: 6, rows: 1, pixels: pixels, opaque: false)
++    }
++
++    private func check(_ csi: Data, rowBytes: Int, rows: Int, pixels: [UInt8], opaque: Bool) throws {
++        func word(_ offset: Int) -> Int {
++            Int(UInt32(littleEndian: csi.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) }))
++        }
++        let payload = CSIHeader.length + word(168)
++        var tag = CSIHeader.length
++        while tag < payload && word(tag) != 1007 { tag += 8 + word(tag + 4) }
++        try #require(tag < payload)
++        #expect(word(tag + 8) == rowBytes)
++        #expect(csi[payload..<payload + 4] == Data("MLEC".utf8))
++        #expect(word(payload + 4) == (opaque ? 3 : 1))
++        #expect(word(payload + 8) == 4)
++        var chunk = payload + 16
++        var firstRow = 0
++        for _ in 0..<word(payload + 12) {
++            #expect(csi[chunk..<chunk + 4] == Data("KCBC".utf8))
++            let nextRow = firstRow + word(chunk + 12)
++            let end = chunk + 20 + word(chunk + 16)
++            let source = pixels[(firstRow * rowBytes)..<(nextRow * rowBytes)]
++            #expect(csi[chunk + 20..<end] == Data(LZFSE.encode(Array(source))))
++            firstRow = nextRow
++            chunk = end
++        }
++        #expect(firstRow == rows)
++        #expect(chunk == csi.count)
++    }
++}
