@@ -48,7 +48,7 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `GET /v1/health` | | `{"ok": true}` |
 | `GET /v1/info` | | host, engines, backends and their capabilities |
 | `GET /v1/runtimes` | | built-in `sable-profile` plus imported runtimes, each with `ready` |
-| `POST /v1/runtimes/import` | `{"path", "reference"?, "host_libs"?, "agent"?, "device_type"?, "with_apps"?, "accept_apple_license": true}`; for an imported runtime, `agent`/`device_type` alone update it; `host_libs` is only for comparisons: other host libraries than Sable's own | the runtime record |
+| `POST /v1/runtimes/import` | `{"path", "reference"?, "host_libs"?, "dyld_cache"?, "agent"?, "device_type"?, "with_apps"?, "accept_apple_license": true}`; for an imported runtime, `agent`/`device_type` alone update it; `host_libs` is only for comparisons: other host libraries than Sable's own | the runtime record |
 | `DELETE /v1/runtimes/{id}` | | |
 | `GET /v1/devices` | | devices with `state`, `screen`, `capabilities`, `app` |
 | `GET /v1/devicetypes` | | every imported device type: `name`, `idiom`, `width`, `height` (points), `scale`, `corner_radius`, `home_button`, `cutout` (`dynamic_island`, `notch`, `none`), `min_runtime`, `max_runtime` |
@@ -73,7 +73,7 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `POST /v1/devices/{d}/open_url` | | `not_supported` on every runtime today |
 | `GET /v1/devices/{d}/screenshot` | `format=png` (default), `jpeg`, `raw` (BGRA8), `json` (base64); `quality=`; the look options below | image; headers `X-Sable-Frame`, `X-Sable-Width`, `X-Sable-Height`, `X-Sable-Screen-Rect` (`x y w h` of the screen in the image, in points) |
 | `GET /v1/devices/{d}/stream` | `quality=`, `fps=` (default 30), `frames=N`; the look options | `multipart/x-mixed-replace` MJPEG, one part per new frame (and per touch while touches are drawn) |
-| `GET /v1/devices/{d}/ws` | WebSocket; `format=png` for PNG frames; the look options | binary messages are frames; send `{"type":"tap","x","y"}` text messages, get `{"type":"result"}` or `{"type":"error"}` back |
+| `GET /v1/devices/{d}/ws` | WebSocket; `format=png` for PNG frames; `tiles=1` for changed rectangles only (below); `fps=`; the look options | binary messages are frames; send `{"type":"tap","x","y"}` text messages, get `{"type":"result"}` or `{"type":"error"}` back |
 | `GET /v1/devices/{d}/frame` | | the frame layout: `width`, `height` and `screen` `{x, y, width, height, radius}` in points, and `device` |
 | `GET /v1/devices/{d}/frame.svg` | | the phone's device-frame drawing |
 | `POST /v1/devices/{d}/touch` | `{"phase": "began"/"moved"/"ended", "x", "y"}` or `{"phase", "touches": [[x, y], ...]}` (up to 5 fingers; also `cancelled`) | `{"sent"}`; one raw touch event, what the viewer sends while you drag. Moves need `swipe`, several fingers `pinch` |
@@ -83,6 +83,9 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `POST /v1/shutdown` | | stops every app, then the daemon |
 | `GET /` | `device=` to show one | live viewer: every running phone in its device frame; click to tap, drag to swipe, Home/Lock, framed screenshot download |
 | `GET /dashboard` | | every phone on the host, live, in a grid |
+| `POST /v1/builds` | `{"path", "scheme"?, "configuration"?, "target"?, "phone"?, "run"?: true}` (loopback only: a project on this host) | the build job (`id`, `state`: building, launching, done or failed). Runs `sable build` (docs/build.md), then installs and launches the app like `/v1/run` |
+| `GET /v1/builds`, `/v1/builds/{id}` | | jobs; a finished one has `product` and `run`, or `error` and `diagnostics`: the compiler's errors and warnings as `{severity, file, line, column, message}`, with a hint naming the first error to fix |
+| `GET /v1/builds/{id}/log` | `follow=1` streams until the job ends | the build's progress lines and the compiler's output, as text |
 
 ## Device frames and touches
 
@@ -111,6 +114,28 @@ presents one frame per event it handles, so a tap waits until both frames have
 arrived (`settled: true`), or 10 s. `frames_presented` counts them. A screenshot
 taken after the call shows the app's reaction. Pass `"screenshot": true` to get
 that screenshot in the same reply.
+
+## Live streams: whole frames or tiles
+
+The MJPEG stream and the WebSocket send an image only when something visible
+changed. An idle phone costs nothing but a wake-up every half second. Each stream
+renders incrementally: the device art is drawn once, and only the part of the
+screen that changed is redrawn.
+
+With `tiles=1` (JPEG only) each binary WebSocket message carries just the
+changed rectangles of the image. The format, little endian:
+
+```
+"SBT1"  u16 image width  u16 image height  u32 frame number  u16 count
+count x (u16 x, u16 y, u16 w, u16 h, u32 bytes)   then the JPEGs in order
+```
+
+The first message covers the whole image. Rectangles sit on a 16-pixel grid
+(the JPEG block size, so patches leave no seams). When more than half the
+image changes, one whole-image rectangle is sent instead. Draw each JPEG at
+(x, y) on a canvas of the image size, in order. The viewer and dashboard do
+exactly this (`tileStream` in their source). Costs with 50 phones are in
+[evidence/lab/2026-11-30-streams.md](../evidence/lab/2026-11-30-streams.md).
 
 ## MCP
 

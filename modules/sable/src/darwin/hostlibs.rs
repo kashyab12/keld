@@ -51,6 +51,14 @@ pub fn redirect(path: &str) -> Option<String> {
     embedded().get(i).cloned()
 }
 
+/// Create the embedded images now (before the sandbox, which refuses
+/// memfd_create), unless SABLE_SIM_HOST_LIBS names files instead.
+pub fn prepare() {
+    if std::env::var_os("SABLE_SIM_HOST_LIBS").is_none_or(|d| d.is_empty()) {
+        let _ = embedded();
+    }
+}
+
 /// Paths of the embedded images, created on first use.
 fn embedded() -> &'static Vec<String> {
     static PATHS: OnceLock<Vec<String>> = OnceLock::new();

@@ -132,8 +132,9 @@ class Cell:
                 os.unlink(p)
             os.mkfifo(p)
         sc = a.render_scale
-        env = dict(os.environ, SABLE_SIM_HOST_LIBS=f'{APPLE}/hostlib', SABLE_SIM_CACHE='/lab/cache', SABLE_EXIT_AFTER=str(a.seconds + 120),
+        env = dict(os.environ, SABLE_SIM_CACHE='/lab/cache', SABLE_EXIT_AFTER=str(a.seconds + 120),
                    SABLE_SIM_HOME=f'{self.dir}/home')
+        env.pop('SABLE_SIM_HOST_LIBS', None)  # Sable's own host libraries (docs/libsystem.md)
         for k, v in {'SABLE_SCREEN_WIDTH': round(self.d['w'] * sc), 'SABLE_SCREEN_HEIGHT': round(self.d['h'] * sc), 'SABLE_SCREEN_SCALE': sc,
                      'SABLE_SAFE_TOP': top, 'SABLE_SAFE_BOTTOM': bottom, 'SABLE_STATUS_BAR_HEIGHT': status,
                      'SABLE_HOME_AFFORDANCE_ALLOWANCE': home, 'SABLE_CORNER_RADIUS': self.d['radius']}.items():
@@ -251,15 +252,19 @@ def main():
     for rows in range(1, 7):
         per = math.ceil(n / rows)
         cw, ch = CW / per, (CH - head_h) / rows
-        k = min(min((cw - 8) / layout(c.d)['W'], (ch - label_h) / layout(c.d)['H']) for c in cells)
-        if not best or k > best[0]:
-            best = (k, rows, per)
-    k, rows, per = best
-    arts = {}
+        # each device fits its own cell; phones set the score (iPads are shown smaller, as Simulator windows would be)
+        kk = min(min((cw - 8) / layout(c.d)['W'], (ch - label_h) / layout(c.d)['H']) for c in cells if c.d['idiom'] == 'phone') if any(c.d['idiom'] == 'phone' for c in cells) else 0.3
+        if not best or kk > best[0]:
+            best = (kk, rows, per)
+    _, rows, per = best
+    cw, ch = CW / per, (CH - head_h) / rows
+    arts, ks = {}, {}
     for c in cells:
         if c.d['name'] not in arts:
-            arts[c.d['name']] = frame_art(c.d, k)
-    step = max(1, int(a.render_scale / k))  # subsample the ring to about the cell size
+            L0 = layout(c.d)
+            ks[c.d['name']] = min((cw - 8) / L0['W'], (ch - label_h) / L0['H'])
+            arts[c.d['name']] = frame_art(c.d, ks[c.d['name']])
+    steps = {c.i: max(1, int(a.render_scale / ks[c.d['name']])) for c in cells}
     font = ImageFont.truetype(FONT, 15)
     fontb = ImageFont.truetype(FONT_B, 26)
     fonts = ImageFont.truetype(FONT, 18)
@@ -276,7 +281,7 @@ def main():
     for tick in range(nticks):
         due = t0 + tick / a.fps
         time.sleep(max(0, due - time.monotonic()))
-        shots.append([c.grab(step) for c in cells])
+        shots.append([c.grab(steps[c.i]) for c in cells])
         if tick % a.fps == 0:
             load.append(open('/proc/loadavg').read().split()[0])
     t1 = time.monotonic()
@@ -303,6 +308,7 @@ def main():
         in_row = min(per, n - r * per)
         cw = CW / per
         art, mask, L = arts[c.d['name']]
+        k = ks[c.d['name']]
         x = int((CW - in_row * cw) / 2 + col * cw + (cw - art.width) / 2)
         y = int(head_h + r * (CH - head_h) / rows + ((CH - head_h) / rows - label_h - art.height) / 2)
         base.paste(art, (x, y), art)
@@ -312,13 +318,13 @@ def main():
         app = c.app['name'] + (' + animation' if c.app.get('animation') else '')
         tw = g.textlength(app, font=font)
         g.text((x + art.width / 2 - tw / 2, y + art.height + 22), app, font=font, fill=(140, 140, 146))
-        pos[c.i] = (x + L['sx'] * k, y + L['sy'] * k, mask, L)
+        pos[c.i] = (x + L['sx'] * k, y + L['sy'] * k, mask, L, k)
     for tick in range(nticks):
         im = base.copy()
         g = ImageDraw.Draw(im)
         t = t0 + tick / a.fps
         for c, shot in zip(cells, shots[tick]):
-            sx, sy, mask, L = pos[c.i]
+            sx, sy, mask, L, k = pos[c.i]
             if shot is not None:
                 scr = Image.fromarray(shot).resize(mask.size, Image.BILINEAR)
                 im.paste(scr, (round(sx), round(sy)), mask)

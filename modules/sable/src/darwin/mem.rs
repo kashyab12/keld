@@ -41,10 +41,23 @@ pub fn host_prot(p: i32) -> i32 {
 }
 
 impl Space {
+    /// Start addresses of the regions that overlap [addr, end): the one that
+    /// contains `addr` (if any) and those starting before `end`. Not every
+    /// region below `end`: dyld changes protections thousands of times per
+    /// launch over a map of thousands of regions.
+    fn overlapping(&self, addr: u64, end: u64) -> Vec<u64> {
+        let from = self
+            .regions
+            .range(..=addr)
+            .next_back()
+            .map_or(addr, |(k, _)| *k);
+        self.regions.range(from..end).map(|(k, _)| *k).collect()
+    }
+
     /// Remove [addr, addr+len) from the records (splitting regions).
     pub fn forget(&mut self, addr: u64, len: u64) {
         let end = addr + len;
-        let keys: Vec<u64> = self.regions.range(..end).map(|(k, _)| *k).collect();
+        let keys = self.overlapping(addr, end);
         for k in keys {
             let r = self.regions[&k].clone();
             let rend = k + r.len;
@@ -82,7 +95,7 @@ impl Space {
 
     pub fn set_prot(&mut self, addr: u64, len: u64, prot: i32) {
         let end = addr + len;
-        let keys: Vec<u64> = self.regions.range(..end).map(|(k, _)| *k).collect();
+        let keys = self.overlapping(addr, end);
         for k in keys {
             let r = self.regions[&k].clone();
             let rend = k + r.len;

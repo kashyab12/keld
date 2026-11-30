@@ -120,6 +120,9 @@ fn sockopt(level: u64, name: u64) -> Option<(u64, u64)> {
 
 pub fn call(n: u64, a: &[u64; 8]) -> Ret {
     match n {
+        // Only the families that mean the same on Linux: Darwin's AF_ROUTE
+        // (17) would be AF_PACKET, AF_SYSTEM (32) AF_NFC.
+        97 if !matches!(a[0], 1 | 2 | 30) => Ret::Err(47), // EAFNOSUPPORT
         97 => lx(nr::SOCKET, [family_to_linux(a[0]), a[1], a[2], 0, 0, 0]),
         135 => {
             // socketpair(domain, type, protocol, int sv[2])

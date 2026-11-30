@@ -1353,4 +1353,158 @@ fn device_types_frames_and_touches() {
         None,
     );
     assert_eq!(status, 400, "scale is bounded");
+    // Actions save framed screenshots and say where the screen is in them.
+    let shot = d.home.join("act.png");
+    let r = sable(&[
+        "tap",
+        "300",
+        "400",
+        "--output",
+        shot.to_str().unwrap(),
+        "--frame",
+        "--touches",
+    ]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let text = String::from_utf8_lossy(&r.stdout);
+    assert!(
+        text.contains("new frame(s)") && text.contains("screen is at"),
+        "{text}"
+    );
+    let (w, _, _) = png_pixels(&std::fs::read(&shot).unwrap());
+    assert_eq!(w as f64, lw.ceil(), "framed");
+    let help = sable(&["help", "key"]);
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("return, "),
+        "key names in help"
+    );
+    let help = sable(&["runtime", "import", "--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("RuntimeRoot"));
+
+    // Tile stream: the first message is the whole image, then only changes;
+    // an idle phone sends nothing.
+    let mut ws = std::net::TcpStream::connect(&d.addr).unwrap();
+    ws.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    write!(ws, "GET /v1/devices/{dev}/ws?tiles=1&frame=1&scale=0.5 HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut b).unwrap();
+        head.push(b[0]);
+    }
+    let read_msg = |ws: &mut std::net::TcpStream| -> std::io::Result<Vec<u8>> {
+        let mut h = [0u8; 2];
+        ws.read_exact(&mut h)?;
+        let mut len = (h[1] & 0x7f) as u64;
+        if len == 126 {
+            let mut l = [0u8; 2];
+            ws.read_exact(&mut l)?;
+            len = u16::from_be_bytes(l) as u64;
+        } else if len == 127 {
+            let mut l = [0u8; 8];
+            ws.read_exact(&mut l)?;
+            len = u64::from_be_bytes(l);
+        }
+        let mut p = vec![0u8; len as usize];
+        ws.read_exact(&mut p)?;
+        Ok(p)
+    };
+    let rects = |m: &[u8]| -> Vec<[u16; 4]> {
+        assert_eq!(&m[..4], b"SBT1");
+        let n = u16::from_le_bytes([m[12], m[13]]) as usize;
+        let mut at = 14 + n * 12;
+        (0..n)
+            .map(|i| {
+                let e = &m[14 + i * 12..26 + i * 12];
+                let v = |k: usize| u16::from_le_bytes([e[k], e[k + 1]]);
+                let len = u32::from_le_bytes(e[8..12].try_into().unwrap()) as usize;
+                assert_eq!(&m[at..at + 2], &[0xff, 0xd8], "JPEG");
+                at += len;
+                [v(0), v(2), v(4), v(6)]
+            })
+            .collect()
+    };
+    let first = read_msg(&mut ws).unwrap();
+    let (iw, ih) = (
+        u16::from_le_bytes([first[4], first[5]]),
+        u16::from_le_bytes([first[6], first[7]]),
+    );
+    assert_eq!(
+        (iw as f64, ih as f64),
+        ((lw * 0.5).round(), (lh * 0.5).round())
+    );
+    assert_eq!(rects(&first), vec![[0, 0, iw, ih]], "whole image first");
+    ws.set_read_timeout(Some(Duration::from_millis(1500)))
+        .unwrap();
+    assert!(read_msg(&mut ws).is_err(), "idle: nothing sent");
+    ws.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/tap"),
+        Some(Json::obj().set("x", 100).set("y", 400)),
+    );
+    let next = rects(&read_msg(&mut ws).unwrap());
+    assert!(!next.is_empty());
+    for r in &next {
+        assert!(r[0] + r[2] <= iw && r[1] + r[3] <= ih);
+    }
+}
+
+#[test]
+fn build_jobs_report_failures_with_a_log() {
+    let d = start("builds");
+    let (status, v) = call(
+        &d,
+        "POST",
+        "/v1/builds",
+        Some(Json::obj().set("path", "/no/such/project")),
+    );
+    assert_eq!(status, 400, "{}", v.pretty());
+    assert!(v.get("error").unwrap().str("hint").is_some());
+    let empty = d.home.join("empty-project");
+    std::fs::create_dir_all(&empty).unwrap();
+    let job = ok(
+        &d,
+        "POST",
+        "/v1/builds",
+        Some(
+            Json::obj()
+                .set("path", empty.to_str().unwrap())
+                .set("run", false),
+        ),
+    );
+    let id = job.str("id").unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        let v = ok(&d, "GET", &format!("/v1/builds/{id}"), None);
+        if matches!(v.str("state"), Some("done" | "failed")) {
+            break v;
+        }
+        assert!(Instant::now() < deadline, "build job did not finish");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(done.str("state"), Some("failed"), "{}", done.pretty());
+    let err = done.get("error").unwrap().get("error").unwrap();
+    assert!(
+        err.str("message").is_some() && err.str("hint").is_some(),
+        "{}",
+        done.pretty()
+    );
+    let r = http::request(
+        &d.addr,
+        "GET",
+        &format!("/v1/builds/{id}/log?follow=1"),
+        "",
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    let log = String::from_utf8_lossy(&r.body().unwrap()).into_owned();
+    assert!(
+        log.starts_with("$ sable build") && log.contains("build failed"),
+        "{log}"
+    );
+    let all = ok(&d, "GET", "/v1/builds", None);
+    assert_eq!(all.as_array().len(), 1);
 }

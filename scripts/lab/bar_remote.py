@@ -66,7 +66,7 @@ def pct(v, q):
 class App:
     """One `sable sim` instance with its own frame ring and input FIFO."""
 
-    def __init__(self, a, app, work, i, env_extra=None):
+    def __init__(self, a, app, work, i, env_extra=None, prefix=None):
         self.dir = os.path.join(work, f'{os.path.basename(app)}-{i}')
         os.makedirs(self.dir, exist_ok=True)
         self.ring, self.notify, self.input = (os.path.join(self.dir, n) for n in ('ring', 'notify', 'input'))
@@ -75,8 +75,12 @@ class App:
                 os.unlink(p)
             os.mkfifo(p)
         exe = os.path.join(app, plist_exe(app))
-        env = dict(os.environ, SABLE_SIM_HOST_LIBS=a.hostlib, SABLE_SIM_CACHE=a.cache, SABLE_EXIT_AFTER=str(a.exit_after),
+        env = dict(os.environ, SABLE_SIM_CACHE=a.cache, SABLE_EXIT_AFTER=str(a.exit_after),
                    SABLE_SIM_HOME=os.path.join(self.dir, 'home'), **(env_extra or {}))
+        # Sable's own host libraries unless --host-libs names others (docs/libsystem.md)
+        env.pop('SABLE_SIM_HOST_LIBS', None)
+        if a.hostlib:
+            env['SABLE_SIM_HOST_LIBS'] = a.hostlib
         cmd = [a.sable, 'sim', '--root', a.root, '--device-type', a.device_type, '--agent', a.agent,
                '--frame-ring', self.ring, '--frame-notify', self.notify, '--frame-slots', '2', '--input', self.input, exe]
         self.log = open(os.path.join(self.dir, 'log.txt'), 'w')
@@ -84,7 +88,7 @@ class App:
         self.frames, self.frame_times, self.taps = 0, [], []
         self.first = None
         self.t0 = time.monotonic()
-        self.proc = subprocess.Popen(cmd, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.proc = subprocess.Popen((prefix or []) + cmd, env=env, stdout=self.log, stderr=subprocess.STDOUT)
         self.fd = None
         threading.Thread(target=self._frames, daemon=True).start()
         threading.Thread(target=self._open, daemon=True).start()
@@ -104,7 +108,10 @@ class App:
 
     def send(self, **ev):
         if self.fd is not None:
-            os.write(self.fd, (json.dumps(ev) + '\n').encode())
+            try:
+                os.write(self.fd, (json.dumps(ev) + '\n').encode())
+            except OSError:  # the app exited (crash): stop sending, the caller counts it
+                self.fd = None
 
     def tap(self, x, y, hold=0.03):
         self.taps.append(time.monotonic())
@@ -347,10 +354,11 @@ def main():
     ap.add_argument('--fps-seconds', type=float, default=10)
     ap.add_argument('--settle', type=float, default=3)
     ap.add_argument('--launch-timeout', type=float, default=60)
+    ap.add_argument('--host-libs', default='', help='a directory of libsystem dylibs to use instead of Sable\'s own (comparisons)')
     ap.add_argument('--density-animation', default='small', help='SABLE_AGENT_TEST_ANIMATION for every copy: small|full')
     a = ap.parse_args()
     a.root = os.path.join(a.apple, 'runtime', 'RuntimeRoot')
-    a.hostlib = os.path.join(a.apple, 'hostlib')
+    a.hostlib = a.host_libs
     a.agent = os.path.join(a.apple, 'agent', 'libSableAgent.dylib')
     a.device_type = os.path.join(a.apple, 'devicetypes', a.device + '.simdevicetype')
     a.cache = '/lab/cache'

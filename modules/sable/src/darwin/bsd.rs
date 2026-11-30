@@ -272,14 +272,26 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         3 | 396 => lx(nr::READ, [a[0], a[1], a[2], 0, 0, 0]),
         4 | 397 => lx(nr::WRITE, [a[0], a[1], a[2], 0, 0, 0]),
         5 | 398 if read_cstr(a[0]) == "/dev/console" => lx(nr::DUP, [2, 0, 0, 0, 0, 0]),
-        5 | 398 => lx(
-            nr::OPENAT,
-            [AT_FDCWD_LINUX, a[0], open_flags(a[1]), a[2], 0, 0],
-        ),
-        463 | 464 => lx(
-            nr::OPENAT,
-            [dirfd(a[0]), a[1], open_flags(a[2]), a[3], 0, 0],
-        ),
+        5 | 398 => {
+            let r = lx(
+                nr::OPENAT,
+                [AT_FDCWD_LINUX, a[0], open_flags(a[1]), a[2], 0, 0],
+            );
+            if matches!(r, Ret::Ok(_)) {
+                super::prefetch::note_open(a[0]);
+            }
+            r
+        }
+        463 | 464 => {
+            let r = lx(
+                nr::OPENAT,
+                [dirfd(a[0]), a[1], open_flags(a[2]), a[3], 0, 0],
+            );
+            if matches!(r, Ret::Ok(_)) {
+                super::prefetch::note_open(a[1]);
+            }
+            r
+        }
         6 | 399 => {
             if super::kq::is_kq(a[0]) {
                 super::kq::close(a[0]);
@@ -759,8 +771,40 @@ fn csops(a: &[u64; 8]) -> Ret {
             wr_bytes(addr, &vec![0u8; size.min(20) as usize]);
             Ret::Ok(0)
         }
+        7 => entitlements_blob(addr, size),
         _ => Ret::Err(22),
     }
+}
+
+/// The entitlements Sable's process holds. Only one, which describes Sable
+/// as it is: no logd or diagnosticd runs, so os_log must not use Mach ports.
+/// Without it libsystem_trace builds an XPC pipe and looks up
+/// com.apple.diagnosticd on every log message (hundreds per launch), and
+/// every lookup fails.
+const ENTITLEMENTS: &str = concat!(
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+    "<plist version=\"1.0\">\n<dict>\n",
+    "\t<key>com.apple.private.disable-log-mach-ports</key>\n\t<true/>\n",
+    "</dict>\n</plist>\n"
+);
+
+/// CS_OPS_ENTITLEMENTS_BLOB: a CSMAGIC_EMBEDDED_ENTITLEMENTS blob (big-endian
+/// magic 0xfade7171 and length, then the XML plist). A buffer too small for
+/// it gets the 8-byte header and ERANGE, as from XNU.
+fn entitlements_blob(addr: u64, size: u64) -> Ret {
+    let mut blob = Vec::with_capacity(8 + ENTITLEMENTS.len());
+    blob.extend_from_slice(&0xfade_7171u32.to_be_bytes());
+    blob.extend_from_slice(&((8 + ENTITLEMENTS.len()) as u32).to_be_bytes());
+    blob.extend_from_slice(ENTITLEMENTS.as_bytes());
+    if (size as usize) < blob.len() {
+        if size >= 8 {
+            wr_bytes(addr, &blob[..8]);
+        }
+        return Ret::Err(34);
+    }
+    wr_bytes(addr, &blob);
+    Ret::Ok(0)
 }
 
 fn proc_info(a: &[u64; 8]) -> Ret {

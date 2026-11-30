@@ -1,0 +1,903 @@
+{
+ "Hackers@linux/arm64": {
+  "diff": {
+   "fraction": 0.002038
+  },
+  "kind": "SwiftUI, 6 local SPM packages, iOS 26",
+  "license": "MIT",
+  "linux": {
+   "bundle_id": "com.weiranzhang.Hackers",
+   "incremental": 1.53,
+   "ok": true,
+   "seconds": 34.33,
+   "touched": "App/AppDelegate.swift",
+   "wall": 35.906290769577026,
+   "warnings": [
+    "/project/Extensions/HackersActionExtension/Media.xcassets/TransparentAppIcon.appiconset: 13 icon slot(s) without an image (or for other platforms) left out"
+   ]
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "62938"
+  },
+  "name": "Hackers",
+  "noise": 0.002038,
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": "bac24ea7bd86307c3fef26626dd348d71f38aae6",
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 6443,
+     "fraction": 0.002038
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "62938"
+    },
+    "noise": 0.002038,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "61058"
+    }
+   }
+  },
+  "source": "https://github.com/weiran/Hackers",
+  "xcode": {
+   "incremental": 6.22,
+   "ok": true,
+   "seconds": 62.3056218624115,
+   "touched": "App/AppDelegate.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "61058"
+  }
+ },
+ "PackageShowcase@linux/arm64": {
+  "kind": "SwiftPM app package: executable target, Bundle.module resources, asset catalog, remote dependency (original)",
+  "license": "MIT (this repository)",
+  "linux": {
+   "bundle_id": "dev.sable.corpus.PackageShowcase",
+   "incremental": 7.66,
+   "ok": true,
+   "seconds": 65.79,
+   "touched": "Sources/PackageShowcase/App.swift",
+   "wall": 70.14581513404846,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "87452"
+  },
+  "name": "PackageShowcase",
+  "note": "no Xcode reference (Xcode cannot build a bare SwiftPM package as an iOS app); launch-only check",
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": null,
+  "source": "corpus/PackageShowcase",
+  "xcode": {
+   "error": "no Xcode reference build exists for this kind of project",
+   "none": true,
+   "ok": false,
+   "seconds": 0
+  }
+ },
+ "SandboxDemo@linux/arm64": {
+  "diff": {
+   "fraction": 0.0
+  },
+  "kind": "Plain Swift sources (iphone-sandbox demo-app), SwiftUI",
+  "license": "Verbiflow/iphone-sandbox (private; fetched at test time, not vendored)",
+  "linux": {
+   "bundle_id": "dev.sandbox.demo",
+   "incremental": 1.78,
+   "ok": true,
+   "seconds": 12.94,
+   "touched": "app/App.swift",
+   "wall": 26.5193133354187,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "75253"
+  },
+  "name": "SandboxDemo",
+  "noise": 0,
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": null,
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "75253"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "70359"
+    }
+   }
+  },
+  "source": "corpus/",
+  "xcode": {
+   "incremental": null,
+   "ok": true,
+   "seconds": 4.181249141693115,
+   "touched": "app/App.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "70359"
+  }
+ },
+ "SimpleLogin@linux/amd64": {
+  "diff": {
+   "fraction": 0.004796
+  },
+  "kind": "SwiftUI, 9 SPM packages, extensions, iOS 15",
+  "license": "MIT",
+  "linux": {
+   "bundle_id": "io.simplelogin.ios-app",
+   "incremental": 28.92,
+   "ok": true,
+   "seconds": 953.15,
+   "touched": "SimpleLogin/Keyboard Extension/AliasesView.swift",
+   "wall": 962.9736750125885,
+   "warnings": [
+    "/project/SimpleLogin/SimpleLogin/Assets.xcassets/AppIcon.appiconset: 25 icon slot(s) without an image (or for other platforms) left out"
+   ]
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "25208"
+  },
+  "name": "SimpleLogin",
+  "noise": 0.106536,
+  "pass": true,
+  "platform": "linux/amd64",
+  "rev": "0066577eb47f16c4f6ad503129abb1978358753e",
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 15166,
+     "fraction": 0.004796
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "25208"
+    },
+    "noise": 0.106536,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "24352"
+    }
+   }
+  },
+  "source": "https://github.com/simple-login/Simple-Login-iOS",
+  "xcode": {
+   "incremental": 19.27,
+   "ok": true,
+   "seconds": 158.9885151386261,
+   "touched": "SimpleLogin/Keyboard Extension/AliasesView.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "24352"
+  }
+ },
+ "SimpleLogin@linux/arm64": {
+  "diff": {
+   "fraction": 0.004796
+  },
+  "kind": "SwiftUI, 9 SPM packages, extensions, iOS 15",
+  "license": "MIT",
+  "linux": {
+   "bundle_id": "io.simplelogin.ios-app",
+   "incremental": 3.97,
+   "ok": true,
+   "seconds": 66.11,
+   "touched": "SimpleLogin/Keyboard Extension/AliasesView.swift",
+   "wall": 67.23434972763062,
+   "warnings": [
+    "/project/SimpleLogin/SimpleLogin/Assets.xcassets/AppIcon.appiconset: 25 icon slot(s) without an image (or for other platforms) left out"
+   ]
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "23866"
+  },
+  "name": "SimpleLogin",
+  "noise": 0,
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": "0066577eb47f16c4f6ad503129abb1978358753e",
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 15166,
+     "fraction": 0.004796
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "23866"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "21863"
+    }
+   }
+  },
+  "source": "https://github.com/simple-login/Simple-Login-iOS",
+  "xcode": {
+   "incremental": 11.66,
+   "ok": true,
+   "seconds": 72.04405498504639,
+   "touched": "SimpleLogin/Keyboard Extension/AliasesView.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "21863"
+  }
+ },
+ "StoryboardShowcase@linux/amd64": {
+  "diff": {
+   "fraction": 0.01249
+  },
+  "kind": "UIKit storyboards, xib, asset catalog (original)",
+  "license": "MIT (this repository)",
+  "linux": {
+   "bundle_id": "dev.sable.corpus.StoryboardShowcase",
+   "incremental": 15.79,
+   "ok": true,
+   "seconds": 95.09,
+   "touched": "StoryboardShowcase/AppDelegate.swift",
+   "wall": 104.92293906211853,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "84211"
+  },
+  "name": "StoryboardShowcase",
+  "noise": 0.01249,
+  "pass": true,
+  "platform": "linux/amd64",
+  "rev": null,
+  "screens": {
+   "controls": {
+    "diff": {
+     "differing_pixels": 1529,
+     "fraction": 0.000484
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "99279"
+    },
+    "noise": 0.01249,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "95232"
+    }
+   },
+   "detail": {
+    "diff": {
+     "differing_pixels": 39496,
+     "fraction": 0.01249
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "91403"
+    },
+    "noise": 0.01249,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "89649"
+    }
+   },
+   "list": {
+    "diff": {
+     "differing_pixels": 6442,
+     "fraction": 0.002037
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "84211"
+    },
+    "noise": 0.002037,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "80451"
+    }
+   }
+  },
+  "source": "corpus/StoryboardShowcase",
+  "xcode": {
+   "incremental": 5.52,
+   "ok": true,
+   "seconds": 41.30231809616089,
+   "touched": "StoryboardShowcase/AppDelegate.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "80451"
+  }
+ },
+ "StoryboardShowcase@linux/arm64": {
+  "diff": {
+   "fraction": 0.000484
+  },
+  "kind": "UIKit storyboards, static table cells, storyboard references, xib, asset catalog (original)",
+  "license": "MIT (this repository)",
+  "linux": {
+   "bundle_id": "dev.sable.corpus.StoryboardShowcase",
+   "incremental": 0.46,
+   "ok": true,
+   "seconds": 1.16,
+   "touched": "StoryboardShowcase/AppDelegate.swift",
+   "wall": 1.5976300239562988,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "64243"
+  },
+  "name": "StoryboardShowcase",
+  "noise": 0,
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": null,
+  "screens": {
+   "about": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "73308"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "72782"
+    }
+   },
+   "controls": {
+    "diff": {
+     "differing_pixels": 1529,
+     "fraction": 0.000484
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "69191"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "68684"
+    }
+   },
+   "detail": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "67216"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "66393"
+    }
+   },
+   "list": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "64243"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "63623"
+    }
+   },
+   "more": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "75146"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "74678"
+    }
+   },
+   "settings": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "71215"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "70584"
+    }
+   }
+  },
+  "source": "corpus/StoryboardShowcase",
+  "xcode": {
+   "incremental": 1.99,
+   "ok": true,
+   "seconds": 5.848771810531616,
+   "touched": "StoryboardShowcase/AppDelegate.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "63623"
+  }
+ },
+ "SwiftDataTemplate@linux/arm64": {
+  "diff": {
+   "fraction": 0.0
+  },
+  "kind": "Xcode SwiftUI template with SwiftData storage (@Model, @Query)",
+  "license": "Xcode template output",
+  "linux": {
+   "bundle_id": "dev.sable.corpus.SwiftDataTemplate",
+   "incremental": 2.75,
+   "ok": true,
+   "seconds": 51.15,
+   "touched": "SwiftDataTemplate/ContentView.swift",
+   "wall": 57.47187566757202,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "28693"
+  },
+  "name": "SwiftDataTemplate",
+  "noise": 0,
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": null,
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "28693"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "27205"
+    }
+   }
+  },
+  "source": "corpus/SwiftDataTemplate",
+  "xcode": {
+   "incremental": 6.02,
+   "ok": true,
+   "seconds": 17.619688034057617,
+   "touched": "SwiftDataTemplate/ContentView.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "27205"
+  }
+ },
+ "SwiftUITemplate@linux/amd64": {
+  "diff": {
+   "fraction": 0.0
+  },
+  "kind": "Xcode SwiftUI template",
+  "license": "Xcode template output",
+  "linux": {
+   "bundle_id": "dev.sable.corpus.SwiftUITemplate",
+   "incremental": 12.59,
+   "ok": true,
+   "seconds": 75.83,
+   "touched": "SwiftUITemplate/ContentView.swift",
+   "wall": 84.27102613449097,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "57382"
+  },
+  "name": "SwiftUITemplate",
+  "noise": 0,
+  "pass": true,
+  "platform": "linux/amd64",
+  "rev": null,
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "57382"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "53752"
+    }
+   }
+  },
+  "source": "corpus/SwiftUITemplate",
+  "xcode": {
+   "incremental": 4.69,
+   "ok": true,
+   "seconds": 52.98288178443909,
+   "touched": "SwiftUITemplate/ContentView.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "53752"
+  }
+ },
+ "SwiftUITemplate@linux/arm64": {
+  "diff": {
+   "fraction": 0.0
+  },
+  "kind": "Xcode SwiftUI template",
+  "license": "Xcode template output",
+  "linux": {
+   "bundle_id": "dev.sable.corpus.SwiftUITemplate",
+   "incremental": 1.08,
+   "ok": true,
+   "seconds": 10.37,
+   "touched": "SwiftUITemplate/ContentView.swift",
+   "wall": 20.68243408203125,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "32816"
+  },
+  "name": "SwiftUITemplate",
+  "noise": 0,
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": null,
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "32816"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "30026"
+    }
+   }
+  },
+  "source": "corpus/SwiftUITemplate",
+  "xcode": {
+   "incremental": 30.42,
+   "ok": true,
+   "seconds": 35.563852071762085,
+   "touched": "SwiftUITemplate/ContentView.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "30026"
+  }
+ },
+ "UIKitTemplate@linux/amd64": {
+  "diff": {
+   "fraction": 0.0
+  },
+  "kind": "Xcode UIKit storyboard template",
+  "license": "Xcode template output",
+  "linux": {
+   "bundle_id": "dev.sable.corpus.UIKitTemplate",
+   "incremental": 8.24,
+   "ok": true,
+   "seconds": 15.17,
+   "touched": "UIKitTemplate/AppDelegate.swift",
+   "wall": 21.067628860473633,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "86463"
+  },
+  "name": "UIKitTemplate",
+  "noise": 0,
+  "pass": true,
+  "platform": "linux/amd64",
+  "rev": null,
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "86463"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "83199"
+    }
+   }
+  },
+  "source": "corpus/UIKitTemplate",
+  "xcode": {
+   "incremental": 6.92,
+   "ok": true,
+   "seconds": 23.335683822631836,
+   "touched": "UIKitTemplate/AppDelegate.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "83199"
+  }
+ },
+ "UIKitTemplate@linux/arm64": {
+  "diff": {
+   "fraction": 0.0
+  },
+  "kind": "Xcode UIKit storyboard template",
+  "license": "Xcode template output",
+  "linux": {
+   "bundle_id": "dev.sable.corpus.UIKitTemplate",
+   "incremental": 1.02,
+   "ok": true,
+   "seconds": 2.54,
+   "touched": "UIKitTemplate/AppDelegate.swift",
+   "wall": 8.275411128997803,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "39828"
+  },
+  "name": "UIKitTemplate",
+  "noise": 0,
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": null,
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 0,
+     "fraction": 0.0
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "39828"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "38676"
+    }
+   }
+  },
+  "source": "corpus/UIKitTemplate",
+  "xcode": {
+   "incremental": 5.69,
+   "ok": true,
+   "seconds": 14.04550814628601,
+   "touched": "UIKitTemplate/AppDelegate.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "38676"
+  }
+ },
+ "Zeitgeist@linux/arm64": {
+  "diff": {
+   "fraction": 0.071633
+  },
+  "kind": "SwiftUI, 4 SPM packages, widgets",
+  "license": "Apache-2.0",
+  "linux": {
+   "bundle_id": "me.daneden.Zeitgeist",
+   "incremental": 15.59,
+   "ok": true,
+   "seconds": 30.25,
+   "touched": "SelectWidgetAccountIntent/IntentHandler.swift",
+   "wall": 44.083539962768555,
+   "warnings": [
+    "app extension SelectWidgetAccountIntent was NOT built and is not embedded: /project/SelectWidgetAccountIntent/IntentHandler.swift:10:35: error: cannot find type 'SelectAccountIntentHandling' in scope",
+    "app extension ZeitgeistWidgetsExtension was NOT built and is not embedded: /project/ZeitgeistWidgets/Models/RecentDeploymentsEntry.swift:17:15: error: cannot find type 'WidgetAccount' in scope",
+    "/root/.sable/build/Zeitgeist-7bca6f6369b9/Build/Intermediates.noindex/Zeitgeist.build/Debug-iphonesimulator/Zeitgeist.build/Assets.merged.xcassets/AccentColor.colorset: system colour reference systemIndigoColor resolved to fixed light/dark values"
+   ]
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "46076"
+  },
+  "name": "Zeitgeist",
+  "noise": 0.080672,
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": "89011a960825f6d1561fb43c9149a50166fe7e1f",
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 226513,
+     "fraction": 0.071633
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "46076"
+    },
+    "noise": 0.080672,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "44723"
+    }
+   }
+  },
+  "source": "https://github.com/daneden/Zeitgeist",
+  "xcode": {
+   "incremental": 25.35,
+   "ok": true,
+   "seconds": 91.49212169647217,
+   "touched": "SelectWidgetAccountIntent/IntentHandler.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "44723"
+  }
+ },
+ "iOSSampleApp@linux/arm64": {
+  "diff": {
+   "fraction": 0.001946
+  },
+  "kind": "UIKit, SPM (FeedKit), launch storyboard, asset catalog",
+  "license": "MIT",
+  "linux": {
+   "bundle_id": "sk.kulman.iOSSampleApp",
+   "incremental": 1.95,
+   "ok": true,
+   "seconds": 8.21,
+   "touched": "Sources/iOSSampleApp/AppDelegate.swift",
+   "wall": 10.614028692245483,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": "app was not running after launch",
+   "ok": false,
+   "pid": "97238"
+  },
+  "name": "iOSSampleApp",
+  "noise": 0,
+  "note": "The app has no UIScene lifecycle; iOS 27 UIKit traps at launch for such apps, in the Xcode build and the sable build alike. Both builds behave the same.",
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": "75e0d38706e5ec8eedaecc4c701cbd5c7e7f9c3f",
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 6153,
+     "fraction": 0.001946
+    },
+    "linux_launch": {
+     "error": "app was not running after launch",
+     "ok": false,
+     "pid": "97238"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": "app was not running after launch",
+     "ok": false,
+     "pid": "96156"
+    }
+   }
+  },
+  "source": "https://github.com/igorkulman/iOSSampleApp",
+  "xcode": {
+   "incremental": 10.06,
+   "ok": true,
+   "seconds": 39.88922595977783,
+   "touched": "Sources/iOSSampleApp/AppDelegate.swift"
+  },
+  "xcode_launch": {
+   "error": "app was not running after launch",
+   "ok": false,
+   "pid": "96156"
+  }
+ }
+}

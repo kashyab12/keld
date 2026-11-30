@@ -21,8 +21,10 @@
 )]
 
 pub mod agent;
+pub mod bplist;
 pub mod bsd;
 pub mod commpage;
+pub mod dyldcache;
 pub mod helpers;
 pub mod hostlibs;
 pub mod kq;
@@ -31,6 +33,7 @@ pub mod loader;
 pub mod mach;
 pub mod mem;
 pub mod names;
+pub mod prefetch;
 pub mod prof;
 pub mod services;
 pub mod socket;
@@ -258,6 +261,13 @@ pub fn exit(code: i32) -> ! {
     unsafe { sys::_exit(code) }
 }
 
+/// A host call the sandbox refused (confine/mod.rs): EPERM, logged.
+fn refused(info: *mut u8, frame: &mut trap::Frame) -> bool {
+    // SAFETY: info is the siginfo of the SIGSYS being handled
+    let args = [frame.x(0), frame.x(1), frame.x(2)];
+    unsafe { crate::confine::refused_host_call(info, args, |v| frame.set_x(0, v)) }
+}
+
 /// Called from the signal trampoline with host TLS restored. Returns the
 /// thread pointer to restore for the guest.
 pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64) -> u64 {
@@ -315,6 +325,9 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
             )
         };
         log(&format!("watchdog: {s}"));
+        return guest_tp;
+    }
+    if sig == sys::SIGSYS && refused(info, frame) {
         return guest_tp;
     }
     cur(|t| t.tsd = guest_tp);
@@ -427,6 +440,13 @@ pub fn rd_bytes(addr: u64, len: usize) -> &'static [u8] {
 /// `sable sim [--root DIR] [--trace] EXE [ARGS...]`
 pub fn main(args: &[String]) -> i32 {
     prof::start();
+    // Large host buffers (a frame is 12.6 MB at 3x) come from mmap and go back
+    // to the kernel when freed. With glibc's sliding threshold they land in
+    // per-thread arenas instead, and each render thread kept one: about 140 MB
+    // more private memory per instance after a while.
+    unsafe {
+        sys::mallopt(-3 /* M_MMAP_THRESHOLD */, 4 << 20)
+    };
     let mut root = std::env::var("SABLE_SIM_ROOT").unwrap_or_default();
     let mut trace = std::env::var("SABLE_TRACE").is_ok_and(|v| v == "1");
     let mut agent_lib: Option<String> = None;
@@ -492,7 +512,50 @@ pub fn main(args: &[String]) -> i32 {
                     eprintln!("sable sim: no device type capabilities at {caps}");
                     return 2;
                 }
-                unsafe { std::env::set_var("SIMCTL_CHILD_SIMULATOR_CAPABILITIES", caps) };
+                unsafe { std::env::set_var("SIMCTL_CHILD_SIMULATOR_CAPABILITIES", &caps) };
+                // what CoreSimulator puts in a device's environment: the model
+                // (MobileGestalt derives the device class and idiom from it)
+                // and the main screen
+                let set = |k: &str, v: String| unsafe {
+                    std::env::set_var(format!("SIMCTL_CHILD_{k}"), v)
+                };
+                let profile = bplist::read(&format!("{dt}/Contents/Resources/profile.plist"));
+                if let Some(p) = &profile {
+                    if let Some(m) = p.get("modelIdentifier").and_then(|v| v.as_str()) {
+                        set("SIMULATOR_MODEL_IDENTIFIER", m.to_string());
+                    }
+                    if let Some(c) = p.get("productClass").and_then(|v| v.as_str()) {
+                        set("SIMULATOR_PRODUCT_CLASS", c.to_string());
+                    }
+                }
+                if let Some(dims) = bplist::read(&caps)
+                    .as_ref()
+                    .and_then(|c| c.get("capabilities"))
+                    .and_then(|c| c.get("ScreenDimensionsCapability"))
+                {
+                    for (key, env) in [
+                        ("main-screen-width", "SIMULATOR_MAINSCREEN_WIDTH"),
+                        ("main-screen-height", "SIMULATOR_MAINSCREEN_HEIGHT"),
+                    ] {
+                        if let Some(v) = dims.get(key).and_then(|v| v.as_f64()) {
+                            set(env, format!("{v:.0}"));
+                        }
+                    }
+                    if let Some(v) = dims.get("main-screen-scale").and_then(|v| v.as_f64()) {
+                        set("SIMULATOR_MAINSCREEN_SCALE", format!("{v:.6}"));
+                    }
+                }
+                if let Some(name) = std::path::Path::new(&dt)
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                {
+                    set("SIMULATOR_DEVICE_NAME", name.to_string());
+                }
+                if profile.is_none() {
+                    eprintln!(
+                        "sable sim: {dt}: no readable profile.plist; the model stays an iPhone 18 Pro"
+                    );
+                }
                 i += 2;
             }
             "--agent" | "--frame-ring" | "--frame-notify" | "--frame-slots" | "--frames"
@@ -540,7 +603,19 @@ pub fn main(args: &[String]) -> i32 {
         );
         return 2;
     }
+    // namespaces and cgroup need a single-threaded process (confine/mod.rs)
+    prof::mark("sandbox: early layers");
+    if let Err(e) = crate::confine::early(crate::confine::network()) {
+        eprintln!("sable sim: {e}");
+        return 125;
+    }
+    prof::mark("sandbox: early layers done");
     TRACE.store(trace, Ordering::Relaxed);
+    if std::env::var("SABLE_SECURITY_TEST_LEAK").as_deref() == Ok("1") {
+        // tests/sandbox.rs: the exploit fixture's stand-in for an info leak
+        let addr = sys::syscall as *const () as usize;
+        unsafe { std::env::set_var("SIMCTL_CHILD_SABLE_LEAK_SYSCALL", format!("{addr:#x}")) };
+    }
     if let Some(lib) = agent_lib {
         // the guest environment is built from SIMCTL_CHILD_* (loader.rs)
         unsafe {
