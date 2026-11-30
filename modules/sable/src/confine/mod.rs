@@ -341,11 +341,14 @@ pub fn narrow_child(rw: &[PathBuf], rw_files: &[PathBuf]) -> Result<String, Stri
     Ok(out.join("; "))
 }
 
+#[cfg(target_arch = "aarch64")]
 /// Read-only paths a template recorded for its children.
 static NARROW_RO: OnceLock<Vec<PathBuf>> = OnceLock::new();
+#[cfg(target_arch = "aarch64")]
 pub fn set_narrow_ro(v: Vec<PathBuf>) {
     let _ = NARROW_RO.set(v);
 }
+#[cfg(target_arch = "aarch64")]
 fn narrow_ro() -> Vec<PathBuf> {
     NARROW_RO.get().cloned().unwrap_or_default()
 }
@@ -454,6 +457,7 @@ pub unsafe fn refused_host_call(info: *const u8, args: [u64; 3], set_x0: impl Fn
     true
 }
 
+#[cfg(target_arch = "aarch64")]
 fn dec(mut v: u64, out: &mut [u8; 12]) -> &[u8] {
     let mut i = out.len();
     loop {
@@ -467,6 +471,7 @@ fn dec(mut v: u64, out: &mut [u8; 12]) -> &[u8] {
     &out[i..]
 }
 
+#[cfg(target_arch = "aarch64")]
 fn hex(v: u64, out: &mut [u8; 16]) -> &[u8] {
     for (i, o) in out.iter_mut().enumerate() {
         *o = b"0123456789abcdef"[((v >> (60 - 4 * i)) & 0xf) as usize];
