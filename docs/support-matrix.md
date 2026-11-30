@@ -230,6 +230,7 @@ runtime anyway.
 |---|---|---|---|
 | Mlem (Lemmy) | SwiftUI, async/await, networking | no: local Swift package references are not resolved ("package product Theming is not provided by any package reference") | The Xcode build loads lemmy.world’s Local feed as a guest, including post text and images, on both Sable and the Simulator. |
 | IceCubes (Mastodon), `98098b9c4b59` | SwiftUI, SwiftData, async/await, networking | yes, with its example xcconfig | Add Account loads suggested servers on Sable and the Simulator. On Graviton, entering `mastodon.social` loads its instance details. Dismissing the sheet opens Trending, where tapping a post opens the conversation and its replies. [Instance details](../evidence/app-readiness/icecubes-instance.png) |
+| Mastodon, `f3dc8d37ad81` | UIKit, Core Data, motion effects | yes, with two intent-related extensions skipped | The unedited Linux product opens its welcome screen on iOS 27.2. Tapping Learn more opens the education sheet. [Screenshots and rendering limits](../evidence/build/COMPAT.md#mastodon-welcome-screen) |
 | NetNewsWire | UIKit, SQLite, networking | no: local Swift package references | Xcode's package resolution hung (Sparkle); not run |
 | Swiftfin (Jellyfin) | SwiftUI, Combine, networking | no: local Swift package references | pending |
 | Pocket Casts | UIKit and SwiftUI, Core Data, networking | no: local Swift package references | pending |
