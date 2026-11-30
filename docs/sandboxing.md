@@ -106,6 +106,14 @@ So today a hostile app holds roughly the privileges of an unconfined process
 with Sable's uid. A boundary has to come from outside the process, or from
 moving the guest out of Sable's address space.
 
+**Status (Phase 1 done).** Every engine process now confines itself before
+guest code runs. It has a seccomp allowlist by number and argument (that
+applies to host code too), Landlock, mseal of the host's code, a user and
+network namespace where the host allows one, and cgroup limits.
+`tests/sandbox.rs` runs the exploits this section describes and they fail
+([security.md](security.md)). A hostile app can still corrupt Sable's own
+state for itself; section 7 designs the split that removes that.
+
 ## 2. The building blocks
 
 Most of this section is one question: how much of the host kernel can hostile
@@ -1205,3 +1213,145 @@ metal and non-metal compare directly.
   (none found).
 - **CVE details:** fixed kernel versions for CVE-2022-0185 and CVE-2022-0492
   were not checked.
+
+## 7. Phase 2: splitting the guest out of Sable's address space
+
+Phase 1 (A1 in 4.3) is in the engine; [security.md](security.md) has what it
+blocks. It cannot stop a hostile app from corrupting Sable's own state,
+because the app runs inside Sable's address space. This section designs A2,
+the split, and measures its transport on Graviton4. The prototype is the
+transport only (`scripts/sandbox/splitbench.c`): no Darwin call runs through
+a real supervisor yet.
+
+### 7.1 Shape
+
+Two processes per app:
+
+- **The guest process (G)** holds the app's and the runtime's mappings, its
+  heap and stacks, the commpage, one shared *slot* page per thread, and a
+  small stub page. Its seccomp filter allows only futex, rt_sigreturn,
+  exit/exit_group, mmap/mprotect/munmap/madvise (never W+X), clone with
+  thread flags, and recvmsg on its one control socket (an argument check on
+  the fd), for the file descriptors the supervisor hands it. It opens no
+  files and has no sockets, so Landlock gives it nothing at all. It lives in
+  empty namespaces where the host allows them. The stub is not trusted: the
+  app can rewrite it, but then it holds only G's own privileges.
+- **The supervisor (K)** is today's Sable minus the guest: the Darwin
+  personality, Mach ports and services, the dyld helpers, the agent's host
+  side, the frame ring and input. It keeps the Phase 1 sandbox.
+
+### 7.2 A call
+
+1. **Entry without a signal.** At map time Sable rewrites `svc #0x80` into a
+   branch to the stub, as the native backend already does for its traps.
+   It already scans every executable page of the 2 GB shared cache for the
+   TPIDRRO rewrites with a cached index, so the scan costs nothing new.
+   SIGSYS stays as the fallback for code made after load (JIT), and faults
+   still arrive as signals.
+2. **Doorbell.** The stub stores the registers in its thread's slot and
+   spins for up to about 20 µs, then sleeps on a futex in the slot. K keeps
+   one thread per guest thread, which waits the same way. Darwin calls that
+   block (ulock waits, kevent, mach_msg receive) block K's thread; G's stub
+   then sleeps on its futex.
+3. **Memory.** K reads arguments and writes results in G's memory directly.
+   Every anonymous guest mapping is a memfd mapped at the same address in
+   both processes (Sable's arena is reserved in both), so Sable's `rd64` and
+   `wr64` code keeps working on raw pointers. Private file mappings (the
+   shared cache's dirty `__DATA`) are not shared; K reaches those with
+   `process_vm_readv`/`writev` (0.5 µs a call, below).
+4. **Effects in G.** Calls that change G's address space (mmap,
+   vm_allocate/deallocate/protect, madvise), create threads, or patch code
+   come back as an *operation* in the reply, which the stub carries out
+   before it returns to the app. That is the same one Linux call Sable makes
+   in-process today, with no extra round trip.
+5. **Calls the stub answers itself**: `errnoAddress` and gettimeofday (4,000
+   of a SandboxDemo launch's 20,400 calls) need no K.
+
+### 7.3 Measurements
+
+`splitbench.c` on c8g.4xlarge (Graviton4, Linux 7.0, quiet box: load under
+1), three runs, guest and supervisor pinned to different cores. One call is a
+trapped `getpgid`; the supervisor's work is one store.
+
+| Path | ns per call |
+|---|---|
+| **Today**: seccomp RET_TRAP, SIGSYS handler in the same process | 1135-1139 |
+| SIGSYS in G, slot + futex to K and back | 7020-7140 |
+| SIGSYS in G, slot, both sides spin | 1440-1470 |
+| SIGSYS in G, spin 20 µs then futex | 1710-1750 |
+| **svc rewritten to a stub call**, futex | 1900-5000 (unsteady) |
+| **svc rewritten**, spin 20 µs then futex | 396 |
+| **svc rewritten**, spin | 235-291 |
+| seccomp RET_USER_NOTIF, K answers on the listener fd | 5200-5250 |
+| K reads 64 B of G with process_vm_readv (4 KiB) | 487 (735) |
+| the same through /proc/PID/mem | 497 |
+
+On Graviton4 the signal costs most of today's trap. The same benchmark gives
+391 ns for today's path on an M3 Max, so most of the 1.1 µs here is Graviton4
+saving and restoring a signal frame. A split that avoids the signal is
+*faster* than today's in-process trap.
+
+How many calls the bar's workloads make (Sable's call inventory,
+SandboxDemo with the real runtime):
+
+- **launch to first frame**: about 20,400 (10,500 BSD, 4,300 Mach, 5,600
+  dyld helpers), of which 4,700 change memory;
+- **animation**: about 740 a second, 12 a frame at 60 fps;
+- **a tap**: about 110.
+
+Projected cost of the transport, against today's trap at 1.14 µs:
+
+| Design | Launch | Per frame | Per tap |
+|---|---|---|---|
+| Today | 23 ms | 14 µs | 125 µs |
+| svc rewritten, spin then futex | 8 ms (15 ms less) | 5 µs | 44 µs |
+| SIGSYS, spin then futex | 35 ms (+12 ms) | 21 µs | 190 µs |
+| SIGSYS, futex only | 145 ms (+122 ms) | 85 µs | 780 µs |
+| USER_NOTIF | 106 ms (+83 ms) | 63 µs | 575 µs |
+
+These come from counts times measured round trips. They are not end-to-end
+runs.
+
+### 7.4 Against the bar
+
+- **Frame rate and tap latency** ([bar.md](bar.md): 60 fps, tap to frame p99
+  under 16 ms) are safe with every design: even the slowest adds under
+  0.1 ms a frame and under 1 ms a tap. Today's tap p99 on Graviton is
+  41-50 ms for reasons that have nothing to do with traps.
+- **Launch** (warm under 300 ms, cold under 1 s; SandboxDemo is at 650 ms
+  warm today) rules out the signal-and-futex and USER_NOTIF designs: they
+  add 80-120 ms. With rewritten `svc` and spin-then-sleep doorbells, the
+  split costs nothing on launch and saves about 15 ms.
+- **CPU**: spinning burns at most 20 µs per wait on each side. At 740 calls
+  a second that is at most 1.5% of a core on each side per animating app,
+  and nothing for an idle app, whose calls block.
+
+So A2 can meet the bar, if it is built with `svc` rewriting and
+spin-then-sleep doorbells. That is the design to implement.
+
+### 7.5 What is unsolved
+
+- **The zygote and shared memory pull against each other.** The zygote's
+  launch speed comes from fork copy-on-write; K's direct access comes from
+  memfd mappings shared between G and K. Fork a G whose memory is
+  MAP_SHARED, and every child shares the template's memory instead of
+  copying it on write. The options are:
+  - copy the template's dirty anonymous pages into fresh memfds per launch
+    (about 50 MB, about 10 ms), which ends their sharing between launches
+    and may add up to that much private memory per app;
+  - keep G's memory private and have K reach it only through
+    process_vm_readv/writev (0.5 µs a call, several per Darwin call: about
+    +20-40 ms a launch);
+  - share only a heap arena that Sable allocates, and use process_vm_* for
+    the rest.
+
+  This needs a measurement of how many of a forked child's pages stay
+  shared today before choosing.
+- **Engineering size.** Every place Sable touches guest memory or the
+  guest's address space has to go through slots and operations: the loader,
+  `mem.rs`, the helpers, Mach message copy-in and copy-out, the agent. Signals
+  (Darwin signals, thread_get_state sampling) cross the process boundary.
+  Threads double, one in K for each in G.
+- **The Darwin personality becomes the boundary.** Every Mach message and
+  syscall argument parser in K faces the app directly, and has to be fuzzed
+  as the product layer's parsers are ([security.md](security.md)).

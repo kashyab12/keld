@@ -86,7 +86,9 @@ Environment:
 | `SABLE_PROFILE=FILE` | sample every thread's CPU at 1 kHz until the first frame (or exit) and write the samples with guest stacks; `scripts/sim-profile.py ROOT FILE [--callers FN]` summarizes them |
 | `SABLE_ZYGOTE_PIDFILE=F` | with `--zygote`: write the pid of the process running the app (the forked child) to F |
 | `SABLE_ZYGOTE_FORK_AT=main` | park templates at `main` instead of before the initializers (measurement only: children then share one seeded RNG, see below) |
-| `SABLE_SECCOMP=off` | do not install the trap filter (guest syscalls then reach Linux: debugging only) |
+| `SABLE_SECCOMP=off` | no syscall allowlist; guest calls are still trapped (debugging only) |
+| `SABLE_SANDBOX=off\|strict` | turn off every sandbox layer, or refuse to run when one cannot be applied ([security.md](security.md)) |
+| `SABLE_NETWORK=off\|loopback\|on` | the app's network: none, a private loopback (default), or the host's |
 
 `scripts/sim-symbolize.py ROOT ADDR...` symbolicates simulator shared-cache
 addresses from the cache's own symbol tables (`-` rewrites a Sable log,
@@ -103,11 +105,14 @@ real Simulator printed.
 
 Guest code runs natively on host threads. A Darwin process enters the kernel
 only with `svc #0x80`. Linux ignores the immediate and would run whatever
-`x8` names, so Sable installs a seccomp filter, before mapping any guest code,
-that allows syscalls only from the host's own executable mappings (Sable,
-glibc, ld.so, the vDSO) and returns `SECCOMP_RET_TRAP` for everything else.
-Each guest `svc` therefore arrives as SIGSYS with the guest registers in the
-signal frame, and guest instructions are left untouched. `x16` selects the
+`x8` names, so Sable records the host's own executable mappings (Sable,
+glibc, ld.so, the vDSO) before mapping any guest code, and its seccomp filter
+returns `SECCOMP_RET_TRAP` for every syscall issued from anywhere else. Each
+guest `svc` therefore arrives as SIGSYS with the guest registers in the
+signal frame, and guest instructions are left untouched. Syscalls from the
+host ranges meet an allowlist by number and argument, because guest code can
+branch into host code; Landlock, namespaces and mseal complete the sandbox
+([security.md](security.md)). `x16` selects the
 call: > 0 BSD syscall, < 0 Mach trap, `0x80000000` machdep (TSD base),
 `0x0AB1_0000 + i` Sable's host-dyld helper stubs. Results follow the Darwin
 ABI: carry flag and errno for BSD calls, `kern_return_t` in `x0` for traps.

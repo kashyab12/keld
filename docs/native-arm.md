@@ -76,13 +76,17 @@ Each guest runs in its own process: the CLI runs one guest, and a process-wide
 lock prevents two native images from being mapped in one process. Guest code
 cannot make a syscall itself, because every `svc` is rewritten. After setup
 (linking, mapping, opening the UI input) and before guest code runs, the CLI
-installs a seccomp-BPF allowlist (`native/sandbox.rs`). It allows only what the
-Rust host runtime needs: file I/O for the frame files, memory management
+confines the process (`native/sandbox.rs`, `confine/`): Landlock limits it to
+its frames directory, the host's code is sealed with mseal, and a seccomp-BPF
+allowlist (`confine::policy::profile`) allows only what the Rust host runtime
+needs: file I/O for the frame files, memory management (never W+X)
 including `mprotect` for resume stubs, signals, the CPU-time timer and exit.
-Any other syscall raises SIGSYS and the process exits with status 159
-(`SABLE_SECCOMP=selftest` checks this). `SABLE_SECCOMP=off` disables the filter
-for debugging. The filter applies only to `native` runs, so the existing
-Firecracker scripts (x86-64 `jit` runs) are unchanged. Inside an arm64 microVM,
+Guest code that branches into glibc's `syscall()` meets the same list. Any
+other syscall raises SIGSYS and the process exits with status 159
+(`SABLE_SECCOMP=selftest` checks this; `tests/sandbox.rs` runs an exploit
+fixture). `SABLE_SECCOMP=off` disables the filter for debugging. `interp` runs
+get the same confinement; x86-64 `jit` runs do not yet (the allowlist is in
+aarch64 numbers). Inside an arm64 microVM,
 the guest kernel needs `CONFIG_SECCOMP_FILTER`. If it is missing, the run fails
 closed.
 
@@ -108,8 +112,8 @@ cargo run --release --example native_bench -- artifacts/fp/hfa-O0.macho --main -
   churn (1M allocations, 9M services) runs at interpreter speed.
 - Not a security boundary for hostile guests. Native code can branch to any
   executable host address and read any readable host page. The process
-  boundary and seccomp bound the damage; the interpreter's per-access checks do
-  not apply to natively executed loads and stores.
+  sandbox bounds the damage ([security.md](security.md)); the interpreter's
+  per-access checks do not apply to natively executed loads and stores.
 - A data word inside `__text` that is not a literal-load target, and that
   happens to decode as a trapped instruction, would be rewritten.
 - The full `tests/native.rs` suite has run only in local arm64 Docker, because
