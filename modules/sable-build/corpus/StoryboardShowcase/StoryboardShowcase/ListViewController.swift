@@ -27,6 +27,8 @@ class ListViewController: UITableViewController {
         let defaults = UserDefaults.standard
         if let tab = defaults.string(forKey: "SableTab").flatMap(Int.init) {
             tabBarController?.selectedIndex = tab
+        } else if defaults.string(forKey: "SableAbout") == "1" {
+            tabBarController?.selectedIndex = 2
         } else if let row = defaults.string(forKey: "SableDetail").flatMap(Int.init) {
             let path = IndexPath(row: row, section: 0)
             tableView.selectRow(at: path, animated: false, scrollPosition: .none)
