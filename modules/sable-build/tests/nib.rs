@@ -159,12 +159,8 @@ fn showcase_storyboard_matches_ibtool_layout() {
             "{c} missing from the static table nib"
         );
     }
-    assert!(
-        settings.1.contains(&"staticDataSource".to_string()) || {
-            let raw = std::fs::read(out.join("stc-00-tvc-view-stt-00-tbl.nib")).unwrap();
-            String::from_utf8_lossy(&raw).contains("staticDataSource")
-        }
-    );
+    let raw = std::fs::read(out.join("stc-00-tvc-view-stt-00-tbl.nib")).unwrap();
+    assert!(String::from_utf8_lossy(&raw).contains("staticDataSource"));
     // Storyboard references: placeholders, resolved through Info.plist.
     let reference = decode(&std::fs::read(out.join("UIViewController-ref-01-det.nib")).unwrap()).0;
     assert!(reference.contains(&"UIStoryboardViewControllerPlaceholder".to_string()));
