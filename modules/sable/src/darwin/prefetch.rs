@@ -336,20 +336,30 @@ pub fn start(root: &str, build: &str, exe: &str) {
 }
 
 /// At the first frame of a launch with no list yet: record what is resident.
-/// In a zygote child: a template made while the list did not exist yet was
-/// recording; once the list exists (the first child wrote it), later children
-/// must not record (snapshots and lookup notes cost time and memory).
-pub fn after_fork() {
-    // nor when the template read the whole cache text (building the rewrite
-    // index): its snapshots, inherited here, are useless; the next template records
-    let scanned = super::mem::SCANNED.load(std::sync::atomic::Ordering::Relaxed);
-    if let Some(Some(path)) = LIST.get()
-        && (scanned || std::path::Path::new(path).exists())
-    {
+/// In a zygote template, before it serves: snapshots taken while it built
+/// the rewrite index (it read the whole cache text) are useless; drop them
+/// here, once, rather than have every child carry them.
+pub fn before_fork() {
+    if super::mem::SCANNED.load(std::sync::atomic::Ordering::Relaxed) {
         RECORDING.store(false, std::sync::atomic::Ordering::Relaxed);
         PHASES.lock().unwrap().clear();
         DIRS.lock().unwrap().take();
         OPENED.lock().unwrap().clear();
+    }
+}
+
+/// In a zygote child: a template made while the list did not exist yet was
+/// recording; once the list exists (the first child wrote it), later children
+/// must not record. The inherited snapshots are left alone, not freed:
+/// freeing them would make their pages this child's own and take time.
+pub fn after_fork() {
+    if let Some(Some(path)) = LIST.get()
+        && std::path::Path::new(path).exists()
+        && RECORDING.swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        std::mem::forget(std::mem::take(&mut *PHASES.lock().unwrap()));
+        std::mem::forget(DIRS.lock().unwrap().take());
+        std::mem::forget(std::mem::take(&mut *OPENED.lock().unwrap()));
     }
 }
 

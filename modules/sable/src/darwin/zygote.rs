@@ -244,6 +244,7 @@ pub fn fork_point(at: ForkAt) {
     super::prof::mark(&format!("zygote: template ready (at {at:?})"));
     // the runtime prefetch threads end first; then let the kernel reap them
     super::prefetch::wait();
+    super::prefetch::before_fork();
     let mut tasks = 0;
     for _ in 0..200 {
         tasks = std::fs::read_dir("/proc/self/task").map_or(0, |d| d.count());
