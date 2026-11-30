@@ -93,6 +93,8 @@ class LabViewController: UIViewController, UITextFieldDelegate, UIScrollViewDele
         if cardCenter == .zero || card.bounds.width == 0 {
             card.bounds = CGRect(x: 0, y: 0, width: 140, height: 140)
             cardCenter = CGPoint(x: b.midX, y: min(b.maxY - 120, top + 124 + 220 + 110))
+            // where to touch, for drivers on any screen size (tests/real_input.rs)
+            lab("layout field \(Int(field.frame.midX)) \(Int(field.frame.midY)) card \(Int(cardCenter.x)) \(Int(cardCenter.y))")
         }
         card.center = cardCenter
     }
