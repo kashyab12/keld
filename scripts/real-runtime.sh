@@ -176,7 +176,7 @@ fi
 
 # 4. Sable natively on linux/arm64, its own host libraries, no macOS files
 sim_docker -e SABLE_REQUIRE_NO_MACOS=1 "$IMAGE" \
-  sh -c 'uname -m && cargo test --release -p sable --test real_runtime --test zygote --test sandbox '"$([ "$APPS" = 1 ] && echo --test real_input)"' -- --nocapture --test-threads 1' || status=1
+  sh -c 'uname -m && cargo test --release --no-fail-fast -p sable --test real_runtime --test zygote --test sandbox '"$([ "$APPS" = 1 ] && echo --test real_input)"' -- --nocapture --test-threads 1' || status=1
 
 echo "work dir: $WORK"
 exit $status
