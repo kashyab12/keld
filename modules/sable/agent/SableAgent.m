@@ -763,6 +763,23 @@ static void sable_glass_fallback(void) {
     }
 }
 
+// SABLE_AGENT_TRACE_UPDATE_TIME=1 (debugging): log UIKit's update-cycle model time
+static void sable_trace_update_time(void) {
+    if (!getenv("SABLE_AGENT_TRACE_UPDATE_TIME")) return;
+    double (*model)(void) = dlsym(RTLD_DEFAULT, "_UIUpdateModelMediaTime");
+    void *cur = dlsym(RTLD_DEFAULT, "_UIUpdateCurrentTiming");
+    sable_log([NSString stringWithFormat:@"update time: model fn %p, current timing fn %p", model, cur]);
+    if (!model) return;
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(t, DISPATCH_TIME_NOW, NSEC_PER_SEC / 2, 0);
+    dispatch_source_set_event_handler(t, ^{
+        sable_log([NSString stringWithFormat:@"update time: model %.3f now %.3f", model(), CACurrentMediaTime()]);
+    });
+    dispatch_resume(t);
+    static id keep;
+    keep = t;
+}
+
 static void sable_display_links(void) {
     Class base = objc_getClass("CADisplayLink");
     if (!base || getenv("SABLE_VDISPLAY")) return; // with a display server, CADisplayLink is real
@@ -872,6 +889,57 @@ static id sable_vmain_display(id self, SEL _cmd) {
     sable_make_virtual_display();
     return sable_main_display_orig(self, _cmd);
 }
+// UIKit's update scheduler paces frames by a frame source for the main
+// display: +[_UIUpdateTarget targetWithCADisplay:[CADisplay mainDisplay]] and
+// its CADynamicFrameRateSource. With no display it had no target, so every
+// update ran with a model time of 0 (_UIUpdateSetCurrentTiming never ran):
+// UIKit's springs (the tab bar's lens) never advanced and the update sequence
+// re-ran without end on the first tab press. UIKit's scheduler gets the
+// placeholder display, whose CADynamicFrameRateSource answers from the frame
+// grid (SABLE_REFRESH_RATE) instead of a render server.
+static id sable_display_placeholder(void);
+static double sable_frame_grid_after(double t) {
+    double d = 1.0 / env_double("SABLE_REFRESH_RATE", 60);
+    return (floor(t / d) + 1) * d;
+}
+static id sable_main_display_for_uikit(id self, SEL _cmd) {
+    // only for UIKit's own frame scheduling: callers in UIKitCore
+    void *ret = __builtin_return_address(0);
+    Dl_info info;
+    if (ret && dladdr(ret, &info) && info.dli_fname && strstr(info.dli_fname, "/UIKitCore")) return sable_display_placeholder();
+    return nil;
+}
+// an init method: consumes the receiver, returns it retained (NSObject's -init is the identity)
+static id sable_frame_source_init(__attribute__((ns_consumed)) id self, SEL _cmd, id display) __attribute__((ns_returns_retained));
+static id sable_frame_source_init(__attribute__((ns_consumed)) id self, SEL _cmd, id display) { return self; }
+static double sable_fs_deadline(__unsafe_unretained id self, SEL _cmd) { return sable_frame_grid_after(CACurrentMediaTime()); }
+static double sable_fs_deadline_after(__unsafe_unretained id self, SEL _cmd, double t) { return sable_frame_grid_after(fmax(t, CACurrentMediaTime())); }
+static void sable_fs_ignore(__unsafe_unretained id self, SEL _cmd, ...) {}
+static BOOL sable_fs_no(__unsafe_unretained id self, SEL _cmd) { return NO; }
+static void sable_update_frame_source(void) {
+    if (getenv("SABLE_NO_UPDATE_FRAME_SOURCE")) return;
+    Class c = objc_getClass("CADisplay");
+    Method mm = class_getClassMethod(c, sel_registerName("mainDisplay"));
+    if (mm) method_setImplementation(mm, (IMP)sable_main_display_for_uikit);
+    Class fs = objc_getClass("CADynamicFrameRateSource");
+    if (!fs) return;
+    struct { const char *sel; IMP imp; } m[] = {
+        {"commitDeadline", (IMP)sable_fs_deadline},
+        {"commitDeadlineAfterTimestamp:", (IMP)sable_fs_deadline_after},
+        {"setPaused:", (IMP)sable_fs_ignore},
+        {"isPaused", (IMP)sable_fs_no},
+        {"shiftFramePhaseBy:", (IMP)sable_fs_ignore},
+        {"setHighFrameRateReasons:count:", (IMP)sable_fs_ignore},
+        {"setPreferredFrameRateRange:", (IMP)sable_fs_ignore},
+    };
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) {
+        Method x = class_getInstanceMethod(fs, sel_registerName(m[i].sel));
+        if (x) method_setImplementation(x, m[i].imp);
+    }
+    Method in = class_getInstanceMethod(fs, sel_registerName("initWithDisplay:"));
+    if (in) method_setImplementation(in, (IMP)sable_frame_source_init);
+}
+
 static void sable_cadisplay(void) {
     Class c = objc_getClass("CADisplay");
     Method m = class_getClassMethod(c, sel_registerName("displays"));
@@ -883,6 +951,7 @@ static void sable_cadisplay(void) {
     }
     if (m) method_setImplementation(m, (IMP)sable_no_displays);
     if (mm) method_setImplementation(mm, (IMP)sable_no_display);
+    sable_update_frame_source();
 }
 
 
@@ -2307,6 +2376,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     sable_display_links();
     sable_no_dictation_churn();
     sable_glass_fallback();
+    sable_trace_update_time();
     sable_display_corners();
     sable_launch_context();
     __block BOOL done = NO;
