@@ -2816,8 +2816,9 @@ static NSString *sable_text_state(id r) {
     return [NSString stringWithFormat:@"%ld|%@", (long)caret, text ?: @""];
 }
 
-static void sable_inject_key(uint64_t when, uint32_t usage, BOOL down) {
-    if (!sable_hid_load()) return;
+static void sable_track_event(uint64_t when, uint32_t receipt);
+static BOOL sable_inject_key(uint64_t when, uint32_t usage, BOOL down, uint32_t receipt) {
+    if (!sable_hid_load()) return NO;
     UIApplication *app = UIApplication.sharedApplication;
     SEL kbSel = sel_registerName("GSKeyboardForHWLayout:senderID:forceRebuild:createIfNeeded:");
     SEL evSel = sel_registerName("_physicalKeyboardEventForWindow:");
@@ -2825,7 +2826,8 @@ static void sable_inject_key(uint64_t when, uint32_t usage, BOOL down) {
     HIDEvent k = hid.keyboard(kCFAllocatorDefault, when, 7, usage, down, 0);
     if (hid.set_sender) hid.set_sender(k, sable_sender);
     UIWindow *win = sable_key_window();
-    if ([app respondsToSelector:kbSel] && [app respondsToSelector:evSel] && [app respondsToSelector:pressSel] && win) {
+    BOOL synchronous = [app respondsToSelector:kbSel] && [app respondsToSelector:evSel] && [app respondsToSelector:pressSel] && win;
+    if (synchronous) {
         NSString *layout = @(getenv("SABLE_KEYBOARD_LAYOUT") ?: "US");
         void *kb = MSG(void *, id, uint64_t, BOOL, BOOL)(app, kbSel, layout, sable_sender, NO, YES);
         id ev = MSG(id, id)(app, evSel, win);
@@ -2868,10 +2870,12 @@ static void sable_inject_key(uint64_t when, uint32_t usage, BOOL down) {
             sable_log([NSString stringWithFormat:@"key event input=%@ delete=%d mods=%lx", text, isDelete, mods]);
     } else {
         sable_log(@"input: UIKit's physical keyboard path is missing; enqueuing the key event");
+        if (receipt) sable_track_event(when, receipt);
         sable_enqueue(k);
     }
     CFRelease(k);
     if (getenv("SABLE_AGENT_LOG_INPUT")) sable_log([NSString stringWithFormat:@"key 0x%x %s", usage, down ? "down" : "up"]);
+    return synchronous;
 }
 
 // Consumer-page buttons (volume): delivered as HID like the hardware's.
@@ -3004,26 +3008,27 @@ static void sable_after_input(uint32_t receipt) {
 // _enqueueHIDEvent: returns before UIKit delivers the touch. Match the tagged
 // report's original HID timestamp in sendEvent:, including for a tap on blank
 // space, where there may never be a changed frame.
-static NSMutableDictionary<NSNumber *, NSNumber *> *sable_touch_receipts;
-static void sable_track_touch(uint64_t when, uint32_t receipt) {
-    if (!sable_touch_receipts) {
-        sable_touch_receipts = [NSMutableDictionary dictionary];
+static NSMutableDictionary<NSNumber *, NSNumber *> *sable_event_receipts;
+static void sable_track_event(uint64_t when, uint32_t receipt) {
+    if (!sable_event_receipts) {
+        sable_event_receipts = [NSMutableDictionary dictionary];
         Method m = class_getInstanceMethod(UIApplication.class, @selector(sendEvent:));
         static void (*send)(UIApplication *, SEL, UIEvent *);
         send = (void (*)(UIApplication *, SEL, UIEvent *))method_getImplementation(m);
         method_setImplementation(m, imp_implementationWithBlock(^(UIApplication *app, UIEvent *event) {
-            NSNumber *stamp = sable_touch_receipts.count ? @(llround(event.timestamp * 1e6)) : nil;
-            NSNumber *done = stamp ? sable_touch_receipts[stamp] : nil;
-            if (done) [sable_touch_receipts removeObjectForKey:stamp];
+            BOOL input = event.type == UIEventTypeTouches || event.type == UIEventTypePresses;
+            NSNumber *stamp = input && sable_event_receipts.count ? @(llround(event.timestamp * 1e6)) : nil;
+            NSNumber *done = stamp ? sable_event_receipts[stamp] : nil;
+            if (done) [sable_event_receipts removeObjectForKey:stamp];
             send(app, @selector(sendEvent:), event);
             if (done) sable_after_input(done.unsignedIntValue);
         }));
     }
     NSNumber *stamp = @(llround(sable_ticks_ms(when) * 1000));
-    sable_touch_receipts[stamp] = @(receipt);
+    sable_event_receipts[stamp] = @(receipt);
     // A backgrounded view may never receive its event.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        [sable_touch_receipts removeObjectForKey:stamp];
+        [sable_event_receipts removeObjectForKey:stamp];
     });
 }
 
@@ -3032,14 +3037,15 @@ static void sable_dispatch_input(struct sable_input ev) {
     sable_input_arrived = CACurrentMediaTime(); // the render path may answer it off the frame grid
     if (getenv("SABLE_AGENT_TRACE_INPUT")) sable_log([NSString stringWithFormat:@"input kind %u phase %u at %.4f", ev.kind, ev.phase, (double)sable_input_arrived]);
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (ev.kind == 1 && ev.receipt) sable_track_touch(ev.reserved[0], ev.receipt);
+        BOOL asynchronous = ev.kind == 1;
+        if (asynchronous && ev.receipt) sable_track_event(ev.reserved[0], ev.receipt);
         switch (ev.kind) {
         case 1: sable_inject_touches(ev.reserved[0], (int)ev.phase, (int)ev.count, ev.x, ev.y); break;
-        case 4: sable_inject_key(ev.reserved[0], ev.code, ev.phase != 0); break;
+        case 4: asynchronous = !sable_inject_key(ev.reserved[0], ev.code, ev.phase != 0, ev.receipt); break;
         case 6: sable_press_button(ev.code, ev.phase != 0); break;
         case 7: sable_set_orientation(ev.code); break;
         }
-        if (getenv("SABLE_AGENT_HOST") && !(ev.kind == 1 && ev.receipt))
+        if (getenv("SABLE_AGENT_HOST") && !(asynchronous && ev.receipt))
             sable_after_input(ev.receipt);
     });
 }
