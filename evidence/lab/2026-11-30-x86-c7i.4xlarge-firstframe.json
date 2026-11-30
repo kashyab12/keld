@@ -1,0 +1,39 @@
+{
+ "meta": {
+  "instance_type": "c7i.4xlarge",
+  "cpu": "Intel Xeon Platinum 8488C",
+  "usd_per_hour": 0.714,
+  "region": "us-east-2",
+  "commit": "c43361e",
+  "box": "x86-clean-lab (clean volume)",
+  "loadavg_start": "0.00 0.00 0.00"
+ },
+ "result": {
+  "jit": {
+   "runs": 50,
+   "ok": 50,
+   "first_frame_ms_p50": 14.0,
+   "first_frame_ms_p99": 15,
+   "tap_to_frame_ms_p50": 8.0,
+   "tap_to_frame_ms_p99": 11,
+   "fixtures_ms": {
+    "hello": 3,
+    "compute": 9,
+    "workload": 3
+   }
+  },
+  "interp": {
+   "runs": 20,
+   "ok": 20,
+   "first_frame_ms_p50": 14.0,
+   "first_frame_ms_p99": 14,
+   "tap_to_frame_ms_p50": 11.0,
+   "tap_to_frame_ms_p99": 12,
+   "fixtures_ms": {
+    "hello": 2,
+    "compute": 208,
+    "workload": 13
+   }
+  }
+ }
+}

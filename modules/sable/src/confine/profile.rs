@@ -85,3 +85,48 @@ pub fn install_runner(elf: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// x86_64 `sable sim`: a refused call fails with EPERM and a log line (as on
+/// arm64), rather than ending the app. Async-signal-safe.
+#[cfg(target_arch = "x86_64")]
+pub fn install_refusal_handler() -> Result<()> {
+    extern "C" fn refused(_sig: i32, info: *mut u8, uc: *mut u8) {
+        // SAFETY: SIGSYS siginfo (si_syscall at 24) and an x86_64 ucontext
+        // (uc_mcontext.gregs at 40, REG_RAX = 13).
+        unsafe {
+            let nr = info.add(24).cast::<i32>().read() as u32;
+            let mut buf = [0u8; 96];
+            let mut n = 0;
+            for part in [
+                b"[sable] sandbox refused Linux syscall ".as_slice(),
+                super::policy::name(nr).as_bytes(),
+                b" (",
+            ] {
+                buf[n..n + part.len()].copy_from_slice(part);
+                n += part.len();
+            }
+            let mut d = [0u8; 12];
+            let digits = super::dec(nr as u64, &mut d);
+            buf[n..n + digits.len()].copy_from_slice(digits);
+            n += digits.len();
+            buf[n..n + 9].copy_from_slice(b"): EPERM\n");
+            n += 9;
+            write(2, buf.as_ptr().cast(), n);
+            uc.add(40 + 13 * 8).cast::<i64>().write(-1);
+        }
+    }
+    let mut act = [0u8; 152];
+    act[..8].copy_from_slice(&(refused as *const () as usize).to_le_bytes());
+    // SA_SIGINFO | SA_NODEFER: a refusal inside another handler still lands
+    act[136..140].copy_from_slice(&(4i32 | 0x4000_0000).to_le_bytes());
+    // SAFETY: a valid struct sigaction image.
+    if unsafe { sigaction(31, act.as_ptr(), std::ptr::null_mut()) } != 0 {
+        return Err("seccomp: SIGSYS handler".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn install_refusal_handler() -> Result<()> {
+    Ok(())
+}

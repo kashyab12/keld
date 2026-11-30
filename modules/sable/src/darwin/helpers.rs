@@ -295,7 +295,7 @@ fn call_inner(i: usize, name: &str, a: &[u64; 8], sarg: u64, frame: &mut Frame) 
             Ret::Raw(0)
         }
         "pthread_mutex_lock" => {
-            let me = unsafe { super::sys::gettid() };
+            let me = super::mach::thread_port() as i32;
             let mut g = MUTEXES.lock().unwrap();
             loop {
                 let map = g.get_or_insert_with(HashMap::new);

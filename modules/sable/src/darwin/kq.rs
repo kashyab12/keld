@@ -136,7 +136,8 @@ struct Knote {
     fired: bool,
     deadline_ns: Option<u64>,
     period_ns: u64,
-    owner: i32, // workq thread currently handling it
+    /// thread port of the workqueue thread handling it (-1: handed out, 0: none)
+    owner: i64,
 }
 
 #[derive(Default)]
@@ -633,7 +634,7 @@ fn ready(n: &Knote, now: u64) -> Option<Kev> {
 }
 
 /// After reporting an event: one-shot, dispatch and clear semantics.
-fn consumed(kq: &mut Kq, i: usize, owner: i32) -> bool {
+fn consumed(kq: &mut Kq, i: usize, owner: i64) -> bool {
     let n = &mut kq.notes[i];
     let f = n.kev.flags;
     if f & EV_ONESHOT != 0 {
@@ -660,7 +661,7 @@ fn consumed(kq: &mut Kq, i: usize, owner: i32) -> bool {
     false
 }
 
-fn collect(kq: &mut Kq, max: usize, owner: i32, filter: impl Fn(&Knote) -> bool) -> Vec<Kev> {
+fn collect(kq: &mut Kq, max: usize, owner: i64, filter: impl Fn(&Knote) -> bool) -> Vec<Kev> {
     let now = now_mono();
     let mut out = Vec::new();
     let mut i = 0;
@@ -992,8 +993,9 @@ pub fn manager_done() {
     poke();
 }
 
-/// A workqueue thread finished with the events it was given.
-pub fn release_owner(tid: i32) {
+/// A workqueue thread (by its thread port) finished with the events it was given.
+pub fn release_owner(port: u32) {
+    let tid = port as i64;
     with(|s| {
         for kq in s.kqs.values_mut() {
             for n in kq.notes.iter_mut() {

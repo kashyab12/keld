@@ -168,80 +168,12 @@ impl Space {
     }
 }
 
-/// Purgeable memory (allocated with VM_FLAGS_PURGABLE): start -> (len,
-/// state). Sable never purges, so a volatile range keeps its contents and
-/// is never reported VM_PURGABLE_EMPTY.
-static PURGABLE: Mutex<BTreeMap<u64, (u64, i32)>> = Mutex::new(BTreeMap::new());
-
-pub fn mark_purgable(addr: u64, len: u64) {
-    PURGABLE.lock().unwrap().insert(addr, (len, 0)); // VM_PURGABLE_NONVOLATILE
-}
-
-fn forget_purgable(addr: u64, len: u64) {
-    let mut p = PURGABLE.lock().unwrap();
-    let gone: Vec<u64> = p
-        .range(..addr + len)
-        .filter(|(a, (l, _))| **a + *l > addr)
-        .map(|(a, _)| *a)
-        .collect();
-    for a in gone {
-        p.remove(&a);
-    }
-}
-
-pub const VM_PURGABLE_SET_STATE: i32 = 0;
-pub const VM_PURGABLE_GET_STATE: i32 = 1;
-pub const VM_PURGABLE_PURGE_ALL: i32 = 2;
-pub const VM_PURGABLE_SET_STATE_FROM_KERNEL: i32 = 3;
-
-/// vm_purgable_control(address, control, state) as XNU's
-/// vm_map_purgable_control: the old state for SET_STATE, the state for
-/// GET_STATE. Errors are kern_return_t values.
-pub fn purgable_control(addr: u64, control: i32, state: i32) -> Result<i32, u32> {
-    const KERN_INVALID_ADDRESS: u32 = 1;
-    const KERN_PROTECTION_FAILURE: u32 = 2;
-    const KERN_INVALID_ARGUMENT: u32 = 4;
-    match control {
-        VM_PURGABLE_PURGE_ALL => return Ok(state),
-        VM_PURGABLE_SET_STATE | VM_PURGABLE_GET_STATE | VM_PURGABLE_SET_STATE_FROM_KERNEL => {}
-        _ => return Err(KERN_INVALID_ARGUMENT),
-    }
-    let set = control != VM_PURGABLE_GET_STATE;
-    // the state's low two bits; the rest are volatile-group and behaviour flags
-    if set && state & 3 == 3 {
-        return Err(KERN_INVALID_ARGUMENT); // VM_PURGABLE_DENY cannot be set
-    }
-    let prot = match SPACE.lock().unwrap().find(addr) {
-        Some((_, r)) => r.prot,
-        None => return Err(KERN_INVALID_ADDRESS),
-    };
-    if set && prot & 2 == 0 {
-        return Err(KERN_PROTECTION_FAILURE);
-    }
-    let mut p = PURGABLE.lock().unwrap();
-    let Some((_, (_, cur))) = p
-        .range_mut(..=addr)
-        .next_back()
-        .filter(|(a, (l, _))| addr < **a + *l)
-    else {
-        return Err(KERN_INVALID_ARGUMENT); // not purgeable memory
-    };
-    let old = *cur;
-    if set {
-        *cur = state & 3;
-    }
-    Ok(old)
-}
-
 /// Map anonymous zeroed memory. `fixed` replaces whatever is there.
 pub fn map_anon(addr: Option<u64>, len: u64, prot: i32, align: u64, tag: u32) -> Result<u64, i32> {
     let len = round_up(len, PAGE);
     let mut space = SPACE.lock().unwrap();
     let addr = match addr {
-        Some(a) => {
-            forget_purgable(a, len);
-            a
-        }
+        Some(a) => a,
         None => space.reserve(len, align).ok_or(12)?,
     };
     let p = unsafe {
@@ -397,8 +329,6 @@ pub fn unmap(addr: u64, len: u64) -> Result<(), i32> {
         return Err(sys::errno());
     }
     space.forget(addr, len);
-    drop(space);
-    forget_purgable(addr, len);
     super::trap::code_changed(addr, len);
     Ok(())
 }
@@ -484,30 +414,7 @@ pub fn patch_exec(addr: u64, len: u64, path: Option<&str>, off: u64) {
         n += 1;
     }
     PATCHED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn purgable_control_follows_xnu() {
-        let a = map_anon(None, 4 * PAGE, 3, PAGE, 0).unwrap();
-        // not allocated purgeable
-        assert_eq!(purgable_control(a, VM_PURGABLE_GET_STATE, 0), Err(4));
-        mark_purgable(a, 4 * PAGE);
-        assert_eq!(purgable_control(a + PAGE, VM_PURGABLE_GET_STATE, 0), Ok(0));
-        // volatile, with a volatile-group flag: the old state comes back
-        assert_eq!(purgable_control(a, VM_PURGABLE_SET_STATE, 1 | 0x100), Ok(0));
-        assert_eq!(purgable_control(a, VM_PURGABLE_GET_STATE, 0), Ok(1));
-        // never purged: back to nonvolatile reports volatile, not empty
-        assert_eq!(purgable_control(a, VM_PURGABLE_SET_STATE, 0), Ok(1));
-        assert_eq!(purgable_control(a, VM_PURGABLE_SET_STATE, 3), Err(4));
-        assert_eq!(purgable_control(a, 9, 0), Err(4));
-        assert_eq!(purgable_control(a, VM_PURGABLE_PURGE_ALL, 0), Ok(0));
-        protect(a, 4 * PAGE, 1).unwrap();
-        assert_eq!(purgable_control(a, VM_PURGABLE_SET_STATE, 1), Err(2));
-        unmap(a, 4 * PAGE).unwrap();
-        assert_eq!(purgable_control(a, VM_PURGABLE_GET_STATE, 0), Err(1));
-    }
+    // SABLE_TRAP=direct: svc sites become branches to islands (direct.rs)
+    #[cfg(target_arch = "aarch64")]
+    super::direct::rewrite(addr, len);
 }

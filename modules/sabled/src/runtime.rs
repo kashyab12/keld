@@ -594,9 +594,41 @@ fn restricted_device_types(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Whether a runtime can run a device type ("iPhone Duo"; CoreSimulator ids
-/// end in the name with spaces as dashes).
-fn runtime_allows(r: &Json, device_type: Option<&str>) -> bool {
+/// The names a device-specific runtime may use for a device type in
+/// `restrictedToDeviceTypes`: its CoreSimulator identifier, its model
+/// identifiers ("iPhone19,4") and its product class, plain or as an identifier
+/// ("com.apple.CoreSimulator.SimDeviceType.V68"), all from the imported
+/// profile.plist, plus the name itself.
+fn device_type_aliases(paths: &Paths, name: &str) -> Vec<String> {
+    const ID: &str = "com.apple.CoreSimulator.SimDeviceType.";
+    let mut out = vec![name.to_string(), format!("{ID}{}", name.replace(' ', "-"))];
+    let profile = crate::devicetype::dir(paths)
+        .join(format!("{name}.simdevicetype"))
+        .join("Contents/Resources/profile.plist");
+    if let Some(p) = std::fs::read(profile)
+        .ok()
+        .and_then(|b| crate::plist::parse(&b).ok())
+    {
+        if let Some(m) = p.str("modelIdentifier") {
+            out.push(m.to_string());
+        }
+        if let Some(c) = p.str("productClass") {
+            out.push(c.to_string());
+            out.push(format!("{ID}{c}"));
+        }
+        if let Some(a) = p.get("representedModelIdentifiers") {
+            out.extend(
+                a.as_array()
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string)),
+            );
+        }
+    }
+    out
+}
+
+/// Whether a runtime can run a device type, given the type's aliases.
+fn runtime_allows(r: &Json, aliases: Option<&[String]>) -> bool {
     let restricted = r
         .get("restricted_to_device_types")
         .map(Json::as_array)
@@ -604,12 +636,13 @@ fn runtime_allows(r: &Json, device_type: Option<&str>) -> bool {
     if restricted.is_empty() {
         return true;
     }
-    let Some(t) = device_type else { return false };
-    let want = format!(".{}", t.replace(' ', "-"));
+    let Some(aliases) = aliases else {
+        return false;
+    };
     restricted
         .iter()
         .filter_map(Json::as_str)
-        .any(|id| id == t || id.ends_with(&want))
+        .any(|id| aliases.iter().any(|a| a == id))
 }
 
 /// A runtime by id ("ios-27.2-24b8117"), name ("iOS 27.2") or version ("27.2").
@@ -634,15 +667,16 @@ pub fn resolve_for(paths: &Paths, sel: &str, device_type: Option<&str>) -> Optio
                 .iter()
                 .filter(|r| r.str("version") == Some(version))
                 .collect();
-            pick_version(&same, device_type)
+            let aliases = device_type.map(|t| device_type_aliases(paths, t));
+            pick_version(&same, aliases.as_deref())
         })
         .cloned()
 }
 
 /// Among runtimes of one version: for a device type, a runtime limited to it
 /// first, then a general one; without one, a general runtime (newest build).
-fn pick_version<'a>(same: &[&'a Json], device_type: Option<&str>) -> Option<&'a Json> {
-    let pick = |want: Option<&str>| {
+fn pick_version<'a>(same: &[&'a Json], device_type: Option<&[String]>) -> Option<&'a Json> {
+    let pick = |want: Option<&[String]>| {
         same.iter()
             .filter(|r| runtime_allows(r, want))
             .max_by_key(|r| {
@@ -685,15 +719,25 @@ mod tests {
     #[test]
     fn device_specific_runtimes_are_chosen_only_for_their_device_types() {
         let general = rt("24B8117", &[]);
-        let duo = rt(
-            "24B91016s",
-            &["com.apple.CoreSimulator.SimDeviceType.iPhone-Duo"],
-        );
-        let same = [&general, &duo];
-        let build = |t| pick_version(&same, t).and_then(|r| r.str("build"));
-        assert_eq!(build(None), Some("24B8117"));
-        assert_eq!(build(Some("iPhone 17 Pro")), Some("24B8117"));
-        assert_eq!(build(Some("iPhone Duo")), Some("24B91016s"));
+        // the iPhone Duo runtimes name it by model identifier or product class
+        let duo = rt("24B91016s", &["iPhone19,4"]);
+        let duo_v68 = rt("24B91016s", &["com.apple.CoreSimulator.SimDeviceType.V68"]);
+        let duo_aliases: Vec<String> = [
+            "iPhone Duo",
+            "iPhone19,4",
+            "V68",
+            "com.apple.CoreSimulator.SimDeviceType.V68",
+        ]
+        .map(String::from)
+        .to_vec();
+        let pro = vec!["iPhone 17 Pro".to_string(), "iPhone18,1".to_string()];
+        for d in [&duo, &duo_v68] {
+            let same = [&general, d];
+            let build = |t: Option<&[String]>| pick_version(&same, t).and_then(|r| r.str("build"));
+            assert_eq!(build(None), Some("24B8117"));
+            assert_eq!(build(Some(&pro)), Some("24B8117"));
+            assert_eq!(build(Some(&duo_aliases)), Some("24B91016s"));
+        }
         // only the device-specific runtime imported: still found
         assert_eq!(
             pick_version(&[&duo], None).and_then(|r| r.str("build")),

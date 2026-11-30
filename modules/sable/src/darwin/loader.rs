@@ -242,6 +242,8 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     trap::install_handlers();
     super::prof::arm();
     crate::confine::sim::snapshot();
+    #[cfg(target_arch = "aarch64")]
+    super::direct::init();
     commpage::map()?;
     // Darwin's __PAGEZERO: keep the low 4 GiB unmapped for the guest.
     unsafe {
@@ -306,6 +308,12 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
         // directly (its own daemon-less mode) from CFFIXED_USER_HOME.
         "__CFPREFERENCES_AVOID_DAEMON=1".into(),
         "XPC_SERVICE_NAME=com.apple.xpc.launchd.oneshot.sable".into(),
+        // No logd or diagnosticd runs under Sable, so os_log messages reach no
+        // one. Without this libsystem_trace still formats each one for a live
+        // stream (and symbolizes its caller): seconds of main-thread CPU when
+        // UIKit logs heavily, as its keyboard does once a text field is edited.
+        // NSLog keeps writing to stderr. SIMCTL_CHILD_OS_ACTIVITY_MODE overrides.
+        "OS_ACTIVITY_MODE=disable".into(),
     ];
     for (k, v) in std::env::vars() {
         if let Some(name) = k.strip_prefix("SIMCTL_CHILD_") {

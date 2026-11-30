@@ -97,7 +97,19 @@ fn home() -> PathBuf {
 pub fn confine(root: &str, exe: &str) -> Result<(), String> {
     let template = crate::darwin::zygote::serving();
     let mut s = Spec::new(if template { Role::Template } else { Role::Sim });
-    s.host_ranges = RANGES.lock().unwrap().clone();
+    // xjit (x86_64): guest calls never reach the kernel, so no IP test;
+    // every syscall is the host's and meets the allowlist. The code cache
+    // must exist before the sandbox.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = crate::darwin::trap::jit();
+        super::profile::install_refusal_handler()?;
+        s.seal = RANGES.lock().unwrap().clone();
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        s.host_ranges = RANGES.lock().unwrap().clone();
+    }
     s.ro(root);
     let ro = ro_paths(Path::new(exe));
     for p in &ro {

@@ -626,6 +626,7 @@ def main():
     ss = sub.add_parser('simsweep', help='mac: the Simulator sweep alone, each N under a hard timeout')
     ss.add_argument('--ns', default='1,2,4,6,8,10,12,14,16')
     ss.add_argument('--timeout', type=int, default=1800, help='seconds per N')
+    ss.add_argument('--status', action='store_true', help='show the running sweep\'s progress')
     ap_ = sub.add_parser('apps')
     ap_.add_argument('--ref', default='main')
     ap_.add_argument('--target', choices=LINUX, help='copy to this box only (default: every Linux box that is up)')
@@ -636,6 +637,9 @@ def main():
     # `lab ssh graviton --name N cmd`: the command is argparse.REMAINDER, which swallows --name
     if o.op == 'ssh' and o.cmd[:1] == ['--name'] and len(o.cmd) > 1:
         o.name, o.cmd = o.cmd[1], o.cmd[2:]
+    if o.op == 'ssh' and o.cmd and o.cmd[0].startswith('-'):
+        # a misplaced flag (`lab ssh x86 --clean ...`) would otherwise run the command on the base box
+        sys.exit(f'lab ssh: {o.cmd[0]} after the target is not a box option; put --clean before the target: lab ssh --clean x86 --name NAME CMD')
     if getattr(o, 'clean', False):
         if o.target not in ('graviton', 'x86'):
             sys.exit('--clean is for the Linux targets (graviton, x86)')

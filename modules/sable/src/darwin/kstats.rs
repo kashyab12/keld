@@ -84,7 +84,7 @@ pub fn report() -> String {
     for (t, (n, len, res)) in tags.iter().take(10) {
         out += &format!(" {}={}x/{}M/{}M", tag_name(*t), n, len >> 20, res >> 20);
     }
-    out += &format!(" | {}", mach::stats());
+    out += &format!(" | {}", mach::port_kinds());
     out += &format!(" | {}", kq::stats());
     out
 }

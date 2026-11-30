@@ -18,7 +18,6 @@ pub const KERN_FAILURE: u32 = 5;
 pub const KERN_NOT_SUPPORTED: u32 = 46;
 pub const KERN_INVALID_NAME: u32 = 15;
 pub const KERN_INVALID_RIGHT: u32 = 17;
-pub const KERN_INVALID_VALUE: u32 = 18;
 pub const KERN_OPERATION_TIMED_OUT: u32 = 49;
 pub const KERN_NOT_IN_SET: u32 = 12;
 pub const MACH_SEND_INVALID_DEST: u32 = 0x1000_0003;
@@ -67,6 +66,42 @@ pub struct Port {
     pub timer_gen: u64,
 }
 
+pub static OOL_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static OOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// SABLE_MACH_STATS: ports, queued messages and bytes, and the deepest queues.
+pub fn stats() -> String {
+    with(|s| {
+        let mut q: Vec<(usize, usize, u32, String)> = s
+            .ports
+            .iter()
+            .filter(|(_, p)| !p.queue.is_empty())
+            .map(|(n, p)| {
+                (
+                    p.queue.len(),
+                    p.queue.iter().map(|m| m.len()).sum(),
+                    *n,
+                    format!("{:?}", std::mem::discriminant(&p.kind)),
+                )
+            })
+            .collect();
+        q.sort_by_key(|x| std::cmp::Reverse(x.0));
+        let (msgs, bytes) = q.iter().fold((0, 0), |a, x| (a.0 + x.0, a.1 + x.1));
+        let top: Vec<String> = q
+            .iter()
+            .take(5)
+            .map(|(c, b, n, k)| format!("{n:#x}:{c} msgs/{b} B {k}"))
+            .collect();
+        format!(
+            "mach: {} ports, {msgs} queued messages ({bytes} B); OOL copies {} ({} B); deepest {}",
+            s.ports.len(),
+            OOL_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            OOL_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+            top.join(", ")
+        )
+    })
+}
+
 pub struct Space {
     pub ports: HashMap<u32, Port>,
     next: u32,
@@ -101,7 +136,7 @@ impl Port {
 }
 
 /// For SABLE_KSTATS: ports by kind, with queued messages and bytes.
-pub fn stats() -> String {
+pub fn port_kinds() -> String {
     with(|s| {
         let mut by: std::collections::BTreeMap<&'static str, (u64, u64, u64)> = Default::default();
         for p in s.ports.values() {
@@ -199,17 +234,13 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             kr(vm_allocate(a[1], a[2], a[3] as u32, 0))
         }
         11 => {
-            // _kernelrpc_mach_vm_purgable_control_trap(target, address, control, *state)
-            let state = if a[3] != 0 { rd32(a[3]) as i32 } else { 0 };
-            match mem::purgable_control(a[1], a[2] as i32, state) {
-                Ok(old) => {
-                    if a[3] != 0 {
-                        wr32(a[3], old as u32);
-                    }
-                    kr(KERN_SUCCESS)
-                }
-                Err(e) => kr(e),
+            // mach_vm_purgable_control(task, addr, control, *state): Sable keeps
+            // no purgeable memory, so nothing is ever volatile or purged; get and
+            // set report "non-volatile" (VM_PURGABLE_NONVOLATILE = 0).
+            if a[3] != 0 {
+                wr32(a[3], 0);
             }
+            kr(KERN_SUCCESS)
         }
         12 => {
             if a[2] != 0 {
@@ -490,9 +521,6 @@ fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
         };
         match mem::map_anon(None, size, 3, align, tag) {
             Ok(a) => {
-                if flags & VM_FLAGS_PURGABLE != 0 {
-                    mem::mark_purgable(a, size);
-                }
                 wr64(addrp, a);
                 KERN_SUCCESS
             }
@@ -512,18 +540,11 @@ fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
             }
         }
         match mem::map_anon(Some(at), size, 3, 0, tag) {
-            Ok(_) => {
-                if flags & VM_FLAGS_PURGABLE != 0 {
-                    mem::mark_purgable(at, size);
-                }
-                KERN_SUCCESS
-            }
+            Ok(_) => KERN_SUCCESS,
             Err(_) => KERN_NO_SPACE,
         }
     }
 }
-
-const VM_FLAGS_PURGABLE: u32 = 0x2;
 
 fn destroy(name: u32) {
     with(|s| {
@@ -668,11 +689,14 @@ fn timer_thread() {
             // wakeups).
             Some(p) if p.timer_gen == tgen && !p.queue.is_empty() => false,
             Some(p) if p.timer_gen == tgen => {
-                let mut m = vec![0u8; 48];
-                m[0..4].copy_from_slice(&0u32.to_le_bytes());
-                m[4..8].copy_from_slice(&48u32.to_le_bytes());
-                m[12..16].copy_from_slice(&name.to_le_bytes());
-                p.queue.push_back(m);
+                // like XNU's timer ports (queue limit 1): no second expiry
+                // message while one is still pending
+                if p.queue.is_empty() {
+                    let mut m = vec![0u8; 48];
+                    m[4..8].copy_from_slice(&48u32.to_le_bytes());
+                    m[12..16].copy_from_slice(&name.to_le_bytes());
+                    p.queue.push_back(m);
+                }
                 true
             }
             _ => false,
@@ -968,6 +992,8 @@ fn fix_descriptors(m: &mut [u8]) {
                 let dealloc = m[o + 8] != 0;
                 // copy into fresh memory for the receiver
                 if size > 0 {
+                    OOL_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    OOL_BYTES.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
                     if let Ok(na) = mem::map_anon(None, size, 3, mem::PAGE, super::kstats::TAG_OOL)
                     {
                         unsafe {
@@ -1210,6 +1236,16 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             };
             reply_with(0, &new_port(kind).to_le_bytes())
         }
+        3215 => {
+            // mach_port_extract_right(task, name, msgt_name) -> the right, moved
+            // to the caller: within one task the same name, with the
+            // disposition the caller asked for as the receiver sees it
+            let (name, msgt) = (u32_at(m, b), u32_at(m, b + 4));
+            let mut r = reply_port(name, received_disposition(msgt) as u8);
+            r.extend(NDR);
+            r.extend(received_disposition(msgt).to_le_bytes());
+            r
+        }
         3226 => {
             let (member, set) = (u32_at(m, b), u32_at(m, b + 4));
             reply_simple(set_membership(member, set, Membership::Insert))
@@ -1351,30 +1387,6 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             match u32_at(m, b + 4) {
                 1 => reply_port(HOST, 17),
                 _ => reply_simple(KERN_INVALID_ARGUMENT),
-            }
-        }
-        4818 | 3830 => {
-            // mach_vm_purgable_control / vm_purgable_control(target, address, control, state) -> state
-            let (addr, control, state) = (
-                u64_at(m, b),
-                u32_at(m, b + 8) as i32,
-                u32_at(m, b + 12) as i32,
-            );
-            match mem::purgable_control(addr, control, state) {
-                Ok(old) => reply_with(0, &(old as u32).to_le_bytes()),
-                Err(e) => reply_simple(e),
-            }
-        }
-        3215 => {
-            // mach_port_extract_right(task, name, msgt_name) -> poly: the right
-            // comes back to this task as a port descriptor (one name space here)
-            let (name, msgt) = (u32_at(m, b), u32_at(m, b + 4));
-            if !(16..=21).contains(&msgt) {
-                reply_simple(KERN_INVALID_VALUE)
-            } else if with(|s| s.ports.contains_key(&name)) {
-                reply_port(name, received_disposition(msgt) as u8)
-            } else {
-                reply_simple(KERN_INVALID_NAME)
             }
         }
         4810 | 4802 => reply_simple(0),
@@ -1627,7 +1639,7 @@ fn thread_info_bytes(flavor: u32, info: &mut [u8]) -> (u32, usize) {
     match flavor {
         4 => {
             // THREAD_IDENTIFIER_INFO: thread_id, thread_handle, dispatch_qaddr
-            let tid = unsafe { sys::gettid() } as u64;
+            let tid = super::cur(|t| t.linux_tid) as u64;
             if info.len() >= 8 {
                 info[0..8].copy_from_slice(&tid.to_le_bytes());
             }
