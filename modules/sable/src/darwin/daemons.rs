@@ -452,9 +452,10 @@ fn start(exe: &str, root: &str, dhome: &str, log: &str, sock: &str, d: &Daemon) 
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone().ok()?)
         .stderr(log);
-    // the app's guest environment (its agent, device type) is not the daemon's
+    // the app's guest environment (its agent, device type) is not the daemon's;
+    // os_log settings (SIMCTL_CHILD_OS_ACTIVITY_*) pass, for debugging daemons
     for (k, _) in std::env::vars() {
-        if k.starts_with("SIMCTL_CHILD_") {
+        if k.starts_with("SIMCTL_CHILD_") && !k.starts_with("SIMCTL_CHILD_OS_ACTIVITY_") {
             cmd.env_remove(k);
         }
     }
