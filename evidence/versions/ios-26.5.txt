@@ -1,0 +1,11 @@
+iOS 26.5 (23F73) on iPhone 15 Pro
+UIKitTemplate sable: {"first_frame_s": 1.4645061492919922, "frames_before_tap": 1, "frames_after_tap": 0, "exit": -9, "running_until_quit": true}
+UIKitTemplate before: 1179x2556 rows 177..2454: identical 100.0000%, within 2 100.0000%, within 8 100.0000%, mean abs diff 0.0000/255, max 0
+UIKitTemplate after: 1179x2556 rows 177..2454: identical 100.0000%, within 2 100.0000%, within 8 100.0000%, mean abs diff 0.0000/255, max 0
+UIKitTemplate tap changed sable frame: no
+UIKitTemplate tap changed real frame (below status bar): identical 100.0000%, within 2 100.0000%, within 8 100.0000%, mean abs diff 0.0000/255, max 0
+SandboxDemo sable: {"first_frame_s": 3.1150641441345215, "frames_before_tap": 1, "frames_after_tap": 8, "exit": -9, "running_until_quit": true}
+SandboxDemo before: 1179x2556 rows 177..2304: identical 96.9118%, within 2 98.8453%, within 8 99.9343%, mean abs diff 0.0898/255, max 255
+SandboxDemo after: 1179x2556 rows 177..2304: identical 96.9105%, within 2 98.8453%, within 8 99.9343%, mean abs diff 0.0898/255, max 255
+SandboxDemo tap changed sable frame: yes
+SandboxDemo tap changed real frame (below status bar): identical 99.3067%, within 2 99.3082%, within 8 99.3113%, mean abs diff 1.6891/255, max 255
