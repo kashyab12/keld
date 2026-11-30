@@ -593,10 +593,10 @@ index 3cd50fb..a988f12 100644
      var width: UInt32
 diff --git a/Sources/AssetKit/Rendition/SymbolRenderer.swift b/Sources/AssetKit/Rendition/SymbolRenderer.swift
 new file mode 100644
-index 0000000..fe6b990
+index 0000000..ea0a355
 --- /dev/null
 +++ b/Sources/AssetKit/Rendition/SymbolRenderer.swift
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,475 @@
 +import Foundation
 +
 +/// `.symbolset` (custom SF Symbols), as actool writes them (Xcode 27.2):
@@ -816,7 +816,14 @@ index 0000000..fe6b990
 +            let el = String(body[r])
 +            if let d = attribute("d", in: el) {
 +                PathBounds.extend(&bbox, d)
-+                paths.append(el)
++                // Only the geometry (as actool re-serialises it): editors'
++                // own attributes (sodipodi:, inkscape:) would need their
++                // namespaces, which the normalised SVG does not declare.
++                var out = "<path d=\"\(d)\""
++                for keep in ["fill-rule", "clip-rule"] {
++                    if let v = attribute(keep, in: el) { out += " \(keep)=\"\(v)\"" }
++                }
++                paths.append(out + "/>")
 +            }
 +            search = r.upperBound
 +        }
