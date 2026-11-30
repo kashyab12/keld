@@ -69,6 +69,10 @@ class LabViewController: UIViewController, UITextFieldDelegate, UIScrollViewDele
         scroll.contentSize = CGSize(width: 400, height: 30 * 44)
         card.backgroundColor = .systemBlue
         card.layer.cornerRadius = 16
+        let tilt = UIInterpolatingMotionEffect(keyPath: "center.x", type: .tiltAlongHorizontalAxis)
+        tilt.minimumRelativeValue = -3
+        tilt.maximumRelativeValue = 3
+        card.addMotionEffect(tilt)
         view.addSubview(card)
         card.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(pan(_:))))
         card.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:))))

@@ -9,7 +9,7 @@ branch, iOS 27.2 SDK). Candidates for the runtime-compatibility corpus; each has
 |---|---|---|---|---|---|
 | [IceCubesApp](https://github.com/Dimillian/IceCubesApp) (SwiftUI, 20+ local and remote packages, SwiftData, async/await) | 98098b9c4b59 | AGPL-3.0 | `cp IceCubesApp.xcconfig.template IceCubesApp.xcconfig` | **builds** (76 s, one system-color warning) | the build run exposed a missing SwiftData app group. With per-phone app groups, the same revision now loads server details and public conversations. [Runtime results](../../docs/support-matrix.md#app-compatibility) |
 | [NetNewsWire](https://github.com/Ranchero-Software/NetNewsWire) (UIKit, ObjC + Swift, 15 local packages, dynamic library products) | 43964754dcab | MIT | `buildscripts/gyb.py` generates `SecretKey.swift` | **builds** (42.20 s at `b6791bd`) | Feeds opens on Sable and Apple’s iOS 27.2 Simulator. Tapping All Unread opens the timeline. [Run details](#netnewswire-offline-launch) |
-| [mastodon-ios](https://github.com/mastodon/mastodon-ios) (UIKit, Core Data, Combine) | f3dc8d37ad81 | GPL-3.0 | - | **builds** (182.24 s, two intent-related extensions skipped) | launches on Sable with the display-reference fix. Apple’s iOS 27.2 Simulator rejects the Linux-built app at install because its SDWebImage privacy manifest is a symlink outside the app. |
+| [mastodon-ios](https://github.com/mastodon/mastodon-ios) (UIKit, Core Data, Combine) | f3dc8d37ad81 | GPL-3.0 | - | **builds** (182.24 s, two intent-related extensions skipped) | opens the welcome screen. Tapping **Learn more** displays the education sheet. [Launch and screenshots](#mastodon-welcome-screen) |
 | [wikipedia-ios](https://github.com/wikimedia/wikipedia-ios) (UIKit, Core Data, binary xcframework) | 18bc98d389ea | MIT | `scripts/setup_bundle_id ci` | builds `WMFData`, including the generated `CDPage` | `WMFComponents` requires `TipKitMacros.ParameterMacro` |
 | [pocket-casts-ios](https://github.com/Automattic/pocket-casts-ios) (UIKit + SwiftUI, Firebase binary frameworks) | ddee3e46be32 | MPL-2.0 | - | passes package compilation | the watch target lists two missing generated files, `DerivedSources/ApiCredentials.swift` and `podcasts/Strings+Generated.swift` |
 | [DuckDuckGo iOS](https://github.com/duckduckgo/iOS) | 7b3f6010d27a | Apache-2.0 | - | resolve | lottie-spm's manifest: `#if os(Linux) #error("Linux is currently not supported")`; manifests are evaluated on the build host |
@@ -101,12 +101,50 @@ runtime a second signed app read the first app’s shared file and suite prefere
   during `ContentRuleListStore::compileContentRuleListFile`. The log also records
   `sandbox_extension_issue_file` returning 78 for the app and WebKit GPU directories.
 
-Both device records reported zero frames. No app interaction was possible. Stack symbols
+Both device records from that run reported zero frames. Stack symbols
 were resolved with Apple’s matching simulator shared cache. The launch binary on
 `graviton-clean-compat` was `/lab/target/release/sable`, SHA-256
 `567e547ec7cbcdb0df3e7db20da14a42a7a666999f35249f0d6489dde58aad47`.
 The build, launch and runtime logs are under `/lab/fb-color-18e6/out/mastodon-final/`
 and `/lab/fb-color-18e6/out/nnw-final/` on that host.
+
+### Mastodon welcome screen
+
+Sable `5802fbd` launched the same Linux-built Mastodon app (`f3dc8d37ad81`,
+builder `0fa0006`) on an iPhone 17 Pro with iOS 27.2 (24B8117) on Graviton.
+The installed Mastodon executable matched the preserved product, SHA-256
+`a8507afee55470f2e6b07af7aed336d05669f0127a2de5ef2c0286b6b5553b2b`.
+
+A UIKit app added a horizontal `UIInterpolatingMotionEffect` to a visible view
+on both Sable and Apple's Simulator. During startup, BacklightServices read
+the display ID, connection seed and name from the Core Animation display.
+The aggregate display used a separate reference in all three runs.
+
+| Built-in display | Display ID | Connection seed | Name | Encoded reference ID | Encoded logging name |
+|---|---:|---:|---|---|---|
+| Apple Simulator | 1 | 1 | LCD | `0x100000001` | LCD |
+| Original Sable agent | 1 | 0 | nil | `0x100000000` | nil (exit 139) |
+| Fixed Sable agent | 1 | 1 | LCD | `0x100000001` | LCD |
+
+Supplying the display name alone allowed Mastodon to launch. Matching the
+connection seed also gave UIKit the same reference ID as the Simulator.
+On both systems, the separate FrontBoard display identity reported seed 0.
+
+Tapping **Learn more** at (100, 814) advanced the settled welcome screen from
+frame 11 to frame 22 and opened the **Welcome to Mastodon** sheet.
+The welcome screen showed a distorted wordmark and black areas in its illustration.
+Apple’s Simulator rejected the same app at installation because
+`SDWebImage_SDWebImage.bundle/PrivacyInfo.xcprivacy` points outside the bundle.
+The Simulator comparison above used the UIKit motion-effect app.
+[Welcome screen](shots/Mastodon-welcome.png) · [After tapping Learn more](shots/Mastodon-learn-more.png)
+
+InputLab now adds the same kind of motion effect to its draggable card. The
+original agent crashed before its first frame with that fixture. The fixed agent
+passed the input/render assertions in
+[`real_runtime_apps_render_and_take_input_through_sabled`](../../modules/sable/tests/real_input.rs)
+with the existing runtime registration and a reserved daemon port. These cover
+the SwiftUI counter redraw and stream, text submission, pan, long press, pinch,
+background and foreground transitions, and software and hardware keyboard modes.
 
 ### Mastodon package install on Apple Simulator
 
