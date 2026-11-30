@@ -233,6 +233,10 @@ fn swift_build_args(env: &Env, scratch: &Path, whole_module: bool) -> Vec<String
         .plugin_flags()
         .into_iter()
         .chain(crate::prebuild::flags(env.module_cache))
+        .chain(crate::toolchain::foundation_alias())
+        // Dynamic library products SwiftPM links itself: with the Darwin
+        // ld64.lld on PATH (darwin-bin), not the host's ld.
+        .chain(["-use-ld=lld".to_string()])
     {
         a.push("-Xswiftc".into());
         a.push(f);

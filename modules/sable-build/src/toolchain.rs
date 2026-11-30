@@ -216,6 +216,13 @@ impl Toolchain {
 }
 
 /// The first `X.Y` in a compiler version string.
+/// The toolchain's open-source Foundation macros (`#Predicate`, `#Expression`)
+/// expand to `FoundationEssentials.…`, Linux swift-foundation's module; the
+/// iOS SDK has those types in `Foundation` and no FoundationEssentials module.
+pub fn foundation_alias() -> Vec<String> {
+    vec!["-module-alias".into(), "FoundationEssentials=Foundation".into()]
+}
+
 pub fn minor_of(text: &str) -> String {
     for word in text.split([' ', '(', '-']) {
         let parts: Vec<&str> = word.split('.').collect();
