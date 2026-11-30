@@ -1228,6 +1228,7 @@ fn sysctl_out(v: Option<Val>, oldp: u64, oldlenp: u64, name: &str) -> Ret {
         }
         return Ret::Err(2);
     };
+    let numeric = matches!(v, Val::Int(_) | Val::Quad(_));
     let bytes = match v {
         Val::Int(i) => i.to_le_bytes().to_vec(),
         Val::Quad(q) => q.to_le_bytes().to_vec(),
@@ -1246,10 +1247,18 @@ fn sysctl_out(v: Option<Val>, oldp: u64, oldlenp: u64, name: &str) -> Ret {
         wr64(oldlenp, bytes.len() as u64);
         return Ret::Ok(0);
     }
-    // ints asked as 8 bytes: widen
+    // ints asked as 8 bytes: widen; 64-bit numbers asked as an int: narrow
+    // when the value fits, as XNU's sysctl_io_number does (getpagesize asks
+    // for hw.pagesize as an int)
     let bytes = if bytes.len() == 4 && cap == 8 {
         let v = i32::from_le_bytes(bytes[..4].try_into().unwrap()) as i64;
         v.to_le_bytes().to_vec()
+    } else if numeric && bytes.len() == 8 && cap == 4 {
+        let v = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+        match i32::try_from(v) {
+            Ok(v) => v.to_le_bytes().to_vec(),
+            Err(_) => bytes,
+        }
     } else {
         bytes
     };
