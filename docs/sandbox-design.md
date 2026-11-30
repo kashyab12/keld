@@ -5,6 +5,9 @@ provides ARM64/Darwin execution; Firecracker provides the VM boundary. App
 compatibility, UIKit, graphics and input remain separate
 [correctness gates](app-benchmarks.md).
 
+The survey of isolation options, the recommended layered design and the full
+benchmark matrix are in [sandboxing.md](sandboxing.md).
+
 The first [two-host execution baseline](../evidence/sandbox/RESULTS.md) completed
 124 fresh VM jobs with verified results and teardown. It measures current
 CPU/runtime fixtures. The [concurrency follow-up](../evidence/density/RESULTS.md)
