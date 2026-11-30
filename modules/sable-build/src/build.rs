@@ -1796,7 +1796,6 @@ fn build_target(
         }
         args.extend(ctx.tc.plugin_flags());
         args.extend(crate::prebuild::flags(&ctx.module_cache));
-        args.extend(crate::toolchain::foundation_alias());
         args.extend(pkg.swift_flags.iter().cloned());
         args.extend(expand_list(&s, "OTHER_SWIFT_FLAGS"));
         // Output file map: one object per source.

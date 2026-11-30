@@ -180,6 +180,11 @@ impl Toolchain {
             (Some(d), Some(s)) => vec![
                 "-external-plugin-path".into(),
                 format!("{}#{}", d.display(), s.display()),
+                // The toolchain's own FoundationMacros (#Predicate, #Expression)
+                // name Linux's FoundationEssentials; ours name Foundation, as
+                // the iOS SDK needs. An explicit plugin wins over the default.
+                "-load-plugin-executable".into(),
+                format!("{}#FoundationMacros", s.display()),
             ],
             _ => Vec::new(),
         }
@@ -216,13 +221,6 @@ impl Toolchain {
 }
 
 /// The first `X.Y` in a compiler version string.
-/// The toolchain's open-source Foundation macros (`#Predicate`, `#Expression`)
-/// expand to `FoundationEssentials.…`, Linux swift-foundation's module; the
-/// iOS SDK has those types in `Foundation` and no FoundationEssentials module.
-pub fn foundation_alias() -> Vec<String> {
-    vec!["-module-alias".into(), "FoundationEssentials=Foundation".into()]
-}
-
 pub fn minor_of(text: &str) -> String {
     for word in text.split([' ', '(', '-']) {
         let parts: Vec<&str> = word.split('.').collect();
