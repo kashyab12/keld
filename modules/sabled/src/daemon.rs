@@ -936,6 +936,75 @@ impl Daemon {
             .map(|a| a.bundle_id.clone())
     }
 
+    /// With the fork server, real-runtime apps run from one copy per build
+    /// under `$SABLE_HOME/bundles/<hash>/` instead of each phone's own copy:
+    /// the executable's path is part of a template's key (dyld binds the
+    /// process to it), so phones running the same build share one template.
+    /// A bundle is read-only to the app, like on iOS; its data container stays
+    /// per phone. The hash covers every file's path and size and the bytes of
+    /// the executable and Info.plist.
+    fn shared_executable(&self, app: &AppInfo) -> PathBuf {
+        if self.paths.zygote().is_none() {
+            return app.executable.clone();
+        }
+        let Ok(rel) = app.executable.strip_prefix(&app.path) else {
+            return app.executable.clone();
+        };
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut eat = |b: &[u8]| {
+            for x in b {
+                h = (h ^ *x as u64).wrapping_mul(0x100000001b3);
+            }
+        };
+        let mut files = vec![];
+        let mut stack = vec![app.path.clone()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(p),
+                    Ok(_) => files.push(p),
+                    Err(_) => {}
+                }
+            }
+        }
+        files.sort();
+        for f in &files {
+            eat(f
+                .strip_prefix(&app.path)
+                .unwrap_or(f)
+                .as_os_str()
+                .as_encoded_bytes());
+            eat(&std::fs::metadata(f).map_or(0, |m| m.len()).to_le_bytes());
+        }
+        for f in [app.executable.clone(), app.path.join("Info.plist")] {
+            eat(&std::fs::read(&f).unwrap_or_default());
+        }
+        let name = app
+            .path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        let dir = self.paths.home.join("bundles").join(format!("{h:016x}"));
+        let shared = dir.join(&name);
+        if !shared.is_dir() {
+            let tmp = dir.with_extension(format!("tmp-{}", store::random_hex(4)));
+            if store::copy_tree(&app.path, &tmp.join(&name), &|_| false).is_err()
+                || std::fs::create_dir_all(dir.parent().unwrap_or(&dir)).is_err()
+                || std::fs::rename(&tmp, &dir).is_err()
+            {
+                let _ = std::fs::remove_dir_all(&tmp);
+                if !shared.is_dir() {
+                    return app.executable.clone();
+                }
+            }
+        }
+        shared.join(rel)
+    }
+
     /// Start a real-runtime app on this device, or with `prewarm` only build
     /// its fork-server template (the same settings, so the same template).
     #[allow(clippy::too_many_arguments)]
@@ -951,6 +1020,7 @@ impl Daemon {
     ) -> Result<Option<Arc<Instance>>, ApiError> {
         let dir = self.paths.device(id);
         let engine_bin = store::engine_bin();
+        let executable = self.shared_executable(app);
         let rid = record.str("runtime").unwrap_or("");
         let rt =
             runtime::get(&self.paths, rid).ok_or_else(|| ApiError::not_found("runtime gone"))?;
@@ -1002,7 +1072,7 @@ impl Daemon {
                 .map(Path::new),
             cache: &rdir.join("cache"),
             home: &dir.join("data"),
-            executable: &app.executable,
+            executable: &executable,
             log,
             env: type_env,
             agent,
