@@ -83,7 +83,10 @@ const TOUCH_FADE: Duration = Duration::from_millis(300);
 
 pub struct Instance {
     pub bundle_id: String,
+    /// The process sabled started (with the fork server: its proxy).
     pub pid: u32,
+    /// With the fork server, the file the proxy writes the app's own pid to.
+    pid_file: Option<PathBuf>,
     pub started: SystemTime,
     pub backend: &'static str,
     pub log: PathBuf,
@@ -154,6 +157,11 @@ pub struct SimLaunch<'a> {
     pub log: &'a Path,
     pub env: Vec<(String, String)>,
     pub agent: Option<AgentSetup<'a>>,
+    /// Launch through the fork server in this directory (`sable sim --zygote`).
+    pub zygote: Option<&'a Path>,
+    /// What a zygote template may write besides each launch's own files
+    /// (the sandbox's SABLE_SANDBOX_LAUNCH_ROOT): sabled's home.
+    pub launch_root: Option<&'a Path>,
 }
 
 fn log_files(log: &Path) -> Result<(Stdio, Stdio), String> {
@@ -208,6 +216,7 @@ impl Instance {
         ring_path: Option<PathBuf>,
         scale: usize,
         quit_by_input: bool,
+        pid_file: Option<PathBuf>,
     ) -> Result<Arc<Instance>, String> {
         let (out, err) = log_files(log)?;
         let child = cmd
@@ -223,6 +232,7 @@ impl Instance {
         let instance = Arc::new(Instance {
             bundle_id: bundle_id.to_string(),
             pid: child.id(),
+            pid_file,
             started: SystemTime::now(),
             backend,
             log: log.to_path_buf(),
@@ -309,6 +319,7 @@ impl Instance {
             Some(p.ring_path),
             1,
             true,
+            None,
         )
     }
 
@@ -316,7 +327,20 @@ impl Instance {
         std::fs::create_dir_all(s.home).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(s.cache).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(s.engine_bin);
-        cmd.arg("sim").arg("--root").arg(s.root);
+        cmd.arg("sim");
+        let mut pid_file = None;
+        if let Some(z) = s.zygote {
+            // fork this launch from a template parked before the app's
+            // initializers (darwin/zygote.rs); the proxy records the app's pid
+            let f = s.log.with_extension("pid");
+            let _ = std::fs::remove_file(&f);
+            cmd.arg("--zygote").arg(z).env("SABLE_ZYGOTE_PIDFILE", &f);
+            if let Some(r) = s.launch_root {
+                cmd.env("SABLE_SANDBOX_LAUNCH_ROOT", r);
+            }
+            pid_file = Some(f);
+        }
+        cmd.arg("--root").arg(s.root);
         let mut ch = None;
         let mut ring_path = None;
         let mut scale = 1;
@@ -385,7 +409,80 @@ impl Instance {
             ring_path,
             scale,
             false,
+            pid_file,
         )
+    }
+
+    /// Build the fork-server template for a launch of this app ahead of time
+    /// (`sable sim --zygote DIR --zygote-prewarm`), in the background: the
+    /// first launch is then a warm one. The template's key leaves out the
+    /// per-launch files, so they are not needed here.
+    pub fn prewarm_sim(s: SimLaunch) {
+        let Some(z) = s.zygote else {
+            return;
+        };
+        let mut cmd = Command::new(s.engine_bin);
+        cmd.arg("sim")
+            .arg("--zygote")
+            .arg(z)
+            .arg("--zygote-prewarm");
+        if let Some(r) = s.launch_root {
+            cmd.env("SABLE_SANDBOX_LAUNCH_ROOT", r);
+        }
+        cmd.arg("--root").arg(s.root);
+        if let Some(a) = &s.agent {
+            if let Some(dt) = a.device_type {
+                cmd.arg("--device-type").arg(dt);
+            }
+            cmd.arg("--agent").arg(a.agent);
+            for (k, v) in [
+                ("SABLE_SCREEN_WIDTH", a.width_px),
+                ("SABLE_SCREEN_HEIGHT", a.height_px),
+                ("SABLE_SCREEN_SCALE", a.scale),
+            ] {
+                cmd.env(k, v.to_string())
+                    .env(format!("SIMCTL_CHILD_{k}"), v.to_string());
+            }
+        }
+        cmd.arg(s.executable)
+            .env("SABLE_SIM_CACHE", s.cache)
+            .env("SABLE_SIM_HOME", s.home);
+        if !s.host_libs.as_os_str().is_empty() {
+            cmd.env("SABLE_SIM_HOST_LIBS", s.host_libs);
+        } else {
+            cmd.env_remove("SABLE_SIM_HOST_LIBS");
+        }
+        if let Some(d) = s.dyld_cache {
+            cmd.env("SABLE_SIM_DYLD_CACHE", d);
+        }
+        for (k, v) in &s.env {
+            cmd.env(k, v);
+        }
+        let log = s.log.to_path_buf();
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+        {
+            Ok(f) => cmd.stderr(f),
+            Err(_) => cmd.stderr(Stdio::null()),
+        };
+        if let Ok(mut c) = cmd.spawn() {
+            std::thread::spawn(move || {
+                let _ = c.wait();
+            });
+        }
+    }
+
+    /// The app's own process: the forked child with the fork server (once
+    /// it has started), else the process sabled started.
+    pub fn app_pid(&self) -> u32 {
+        self.pid_file
+            .as_ref()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(self.pid)
     }
 
     /// Open the frame ring once its creator has written the header.
@@ -595,7 +692,7 @@ impl Instance {
     /// ended, plus a faint trail for drags.
     /// CPU time the app's process has used so far (Linux), in seconds.
     pub fn cpu_seconds(&self) -> Option<f64> {
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid)).ok()?;
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.app_pid())).ok()?;
         // fields after the parenthesised command: state is field 3, utime 14, stime 15
         let rest = stat.rsplit_once(')')?.1;
         let f: Vec<&str> = rest.split_whitespace().collect();

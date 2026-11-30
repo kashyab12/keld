@@ -617,8 +617,11 @@ fn idle_secs() -> u64 {
         .unwrap_or(1800)
 }
 
-/// Private memory of a process (USS, kB) from smaps_rollup.
-fn uss_kb(pid: i32) -> Option<u64> {
+/// What a parked template costs (kB): its private dirty pages, from
+/// smaps_rollup. Not USS: once its children exit, a template is the only
+/// process mapping the shared-cache pages it touched, which then count as
+/// private, but stopping it would not free them (they stay in the page cache).
+fn parked_kb(pid: i32) -> Option<u64> {
     let t = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
     let field = |k: &str| {
         t.lines()
@@ -627,11 +630,11 @@ fn uss_kb(pid: i32) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(0)
     };
-    Some(field("Private_Clean:") + field("Private_Dirty:"))
+    Some(field("Private_Dirty:"))
 }
 
 /// Keep the parked templates in DIR under SABLE_ZYGOTE_MAX_MB of private
-/// memory (default 512): stop the least recently used ones, never `keep`,
+/// dirty memory (default 512): stop the least recently used ones, never `keep`,
 /// and clear the files of templates that are gone.
 pub fn collect(dir: &str, keep: &str) {
     let max_kb = std::env::var("SABLE_ZYGOTE_MAX_MB")
@@ -665,7 +668,7 @@ pub fn collect(dir: &str, keep: &str) {
         let used = std::fs::metadata(format!("{base}.used"))
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        live.push((used, k.to_string(), pid, uss_kb(pid).unwrap_or(0)));
+        live.push((used, k.to_string(), pid, parked_kb(pid).unwrap_or(0)));
     }
     let mut total: u64 = live.iter().map(|l| l.3).sum();
     live.sort();
@@ -683,7 +686,7 @@ pub fn collect(dir: &str, keep: &str) {
             let _ = std::fs::remove_file(format!("{base}.{ext}"));
         }
         log(&format!(
-            "zygote: stopped template {k} ({} MB private) to keep parked templates under {} MB",
+            "zygote: stopped template {k} ({} MB private dirty) to keep parked templates under {} MB",
             kb / 1024,
             max_kb / 1024
         ));

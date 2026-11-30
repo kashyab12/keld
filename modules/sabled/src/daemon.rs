@@ -528,7 +528,7 @@ impl Daemon {
                 "app",
                 Json::obj()
                     .set("bundle_id", app.bundle_id.as_str())
-                    .set("pid", app.pid)
+                    .set("pid", app.app_pid())
                     .set("running", exited.is_none())
                     .set("exit", exited)
                     .set("frames", app.frames())
@@ -828,7 +828,21 @@ impl Daemon {
         store::copy_tree(&bundle, &dest, &|_| false).map_err(ApiError::internal)?;
         let installed = read_app(&dest)?;
         let mut out = app_json(&installed).set("installed", true);
-        if self.device_kind(id)?.0 == "profile"
+        let (kind, record) = self.device_kind(id)?;
+        if kind != "profile" && self.paths.zygote().is_some() {
+            // build the app's fork-server template now, so its first launch is warm
+            let dir = self.paths.device(id);
+            let _ = self.sim_start(
+                id,
+                &record,
+                &installed,
+                &dir.join("run"),
+                &dir.join("logs").join("prewarm.log"),
+                0,
+                true,
+            );
+        }
+        if kind == "profile"
             && let Some((problem, hint)) = profile_diagnosis(&installed)
         {
             out = out.set(
@@ -922,6 +936,88 @@ impl Daemon {
             .map(|a| a.bundle_id.clone())
     }
 
+    /// Start a real-runtime app on this device, or with `prewarm` only build
+    /// its fork-server template (the same settings, so the same template).
+    #[allow(clippy::too_many_arguments)]
+    fn sim_start(
+        &self,
+        id: &str,
+        record: &Json,
+        app: &AppInfo,
+        run_dir: &Path,
+        log: &Path,
+        seq: u64,
+        prewarm: bool,
+    ) -> Result<Option<Arc<Instance>>, ApiError> {
+        let dir = self.paths.device(id);
+        let engine_bin = store::engine_bin();
+        let rid = record.str("runtime").unwrap_or("");
+        let rt =
+            runtime::get(&self.paths, rid).ok_or_else(|| ApiError::not_found("runtime gone"))?;
+        runtime::check(&rt).map_err(|e| ApiError::new(409, "runtime_not_ready", e))?;
+        let rdir = self.paths.runtimes().join(rid);
+        let screen = self.screen_of(record);
+        let agent_path = rt.str("agent").map(PathBuf::from);
+        let dtype = self.type_of(record);
+        let device_type = dtype
+            .as_ref()
+            .map(|t| t.dir.clone())
+            .or_else(|| rt.str("device_type").map(PathBuf::from));
+        let type_env: Vec<(String, String)> = dtype
+            .as_ref()
+            .map(|t| {
+                crate::devicetype::agent_env(t)
+                    .into_iter()
+                    .flat_map(|(k, v)| {
+                        [(format!("SIMCTL_CHILD_{k}"), v.clone()), (k.to_string(), v)]
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ring_path = if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
+            PathBuf::from(format!(
+                "/dev/shm/sable-{id}-{seq}-{}.ring",
+                std::process::id()
+            ))
+        } else {
+            run_dir.join("frames.ring")
+        };
+        let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
+            agent: a,
+            device_type: device_type.as_deref(),
+            run_dir,
+            ring_path: ring_path.clone(),
+            width_px: screen.width_px(),
+            height_px: screen.height_px(),
+            scale: screen.scale,
+        });
+        let zygote = self.paths.zygote();
+        let launch = instance::SimLaunch {
+            engine_bin: &engine_bin,
+            root: Path::new(rt.str("root").unwrap_or("")),
+            host_libs: Path::new(rt.str("host_libs").unwrap_or("")),
+            dyld_cache: rt
+                .str("dyld_cache")
+                .filter(|d| !d.is_empty())
+                .map(Path::new),
+            cache: &rdir.join("cache"),
+            home: &dir.join("data"),
+            executable: &app.executable,
+            log,
+            env: type_env,
+            agent,
+            zygote: zygote.as_deref(),
+            launch_root: Some(&self.paths.home),
+        };
+        if prewarm {
+            Instance::prewarm_sim(launch);
+            return Ok(None);
+        }
+        Instance::launch_sim(&app.bundle_id, launch)
+            .map(Some)
+            .map_err(ApiError::internal)
+    }
+
     pub fn launch(&self, id: &str, bundle: &str) -> Result<Json, ApiError> {
         let (kind, record) = self.device_kind(id)?;
         require(&self.caps_for(&record), "launch")?;
@@ -1012,65 +1108,8 @@ impl Daemon {
             )
             .map_err(ApiError::internal)?
         } else {
-            let rid = record.str("runtime").unwrap_or("");
-            let rt = runtime::get(&self.paths, rid)
-                .ok_or_else(|| ApiError::not_found("runtime gone"))?;
-            runtime::check(&rt).map_err(|e| ApiError::new(409, "runtime_not_ready", e))?;
-            let rdir = self.paths.runtimes().join(rid);
-            let screen = self.screen_of(&record);
-            let agent_path = rt.str("agent").map(PathBuf::from);
-            let dtype = self.type_of(&record);
-            let device_type = dtype
-                .as_ref()
-                .map(|t| t.dir.clone())
-                .or_else(|| rt.str("device_type").map(PathBuf::from));
-            let type_env: Vec<(String, String)> = dtype
-                .as_ref()
-                .map(|t| {
-                    crate::devicetype::agent_env(t)
-                        .into_iter()
-                        .flat_map(|(k, v)| {
-                            [(format!("SIMCTL_CHILD_{k}"), v.clone()), (k.to_string(), v)]
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let ring_path = if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
-                PathBuf::from(format!(
-                    "/dev/shm/sable-{id}-{seq}-{}.ring",
-                    std::process::id()
-                ))
-            } else {
-                run_dir.join("frames.ring")
-            };
-            let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
-                agent: a,
-                device_type: device_type.as_deref(),
-                run_dir: &run_dir,
-                ring_path: ring_path.clone(),
-                width_px: screen.width_px(),
-                height_px: screen.height_px(),
-                scale: screen.scale,
-            });
-            Instance::launch_sim(
-                &app.bundle_id,
-                instance::SimLaunch {
-                    engine_bin: &engine_bin,
-                    root: Path::new(rt.str("root").unwrap_or("")),
-                    host_libs: Path::new(rt.str("host_libs").unwrap_or("")),
-                    dyld_cache: rt
-                        .str("dyld_cache")
-                        .filter(|d| !d.is_empty())
-                        .map(Path::new),
-                    cache: &rdir.join("cache"),
-                    home: &dir.join("data"),
-                    executable: &app.executable,
-                    log: &log,
-                    env: type_env,
-                    agent,
-                },
-            )
-            .map_err(ApiError::internal)?
+            self.sim_start(id, &record, &app, &run_dir, &log, seq, false)?
+                .expect("a launch, not a prewarm")
         };
         {
             let mut devices = self.devices.lock().unwrap();
@@ -1105,7 +1144,7 @@ impl Daemon {
         }
         let mut out = Json::obj()
             .set("bundle_id", app.bundle_id.as_str())
-            .set("pid", inst.pid)
+            .set("pid", inst.app_pid())
             .set("backend", inst.backend)
             .set("frames", frames)
             .set("log", log.display().to_string());
