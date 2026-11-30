@@ -1139,7 +1139,11 @@ static void sable_cp_pick(id impl, SEL cmd, id color, id space, BOOL changing) {
     objc_setAssociatedObject(impl, &sable_cp_tracking_key, changing ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     sable_cp_original_pick(impl, cmd, color, space, changing);
     if (began || !changing) {
-        id picker = MSG(id)(impl, sel_registerName("delegateColorPickerViewController"));
+        UIColorPickerViewController *picker = MSG(id)(impl, sel_registerName("delegateColorPickerViewController"));
+        // A color well already shows the starting color. Its first queued
+        // value coalesces with the touch, so it sends valueChanged only for
+        // the chosen swatch.
+        if (began && [picker.delegate isKindOfClass:UIColorWell.class]) return;
         SEL getQueue = sel_registerName("colorQueue");
         id queue = [picker respondsToSelector:getQueue] ? MSG(id)(picker, getQueue) : nil;
         SEL fire = sel_registerName("_updateLinkFired");
