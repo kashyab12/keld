@@ -28,6 +28,7 @@ pub mod dyldcache;
 pub mod helpers;
 pub mod hostlibs;
 pub mod kq;
+pub mod kstats;
 pub mod launchd;
 pub mod loader;
 pub mod mach;
@@ -645,6 +646,13 @@ pub fn main(args: &[String]) -> i32 {
             log(&format!("SABLE_EXIT_AFTER: stopping after {secs}s"));
             exit(124)
         });
+    }
+    if let Some(secs) = std::env::var("SABLE_KSTATS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0 && !template)
+    {
+        kstats::start(secs);
     }
     if let Some(secs) = std::env::var("SABLE_WATCHDOG")
         .ok()
