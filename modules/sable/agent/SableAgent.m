@@ -757,6 +757,43 @@ static CGColorRef sable_matrix_on_white(id value) {
     CGColorSpaceRelease(srgb);
     return col;
 }
+// A standalone glass shape (a floating glass button: a glass backdrop over one
+// SDF element of its own size, not match-animated to another layer, unlike
+// the tab bar's platter) gets the same fill, border and shadow on the
+// backdrop itself. Checked once the backdrop's filters and the element's
+// radius are both set (after the transaction that builds them).
+static void sable_glass_shape(CALayer *shape);
+static const char sable_glass_key = 0;
+static void sable_glass_elements(CALayer *l, int depth, NSMutableArray *out) {
+    for (CALayer *c in l.sublayers) {
+        if ([c isKindOfClass:objc_getClass("CASDFElementLayer")]) [out addObject:c];
+        else if (depth < 3) sable_glass_elements(c, depth + 1, out);
+    }
+}
+static void sable_glass_check_backdrop(CALayer *backdrop) {
+    if (!backdrop || !objc_getAssociatedObject(backdrop, &sable_glass_key)) return;
+    NSMutableArray *els = [NSMutableArray array];
+    sable_glass_elements(backdrop, 0, els);
+    if (els.count != 1) return;
+    CALayer *e = els[0];
+    if ([e animationForKey:@"match-bounds"]) return; // a shape drawn on its source layer
+    CGSize b = backdrop.bounds.size, s = e.bounds.size;
+    if (s.width <= 0 || fabs(s.width - b.width) > 1 || fabs(s.height - b.height) > 1) return;
+    sable_glass_shape(backdrop);
+    if (e.cornerRadius > 0) backdrop.cornerRadius = MIN(e.cornerRadius, MIN(b.width, b.height) / 2);
+}
+static void sable_glass_check_later(CALayer *l) {
+    __weak CALayer *w = l;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CALayer *x = w;
+        // the backdrop itself, or the backdrop an element sits in
+        for (int i = 0; x && i < 4; i++, x = x.superlayer)
+            if (objc_getAssociatedObject(x, &sable_glass_key)) {
+                sable_glass_check_backdrop(x);
+                return;
+            }
+    });
+}
 static void sable_backdrop_filters(CALayer *l, NSArray *fs) {
     BOOL glass = NO;
     id matrix = nil;
@@ -766,6 +803,10 @@ static void sable_backdrop_filters(CALayer *l, NSArray *fs) {
         if ([t isEqual:@"colorMatrix"] || [t isEqual:@"vibrantColorMatrix"]) matrix = [f valueForKey:@"inputColorMatrix"];
     }
     if ([l respondsToSelector:sel_registerName("setEnabled:")]) MSG(void, BOOL)(l, sel_registerName("setEnabled:"), NO);
+    if (glass) {
+        objc_setAssociatedObject(l, &sable_glass_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        sable_glass_check_later(l);
+    }
     if (!glass && matrix) {
         CGColorRef c = sable_matrix_on_white(matrix);
         l.backgroundColor = c;
@@ -825,6 +866,12 @@ static void sable_glass_fallback(void) {
             if ([key isEqual:@"match-bounds"] && [anim respondsToSelector:sel_registerName("sourceLayer")])
                 sable_glass_shape([(id)anim valueForKey:@"sourceLayer"]);
         }), method_getTypeEncoding(a));
+        Method r = class_getInstanceMethod(CALayer.class, @selector(setCornerRadius:));
+        __block void (*set_radius)(id, SEL, CGFloat) = (void (*)(id, SEL, CGFloat))method_getImplementation(r);
+        class_addMethod(element, @selector(setCornerRadius:), imp_implementationWithBlock(^(CALayer *me, CGFloat radius) {
+            set_radius(me, @selector(setCornerRadius:), radius);
+            sable_glass_check_later(me);
+        }), method_getTypeEncoding(r));
     }
 }
 

@@ -857,7 +857,17 @@ Pixels against the Simulator, with this renderer:
 
 In the tab bar, the selected-item glass lens is drawn but the glass platter
 and the tab items are not yet. (The status bar is drawn since; see "The
-status bar".)
+status bar". The platter and items came with the glass fallback, 0de494d.)
+
+Floating glass buttons (SwiftUI's glass button style, toolbar buttons in a
+floating bar: Hackers' settings and search buttons) are a glass
+`CABackdropLayer` over one `CASDFElementLayer` of its own size that is not
+match-animated to another layer. The glass fallback gives that backdrop the
+same light fill, hairline border and shadow as a glass shape; before, only
+the icon was drawn. Hackers on iPhone 18 Pro against the Simulator (56 pt
+squares around each button; the search button sits over list rows the
+Simulator loaded and the box did not): settings mean abs diff 2.66 → 2.37/255,
+search 13.2 → 12.3/255.
 
 Known issue found while measuring: tapping a tab in SandboxDemo under Sable
 sends UIKit's update sequence into a layout loop on the main thread. It never
