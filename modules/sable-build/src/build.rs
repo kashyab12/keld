@@ -47,20 +47,7 @@ pub struct Request {
 /// The built-in sable-profile runtime runs only apps written against Sable's
 /// UIKit subset, never an app built from an Xcode project or package.
 pub fn runtime_for(paths: &Paths, sdk_id: &str) -> Option<String> {
-    let want = sdk_id.split('-').nth(1).unwrap_or("");
-    let key = |v: &str| -> Vec<u32> { v.split('.').map(|x| x.parse().unwrap_or(0)).collect() };
-    let real: Vec<Json> = sabled::runtime::list(paths)
-        .into_iter()
-        .filter(|r| r.str("kind") != Some("profile") && r.bool("ready") == Some(true))
-        .collect();
-    let pick = real
-        .iter()
-        .find(|r| r.str("version") == Some(want))
-        .or_else(|| {
-            real.iter()
-                .max_by_key(|r| key(r.str("version").unwrap_or("")))
-        })?;
-    pick.str("version").map(str::to_string)
+    sabled::runtime::ios_for_sdk(paths, sdk_id)
 }
 
 #[derive(Clone, Debug)]
@@ -317,11 +304,36 @@ pub fn build(paths: &Paths, req: &Request) -> Result<Product, ApiError> {
     ));
     // The SDK's Swift modules, compiled once per SDK and compiler.
     crate::prebuild::ensure(&sdk, &tc, &module_cache(paths, &sdk, &tc), &log)?;
-    let mut product = match &input {
-        Input::Package(dir) => spm::build_package_app(paths, req, &log, &sdk, &tc, dir)?,
-        _ => build_xcode(paths, req, &log, &sdk, &tc, &input)?,
+    // Nothing changed since the last successful build: its product stands.
+    let stamp = derived_dir(paths, req, input.path()).join("sable-up-to-date.json");
+    let fingerprint = fingerprint(req, &input, &sdk, &tc);
+    let unchanged = (!req.clean)
+        .then(|| fsutil::read_text(&stamp).ok())
+        .flatten()
+        .and_then(|t| Json::parse(&t).ok())
+        .filter(|j| j.str("fingerprint") == Some(fingerprint.as_str()))
+        .and_then(|j| j.get("product").and_then(Product::from_json))
+        .filter(|p| p.app.join("Info.plist").is_file());
+    let mut product = match unchanged {
+        Some(p) => {
+            log.step(
+                "up to date: no project, source or resource file changed since the last build",
+            );
+            p
+        }
+        None => {
+            let mut p = match &input {
+                Input::Package(dir) => spm::build_package_app(paths, req, &log, &sdk, &tc, dir)?,
+                _ => build_xcode(paths, req, &log, &sdk, &tc, &input)?,
+            };
+            p.warnings.splice(0..0, warnings);
+            let record = Json::obj()
+                .set("fingerprint", fingerprint.as_str())
+                .set("product", p.json());
+            fsutil::write(&stamp, record.pretty() + "\n")?;
+            p
+        }
     };
-    product.warnings.splice(0..0, warnings);
     if let Some(out) = &req.output {
         let out = fsutil::absolute(out);
         fsutil::mkdirs(&out)?;
@@ -332,6 +344,130 @@ pub fn build(paths: &Paths, req: &Request) -> Result<Product, ApiError> {
     }
     product.seconds = start.elapsed().as_secs_f64();
     Ok(product)
+}
+
+/// Every file a build of `path` can depend on (path, size, modification
+/// time), from the repository's top or the project's folder; build output,
+/// VCS data and per-user Xcode state are left out. None past 50,000 files.
+pub fn tree_snapshot(path: &Path) -> Option<String> {
+    let start =
+        if path.is_dir() && !matches!(fsutil::ext(path).as_str(), "xcodeproj" | "xcworkspace") {
+            path.to_path_buf()
+        } else {
+            path.parent().map(Path::to_path_buf).unwrap_or_default()
+        };
+    // The repository's top (local packages often sit beside the project), else the project's folder.
+    let root = start
+        .ancestors()
+        .find(|a| a.join(".git").exists())
+        .map(Path::to_path_buf)
+        .unwrap_or(start);
+    // Past this many files the walk costs more than it saves: always build.
+    const LIMIT: usize = 50_000;
+    fn walk(dir: &Path, out: &mut String, n: &mut usize) {
+        if *n > LIMIT {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if matches!(
+                name.as_str(),
+                ".git"
+                    | ".svn"
+                    | ".hg"
+                    | "build"
+                    | "DerivedData"
+                    | ".build"
+                    | "xcuserdata"
+                    | ".swiftpm"
+                    | ".DS_Store"
+            ) || name.ends_with(".xcuserstate")
+            {
+                continue;
+            }
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            *n += 1;
+            if m.is_dir() {
+                walk(&e.path(), out, n);
+            } else {
+                out.push_str(&format!(
+                    "{}|{}|{:?}\n",
+                    e.path().display(),
+                    m.len(),
+                    m.modified().ok()
+                ));
+            }
+        }
+    }
+    let mut text = String::new();
+    let mut n = 0;
+    walk(&root, &mut text, &mut n);
+    (n <= LIMIT).then_some(text)
+}
+
+/// What a build depends on, hashed: every file under the project's root
+/// (path, size, modification time; build output, VCS and per-user Xcode
+/// state left out), local Swift packages, the SDK, the compiler, this sable,
+/// and the request. Equal fingerprints mean the last product is current.
+fn fingerprint(req: &Request, input: &Input, sdk: &Sdk, tc: &Toolchain) -> String {
+    let path = input.path();
+    let mut text = format!(
+        "{}\n{:?} {:?} {:?} {:?} {:?} {}\n{} {}\n{} {:?}\n",
+        path.display(),
+        req.scheme,
+        req.target,
+        req.configuration,
+        req.sdk,
+        req.jobs,
+        req.skip_scripts,
+        sdk.id,
+        tc.swift_version,
+        sabled::store::VERSION,
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| std::fs::metadata(e).ok())
+            .and_then(|m| m.modified().ok()),
+    );
+    match tree_snapshot(path) {
+        Some(t) => text.push_str(&t),
+        None => return format!("unbounded-{:?}", std::time::SystemTime::now()),
+    }
+    crate::sha::hex(&crate::sha::sha256(text.as_bytes()))
+}
+
+impl Product {
+    /// The product recorded by `json()`.
+    pub fn from_json(j: &Json) -> Option<Product> {
+        Some(Product {
+            app: PathBuf::from(j.str("app")?),
+            bundle_id: j.str("bundle_id")?.to_string(),
+            name: j.str("name")?.to_string(),
+            input: j.str("input").unwrap_or("").to_string(),
+            project: PathBuf::from(j.str("project").unwrap_or("")),
+            scheme: j.str("scheme").map(str::to_string),
+            target: j.str("target").unwrap_or("").to_string(),
+            configuration: j.str("configuration").unwrap_or("").to_string(),
+            sdk: j.str("sdk").unwrap_or("").to_string(),
+            seconds: 0.0,
+            warnings: j
+                .get("warnings")
+                .map(|w| {
+                    w.as_array()
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            derived_data: PathBuf::from(j.str("derived_data").unwrap_or("")),
+        })
+    }
 }
 
 /// Build a project sable build generated itself (SwiftPM apps, source folders).

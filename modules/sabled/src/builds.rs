@@ -16,6 +16,8 @@ use std::time::Duration;
 pub struct Job {
     pub id: String,
     pub path: String,
+    /// Unix milliseconds when the job started (the viewer follows the newest).
+    pub started: u64,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -56,6 +58,7 @@ impl Job {
         Json::obj()
             .set("id", self.id.as_str())
             .set("path", self.path.as_str())
+            .set("started", self.started as f64)
             .set("state", s.phase)
             .set("log_lines", s.log.len())
             .set("product", s.product.clone())
@@ -170,6 +173,10 @@ pub fn start(d: &Arc<Daemon>, body: &Json) -> Result<Json, ApiError> {
     let job = Arc::new(Job {
         id: id.clone(),
         path: path.clone(),
+        started: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
         state: Mutex::new(State {
             phase: "building",
             ..Default::default()
@@ -249,7 +256,21 @@ fn work(d: &Arc<Daemon>, job: &Job, args: &[String], run: bool, phone: Option<&s
             "installing and launching on {}",
             phone.unwrap_or("a phone")
         ));
-        match d.run(std::path::Path::new(&app), phone, None) {
+        // No phone named: one on the imported iOS runtime of the build's SDK.
+        let ios = phone
+            .is_none()
+            .then(|| {
+                v.str("sdk")
+                    .and_then(|s| crate::runtime::ios_for_sdk(&d.paths, s))
+            })
+            .flatten();
+        match d.run_on(
+            std::path::Path::new(&app),
+            phone,
+            None,
+            None,
+            ios.as_deref(),
+        ) {
             Ok(r) => {
                 job.push(format!(
                     "{} is running on {}",
