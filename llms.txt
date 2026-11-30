@@ -22,6 +22,7 @@ Install: `curl -fsSL https://raw.githubusercontent.com/kashyab12/keld/main/scrip
 ## Engine
 
 - [Real iOS runtime](docs/real-runtime.md): Apple's simulator runtime on Linux arm64, status and milestones
+- [Host libraries](docs/libsystem.md): Sable's own libsystem_kernel/platform/pthread, so no macOS files are needed; inventory and ABI notes
 - [FirstFrame](docs/firstframe.md): the UI profile, frame ring and input FIFO
 - [Native ARM64](docs/native-arm.md): direct execution on arm64 hosts
 - [README](README.md)

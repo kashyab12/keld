@@ -1,0 +1,44 @@
+main: main=1 qos-main=0x15 qos-self=0x15 conforming=1
+sched: min=15 max=47
+schedparam: policy=1 priority=31
+attr: stack=524288 guard=16384 detach=1 inherit=1 scope=1 qos=0x0 relpri=0
+attr-errors: small=22 odd=22 scope-process=45
+thread: main=0 qos=0x15 stack=536576
+join: 0 ret=42 self-join=11
+attr-qos: 0x11 -3
+thread: main=0 qos=0x11 stack=1060864
+name: probe.named long=-1
+name: probe.named long=-1
+keys: consecutive=1
+tsd: dtor-calls=1 delete=0 delete-again=22
+once: 1
+mutex: default-type=0 lock=0 trylock=16 unlock=0 unlock-again=0
+errorcheck: lock=0 relock=11 unlock=0 unlock-again=1
+recursive: 0 0 0 / 0 0 0 / again=1 destroy=0
+destroy-locked: 16
+garbage-mutex: 22
+cond: relative=60 past=60 signal=0 broadcast=0
+rwlock: 0 11 11 11 0 / 0 0 16 0 0
+unfair: trylock-held=0 trylock-free=1
+atomic: add=8 inc=9 dec=8 and=0 or=1 xor=2 orig=2 cas=0,0 add64=1099511627781
+testandset: 0 0 1 bytes=80 40 clear=1
+queue: 2 1 empty=1
+spinlock: 1 0
+setjmp: last=7 jumps=3 sig=3
+string: pattern=abcdabcdabc strlcpy=17 strlcat=10 (longer XYZ) cmp=1,0 memcmp=1
+memccpy: hel 3 fls=0,8,41 ffs=5
+memmove: 1234534567 strstr=in haystack strchr=/b/c
+errno: open=0 2 after-success=2 fcntl=0,0,1
+close-bad: -1 9
+pipe: 0 distinct=1
+pipe-io: x
+mach: page=16384 kpage=16384 shift=14 task=1 strings=(os/kern) invalid argument|(ipc/send) invalid destination port|(ipc/mig) bad request message ID
+port: 0 0 receive=1 destroy=0
+vm: 0 aligned=1 dealloc=0
+semaphore: 0 49 destroy=0
+time: monotonic=1 continuous>=abs=1
+threadid: 0 nonzero=1 port=1
+dispatch-utility: qos=0x11 main=0
+dispatch-default: qos=0x15
+dispatch-sync: main=1 qos=0x15
+main-queue: main=1 qos=0x15

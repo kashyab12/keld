@@ -768,19 +768,17 @@ fn runtime_import_copies_only_what_sable_needs() {
         "duplicate import is a conflict"
     );
     assert!(run(&["runtime", "rm", "ios-99.0-99a1"]).status.success());
-    // Acceptance is recorded once and covers later imports.
-    let later = run(&[
-        "runtime",
-        "import",
-        simruntime.to_str().unwrap(),
-        "--host-libs",
-        libs.to_str().unwrap(),
-    ]);
+    // Acceptance is recorded once and covers later imports. Without
+    // --host-libs the runtime uses Sable's own host libraries.
+    let later = run(&["runtime", "import", simruntime.to_str().unwrap(), "--json"]);
     assert!(
         later.status.success(),
         "{}",
         String::from_utf8_lossy(&later.stderr)
     );
+    let v = Json::parse(&String::from_utf8_lossy(&later.stdout)).unwrap();
+    assert_eq!(v.bool("ready"), Some(true), "{}", v.pretty());
+    assert_eq!(v.str("libsystem"), Some("sable"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

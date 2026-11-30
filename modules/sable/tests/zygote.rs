@@ -12,10 +12,11 @@
 //!
 //! Inputs come from scripts/real-runtime.sh (Apple's files never enter the
 //! repository): SABLE_SIM_ROOT, SABLE_SIM_FIXTURES (foundation_tool,
-//! runloop_tool, identity_tool), SABLE_SIM_HOST_LIBS, and for the apps
+//! runloop_tool, identity_tool), and for the apps
 //! SABLE_SIM_APPS (UIKitTemplate.app, SandboxDemo.app), SABLE_SIM_AGENT
 //! (libSableAgent.dylib) and SABLE_SIM_DEVICE_TYPE. Without them the tests
 //! skip, unless SABLE_REQUIRE_SIM=1; SABLE_SIM_NO_APPS=1 skips the apps.
+//! The host libraries are Sable's own unless SABLE_SIM_HOST_LIBS names others.
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 
 use std::collections::HashSet;
@@ -111,11 +112,8 @@ fn run(mut c: Command, secs: u64) -> (Option<i32>, String, String) {
 
 #[test]
 fn tools_through_the_zygote_print_what_the_real_simulator_printed() {
-    let (Some(root), Some(bins), Some(_)) = (
-        env_path("SABLE_SIM_ROOT"),
-        env_path("SABLE_SIM_FIXTURES"),
-        env_path("SABLE_SIM_HOST_LIBS"),
-    ) else {
+    let (Some(root), Some(bins)) = (env_path("SABLE_SIM_ROOT"), env_path("SABLE_SIM_FIXTURES"))
+    else {
         return require("the simulator runtime and fixtures");
     };
     let expected_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/sim");
@@ -149,11 +147,8 @@ fn values(out: &str) -> std::collections::HashMap<String, String> {
 
 #[test]
 fn forked_launches_are_their_own_processes() {
-    let (Some(root), Some(bins), Some(_)) = (
-        env_path("SABLE_SIM_ROOT"),
-        env_path("SABLE_SIM_FIXTURES"),
-        env_path("SABLE_SIM_HOST_LIBS"),
-    ) else {
+    let (Some(root), Some(bins)) = (env_path("SABLE_SIM_ROOT"), env_path("SABLE_SIM_FIXTURES"))
+    else {
         return require("the simulator runtime and fixtures");
     };
     let tool = bins.join("identity_tool");
@@ -244,12 +239,11 @@ fn apps_render_the_same_first_frame_through_the_zygote() {
         eprintln!("skipping: scripts/real-runtime.sh --no-apps");
         return;
     }
-    let (Some(root), Some(apps), Some(agent), Some(device_type), Some(_)) = (
+    let (Some(root), Some(apps), Some(agent), Some(device_type)) = (
         env_path("SABLE_SIM_ROOT"),
         env_path("SABLE_SIM_APPS"),
         env_path("SABLE_SIM_AGENT"),
         env_path("SABLE_SIM_DEVICE_TYPE"),
-        env_path("SABLE_SIM_HOST_LIBS"),
     ) else {
         return require("the simulator runtime, apps and agent");
     };

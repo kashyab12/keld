@@ -87,10 +87,10 @@ Apple's iOS runtime, imported from your own Xcode, and run on Linux arm64.
 sable runtime import "/path/to/iOS 27.2.simruntime" --reference --accept-apple-license
 
 # On Linux arm64: bring the runtime (or a .xip that bundles one), the agent
-# built on a Mac (scripts/build-sim-agent.sh), a device type and the three
-# host libraries (libsystem_kernel/platform/pthread from a Mac's
-# /usr/lib/system).
-sable runtime import "/sim/iOS 27.2.simruntime" --host-libs /sim/hostlib \
+# built on a Mac (scripts/build-sim-agent.sh) and a device type. Nothing from
+# macOS itself: the three host libraries a simulator process loads from a
+# Mac's /usr/lib/system are Sable's own (libsystem.md).
+sable runtime import "/sim/iOS 27.2.simruntime" \
   --agent /sim/libSableAgent.dylib --device-type "/sim/iPhone 18 Pro.simdevicetype" --accept-apple-license
 
 sable devicetype ls                                    # iPhones and iPads from your Xcode
@@ -98,3 +98,6 @@ sable device create ios --type 'iPhone 17 Pro' --runtime 'iOS 27.2'   # --scale 
 sable run MyApp.app -d ios                             # first launch: 6-25 s to the first frame
 sable tap 200 400 -d ios; sable type "hello" -d ios; sable swipe 200 600 200 200 -d ios
 ```
+
+`--host-libs DIR` makes a runtime use other host libraries than Sable's own
+([libsystem.md](libsystem.md)), to compare.
