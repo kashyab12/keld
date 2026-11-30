@@ -79,7 +79,7 @@ index 89e38c9a064c5578b3acf60f628f28fe3251974c..3bb03cbebcd52e62576b91bf0db9de4d
 -        return bom.addBlock(header.data)
 +        return insertPages(into: &bom, slots: slots, blockSize: 4096, inlineKeys: false)
      }
- 
+
 -    /// Inserts a tree whose leaf entries carry an inline u32 key (the
 -    /// `isPathInternal = true` form). The leaf still stores `(valueBlockID,
 -    /// keyValue)` per entry, but `keyValue` is an inline u32 (typically a
@@ -101,7 +101,7 @@ index 89e38c9a064c5578b3acf60f628f28fe3251974c..3bb03cbebcd52e62576b91bf0db9de4d
          }
 +        return insertPages(into: &bom, slots: slots, blockSize: blockSize, inlineKeys: true)
 +    }
- 
+
 -        // Leaf node block, padded to blockSize.
 -        var leaf = ByteWriter()
 -        leaf.writeBE(UInt16(1))                     // isLeaf
@@ -162,7 +162,7 @@ index 89e38c9a064c5578b3acf60f628f28fe3251974c..3bb03cbebcd52e62576b91bf0db9de4d
 +            level = parents
 +            isLeaf = false
 +        } while !level.isEmpty
- 
+
 -        // Tree header block (29 bytes including 8 trailing reserved).
          var header = ByteWriter()
          header.writeBE(treeMagic)
@@ -179,7 +179,7 @@ index 89e38c9a064c5578b3acf60f628f28fe3251974c..3bb03cbebcd52e62576b91bf0db9de4d
 +        header.writeZeros(8)
          return bom.addBlock(header.data)
      }
- 
+
 diff --git a/Sources/AssetKit/BOM/BOMWriter.swift b/Sources/AssetKit/BOM/BOMWriter.swift
 index 1c0d3c4d0831f8af1d1ab15e18c2a6fced38e452..d27a9a5c1c9ab9294e7c41c3361a42de86e13483 100644
 --- a/Sources/AssetKit/BOM/BOMWriter.swift
@@ -187,7 +187,7 @@ index 1c0d3c4d0831f8af1d1ab15e18c2a6fced38e452..d27a9a5c1c9ab9294e7c41c3361a42de
 @@ -29,6 +29,8 @@ struct BOMWriter {
          blocks.append(Block(data: Data()))
      }
- 
+
 +    var nextBlockID: UInt32 { UInt32(blocks.count) }
 +
      @discardableResult
@@ -200,7 +200,7 @@ index 8efc52975252dd05aa280401e9c8d6c019a9f11a..fed656f8d47e951c6bf7e8ded32a9cec
 @@ -75,6 +75,91 @@ struct BOMWriterTests {
          #expect(count == 3)
      }
- 
+
 +    @Test("Block-key trees at 4096-byte page boundaries", arguments: [0, 1, 509, 510, 511, 1531])
 +    func blockKeyPages(count: Int) throws {
 +        var bom = BOMWriter()
