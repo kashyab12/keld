@@ -21,6 +21,10 @@ const X3: u8 = 3;
 const X4: u8 = 4;
 
 fn vlane(n: u32, byte: u32) -> Mem {
+    assert!(
+        !vreg_resident(),
+        "xjit: direct State V lane access in a V-register-resident instruction"
+    );
     Mem::base(RBP, OFF_V + 16 * n as i32 + byte as i32)
 }
 
@@ -117,7 +121,7 @@ impl Tr<'_> {
                 }
                 t.a.sse(P66, &[0xef], X0, Rm::Reg(X0));
                 t.a.sse_w(pf, &[0x2a], X0, Rm::Reg(RAX));
-                t.a.movdqu_store(vreg(d), X0);
+                t.vstore(d, X0, true);
                 j
             });
             return true;
@@ -138,10 +142,12 @@ impl Tr<'_> {
         self.with_slow(|t| {
             // ECX = sign and high bits of the input
             if double {
-                t.a.mov_rm(true, RCX, vreg(n));
+                t.vload_lo(X1, n);
+                t.a.movq_rx(RCX, X1);
                 t.a.shift_ri(Shift::Shr, true, RCX, 32);
             } else {
-                t.a.mov_rm(false, RCX, vreg(n));
+                t.vload_lo(X1, n);
+                t.a.movd_rx(RCX, X1);
             }
             let mut j = vec![];
             if unsigned {
@@ -169,7 +175,7 @@ impl Tr<'_> {
             t.a.alu_ri(Alu::Cmp, false, RCX, lim as i32);
             j.push(t.a.jcc32(cc::AE));
             if rmode == 3 {
-                t.a.sse_w(pf, &[0x2c], RAX, Rm::Mem(vreg(n))); // CVTTSx2SI r64
+                t.a.sse_w(pf, &[0x2c], RAX, Rm::Reg(X1)); // CVTTSx2SI r64
             } else {
                 // ROUNDSS/SD to the mode (raises inexact like Arm), then exact
                 let mode = match rmode {
@@ -181,7 +187,7 @@ impl Tr<'_> {
                     P66,
                     &[0x3a, if double { 0x0b } else { 0x0a }],
                     X0,
-                    Rm::Mem(vreg(n)),
+                    Rm::Reg(X1),
                     mode,
                 );
                 t.a.sse_w(pf, &[0x2c], RAX, Rm::Reg(X0));
@@ -215,10 +221,12 @@ impl Tr<'_> {
         };
         self.with_slow(|t| {
             if double {
-                t.a.mov_rm(true, RCX, vreg(n));
+                t.vload_lo(X1, n);
+                t.a.movq_rx(RCX, X1);
                 t.a.shift_ri(Shift::Shr, true, RCX, 32);
             } else {
-                t.a.mov_rm(false, RCX, vreg(n));
+                t.vload_lo(X1, n);
+                t.a.movd_rx(RCX, X1);
             }
             t.a.alu_ri(Alu::And, false, RCX, 0x7fff_ffff);
             t.a.alu_ri(Alu::Cmp, false, RCX, lim as i32);
@@ -256,7 +264,7 @@ impl Tr<'_> {
             t.a.sse(pf, &[op], X2, Rm::Reg(X1));
             t.a.sse(pf, &[op], X1, Rm::Reg(X0));
             t.a.sse(P66, &[if max { 0xdb } else { 0xeb }], X2, Rm::Reg(X1));
-            t.a.movdqu_store(vreg(d), X2);
+            t.vstore(d, X2, true);
             vec![j]
         });
         true
@@ -293,7 +301,7 @@ impl Tr<'_> {
             }
             t.a.sse(pf, &[0x58], X0, Rm::Reg(X1));
             let j = t.nan_check_scalar(X0, double);
-            t.a.movdqu_store(vreg(d), X0);
+            t.vstore(d, X0, true);
             vec![j]
         });
         true
@@ -376,12 +384,12 @@ impl Tr<'_> {
             Self::lanes(double, q)
         };
         self.with_slow(|t| {
+            t.vload(X2, m);
             if double {
-                t.a.movq_load(X2, vlane(m, h * 8));
-                t.a.sse(P66, &[0x6c], X2, Rm::Reg(X2)); // PUNPCKLQDQ
+                // PUNPCKLQDQ / PUNPCKHQDQ: element h in both halves
+                t.a.sse(P66, &[if h == 0 { 0x6c } else { 0x6d }], X2, Rm::Reg(X2));
             } else {
-                t.a.movd_load(X2, vlane(m, (h << 1 | l) * 4));
-                t.a.sse_imm(P66, &[0x70], X2, Rm::Reg(X2), 0);
+                t.a.sse_imm(P66, &[0x70], X2, Rm::Reg(X2), ((h << 1 | l) * 0x55) as u8); // PSHUFD
             }
             if !scalar && !q {
                 // unused upper lanes must not compute (0 x inf would raise IOC)
@@ -423,7 +431,7 @@ impl Tr<'_> {
                 ]
             };
             if scalar {
-                t.a.movdqu_store(vreg(d), X0);
+                t.vstore(d, X0, true);
             } else {
                 t.vstore(d, X0, q);
             }

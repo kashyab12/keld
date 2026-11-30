@@ -720,6 +720,7 @@ mod runtime {
             else {
                 return false;
             };
+
             let fixed: &[(u8, u8)] = if self.opts.identity {
                 &translate::MAP_ID
             } else {
