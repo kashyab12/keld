@@ -64,7 +64,22 @@ pub struct Frame {
 struct Progress {
     frames: u64,
     exited: Option<String>,
+    /// Bumped on every touch event (for overlays that follow fingers).
+    touch_seq: u64,
 }
+
+/// Fingers as Sable sent them, for drawing touches (screen points).
+#[derive(Default)]
+struct Touches {
+    active: Vec<(f64, f64)>,
+    /// The last gesture: its final points and path.
+    last: Vec<(f64, f64)>,
+    trail: Vec<(f64, f64)>,
+    ended: Option<Instant>,
+}
+
+/// How long a lifted finger's circle fades out in live video.
+const TOUCH_FADE: Duration = Duration::from_millis(300);
 
 pub struct Instance {
     pub bundle_id: String,
@@ -85,6 +100,11 @@ pub struct Instance {
     events: Mutex<u64>,
     /// Set when sabled stops the app (terminate, relaunch, shutdown).
     stopping: std::sync::atomic::AtomicBool,
+    touches: Mutex<Touches>,
+    /// Set when the app last used the CPU without presenting frames.
+    pub warning: Mutex<Option<String>>,
+    /// Input calls in a row that presented no frame (real runtime).
+    pub quiet_actions: std::sync::atomic::AtomicU32,
 }
 
 /// An open frame ring and its geometry (ui::FrameRing's header).
@@ -126,6 +146,8 @@ pub struct SimLaunch<'a> {
     pub engine_bin: &'a Path,
     pub root: &'a Path,
     pub host_libs: &'a Path,
+    /// the Mac-built dyld shared cache (runtimes that ship none)
+    pub dyld_cache: Option<&'a Path>,
     pub cache: &'a Path,
     pub home: &'a Path,
     pub executable: &'a Path,
@@ -214,6 +236,9 @@ impl Instance {
             changed: Condvar::new(),
             events: Mutex::new(0),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            touches: Mutex::new(Touches::default()),
+            warning: Mutex::new(None),
+            quiet_actions: std::sync::atomic::AtomicU32::new(0),
         });
         let sentinel = match &notify {
             Some(n) => Some(n.try_clone().map_err(|e| e.to_string())?),
@@ -325,9 +350,16 @@ impl Instance {
             ch = Some(c);
         }
         cmd.arg(s.executable)
-            .env("SABLE_SIM_HOST_LIBS", s.host_libs)
             .env("SABLE_SIM_CACHE", s.cache)
             .env("SABLE_SIM_HOME", s.home);
+        if !s.host_libs.as_os_str().is_empty() {
+            cmd.env("SABLE_SIM_HOST_LIBS", s.host_libs);
+        } else {
+            cmd.env_remove("SABLE_SIM_HOST_LIBS");
+        }
+        if let Some(d) = s.dyld_cache {
+            cmd.env("SABLE_SIM_DYLD_CACHE", d);
+        }
         for (k, v) in &s.env {
             cmd.env(k, v);
         }
@@ -492,6 +524,129 @@ impl Instance {
         Err("frame ring kept changing while reading".into())
     }
 
+    /// Track a touch line (ours: "touch" with phase and x/y or touches).
+    fn note_touch(&self, line: &str) {
+        let Ok(v) = crate::json::Json::parse(line) else {
+            return;
+        };
+        if v.str("type") != Some("touch") {
+            return;
+        }
+        let points: Vec<(f64, f64)> = match (v.get("touches"), v.num("x"), v.num("y")) {
+            (Some(t), _, _) => t
+                .as_array()
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        p.as_array().first()?.as_f64()?,
+                        p.as_array().get(1)?.as_f64()?,
+                    ))
+                })
+                .collect(),
+            (None, Some(x), Some(y)) => vec![(x, y)],
+            _ => return,
+        };
+        let mut t = self.touches.lock().unwrap();
+        match v.str("phase") {
+            Some("began") => {
+                t.trail.clear();
+                t.active = points.clone();
+                t.ended = None;
+            }
+            Some("moved") => t.active = points.clone(),
+            _ => {
+                t.active.clear();
+                t.ended = Some(Instant::now());
+            }
+        }
+        if t.trail.len() < 400 {
+            t.trail.push(points[0]);
+        }
+        t.last = points;
+        drop(t);
+        let mut p = self.progress.lock().unwrap();
+        p.touch_seq += 1;
+        self.changed.notify_all();
+    }
+
+    /// Fingers to draw in live video now: down ones, and lifted ones fading.
+    pub fn live_touches(&self) -> Vec<crate::frame::Touch> {
+        let t = self.touches.lock().unwrap();
+        if !t.active.is_empty() {
+            return t
+                .active
+                .iter()
+                .map(|&(x, y)| crate::frame::Touch { x, y, alpha: 1.0 })
+                .collect();
+        }
+        match t.ended {
+            Some(e) if e.elapsed() < TOUCH_FADE => {
+                let a = 1.0 - e.elapsed().as_secs_f64() / TOUCH_FADE.as_secs_f64();
+                t.last
+                    .iter()
+                    .map(|&(x, y)| crate::frame::Touch { x, y, alpha: a })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The most recent gesture, for a still screenshot: where its fingers
+    /// ended, plus a faint trail for drags.
+    /// CPU time the app's process has used so far (Linux), in seconds.
+    pub fn cpu_seconds(&self) -> Option<f64> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid)).ok()?;
+        // fields after the parenthesised command: state is field 3, utime 14, stime 15
+        let rest = stat.rsplit_once(')')?.1;
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let ticks: f64 = f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?;
+        Some(ticks / 100.0)
+    }
+
+    pub fn recent_touches(&self) -> Vec<crate::frame::Touch> {
+        let t = self.touches.lock().unwrap();
+        let mut v: Vec<crate::frame::Touch> = Vec::new();
+        if t.trail.len() > 2 {
+            let step = (t.trail.len() / 24).max(1);
+            v.extend(
+                t.trail
+                    .iter()
+                    .step_by(step)
+                    .map(|&(x, y)| crate::frame::Touch { x, y, alpha: 0.25 }),
+            );
+        }
+        let now: &Vec<(f64, f64)> = if t.active.is_empty() {
+            &t.last
+        } else {
+            &t.active
+        };
+        v.extend(
+            now.iter()
+                .map(|&(x, y)| crate::frame::Touch { x, y, alpha: 1.0 }),
+        );
+        v
+    }
+
+    /// Whether a lifted finger is still fading (live video keeps drawing).
+    pub fn touches_animating(&self) -> bool {
+        let t = self.touches.lock().unwrap();
+        !t.active.is_empty() || t.ended.is_some_and(|e| e.elapsed() < TOUCH_FADE)
+    }
+
+    /// Wait until a new frame or touch event, or `timeout`. Returns (frames, touch_seq).
+    pub fn wait_change(&self, frames: u64, touch_seq: u64, timeout: Duration) -> (u64, u64) {
+        let deadline = Instant::now() + timeout;
+        let mut p = self.progress.lock().unwrap();
+        while p.frames <= frames && p.touch_seq <= touch_seq && p.exited.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            p = self.changed.wait_timeout(p, deadline - now).unwrap().0;
+        }
+        (p.frames, p.touch_seq)
+    }
+
     /// Send JSON-lines input events.
     pub fn send_events(&self, lines: &[String]) -> Result<(), String> {
         let input = self
@@ -507,6 +662,10 @@ impl Instance {
             f.write_all(b"\n").map_err(|e| e.to_string())?;
         }
         *self.events.lock().unwrap() += lines.len() as u64;
+        drop(f);
+        for line in lines {
+            self.note_touch(line);
+        }
         Ok(())
     }
 
@@ -558,8 +717,118 @@ fn describe_status(status: std::process::ExitStatus) -> String {
 }
 
 /// Last non-empty lines of a log, for error messages.
+/// Engine lines that say a call is missing, repeated often and rarely the cause.
+pub fn is_engine_noise(line: &str) -> bool {
+    line.starts_with("[sable ")
+        && (line.contains("unimplemented mach") || line.contains("unimplemented MIG"))
+        || line.contains("IOSurface not available")
+}
+
+/// Why an app stopped, from its latest launch's log: the lines that name a
+/// failure (a Swift fatal error, an uncaught exception, an assertion, a
+/// signal) first, then the last lines, without engine noise.
+pub fn log_diagnosis(path: &Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let launch = text
+        .rfind("[sabled] launch")
+        .map_or(&text[..], |i| &text[i..]);
+    let lines: Vec<&str> = launch
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !is_engine_noise(l))
+        .collect();
+    // register dumps, stack frames and object descriptions say little on their own
+    let detail = |l: &str| {
+        let t = l.trim_start();
+        l.starts_with(char::is_whitespace)
+            || t.starts_with("frame 0x")
+            || (t.starts_with('x') && t.contains("=0x"))
+            || t == "{"
+            || t == "}"
+            || t.starts_with("[sable-agent]")
+    };
+    let app_line = |l: &str| !l.starts_with('[') && !detail(l);
+    const KEYS: &[&str] = &[
+        "fatal error",
+        "terminating app",
+        "uncaught exception",
+        "assertion failed",
+        "precondition failed",
+        "abort",
+        "error:",
+        "exception",
+        "signal ",
+        "library not loaded",
+    ];
+    let is_key = |l: &str| {
+        let low = l.to_ascii_lowercase();
+        !l.starts_with("[sabled]") && !detail(l) && KEYS.iter().any(|k| low.contains(k))
+    };
+    let mut what: Vec<&str> = Vec::new();
+    if let Some(first) = lines.iter().position(|l| is_key(l)) {
+        // the app's own lines just before the failure often say why
+        let mut ctx: Vec<&str> = lines[..first]
+            .iter()
+            .rev()
+            .take_while(|l| app_line(l))
+            .take(3)
+            .copied()
+            .collect();
+        ctx.reverse();
+        what.extend(ctx);
+        for l in &lines[first..] {
+            if is_key(l) && !what.contains(l) {
+                what.push(l);
+            }
+        }
+    }
+    let what = &what[..what.len().min(6)];
+    let plain: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !detail(l) && !what.contains(l))
+        .collect();
+    let tail = &plain[plain.len().saturating_sub(3)..];
+    let mut out = String::new();
+    if !what.is_empty() {
+        out.push_str("What failed:\n");
+        out.push_str(&what.join("\n"));
+        if !tail.is_empty() {
+            out.push_str("\nLast lines:\n");
+        }
+    }
+    out.push_str(&tail.join("\n"));
+    out
+}
+
 pub fn log_tail(path: &Path, lines: usize) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+#[cfg(test)]
+mod diagnosis_tests {
+    #[test]
+    fn leads_with_the_app_lines_and_the_failure() {
+        let dir = std::env::temp_dir().join(format!("sable-diag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("app.log");
+        std::fs::write(
+            &log,
+            "[sabled] launch old\nold line\n[sabled] launch dev.x: /a/X (real iOS runtime)\n[sable-agent] loaded at 333 ms\n\
+             forecast: configuration error: ForecastServer is missing from Info.plist\n\
+             X/X.swift:16: Fatal error: ForecastServer is not configured\n\
+             [sable 7] unimplemented mach -11 (_kernelrpc_mach_vm_purgable_control_trap)\n\
+             [sable 7] guest signal 5 code 1 at pc=0x1\nx0=0x1 x1=0x2\n  frame 0x10000397c (X+0x397c)\n[sabled] dev.x exited: exit 133\n",
+        )
+        .unwrap();
+        let d = super::log_diagnosis(&log);
+        assert_eq!(
+            d,
+            "What failed:\nforecast: configuration error: ForecastServer is missing from Info.plist\n\
+             X/X.swift:16: Fatal error: ForecastServer is not configured\n[sable 7] guest signal 5 code 1 at pc=0x1\n\
+             Last lines:\n[sabled] launch dev.x: /a/X (real iOS runtime)\n[sabled] dev.x exited: exit 133"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

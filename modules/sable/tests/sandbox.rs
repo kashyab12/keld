@@ -13,8 +13,7 @@
 //!   ends the process with 159, so each attack runs on its own);
 //! - `sable sim` with Apple's runtime, plain and through the zygote (a
 //!   refused call fails with EPERM and is logged). These need the files from
-//!   scripts/real-runtime.sh: SABLE_SIM_ROOT, SABLE_SIM_HOST_LIBS and
-//!   SABLE_SIM_FIXTURES with `escape_tool` (fixtures/escape.c built with the
+//!   scripts/real-runtime.sh: SABLE_SIM_ROOT and SABLE_SIM_FIXTURES with `escape_tool` (fixtures/escape.c built with the
 //!   iOS Simulator SDK); without them they skip, unless SABLE_REQUIRE_SIM=1.
 //!
 //! Besides each attack's own result, the test checks the side effects: the
@@ -149,8 +148,8 @@ fn sim_inputs() -> Option<(PathBuf, PathBuf)> {
             .filter(|p| p.exists())
     };
     let r = (|| {
+        // SABLE_SIM_HOST_LIBS is optional: Sable has its own libsystem
         let root = get("SABLE_SIM_ROOT")?;
-        get("SABLE_SIM_HOST_LIBS")?;
         let tool = get("SABLE_SIM_FIXTURES")?.join("escape_tool");
         tool.exists().then_some((root, tool))
     })();

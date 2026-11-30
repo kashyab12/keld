@@ -13,9 +13,15 @@
 # Settings (environment):
 #   SABLE_PREFIX=DIR     install prefix (default /usr/local as root, else ~/.local)
 #   SABLE_REF=REF        branch, tag or commit to build (default main)
-#   SABLE_SRC=DIR        build this checkout instead of downloading
+#   SABLE_SRC=DIR        build this checkout instead of downloading (read-only is fine)
+#   CARGO_TARGET_DIR=DIR where to build (default: next to the source, else a temp dir)
 #   SABLE_NO_RUSTUP=1    never install Rust; fail if cargo is missing
 set -eu
+case "${1:-}" in
+  -h|--help) sed -n '2,/^set -eu/p' "$0" 2>/dev/null | sed '$d; s/^# \{0,1\}//' || echo "see the comments at the top of install.sh"; exit 0;;
+  "") ;;
+  *) echo "sable-install: unknown argument $1 (settings are environment variables: run with --help)" >&2; exit 2;;
+esac
 
 say() { printf 'sable-install: %s\n' "$*" >&2; }
 die() { say "error: $*"; exit 1; }
@@ -85,7 +91,16 @@ fi
 
 T1=$(now)
 say "building (about a minute on a recent machine)"
-TARGET=${CARGO_TARGET_DIR:-$SRC/target}
+# Build next to the source, or in a scratch directory when the source is
+# read-only (SABLE_SRC on a shared or mounted tree).
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  TARGET=$CARGO_TARGET_DIR
+elif [ -w "$SRC" ]; then
+  TARGET=$SRC/target
+else
+  [ -n "${WORK:-}" ] || { WORK=$(mktemp -d "${TMPDIR:-/tmp}/sable-install.XXXXXX"); trap 'rm -rf "$WORK"' EXIT; }
+  TARGET=$WORK/target
+fi
 (cd "$SRC" && CARGO_TARGET_DIR="$TARGET" cargo build --release --locked -p sable -q) \
   || die "the build failed (see the output above)"
 T2=$(now)
@@ -108,9 +123,13 @@ install -m 644 "$SRC"/docs/*.md "$PREFIX/share/sable/docs/docs/"
 say "installed in $(( $(now) - T0 ))s (build $(( T2 - T1 ))s): $PREFIX/bin/sable"
 case ":$PATH:" in
   *":$PREFIX/bin:"*) ;;
-  *) say "$PREFIX/bin is not on your PATH. Run this (and add it to your shell profile):"
-     say "  export PATH=\"$PREFIX/bin:\$PATH\""
-     say "next: sable demo"
-     exit 0;;
+  *) if [ "$PREFIX" = "$HOME/.local" ] && grep -qs '\.local/bin' "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.zprofile" 2>/dev/null; then
+       say "new login shells will find sable (your profile adds ~/.local/bin); in this shell run:"
+       say "  export PATH=\"$PREFIX/bin:\$PATH\""
+     else
+       say "$PREFIX/bin is not on your PATH yet. Run this, and add the same line to your shell profile:"
+       say "  export PATH=\"$PREFIX/bin:\$PATH\""
+     fi;;
 esac
-say "next: sable demo   (then: sable tap 300 400; sable screenshot shot.png)"
+say "next: sable demo   (Sable's own example app)"
+say "real iOS apps (Linux arm64): import your Xcode's iOS runtime, see \`sable docs real-apps\`"

@@ -1,0 +1,128 @@
+{
+ "role": "x86",
+ "started_at": "2026-11-29T23:45:52.309505+00:00",
+ "instance_type": "c7i.large",
+ "instance_id": "i-0758c434316d5c467",
+ "availability_zone": "us-east-1b",
+ "ami": "ami-0b9493369813fed42",
+ "uname": "Linux ip-172-31-81-174 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:17:32 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux",
+ "kernel": "7.0.0-1018-aws",
+ "os_release": "Ubuntu 24.04.5 LTS",
+ "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+ "nproc": "2",
+ "memory": "Mem:            3812         654        1686           2        1734        3158",
+ "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
+ "clocksource": "tsc",
+ "qemu_version": "qemu-aarch64 version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)\nCopyright (c) 2003-2023 Fabrice Bellard and the QEMU Project developers",
+ "qemu_package": "qemu-user 1:8.2.2+ds-0ubuntu1.18"
+}
+cargo build --release: {'returncode': 0, 'seconds': 10.1}
+x86  elf    coremark  qemu        rep=-1   27.248s ok
+x86  elf    coremark  xjit-cache  rep=-1    0.001s FAIL rc=125
+x86  elf    coremark  xjit-exit   rep=-1    0.001s FAIL rc=125
+x86  elf    zlib      qemu        rep=-1   13.738s ok
+x86  elf    zlib      xjit-cache  rep=-1    0.001s FAIL rc=125
+x86  elf    zlib      xjit-exit   rep=-1    0.001s FAIL rc=125
+x86  elf    json      qemu        rep=-1   36.936s ok
+x86  elf    json      xjit-cache  rep=-1    0.001s FAIL rc=125
+x86  elf    json      xjit-exit   rep=-1    0.001s FAIL rc=125
+x86  elf    atomics   qemu        rep=-1    1.971s FAIL rc=1
+x86  elf    atomics   xjit-cache  rep=-1    0.001s FAIL rc=125
+x86  elf    atomics   xjit-exit   rep=-1    0.001s FAIL rc=125
+x86  macho  compute   sable-jit   rep=-1    0.006s ok
+x86  macho  compute   sable-xjit  rep=-1    0.001s FAIL rc=125
+x86  macho  checksum  sable-jit   rep=-1    0.006s ok
+x86  macho  checksum  sable-xjit  rep=-1    0.001s FAIL rc=125
+x86  macho  workload  sable-jit   rep=-1    0.001s ok
+x86  macho  workload  sable-xjit  rep=-1    0.001s FAIL rc=125
+x86  elf    coremark  xjit-cache  rep=0     0.001s FAIL rc=125
+x86  elf    coremark  qemu        rep=0    27.267s ok
+x86  elf    coremark  xjit-exit   rep=0     0.001s FAIL rc=125
+x86  elf    zlib      xjit-cache  rep=0     0.001s FAIL rc=125
+x86  elf    zlib      xjit-exit   rep=0     0.001s FAIL rc=125
+x86  elf    zlib      qemu        rep=0    13.730s ok
+x86  elf    json      xjit-exit   rep=0     0.001s FAIL rc=125
+x86  elf    json      qemu        rep=0    37.043s ok
+x86  elf    json      xjit-cache  rep=0     0.001s FAIL rc=125
+x86  elf    atomics   qemu        rep=0     1.862s FAIL rc=1
+x86  elf    atomics   xjit-exit   rep=0     0.001s FAIL rc=125
+x86  elf    atomics   xjit-cache  rep=0     0.001s FAIL rc=125
+x86  macho  compute   sable-xjit  rep=0     0.001s FAIL rc=125
+x86  macho  compute   sable-jit   rep=0     0.006s ok
+x86  macho  checksum  sable-jit   rep=0     0.006s ok
+x86  macho  checksum  sable-xjit  rep=0     0.001s FAIL rc=125
+x86  macho  workload  sable-jit   rep=0     0.001s ok
+x86  macho  workload  sable-xjit  rep=0     0.001s FAIL rc=125
+x86  elf    coremark  xjit-cache  rep=1     0.001s FAIL rc=125
+x86  elf    coremark  qemu        rep=1    27.219s ok
+x86  elf    coremark  xjit-exit   rep=1     0.001s FAIL rc=125
+x86  elf    zlib      xjit-exit   rep=1     0.001s FAIL rc=125
+x86  elf    zlib      qemu        rep=1    13.726s ok
+x86  elf    zlib      xjit-cache  rep=1     0.001s FAIL rc=125
+x86  elf    json      qemu        rep=1    36.751s ok
+x86  elf    json      xjit-cache  rep=1     0.001s FAIL rc=125
+x86  elf    json      xjit-exit   rep=1     0.001s FAIL rc=125
+x86  elf    atomics   xjit-cache  rep=1     0.001s FAIL rc=125
+x86  elf    atomics   qemu        rep=1     1.781s ok
+x86  elf    atomics   xjit-exit   rep=1     0.001s FAIL rc=125
+x86  macho  compute   sable-xjit  rep=1     0.001s FAIL rc=125
+x86  macho  compute   sable-jit   rep=1     0.006s ok
+x86  macho  checksum  sable-jit   rep=1     0.006s ok
+x86  macho  checksum  sable-xjit  rep=1     0.001s FAIL rc=125
+x86  macho  workload  sable-xjit  rep=1     0.001s FAIL rc=125
+x86  macho  workload  sable-jit   rep=1     0.001s ok
+x86  elf    coremark  xjit-cache  rep=2     0.001s FAIL rc=125
+x86  elf    coremark  xjit-exit   rep=2     0.001s FAIL rc=125
+x86  elf    coremark  qemu        rep=2    27.219s ok
+x86  elf    zlib      qemu        rep=2    13.714s ok
+x86  elf    zlib      xjit-exit   rep=2     0.001s FAIL rc=125
+x86  elf    zlib      xjit-cache  rep=2     0.001s FAIL rc=125
+x86  elf    json      qemu        rep=2    36.886s ok
+x86  elf    json      xjit-exit   rep=2     0.001s FAIL rc=125
+x86  elf    json      xjit-cache  rep=2     0.001s FAIL rc=125
+x86  elf    atomics   qemu        rep=2     1.794s FAIL rc=1
+x86  elf    atomics   xjit-cache  rep=2     0.001s FAIL rc=125
+x86  elf    atomics   xjit-exit   rep=2     0.001s FAIL rc=125
+x86  macho  compute   sable-xjit  rep=2     0.001s FAIL rc=125
+x86  macho  compute   sable-jit   rep=2     0.006s ok
+x86  macho  checksum  sable-xjit  rep=2     0.001s FAIL rc=125
+x86  macho  checksum  sable-jit   rep=2     0.006s ok
+x86  macho  workload  sable-xjit  rep=2     0.001s FAIL rc=125
+x86  macho  workload  sable-jit   rep=2     0.001s ok
+x86  elf    coremark  qemu        rep=3    27.145s ok
+x86  elf    coremark  xjit-cache  rep=3     0.001s FAIL rc=125
+x86  elf    coremark  xjit-exit   rep=3     0.001s FAIL rc=125
+x86  elf    zlib      xjit-exit   rep=3     0.001s FAIL rc=125
+x86  elf    zlib      xjit-cache  rep=3     0.001s FAIL rc=125
+x86  elf    zlib      qemu        rep=3    13.672s ok
+x86  elf    json      xjit-exit   rep=3     0.001s FAIL rc=125
+x86  elf    json      xjit-cache  rep=3     0.001s FAIL rc=125
+x86  elf    json      qemu        rep=3    36.803s ok
+x86  elf    atomics   qemu        rep=3     1.873s ok
+x86  elf    atomics   xjit-cache  rep=3     0.001s FAIL rc=125
+x86  elf    atomics   xjit-exit   rep=3     0.001s FAIL rc=125
+x86  macho  compute   sable-jit   rep=3     0.007s ok
+x86  macho  compute   sable-xjit  rep=3     0.001s FAIL rc=125
+x86  macho  checksum  sable-xjit  rep=3     0.001s FAIL rc=125
+x86  macho  checksum  sable-jit   rep=3     0.006s ok
+x86  macho  workload  sable-jit   rep=3     0.001s ok
+x86  macho  workload  sable-xjit  rep=3     0.001s FAIL rc=125
+x86  elf    coremark  xjit-exit   rep=4     0.001s FAIL rc=125
+x86  elf    coremark  qemu        rep=4    27.295s ok
+x86  elf    coremark  xjit-cache  rep=4     0.001s FAIL rc=125
+x86  elf    zlib      xjit-exit   rep=4     0.001s FAIL rc=125
+x86  elf    zlib      qemu        rep=4    13.817s ok
+x86  elf    zlib      xjit-cache  rep=4     0.001s FAIL rc=125
+x86  elf    json      xjit-cache  rep=4     0.001s FAIL rc=125
+x86  elf    json      qemu        rep=4    37.245s ok
+x86  elf    json      xjit-exit   rep=4     0.001s FAIL rc=125
+x86  elf    atomics   xjit-exit   rep=4     0.001s FAIL rc=125
+x86  elf    atomics   xjit-cache  rep=4     0.001s FAIL rc=125
+x86  elf    atomics   qemu        rep=4     1.957s ok
+x86  macho  compute   sable-jit   rep=4     0.007s ok
+x86  macho  compute   sable-xjit  rep=4     0.001s FAIL rc=125
+x86  macho  checksum  sable-jit   rep=4     0.007s ok
+x86  macho  checksum  sable-xjit  rep=4     0.001s FAIL rc=125
+x86  macho  workload  sable-xjit  rep=4     0.001s FAIL rc=125
+x86  macho  workload  sable-jit   rep=4     0.001s ok
+remote done

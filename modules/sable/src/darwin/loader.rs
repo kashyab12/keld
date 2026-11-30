@@ -132,10 +132,45 @@ fn span(m: &MachO) -> (u64, u64) {
 pub struct RuntimeVersion {
     pub version: String,
     pub build: String,
+    /// Directory holding `dyld_sim_shared_cache_arm64` (see `shared_cache_dir`).
+    pub shared_cache: String,
 }
 
-/// iOS runtime major versions Sable has been verified with.
-const TESTED_MAJORS: &[u32] = &[27];
+/// Where the runtime's dyld shared cache is. iOS 27 runtimes ship it in the
+/// runtime root. Earlier ones (iOS 26 and before) ship none: CoreSimulator
+/// builds it on the Mac the first time a device boots, into
+/// `/Library/Developer/CoreSimulator/Caches/dyld/<macOS build>/<runtime id>.<build>/`,
+/// and that directory has to come with the runtime (`SABLE_SIM_DYLD_CACHE`).
+/// Without a cache dyld_sim loads every dylib from disk, which the real
+/// Simulator never does, and Foundation recurses into CoreFoundation until
+/// the stack runs out, so Sable refuses instead.
+fn shared_cache_dir(root: &str, version: &str, build: &str) -> Result<String, String> {
+    const CACHE: &str = "dyld_sim_shared_cache_arm64";
+    if let Some(dir) = std::env::var_os("SABLE_SIM_DYLD_CACHE") {
+        let dir = dir.to_string_lossy().into_owned();
+        if std::path::Path::new(&dir).join(CACHE).is_file() {
+            return Ok(dir);
+        }
+        return Err(format!("SABLE_SIM_DYLD_CACHE={dir}: no {CACHE} there"));
+    }
+    let dir = format!("{root}/System/Library/Caches/com.apple.dyld");
+    if std::path::Path::new(&dir).join(CACHE).is_file() {
+        return Ok(dir);
+    }
+    Err(format!(
+        "iOS {version} ({build}) has no dyld shared cache in its runtime root. CoreSimulator builds it \
+         on the Mac when a device first boots, in /Library/Developer/CoreSimulator/Caches/dyld/<macOS build>/\
+         <runtime id>.{build}/; set SABLE_SIM_DYLD_CACHE to that directory"
+    ))
+}
+
+/// iOS runtime versions (major, minor) in the tested matrix
+/// (docs/support-matrix.md, "Runtime versions"). Others are refused unless
+/// SABLE_ALLOW_UNTESTED_RUNTIME is set. Behaviour that differs between them
+/// is chosen by probes, never by version: the dyld cache's location and its
+/// file identities (`shared_cache_dir`, dyldcache.rs), MIG routine numbers
+/// and initializers (the agent).
+pub const TESTED: &[(u32, u32)] = &[(26, 5), (27, 0), (27, 1), (27, 2)];
 
 pub fn runtime_version(root: &str) -> Result<RuntimeVersion, String> {
     let path = format!("{root}/System/Library/CoreServices/SystemVersion.plist");
@@ -158,24 +193,30 @@ pub fn runtime_version(root: &str) -> Result<RuntimeVersion, String> {
             "{path}: {name} {version} is not an iOS runtime; sable sim runs iOS Simulator runtimes"
         ));
     }
-    let major: u32 = version
-        .split('.')
-        .next()
-        .and_then(|m| m.parse().ok())
-        .unwrap_or(0);
-    if !TESTED_MAJORS.contains(&major) && std::env::var_os("SABLE_ALLOW_UNTESTED_RUNTIME").is_none()
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    if !TESTED.contains(&(major, minor))
+        && std::env::var_os("SABLE_ALLOW_UNTESTED_RUNTIME").is_none()
     {
+        let tested: Vec<String> = TESTED.iter().map(|(a, b)| format!("{a}.{b}")).collect();
         return Err(format!(
-            "iOS {version} ({build}) is not a runtime Sable has been tested with (iOS {TESTED_MAJORS:?}); \
-             set SABLE_ALLOW_UNTESTED_RUNTIME=1 to try it anyway"
+            "iOS {version} ({build}) is not a runtime Sable has been tested with (iOS {}); \
+             set SABLE_ALLOW_UNTESTED_RUNTIME=1 to try it anyway",
+            tested.join(", ")
         ));
     }
-    Ok(RuntimeVersion { version, build })
+    let shared_cache = shared_cache_dir(root, &version, &build)?;
+    Ok(RuntimeVersion {
+        version,
+        build,
+        shared_cache,
+    })
 }
 
 /// Build the process and jump into dyld_sim. Never returns on success.
 pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, String> {
     let runtime = runtime_version(root)?;
+    super::dyldcache::load(&runtime.shared_cache, root)?;
     let exe_path = std::fs::canonicalize(&argv[0]).map_err(|e| format!("{}: {e}", argv[0]))?;
     let exe_path = exe_path.to_string_lossy().into_owned();
     let exe_bytes = std::fs::read(&exe_path).map_err(|e| format!("{exe_path}: {e}"))?;
@@ -237,7 +278,7 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
         format!("DYLD_ROOT_PATH={root}"),
         format!("IPHONE_SIMULATOR_ROOT={root}"),
         format!("SIMULATOR_ROOT={root}"),
-        format!("DYLD_SHARED_CACHE_DIR={root}/System/Library/Caches/com.apple.dyld"),
+        format!("DYLD_SHARED_CACHE_DIR={}", runtime.shared_cache),
         format!("DYLD_FALLBACK_FRAMEWORK_PATH={root}/System/Library/Frameworks"),
         format!("DYLD_FALLBACK_LIBRARY_PATH={root}/usr/lib"),
         format!("PATH={root}/usr/bin:{root}/bin:{root}/usr/sbin:{root}/sbin"),

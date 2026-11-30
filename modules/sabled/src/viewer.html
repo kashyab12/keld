@@ -5,57 +5,250 @@
 <title>Sable</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-  body { font: 14px/1.4 system-ui, sans-serif; margin: 24px; background: #111; color: #ddd; }
-  h1 { font-size: 18px; margin: 0 0 16px; }
-  .devices { display: flex; flex-wrap: wrap; gap: 24px; }
-  .device { background: #1b1b1b; border-radius: 12px; padding: 12px; }
-  .device img { display: block; border-radius: 8px; cursor: crosshair; background: #000; }
-  .meta { margin-top: 8px; color: #999; font-size: 12px; }
-  .empty { color: #999; }
-  code { background: #222; padding: 1px 4px; border-radius: 4px; }
+  :root { color-scheme: dark; }
+  body { font: 13px/1.4 system-ui, sans-serif; margin: 0; background: #16161a; color: #ddd; }
+  header { display: flex; align-items: center; gap: 16px; padding: 12px 20px; border-bottom: 1px solid #26262c; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  header a { color: #8ab4ff; text-decoration: none; }
+  main { display: flex; flex-wrap: wrap; gap: 32px; padding: 24px; align-items: flex-start; }
+  .phone { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .phone canvas { display: block; user-select: none; -webkit-user-drag: none; cursor: pointer; }
+  .meta { color: #999; font-size: 12px; text-align: center; }
+  .bar { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+  button, label.toggle { background: #26262c; color: #ddd; border: 1px solid #34343c; border-radius: 6px; padding: 4px 10px; font: inherit; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  label.toggle input { margin: 0 4px 0 0; vertical-align: -1px; }
+  .empty { color: #999; padding: 24px; }
+  code { background: #26262c; padding: 1px 4px; border-radius: 4px; }
+  #build { padding: 12px 20px; border-bottom: 1px solid #26262c; }
+  #bform { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  #bform input, #bform select { background: #1e1e24; color: #ddd; border: 1px solid #34343c; border-radius: 6px; padding: 4px 8px; font: inherit; }
+  #blog { max-height: 220px; overflow: auto; background: #0e0e11; color: #aaa; padding: 8px; font: 11px/1.4 ui-monospace, monospace; white-space: pre-wrap; margin: 8px 0 0; }
+  #blog:empty { display: none; }
+  #bresult { margin-top: 8px; }
+  #bresult.bad { color: #ff8a80; } #bresult.good { color: #9be39b; }
+  #bresult li.warning { color: #e6c07b; } #bresult code { color: #fff; }
+  #bresult .hint { color: #bbb; margin-top: 4px; }
+  #bresult pre, #bresult li { white-space: pre-wrap; word-break: break-word; }
 </style>
 </head>
 <body>
-<h1>Sable devices</h1>
-<div class="devices" id="devices"></div>
+<header><h1>Sable</h1><a href="/dashboard" id="dash">Dashboard</a><button id="runproj">Run project</button><span id="status" class="meta"></span></header>
+<div id="build" hidden>
+  <form id="bform">
+    <input name="path" size="48" placeholder="project on this host: folder, .xcodeproj, .xcworkspace or Package.swift" required>
+    <input name="scheme" size="14" placeholder="scheme (optional)">
+    <select name="phone"></select>
+    <button>Build and run</button>
+  </form>
+  <pre id="blog"></pre>
+  <div id="bresult"></div>
+</div>
+<main id="phones"></main>
 <script>
-const token = new URLSearchParams(location.search).get('token');
+// Live phones inside their device frames. Frames arrive over a WebSocket as
+// tile updates (only what changed); the mouse becomes touches in points.
+const params = new URLSearchParams(location.search);
+const token = params.get('token');
+const only = params.get('device');
 const auth = token ? { Authorization: 'Bearer ' + token } : {};
-const q = token ? '?token=' + encodeURIComponent(token) : '';
+const tq = token ? '&token=' + encodeURIComponent(token) : '';
+if (token) document.getElementById('dash').href += '?token=' + encodeURIComponent(token);
+const SCALE = 2; // image pixels per point (crisp on high-density screens)
+// Tile stream (tiles=1): each binary message is "SBT1", the image size, a
+// frame number and changed rectangles as JPEGs; draw them in order.
+function tileStream(canvas, url, onText) {
+  const ctx = canvas.getContext('2d');
+  const ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  let chain = Promise.resolve();
+  ws.onmessage = e => {
+    if (typeof e.data === 'string') { if (onText) onText(JSON.parse(e.data)); return; }
+    const buf = e.data, v = new DataView(buf);
+    if (v.getUint32(0) !== 0x53425431) return; // "SBT1"
+    const w = v.getUint16(4, true), h = v.getUint16(6, true), n = v.getUint16(12, true);
+    const rects = [];
+    let at = 14, data = 14 + n * 12;
+    for (let i = 0; i < n; i++, at += 12) {
+      const len = v.getUint32(at + 8, true);
+      rects.push([v.getUint16(at, true), v.getUint16(at + 2, true), new Blob([new Uint8Array(buf, data, len)], { type: 'image/jpeg' })]);
+      data += len;
+    }
+    chain = chain.then(async () => {
+      const bitmaps = await Promise.all(rects.map(r => createImageBitmap(r[2])));
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+      bitmaps.forEach((b, i) => { ctx.drawImage(b, rects[i][0], rects[i][1]); b.close(); });
+    }).catch(() => {});
+  };
+  return ws;
+}
+
 async function api(method, path, body) {
   const r = await fetch(path, { method, headers: { 'Content-Type': 'application/json', ...auth }, body: body && JSON.stringify(body) });
   return r.json();
 }
+
+function phoneView(d, layout) {
+  const box = document.createElement('div');
+  box.className = 'phone';
+  const img = document.createElement('canvas');
+  const size = () => {
+    img.style.width = (opts.frame ? layout.width : d.screen.width) + 'px';
+    img.style.height = (opts.frame ? layout.height : d.screen.height) + 'px';
+  };
+  const opts = { frame: true, touches: true };
+  size();
+  let ws;
+  const connect = () => {
+    if (ws) ws.close();
+    const q = `frame=${opts.frame ? 1 : 0}&touches=${opts.touches ? 1 : 0}&scale=${SCALE}&bg=16161a&tiles=1`;
+    ws = tileStream(img, `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/v1/devices/${d.id}/ws?${q}${tq}`);
+  };
+  connect();
+  // where the screen is in the image, in points
+  const screenAt = () => opts.frame ? layout.screen : { x: 0, y: 0, width: d.screen.width, height: d.screen.height };
+  const toPoint = e => {
+    const r = img.getBoundingClientRect();
+    const s = screenAt();
+    const w = opts.frame ? layout.width : d.screen.width;
+    const k = w / r.width;
+    return { x: (e.clientX - r.left) * k - s.x, y: (e.clientY - r.top) * k - s.y, inside: true };
+  };
+  const inScreen = p => p.x >= 0 && p.y >= 0 && p.x < d.screen.width && p.y < d.screen.height;
+  const canMove = d.capabilities.swipe && d.capabilities.swipe.supported;
+  let down = false, last = 0, lastPt;
+  img.onpointerdown = e => {
+    const p = toPoint(e);
+    if (!inScreen(p)) return;
+    down = true; lastPt = p;
+    img.setPointerCapture(e.pointerId);
+    api('POST', `/v1/devices/${d.id}/touch`, { phase: 'began', x: p.x, y: p.y });
+  };
+  img.onpointermove = e => {
+    if (!down || !canMove) return;
+    const now = performance.now();
+    if (now - last < 16) return;
+    last = now;
+    const p = toPoint(e);
+    if (!inScreen(p)) return;
+    lastPt = p;
+    api('POST', `/v1/devices/${d.id}/touch`, { phase: 'moved', x: p.x, y: p.y });
+  };
+  img.onpointerup = e => {
+    if (!down) return;
+    down = false;
+    const p = toPoint(e);
+    const q = inScreen(p) ? p : lastPt;
+    api('POST', `/v1/devices/${d.id}/touch`, { phase: 'ended', x: q.x, y: q.y });
+  };
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  meta.textContent = `${d.name} · ${(d.device && d.device.name) || ''} · ${d.runtime_name || d.runtime} · ${d.app.bundle_id}`;
+  const bar = document.createElement('div');
+  bar.className = 'bar';
+  const btn = (label, fn, enabled = true) => {
+    const b = document.createElement('button');
+    b.textContent = label; b.disabled = !enabled; b.onclick = fn;
+    bar.append(b);
+  };
+  const buttons = d.capabilities.press_button && d.capabilities.press_button.supported;
+  btn('Home', () => api('POST', `/v1/devices/${d.id}/button`, { button: 'home' }), buttons);
+  btn('Lock', () => api('POST', `/v1/devices/${d.id}/button`, { button: 'lock' }), buttons);
+  btn('Screenshot', () => {
+    const a = document.createElement('a');
+    a.href = `/v1/devices/${d.id}/screenshot?format=png&frame=${opts.frame ? 1 : 0}&touches=${opts.touches ? 1 : 0}&scale=${SCALE}${tq}`;
+    a.download = `${d.name}.png`;
+    a.click();
+  });
+  for (const [key, label] of [['frame', 'Frame'], ['touches', 'Show touches']]) {
+    const l = document.createElement('label');
+    l.className = 'toggle';
+    const c = document.createElement('input');
+    c.type = 'checkbox'; c.checked = opts[key];
+    c.onchange = () => {
+      opts[key] = c.checked;
+      size();
+      connect();
+    };
+    l.append(c, label);
+    bar.append(l);
+  }
+  box.append(img, meta, bar);
+  return box;
+}
+
 async function render() {
   const devices = await api('GET', '/v1/devices');
-  const root = document.getElementById('devices');
+  const root = document.getElementById('phones');
   root.textContent = '';
-  const live = devices.filter(d => d.app && d.app.running && d.capabilities.stream.supported);
+  const live = devices.filter(d => d.app && d.app.running && d.capabilities.stream.supported && (!only || d.id === only || d.name === only));
+  document.getElementById('status').textContent = `${live.length} running`;
   if (!live.length) {
-    root.innerHTML = '<p class="empty">No running app with a screen. Try <code>sable run FirstFrame.app</code>.</p>';
+    root.innerHTML = '<p class="empty">No running app with a screen. Try <code>sable demo</code> or <code>sable run MyApp.app</code>.</p>';
     return;
   }
-  for (const d of live) {
-    const box = document.createElement('div');
-    box.className = 'device';
-    const img = document.createElement('img');
-    img.width = d.screen.width; img.height = d.screen.height;
-    img.src = `/v1/devices/${d.id}/stream${q}`;
-    img.title = 'Click to tap (coordinates in points)';
-    img.onclick = e => {
-      const r = img.getBoundingClientRect();
-      const x = (e.clientX - r.left) * d.screen.width / r.width;
-      const y = (e.clientY - r.top) * d.screen.height / r.height;
-      api('POST', `/v1/devices/${d.id}/tap`, { x, y });
-    };
-    const meta = document.createElement('div');
-    meta.className = 'meta';
-    meta.textContent = `${d.name} · ${d.app.bundle_id} · ${d.backend} · ${d.engine}`;
-    box.append(img, meta);
-    root.append(box);
-  }
+  for (const d of live) root.append(phoneView(d, await api('GET', `/v1/devices/${d.id}/frame`)));
 }
 render();
+// "Run project": build a project on this host with `sable build`, stream its
+// log, show compiler errors by file and line, then run the app on a phone.
+function setupRunProject(onDone) {
+  const panel = document.getElementById('build');
+  const form = document.getElementById('bform');
+  const log = document.getElementById('blog');
+  const result = document.getElementById('bresult');
+  document.getElementById('runproj').onclick = async () => {
+    panel.hidden = !panel.hidden;
+    if (panel.hidden) return;
+    form.path.value = form.path.value || localStorage.getItem('sablePath') || '';
+    const devices = await (await fetch('/v1/devices', { headers: auth })).json();
+    form.phone.innerHTML = '<option value="">a new phone, or the only one</option>' +
+      devices.map(d => `<option value="${d.id}">${d.name} (${(d.device && d.device.name) || d.runtime})</option>`).join('');
+  };
+  const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const body = { path: form.path.value.trim() };
+    if (form.scheme.value.trim()) body.scheme = form.scheme.value.trim();
+    if (form.phone.value) body.phone = form.phone.value;
+    localStorage.setItem('sablePath', body.path);
+    log.textContent = ''; result.innerHTML = ''; result.className = '';
+    form.querySelector('button').disabled = true;
+    try {
+      const r = await fetch('/v1/builds', { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth }, body: JSON.stringify(body) });
+      const job = await r.json();
+      if (job.error) {
+        result.className = 'bad';
+        result.innerHTML = `<b>${esc(job.error.message)}</b><div class="hint">${esc(job.error.hint || '')}</div>`;
+        return;
+      }
+      const resp = await fetch(`/v1/builds/${job.id}/log?follow=1`, { headers: auth });
+      const reader = resp.body.getReader(), dec = new TextDecoder();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        log.textContent += dec.decode(value, { stream: true });
+        log.scrollTop = log.scrollHeight;
+      }
+      const st = await (await fetch(`/v1/builds/${job.id}`, { headers: auth })).json();
+      if (st.state === 'failed') {
+        const err = (st.error && st.error.error) || {};
+        const diags = (st.diagnostics || []).map(d =>
+          `<li class="${d.severity}"><code>${esc(d.file)}${d.line ? ':' + d.line : ''}${d.column ? ':' + d.column : ''}</code> ${d.severity}: ${esc(d.message)}</li>`).join('');
+        result.className = 'bad';
+        result.innerHTML = `<b>Build failed</b>${diags ? `<ul>${diags}</ul>` : `<pre>${esc((err.message || '').slice(0, 2000))}</pre>`}<div class="hint">${esc(err.hint || '')}</div>`;
+      } else {
+        const p = st.product || {}, dev = (st.run && st.run.device) || {};
+        result.className = 'good';
+        result.textContent = `${p.bundle_id} built in ${p.seconds}s and running on ${dev.name || 'a phone'}` + ((p.warnings || []).length ? ` (${p.warnings.length} warnings)` : '');
+        onDone();
+      }
+    } finally {
+      form.querySelector('button').disabled = false;
+    }
+  };
+}
+setupRunProject(render);
 </script>
 </body>
 </html>

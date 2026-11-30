@@ -20,7 +20,7 @@ shift 2
 export DEVELOPER_DIR
 IMAGE=${SABLE_DEV_IMAGE:-sable-arm-dev:latest}
 WORK=${SABLE_SIM_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/sable-density.XXXXXX")}
-mkdir -p "$WORK/hostlib" "$WORK/cache" "$WORK/target" "$WORK/agent"
+mkdir -p "$WORK/cache" "$WORK/target" "$WORK/agent"
 
 info=$(xcrun simctl list -j | python3 -c '
 import json, sys
@@ -40,8 +40,6 @@ DTYPE=${SABLE_SIM_DEVICE_TYPE:-$(echo "$info" | sed -n 2p)}
 [ -d "$DTYPE" ] || { echo "no device type (pass --device UDID or set SABLE_SIM_DEVICE_TYPE)" >&2; exit 1; }
 
 scripts/build-sim-agent.sh "$WORK/agent" >/dev/null
-cp /usr/lib/system/libsystem_kernel.dylib /usr/lib/system/libsystem_platform.dylib \
-   /usr/lib/system/libsystem_pthread.dylib "$WORK/hostlib/"
 EXE=$(plutil -extract CFBundleExecutable raw "$APP/Info.plist")
 
 # SIMCTL_CHILD_* variables (agent settings such as SABLE_SCREEN_SCALE) pass through
@@ -54,9 +52,8 @@ docker run --rm --platform linux/arm64 $PASS \
   -v "$DTYPE":/sim/devicetype:ro \
   -v "$(cd "$(dirname "$APP")" && pwd)/$(basename "$APP")":/sim/app.app:ro \
   -v "$WORK/agent":/sim/agent:ro \
-  -v "$WORK/hostlib":/sim/hostlib:ro \
   -v "$WORK/cache":/sim/cache \
-  -e SABLE_SIM_HOST_LIBS=/sim/hostlib -e SABLE_SIM_CACHE=/sim/cache \
+  -e SABLE_SIM_CACHE=/sim/cache \
   "$IMAGE" sh -c "cargo build --release -p sable -q && python3 scripts/density-bench.py \
     --sable /target/release/sable --root /sim/root --device-type /sim/devicetype \
     --agent /sim/agent/libSableAgent.dylib --app /sim/app.app/$EXE -n $N $*"

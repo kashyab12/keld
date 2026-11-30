@@ -90,7 +90,7 @@ pub fn default_hint(code: &str) -> Option<&'static str> {
             "the app has not drawn yet: retry in a moment; if it persists, read `sable logs` (MCP: get_logs)"
         }
         "app_failed" => {
-            "read `sable logs` (MCP: get_logs). The built-in sable-profile runtime implements only Sable's UIKit subset (FirstFrame); other apps need an imported iOS runtime on Linux arm64, see `sable docs support-matrix`"
+            "read `sable logs` (MCP: get_logs): the app's own errors (a Swift fatal error, an exception) mean the app needs fixing; on the built-in sable-profile runtime only apps written against Sable's UIKit subset run, others need an imported iOS runtime (`sable docs real-apps`)"
         }
         "not_supported" => {
             "this runtime cannot do it yet, and retrying will not help: `sable device ls --json` (MCP: list_phones) shows each phone's capabilities; `sable docs support-matrix` has the full table"

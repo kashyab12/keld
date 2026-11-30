@@ -23,6 +23,10 @@ python3 $L bar mac                # Simulator vs Sable-in-VM, same hardware
 python3 $L status                 # everything the lab owns, with prices
 python3 $L down graviton          # terminate; the data volume stays for next time
 python3 $L down all               # all Linux boxes; the Mac host stays (see below)
+
+python3 $L up graviton --clean    # a box that never holds a macOS file (below);
+python3 $L apps --target graviton-clean --no-build   # runtime, agent, apps, device-type plists
+                                  # from the Mac host; --clean works with sync, ssh, bar, down
 ```
 
 ## What is on a box
@@ -33,8 +37,8 @@ runs):
 
 ```
 /lab/apple/runtime/RuntimeRoot   iOS 27.2 (24B8117) Simulator runtime root   (BUILD, VERSION)
-/lab/apple/devicetypes/*.simdevicetype   every iPhone and iPad device type
-/lab/apple/hostlib/              libsystem_{kernel,platform,pthread}.dylib (macOS)
+/lab/apple/devicetypes/*.simdevicetype   every iPhone and iPad device type, plists only
+/lab/apple/hostlib/              (older volumes only) the Mac's libsystem dylibs
 /lab/apple/agent/libSableAgent.dylib     built on the Mac host from the synced commit
 /lab/apple/apps/*.app            UIKitTemplate, SandboxDemo (built on the Mac host)
 /lab/apple/ref/*.png             the real Simulator's screenshots of those apps (iPhone 18 Pro)
@@ -46,7 +50,7 @@ runs):
 Run a real app by hand:
 
 ```sh
-python3 scripts/lab/lab.py ssh graviton 'SABLE_SIM_HOST_LIBS=/lab/apple/hostlib SABLE_SIM_CACHE=/lab/cache \
+python3 scripts/lab/lab.py ssh graviton 'SABLE_SIM_CACHE=/lab/cache \
   /lab/target/release/sable sim --root /lab/apple/runtime/RuntimeRoot \
   --device-type "/lab/apple/devicetypes/iPhone 18 Pro.simdevicetype" \
   --agent /lab/apple/agent/libSableAgent.dylib --frames /tmp/f /lab/apple/apps/SandboxDemo.app/SandboxDemo'
@@ -72,9 +76,14 @@ and builds at `~/lab/built`. `limactl shell sable` is the Linux VM (Ubuntu
   Density runs every copy with the small animation. Push the agent change with
   `lab apps --ref BRANCH` (the agent is SDK-built on the Mac host), then
   `lab sync graviton --ref BRANCH`.
-- **libsystem** (no macOS files): `/lab/apple/hostlib` is what you're replacing. Test
-  without it by pointing `SABLE_SIM_HOST_LIBS` at an empty directory, on a box
-  that has never seen macOS.
+- **libsystem** (no macOS files): Sable ships its own libsystem_kernel/platform/pthread
+  ([libsystem.md](libsystem.md)), so the lab copies no macOS file by default: no host
+  libraries, and device types as plists only (their `Contents/MacOS` executable is a macOS
+  CoreSimulator plug-in). `lab sync --apple --host-libs` still copies the Mac's dylibs for
+  comparisons, and `bar_remote.py --host-libs DIR` uses them. Older data volumes keep their
+  `/lab/apple/hostlib`, unused unless asked for. The `--clean` targets (`graviton-clean`,
+  `x86-clean`) have their own volume, never made from a snapshot, that has never held a
+  macOS file: the no-macOS gate runs there.
 - **dx** (viewer, device frames): `scripts/lab/video_remote.py` draws device
   frames with your `sabled::frame` geometry (ported to Python until that
   lands). Swap it for `sabled::frame::compose` once merged.

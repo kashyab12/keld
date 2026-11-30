@@ -237,7 +237,13 @@ fn call_inner(i: usize, name: &str, a: &[u64; 8], sarg: u64, frame: &mut Frame) 
         "mmap" => c_ret(bsd::call(197, &a, frame), u64::MAX),
         "munmap" => c_ret(bsd::call(73, &a, frame), u64::MAX),
         "madvise" => c_ret(bsd::call(75, &a, frame), u64::MAX),
-        "stat" => c_ret(bsd::call(338, &a, frame), u64::MAX),
+        "stat" => {
+            let r = bsd::call(338, &a, frame);
+            if matches!(r, Ret::Ok(_)) {
+                super::dyldcache::fix_stat(&read_cstr(a[0]), a[1]);
+            }
+            c_ret(r, u64::MAX)
+        }
         "fstat" => c_ret(bsd::call(339, &a, frame), u64::MAX),
         "fcntl" => c_ret(
             bsd::call(92, &[a[0], a[1], stack_arg(), 0, 0, 0, 0, 0], frame),

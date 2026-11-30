@@ -6,6 +6,7 @@
 use super::mach::{self, Kind};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 static PORTS: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
 
@@ -19,12 +20,39 @@ const SINKS: &[&str] = &[
     "com.apple.UIKit.KeyboardManagement.hosted",
 ];
 
-/// Whether a bootstrap lookup of `name` succeeds under Sable.
+/// Services the guest itself provides (bootstrap_check_in): name -> its
+/// receive port. Lookups hand out send rights to it.
+static CHECKED_IN: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+
+/// bootstrap_check_in: the receive right for `name`, made on first check-in.
+pub fn check_in(name: &str) -> u32 {
+    let mut g = CHECKED_IN.lock().unwrap();
+    *g.get_or_insert_with(HashMap::new)
+        .entry(name.to_string())
+        .or_insert_with(|| mach::new_port(Kind::Receive))
+}
+
+/// Whether a bootstrap lookup of `name` succeeds under Sable (including
+/// services the guest checked in itself, such as an in-process render server).
 pub fn provided(name: &str) -> bool {
-    SINKS.contains(&name) || PROVIDED.contains(&name)
+    SINKS.contains(&name)
+        || PROVIDED.contains(&name)
+        || CHECKED_IN
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|m| m.contains_key(name))
 }
 
 pub fn lookup(name: &str) -> Option<u32> {
+    if let Some(p) = CHECKED_IN
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(name).copied())
+    {
+        return Some(p);
+    }
     if SINKS.contains(&name) {
         let mut g = PORTS.lock().unwrap();
         let m = g.get_or_insert_with(HashMap::new);
@@ -51,11 +79,26 @@ fn env_f32(k: &str, d: f32) -> f32 {
         .unwrap_or(d)
 }
 
+/// MIG routine numbers that differ between runtime versions. The default is
+/// the iOS 27 number; the agent sets the running runtime's number, read from
+/// the app's own client stub (agent.rs, call 4).
+static MAIN_SCREEN_INFO: AtomicU32 = AtomicU32::new(6001013);
+
+pub fn set_routine(name: &str, number: u32) -> bool {
+    match name {
+        "BKSDisplayGetMainScreenInfo" => MAIN_SCREEN_INFO.store(number, Ordering::Relaxed),
+        _ => return false,
+    }
+    true
+}
+
 /// MIG request to a Sable service port. Returns the reply body after the
 /// header (NDR, RetCode, outs) or None if the routine is unknown.
 pub fn mig(service: &str, id: u32, _m: &[u8]) -> Option<Vec<u8>> {
     match (service, id) {
-        ("com.apple.backboard.display.services", 6001013) => {
+        ("com.apple.backboard.display.services", id)
+            if id == MAIN_SCREEN_INFO.load(Ordering::Relaxed) =>
+        {
             // _BKSDisplayGetMainScreenInfo -> width, height, scale, scale, bool, bool (pixels)
             let w = env_f32("SABLE_SCREEN_WIDTH", 1206.0);
             let h = env_f32("SABLE_SCREEN_HEIGHT", 2622.0);

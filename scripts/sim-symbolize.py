@@ -19,9 +19,19 @@ def u32(b, o):
 def u64(b, o):
     return struct.unpack_from("<Q", b, o)[0]
 
+def runtime_build(root):
+    import plistlib
+    with open(os.path.join(root, "System/Library/CoreServices/SystemVersion.plist"), "rb") as f:
+        return plistlib.load(f)["ProductBuildVersion"]
+
+
 class Cache:
     def __init__(self, root):
         d = os.path.join(root, "System/Library/Caches/com.apple.dyld")
+        if not os.path.exists(os.path.join(d, "dyld_sim_shared_cache_arm64")):
+            # iOS 26 and earlier: the cache CoreSimulator built on this Mac
+            d = os.environ.get("SABLE_SIM_DYLD_CACHE") or (sorted(glob.glob(
+                "/Library/Developer/CoreSimulator/Caches/dyld/*/*." + runtime_build(root))) or [d])[-1]
         self.files = []  # (path, fh, mappings[(addr,size,fileoff)])
         for p in sorted(glob.glob(os.path.join(d, "dyld_sim_shared_cache_arm64*"))):
             if p.endswith((".map", ".atlas")):

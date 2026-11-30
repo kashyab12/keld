@@ -4,8 +4,10 @@
 IOSSIMULATOR, built with the `iphonesimulator` SDK) on Linux arm64, natively,
 with Apple's own simulator runtime: `dyld_sim`, the simulator dyld shared
 cache (libSystem, libdispatch, libobjc, libxpc, CoreFoundation, Foundation,
-UIKit, SwiftUI, ...) and the three macOS host libraries a simulator process
-loads (`libsystem_kernel`, `libsystem_platform`, `libsystem_pthread`). Sable
+UIKit, SwiftUI, ...). The three libraries a simulator process loads from the
+macOS host (`libsystem_kernel`, `libsystem_platform`, `libsystem_pthread`)
+are Sable's own ([libsystem.md](libsystem.md)), so the host needs no macOS
+files. Sable
 plays the two roles the Mac normally plays: the XNU kernel and the macOS host
 dyld. Code: `modules/sable/src/darwin/`.
 
@@ -13,7 +15,12 @@ Status (iOS 27.2 runtime 24B8117, Docker linux/arm64 on an Apple-silicon Mac):
 
 - Milestone 1 is done. Two unmodified command-line tools that use the real
   Foundation print exactly what the real Simulator prints
-  (`scripts/real-runtime.sh`, `tests/real_runtime.rs`).
+  (`scripts/real-runtime.sh`, `tests/real_runtime.rs`), and so does a probe
+  of the host libraries' observable behaviour (`libsystem_probe`).
+- No macOS files: the three host libraries are Sable's own
+  ([libsystem.md](libsystem.md)). The tests run in a container with no macOS
+  binary in it, and the apps' frames equal those rendered with Apple's host
+  libraries.
 - Milestone 2: the Xcode-template UIKit app and the SwiftUI SandboxDemo get
   a real `UIWindowScene` through FrontBoard's local workspace, lay out, and
   render on the CPU into Sable's frame ring at the device's screen size.
@@ -25,12 +32,12 @@ Status (iOS 27.2 runtime 24B8117, Docker linux/arm64 on an Apple-silicon Mac):
 ## Running
 
 ```sh
-# on the Mac: build fixtures, check them on the real Simulator, run the test in arm64 Docker
+# on the Mac: build fixtures and apps, check the fixtures on the real Simulator, run the tests in arm64 Docker
 scripts/real-runtime.sh                 # --update rewrites fixtures/sim/*.expected from the Simulator
 scripts/build-sim-apps.sh OUT_DIR       # UIKitTemplate.app and SandboxDemo.app
 
 # inside linux/arm64 (the runtime root mounted read-only)
-SABLE_SIM_HOST_LIBS=/sim/hostlib SABLE_SIM_CACHE=/sim/cache \
+SABLE_SIM_CACHE=/sim/cache \
   sable sim --root /sim/root /path/to/tool [args]
 
 # an app, with the agent, a frame ring and touch input
@@ -55,11 +62,20 @@ scripts/density.sh --device UDID APP.app N   # N copies in linux/arm64 Docker: l
 | `--input FIFO` | JSON lines `{"type":"touch","phase":"began"\|"ended","x":X,"y":Y}` in points, or `{"type":"quit"}` |
 | `--zygote DIR` | launch through a fork server: fork this launch from a template of the app kept in `DIR` (built on first use). See "Launch and the fork server" |
 
-The agent reads `SABLE_SCREEN_WIDTH`/`HEIGHT`/`SCALE` (pixels, default
-1206×2622@3), `SABLE_SAFE_TOP`/`BOTTOM`, `SABLE_PERIPHERY_TOP`,
-`SABLE_STATUS_BAR_HEIGHT`, `SABLE_HOME_AFFORDANCE_ALLOWANCE`,
-`SABLE_CORNER_RADIUS`, `SABLE_REFRESH_RATE` (pass them with `SIMCTL_CHILD_`);
-the defaults are the iPhone 18 Pro values read from the real Simulator.
+The display comes from the device type given with `--device-type`:
+- Screen size, scale, corner radius, Dynamic Island, home button and artwork
+  subtype come from its `capabilities.plist`.
+- Safe areas, periphery and the home-affordance allowance come from
+  `+[UISApplicationSupportDisplayEdgeInfo defaultDisplayEdgeInfo]`, UIKit's
+  own computation for that device from its MobileGestalt answers.
+- The status bar height is the top inset (less 8 pt on island devices), and
+  the island is what bars avoid.
+
+`SABLE_SCREEN_WIDTH`/`HEIGHT`/`SCALE`, `SABLE_SAFE_TOP`/`BOTTOM`,
+`SABLE_PERIPHERY_TOP`, `SABLE_STATUS_BAR_HEIGHT`,
+`SABLE_HOME_AFFORDANCE_ALLOWANCE`, `SABLE_CORNER_RADIUS` and
+`SABLE_REFRESH_RATE` override them (pass them with `SIMCTL_CHILD_`). Without
+a device type the defaults are an iPhone 18 Pro.
 Debugging: `SABLE_AGENT_DUMP=1` (scene settings, screen, view hierarchy at
 the first frame), `SABLE_AGENT_STATS=1` (renders and render time every 10 s),
 `SABLE_AGENT_LOG_EVENTS=1` (touches as UIKit dispatches them). On the real
@@ -73,7 +89,8 @@ Environment:
 
 | variable | meaning |
 |---|---|
-| `SABLE_SIM_HOST_LIBS` | directory with the macOS `libsystem_{kernel,platform,pthread}.dylib` (dyld_sim loads them from `/usr/lib/system`; Docker cannot bind those SIP files, so the script copies them next to the build, on the Mac) |
+| `SABLE_SIM_HOST_LIBS` | use the `libsystem_{kernel,platform,pthread}.dylib` in this directory instead of Sable's own, e.g. copies of a Mac's `/usr/lib/system` to compare ([libsystem.md](libsystem.md)) |
+| `SABLE_SIM_DYLD_CACHE` | the runtime's dyld shared cache directory, for runtimes that ship none (iOS 26 and earlier): the one CoreSimulator built on the Mac ("Runtime versions") |
 | `SABLE_SIM_CACHE` | writable directory for the TPIDRRO rewrite index (the 2 GB cache text is scanned once, later launches reuse the list) |
 | `SABLE_SIM_HOME` | the simulated device's home (`HOME`, `CFFIXED_USER_HOME`, `TMPDIR`); default `/tmp/sable-sim-home` |
 | `SIMCTL_CHILD_X=v` | passes `X=v` to the guest, as `simctl spawn` does |
@@ -144,7 +161,7 @@ bytes into zeroed storage, because `__pthread_init` takes `TPIDRRO_EL0 -
 0xe0` as the main thread's `pthread_s`. The guest sees the container's file
 system. The runtime root is passed in `DYLD_ROOT_PATH`/`IPHONE_SIMULATOR_ROOT`
 as CoreSimulator does, and paths to the three host libraries are redirected
-to `SABLE_SIM_HOST_LIBS`.
+to Sable's own, embedded in the binary (`hostlibs.rs`).
 
 Address space: the commpage at 0xF_FFFF_C000 and 0xF_FFFF_4000 (time base,
 CPU count and capabilities, page shift), the low 4 GiB left unmapped as
@@ -779,9 +796,40 @@ dispatch state exists, so it is probably a timing-dependent race that
 faster launches expose. A larger sample of 40 + 40 launches reproduced it
 in neither mode.
 
+## Runtime versions
+
+Tested: iOS 26.5, 27.0, 27.1 and 27.2, including the two device-specific
+iPhone Duo runtimes ([support-matrix.md](support-matrix.md#runtime-versions)).
+Behaviour that differs between them is chosen by detection or probes, never
+by build ID:
+
+| Difference | iOS 27 | iOS 26 | How Sable handles it |
+|---|---|---|---|
+| dyld shared cache | in the runtime root, `System/Library/Caches/com.apple.dyld` | none shipped; CoreSimulator builds it on the Mac at first boot, under `/Library/Developer/CoreSimulator/Caches/dyld/<macOS build>/<runtime id>.<build>/` | `loader::shared_cache_dir` uses the runtime's own cache, else `SABLE_SIM_DYLD_CACHE`, else refuses with that path. `sable runtime import` finds the Mac's cache or takes `--dyld-cache DIR`, and launches pass it on |
+| cache image records | mtime and inode are 0 | each dylib's mtime and inode; dyld_sim uses the cached copy only if `stat` matches | `dyldcache.rs` reads the records, and the host-dyld `stat` helper reports the recorded identity for runtime dylibs. A bind-mounted or copied runtime keeps mtimes but not inodes; without this, dyld_sim loads CoreFoundation from disk, and Foundation then recurses until the stack overflows |
+| BKSDisplay `GetMainScreenInfo` MIG routine | 6001013 | 6001012 | the agent reads the number from the app's own client stub (the reply-id check `request + 100`) and hands it to Sable (agent call 4) |
+| `FBSDisplayIdentity` initializer | `...secure:alwaysConnected:root:` | `...secure:root:` | the agent uses whichever the class responds to |
+| `FBSDisplayConfiguration` initializer | has `pixelDensity:` | no `pixelDensity:` | same |
+| `+[CADisplayLink _displayLinkWithDisplay:target:selector:skipsOverrides:]` | present | absent | already optional |
+| async XPC replies | | libdispatch finds the reply bookkeeping in the receive trailer's context (`MACH_RCV_TRAILER_CTX`) | Sable's trailers now carry the receiving port's context (correct for every version) |
+| `host_statistics` (MIG 216) | not called | called once | unimplemented; the app carries on |
+
+No difference showed up in these runs in the dyld_sim `SyscallHelpers`
+table (version 18 serves all of them), BSD and Mach trap numbers, the
+commpage, kqueue and workloops, libxpc's launchd pipe protocol, or the scene
+and QuartzCore APIs the agent uses: no new unimplemented call appeared except
+`host_statistics`. A one-off check of every selector the agent names against
+each runtime's classes (run inside each real Simulator) found only the three
+missing on iOS 26 listed above.
+
+Tools: `scripts/version-matrix.sh --device UDID OUT` runs one row (milestone 1,
+both apps on the real Simulator and under Sable, per-pixel diffs);
+`scripts/sim-app-run.py` runs one app under `sable sim` with a tap and keeps
+the frames; `scripts/sim-symbolize.py` finds a Mac-built cache by itself.
+
 ## Not verified
 
-- Only the iOS 27.2 (24B8117) runtime, only OrbStack's Linux 7.0 arm64 VM on
+- Runtimes iOS 26.5 to 27.2 only ("Runtime versions"); only OrbStack's Linux 7.0 arm64 VM on
   an M3 Max. Nothing ran on Graviton or any non-Apple host. Whether to run
   Apple's runtime on non-Apple servers is a licensing decision, not made here.
 - The real-Simulator side of the input comparison injects the touch inside
@@ -793,12 +841,9 @@ in neither mode.
   drawn; glass and backdrop materials are not rendered.
 - Launch and CPU numbers come from a heavily loaded shared Mac; they were
   not repeated on a quiet machine or on Graviton.
-- The three macOS host libraries (`libsystem_kernel`, `libsystem_platform`,
-  `libsystem_pthread`) come from macOS, not from the simulator runtime. A
-  Linux-only host needs them supplied too, or replaced by Sable's own
-  implementation.
 - Runtime versions: `sable sim` reads `SystemVersion.plist` and refuses
-  runtimes other than iOS 27 unless `SABLE_ALLOW_UNTESTED_RUNTIME=1` is set.
-  Only 27.2 (24B8117) was run.
+  versions outside the tested set (26.5, 27.0, 27.1, 27.2) unless
+  `SABLE_ALLOW_UNTESTED_RUNTIME=1` is set. iOS 17, 18, 26.0–26.4 and the 27.3
+  betas were not run.
 - The interpreter and JIT engines do not run simulator binaries; `sable sim`
   is native only.

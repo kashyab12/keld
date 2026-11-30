@@ -21,9 +21,12 @@
 )]
 
 pub mod agent;
+pub mod bplist;
 pub mod bsd;
 pub mod commpage;
+pub mod dyldcache;
 pub mod helpers;
+pub mod hostlibs;
 pub mod kq;
 pub mod launchd;
 pub mod loader;
@@ -494,7 +497,50 @@ pub fn main(args: &[String]) -> i32 {
                     eprintln!("sable sim: no device type capabilities at {caps}");
                     return 2;
                 }
-                unsafe { std::env::set_var("SIMCTL_CHILD_SIMULATOR_CAPABILITIES", caps) };
+                unsafe { std::env::set_var("SIMCTL_CHILD_SIMULATOR_CAPABILITIES", &caps) };
+                // what CoreSimulator puts in a device's environment: the model
+                // (MobileGestalt derives the device class and idiom from it)
+                // and the main screen
+                let set = |k: &str, v: String| unsafe {
+                    std::env::set_var(format!("SIMCTL_CHILD_{k}"), v)
+                };
+                let profile = bplist::read(&format!("{dt}/Contents/Resources/profile.plist"));
+                if let Some(p) = &profile {
+                    if let Some(m) = p.get("modelIdentifier").and_then(|v| v.as_str()) {
+                        set("SIMULATOR_MODEL_IDENTIFIER", m.to_string());
+                    }
+                    if let Some(c) = p.get("productClass").and_then(|v| v.as_str()) {
+                        set("SIMULATOR_PRODUCT_CLASS", c.to_string());
+                    }
+                }
+                if let Some(dims) = bplist::read(&caps)
+                    .as_ref()
+                    .and_then(|c| c.get("capabilities"))
+                    .and_then(|c| c.get("ScreenDimensionsCapability"))
+                {
+                    for (key, env) in [
+                        ("main-screen-width", "SIMULATOR_MAINSCREEN_WIDTH"),
+                        ("main-screen-height", "SIMULATOR_MAINSCREEN_HEIGHT"),
+                    ] {
+                        if let Some(v) = dims.get(key).and_then(|v| v.as_f64()) {
+                            set(env, format!("{v:.0}"));
+                        }
+                    }
+                    if let Some(v) = dims.get("main-screen-scale").and_then(|v| v.as_f64()) {
+                        set("SIMULATOR_MAINSCREEN_SCALE", format!("{v:.6}"));
+                    }
+                }
+                if let Some(name) = std::path::Path::new(&dt)
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                {
+                    set("SIMULATOR_DEVICE_NAME", name.to_string());
+                }
+                if profile.is_none() {
+                    eprintln!(
+                        "sable sim: {dt}: no readable profile.plist; the model stays an iPhone 18 Pro"
+                    );
+                }
                 i += 2;
             }
             "--agent" | "--frame-ring" | "--frame-notify" | "--frame-slots" | "--frames"

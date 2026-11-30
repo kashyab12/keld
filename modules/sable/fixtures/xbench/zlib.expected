@@ -1,0 +1,26 @@
+round  0 level 1 in 4194304 comp 1401049 adler32 3885e33e crc32(comp) 53ea84a9
+round  1 level 2 in 4194304 comp 1366064 adler32 5ace71c4 crc32(comp) ccdddf1d
+round  2 level 3 in 4194304 comp 1294678 adler32 8d9812d9 crc32(comp) 05f32790
+round  3 level 4 in 4194304 comp 1274425 adler32 ee14a1d3 crc32(comp) 06ace4e1
+round  4 level 5 in 4194304 comp 1219413 adler32 0686d5de crc32(comp) 6be3c854
+round  5 level 6 in 4194304 comp 1151711 adler32 0777ec21 crc32(comp) 353472ec
+round  6 level 7 in 4194304 comp 1127632 adler32 7937e995 crc32(comp) 88c97b06
+round  7 level 8 in 4194304 comp 1116920 adler32 9e33042e crc32(comp) f58bd02a
+round  8 level 9 in 4194304 comp 1116462 adler32 2fccb36f crc32(comp) 55a5b8b1
+round  9 level 1 in 4194304 comp 1401093 adler32 f3c5dfef crc32(comp) 9a902142
+round 10 level 2 in 4194304 comp 1366833 adler32 c9314e16 crc32(comp) 9a55eee9
+round 11 level 3 in 4194304 comp 1295635 adler32 03bdda90 crc32(comp) 28ed3fd0
+round 12 level 4 in 4194304 comp 1275202 adler32 61e23ec8 crc32(comp) e2c838b7
+round 13 level 5 in 4194304 comp 1219238 adler32 9ce0b17a crc32(comp) 099b7dbe
+round 14 level 6 in 4194304 comp 1152768 adler32 0dfabe1d crc32(comp) 21f58e2a
+round 15 level 7 in 4194304 comp 1128352 adler32 67af73ac crc32(comp) 85b7b25a
+round 16 level 8 in 4194304 comp 1117130 adler32 29a51fa1 crc32(comp) a8db4f83
+round 17 level 9 in 4194304 comp 1116718 adler32 4fd7d137 crc32(comp) 7c08acba
+round 18 level 1 in 4194304 comp 1401104 adler32 ecd0849d crc32(comp) 93ebbb97
+round 19 level 2 in 4194304 comp 1366705 adler32 635c2e0a crc32(comp) f69831bf
+round 20 level 3 in 4194304 comp 1295166 adler32 b33e798c crc32(comp) a675ee05
+round 21 level 4 in 4194304 comp 1273990 adler32 9a8a7c99 crc32(comp) 8135b676
+round 22 level 5 in 4194304 comp 1218907 adler32 3ed19a50 crc32(comp) 78d6cc67
+round 23 level 6 in 4194304 comp 1151480 adler32 f40de34b crc32(comp) 09237cba
+zlib 1.3.1 rounds 24 total_comp 29848675 checksum 46c6c9d1
+zlib-bench OK

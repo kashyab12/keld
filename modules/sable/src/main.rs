@@ -33,6 +33,18 @@ fn execute() -> Result<u8> {
             std::process::exit(sable::darwin::main(&all[2..]));
         }
     }
+    {
+        let all: Vec<String> = std::env::args().collect();
+        if all.get(1).map(String::as_str) == Some("xjit") {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                let path = all.get(2).ok_or("usage: sable xjit FILE.elf [ARGS...]")?;
+                std::process::exit(sable::xjit::linux::run(path, &all[2..])?);
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            return Err("sable xjit requires an x86-64 Linux host".into());
+        }
+    }
     let mut args: Vec<String> = Vec::new();
     let mut libraries = Vec::new();
     let mut main_entry = false;
@@ -92,6 +104,21 @@ fn execute() -> Result<u8> {
                 image.segments.len()
             );
             Ok(0)
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "run" if args.get(3).map(String::as_str) == Some("xjit") => {
+            let budget = args
+                .get(4)
+                .map(|s| s.parse::<u64>())
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(100_000_000);
+            let (code, out, summary) = sable::xjit::macho::run(&image, budget)?;
+            std::io::stdout()
+                .write_all(&out)
+                .map_err(|e| e.to_string())?;
+            eprintln!("{summary}");
+            Ok(code)
         }
         "run" => {
             let engine: Engine = args.get(3).map_or("interp", String::as_str).parse()?;

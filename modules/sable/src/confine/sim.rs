@@ -66,6 +66,7 @@ fn ro_paths(exe: &Path) -> Vec<PathBuf> {
     let mut ro = vec![bundle_of(exe)];
     for k in [
         "SABLE_SIM_HOST_LIBS",
+        "SABLE_SIM_DYLD_CACHE",
         "SIMCTL_CHILD_SIMULATOR_CAPABILITIES",
         "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES",
     ] {
@@ -125,6 +126,9 @@ pub fn confine(root: &str, exe: &str) -> Result<(), String> {
             s.rw(r);
         }
     }
+    // Sable's own host libraries are sealed memfds made on first use; make
+    // them now, while memfd_create is still allowed.
+    crate::darwin::hostlibs::prepare();
     crate::darwin::prof::mark("sandbox: confining");
     let report = super::apply(&s)?;
     crate::darwin::prof::mark("sandbox: confined");
