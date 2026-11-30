@@ -144,3 +144,32 @@ subscriptions and stored 422 articles. A tap on All Unread settled on frame 43
 with 405 unread. The screenshot and PID were unchanged six seconds later.
 The inessential feed’s icon was blank. A separate fresh offline install showed
 the default feed names and opened All Unread with zero stored articles.
+
+### Mastodon welcome artwork at 3×
+
+Builder `510614e` compiled the full MastodonAsset catalog from Mastodon
+`f3dc8d37ad81` on Linux arm64. The comparison used the same Linux-built
+Mastodon.app from `b708da1` for each run. Of 3,459 bundle paths, only
+`MastodonSDK_MastodonAsset.bundle/Assets.car` changed. The control used
+Xcode 27.2 actool on the same catalog source.
+
+In a light-mode 3× iPhone 17 Pro scene, UIKit selected the same dimensions,
+scale and premultiplied alpha for the wordmark and all seven illustration
+layers. All 10,589,778 illustration alpha values matched actool. The cloud
+base matched in every RGBA channel. Across the other six layers the largest
+premultiplied RGB difference was 1/255.
+
+The 897 × 231 wordmark comes from a PDF. Its decoded alpha matched every
+sample of Linux’s staged Poppler raster. Compared with actool, 3,492 of
+207,207 alpha samples differed, by at most 27/255. The largest premultiplied
+RGB difference was 21/255. At `3a2e005` UIKit already selected the correct
+3× scale, but the payload marked transparent bitmaps opaque and the recorded
+stride exceeded the stored row length. For the wordmark it advertised 3,600
+bytes for a 3,588-byte row. The corrected writer derives opacity from the
+pixels and records the stored stride.
+
+On Apple Simulator and local Linux arm64 Sable (engine and agent `84d815e`),
+both catalogs displayed the wordmark and illustration. Tapping Learn more
+opened “What are servers?” on each. The corrected Sable app presented its
+welcome screen on frame 1 and settled on frame 17 after the tap. Both
+runtimes used iOS 27.2 build 24B8117.
