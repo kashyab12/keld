@@ -57,6 +57,8 @@ pub(crate) struct Block {
     /// imm64 fields holding a block-relative offset to be made absolute.
     pub self_addrs: Vec<usize>,
     pub guest_len: usize,
+    /// Contiguous guest ranges (start, words) the block covers.
+    pub ranges: Vec<(u64, usize)>,
     /// The block may read NZCV before writing it (predecessors that defer
     /// their flag store must save it before entering).
     pub reads_flags: bool,
@@ -312,6 +314,27 @@ fn helper_classes() -> u32 {
     })
 }
 
+/// Target of a conditional branch (B.cond, CBZ/CBNZ, TBZ/TBNZ) at `pc`.
+fn cond_target(pc: u64, w: u32) -> u64 {
+    let off = if w & 0x7e00_0000 == 0x3600_0000 {
+        sext(u64::from((w >> 5) & 0x3fff), 14) << 2
+    } else {
+        sext(u64::from((w >> 5) & 0x7_ffff), 19) << 2
+    };
+    pc.wrapping_add(off as u64)
+}
+
+/// The same branch with the opposite condition, targeting the next word.
+fn invert_to_next(w: u32) -> u32 {
+    if w & 0x7e00_0000 == 0x3600_0000 {
+        (w ^ (1 << 24)) & !(0x3fff << 5) | 1 << 5
+    } else if w & 0x7e00_0000 == 0x3400_0000 {
+        (w ^ (1 << 24)) & !(0x7_ffff << 5) | 1 << 5
+    } else {
+        (w ^ 1) & !(0x7_ffff << 5) | 1 << 5
+    }
+}
+
 fn is_cond_branch(w: u32) -> bool {
     w & 0x7e00_0000 == 0x3400_0000
         || w & 0x7e00_0000 == 0x3600_0000
@@ -372,13 +395,29 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         return Err("xjit: identity-mapped translator used with a memory base".into());
     }
     let mut words = Vec::new();
+    // Guest PC of each word: a trace follows up to two backward conditional
+    // branches (loop back-edges), so a loop spread over two blocks becomes one
+    // self-looping block whose registers stay live.
+    let mut pcs = Vec::new();
+    let mut followed = 0;
     let mut at = pc;
     loop {
         // SAFETY: guest code is mapped at mem_base + pc for every PC the guest
         // can branch to; a bad PC faults like the native fetch would.
-        let w = unsafe { ((mem_base.wrapping_add(at)) as *const u32).read_unaligned() };
+        let mut w = unsafe { ((mem_base.wrapping_add(at)) as *const u32).read_unaligned() };
+        let mut next = at + 4;
+        if !opts.count && followed < 2 && is_cond_branch(w) && words.len() + 16 < opts.max_block {
+            let target = cond_target(at, w);
+            if target < at && target != pc && !pcs.contains(&target) {
+                // continue at the target; the not-taken path is the side exit
+                w = invert_to_next(w);
+                next = target;
+                followed += 1;
+            }
+        }
         words.push(w);
-        at += 4;
+        pcs.push(at);
+        at = next;
         // Conditional branches are side exits (superblocks) except in count
         // mode, where every block must execute all of its instructions.
         if ends_block(w) && (opts.count || !(is_cond_branch(w) || opts.ras && is_call(w)))
@@ -480,7 +519,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         }
         let mut ended = false;
         for (i, &w) in words.iter().enumerate() {
-            t.pc = pc + 4 * i as u64;
+            t.pc = pcs[i];
             // which block-local registers hold current values here
             let valid = t.local_load | t.dirty;
             t.pc_map.push((t.a.len() as u32, t.pc, valid));
@@ -491,7 +530,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         }
         if !ended {
             t.flags_live = false;
-            t.direct(pc + 4 * words.len() as u64);
+            t.direct(pcs[words.len() - 1] + 4);
         }
         t.emit_stubs();
         t.dead_off = t.a.len();
@@ -528,6 +567,16 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         abs_jumps: t.abs_jumps,
         self_addrs: t.self_addrs,
         guest_len: words.len(),
+        ranges: {
+            let mut r: Vec<(u64, usize)> = Vec::new();
+            for &p in &pcs {
+                match r.last_mut() {
+                    Some((s, n)) if *s + 4 * *n as u64 == p => *n += 1,
+                    _ => r.push((p, 1)),
+                }
+            }
+            r
+        },
         reads_flags,
         pc_map: t.pc_map,
         local: t.local,
