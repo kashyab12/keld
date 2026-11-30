@@ -273,7 +273,7 @@ echo running > $S
 limactl stop sable >/dev/null 2>&1
 cd $HOME/lab/src
 for n in ${=NS}; do
-  for i in $(seq 90); do l=$(sysctl -n vm.loadavg | awk '{print $2}'); awk "BEGIN{exit !($l < 1.5)}" && break; sleep 10; done
+  for i in $(seq 90); do l=$(sysctl -n vm.loadavg | awk '{print $2}'); awk "BEGIN{exit !($l < 3)}" && break; sleep 10; done
   echo "== N=$n start $(date -u +%FT%TZ) load $(sysctl -n vm.loadavg)" >> $L
   perl -e 'alarm shift; exec @ARGV' $TIMEOUT python3 scripts/baselines/sim_baseline.py $n --settle 60 --load-limit 3 --max-n $n >> $L 2>&1
   rc=$?
