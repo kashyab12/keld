@@ -7,6 +7,8 @@
 //!          pixels (w = 0: the whole frame)
 //!   BASE+1 wait_event(record32*) -> kind (1 began, 2 ended, 3 quit, 0 no input)
 //!   BASE+2 log(cstring)
+//!   BASE+3 display(width_px, height_px, scale * 1000): the screen the app
+//!          runs on (from its device type), for input bounds
 //!
 //! Frames go to the shared-memory frame ring (`--frame-ring`/`--frame-notify`,
 //! ui::FrameRing, sized to the app's real screen) or, without a ring, to
@@ -20,6 +22,9 @@ use std::io::BufRead;
 use std::sync::Mutex;
 
 pub const BASE: u64 = 0x0AB2_0000;
+
+/// The app's screen as the agent reported it: (width px, height px, scale * 1000).
+static DISPLAY: Mutex<Option<(f64, f64, f64)>> = Mutex::new(None);
 
 #[derive(Default)]
 pub struct Options {
@@ -132,19 +137,19 @@ fn wait_event(rec: u64, frame: &Frame) -> Ret {
         .as_ref()
         .and_then(|o| o.input.clone());
     let Some(path) = path else { return Ret::Raw(0) };
-    // screen bounds in points, for validation
-    let w = std::env::var("SABLE_SCREEN_WIDTH")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(1206.0);
-    let h = std::env::var("SABLE_SCREEN_HEIGHT")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(2622.0);
-    let s = std::env::var("SABLE_SCREEN_SCALE")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(3.0);
+    // screen bounds in points, for validation: the agent's display(), else
+    // SABLE_SCREEN_* (pixels and scale)
+    let env = |k: &str, d: f64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(d)
+    };
+    let (w, h, s) = DISPLAY.lock().unwrap().unwrap_or((
+        env("SABLE_SCREEN_WIDTH", 1206.0),
+        env("SABLE_SCREEN_HEIGHT", 2622.0),
+        env("SABLE_SCREEN_SCALE", 3.0),
+    ));
     let _ = frame;
     loop {
         let mut st = INPUT.lock().unwrap();
@@ -192,6 +197,12 @@ pub fn call(n: u64, frame: &mut Frame) -> Ret {
         1 => wait_event(a[0], frame),
         2 => {
             log(&format!("agent: {}", read_cstr(a[0])));
+            Ret::Raw(0)
+        }
+        3 => {
+            if a[0] > 0 && a[1] > 0 && a[2] > 0 {
+                *DISPLAY.lock().unwrap() = Some((a[0] as f64, a[1] as f64, a[2] as f64 / 1000.0));
+            }
             Ret::Raw(0)
         }
         _ => Ret::Raw(u64::MAX),

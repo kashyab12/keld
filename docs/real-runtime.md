@@ -54,11 +54,20 @@ scripts/density.sh --device UDID APP.app N   # N copies in linux/arm64 Docker: l
 | `--frames DIR` | without a ring: `NNNN.bgra` (BGRA8 premultiplied sRGB) plus `NNNN.txt` (`W H`) |
 | `--input FIFO` | JSON lines `{"type":"touch","phase":"began"\|"ended","x":X,"y":Y}` in points, or `{"type":"quit"}` |
 
-The agent reads `SABLE_SCREEN_WIDTH`/`HEIGHT`/`SCALE` (pixels, default
-1206×2622@3), `SABLE_SAFE_TOP`/`BOTTOM`, `SABLE_PERIPHERY_TOP`,
-`SABLE_STATUS_BAR_HEIGHT`, `SABLE_HOME_AFFORDANCE_ALLOWANCE`,
-`SABLE_CORNER_RADIUS`, `SABLE_REFRESH_RATE` (pass them with `SIMCTL_CHILD_`);
-the defaults are the iPhone 18 Pro values read from the real Simulator.
+The display comes from the device type given with `--device-type`:
+- Screen size, scale, corner radius, Dynamic Island, home button and artwork
+  subtype come from its `capabilities.plist`.
+- Safe areas, periphery and the home-affordance allowance come from
+  `+[UISApplicationSupportDisplayEdgeInfo defaultDisplayEdgeInfo]`, UIKit's
+  own computation for that device from its MobileGestalt answers.
+- The status bar height is the top inset (less 8 pt on island devices), and
+  the island is what bars avoid.
+
+`SABLE_SCREEN_WIDTH`/`HEIGHT`/`SCALE`, `SABLE_SAFE_TOP`/`BOTTOM`,
+`SABLE_PERIPHERY_TOP`, `SABLE_STATUS_BAR_HEIGHT`,
+`SABLE_HOME_AFFORDANCE_ALLOWANCE`, `SABLE_CORNER_RADIUS` and
+`SABLE_REFRESH_RATE` override them (pass them with `SIMCTL_CHILD_`). Without
+a device type the defaults are an iPhone 18 Pro.
 Debugging: `SABLE_AGENT_DUMP=1` (scene settings, screen, view hierarchy at
 the first frame), `SABLE_AGENT_STATS=1` (renders and render time every 10 s),
 `SABLE_AGENT_LOG_EVENTS=1` (touches as UIKit dispatches them). On the real
