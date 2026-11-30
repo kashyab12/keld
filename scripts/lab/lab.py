@@ -635,9 +635,15 @@ def main():
     o = p.parse_args()
     if o.op == 'apps' and o.target and kind(o.target) not in TARGETS:
         sys.exit(f'--target {o.target}: not a Linux box (graviton, x86, their -clean boxes, or one with -NAME)')
-    # `lab ssh graviton --name N cmd`: the command is argparse.REMAINDER, which swallows --name
-    if o.op == 'ssh' and o.cmd[:1] == ['--name'] and len(o.cmd) > 1:
-        o.name, o.cmd = o.cmd[1], o.cmd[2:]
+    # `lab ssh graviton --clean --name N cmd`: the command is argparse.REMAINDER, which
+    # swallows options after the target; take ours back before the command
+    while o.op == 'ssh' and o.cmd[:1] in (['--clean'], ['--name']):
+        if o.cmd[0] == '--clean':
+            o.clean, o.cmd = True, o.cmd[1:]
+        elif len(o.cmd) > 1:
+            o.name, o.cmd = o.cmd[1], o.cmd[2:]
+        else:
+            break
     if getattr(o, 'clean', False):
         if o.target not in ('graviton', 'x86'):
             sys.exit('--clean is for the Linux targets (graviton, x86)')
