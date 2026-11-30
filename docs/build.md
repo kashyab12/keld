@@ -292,11 +292,15 @@ app icon sets (per-size, or single-size as above), data sets, symbol sets
 (custom SF Symbols, below), and folders with
 "provides namespace". Each marked folder contributes a component to the
 lookup name. For example, Mastodon loads `Theme/system/navigation.bar.background`
-from its package bundle. Images are stored LZFSE-compressed instead of actool's
+from its package bundle. Large catalogs use paged BOM indexes for renditions,
+facet names and bitmap keys. Images are stored LZFSE-compressed instead of actool's
 deepmap2, which UIKit decodes the same way; a corpus image differs from
 actool's in 0.05% of the screen along anti-aliased edges.
 
-Custom SF Symbols (`.symbolset`, a third AssetKit patch): actool writes a
+The symbol compiler reads paired and self-closing SVG paths, follows translated
+groups and reads line or path guides and rectangular side bearings.
+
+For custom SF Symbols (`.symbolset`), actool writes a
 "Vector Glyph" rendition (part 59, layout 1017) holding the template's
 Regular-M glyph re-normalised to an SVG cropped to its bounding box at the
 17 pt reference size, with its metrics (baseline, cap line), plus the glyph

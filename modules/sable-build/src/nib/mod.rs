@@ -1781,6 +1781,14 @@ impl<'d> Compiler<'d> {
             "UICollectionViewCellNibDict",
             "UICollectionViewCellPrototypeNibExternalObjects",
         )?;
+        let supplementary: Vec<_> = e.children_named("collectionReusableView").collect();
+        self.prototypes(
+            nib,
+            id,
+            &supplementary,
+            "UICollectionViewSupplementaryViewNibDict",
+            "UICollectionViewSupplementaryViewPrototypeNibExternalObjects",
+        )?;
         nib.a
             .boolean(id, "UICollectionViewPrefetchingEnabled", true);
         Ok(())
@@ -1803,7 +1811,21 @@ impl<'d> Compiler<'d> {
         let mut nib_pairs = Vec::new();
         let mut ext_pairs = Vec::new();
         for cell in cells {
-            let reuse = cell.attr("reuseIdentifier").unwrap_or("").to_string();
+            let reuse = cell.attr("reuseIdentifier").unwrap_or("");
+            let registration = match (cell.name.as_str(), cell.attr("key")) {
+                ("collectionReusableView", Some("sectionHeaderView")) => {
+                    format!("UICollectionElementKindSectionHeader/{reuse}")
+                }
+                ("collectionReusableView", Some("sectionFooterView")) => {
+                    format!("UICollectionElementKindSectionFooter/{reuse}")
+                }
+                ("collectionReusableView", kind) => {
+                    return Err(format!(
+                        "unsupported collection supplementary view kind {kind:?}"
+                    ));
+                }
+                _ => reuse.to_string(),
+            };
             let mut child = Nib::new(None);
             let mut els = Vec::new();
             collect_ids(cell, &mut els, true, true);
@@ -1826,7 +1848,7 @@ impl<'d> Compiler<'d> {
             }
             let ups = child.upstream.clone();
             let bytes = child.finish();
-            let k = nib.a.string(&reuse);
+            let k = nib.a.string(&registration);
             let uinib = nib.a.add("UINib");
             nib.a
                 .boolean(uinib, "captureEnclosingNIBBundleOnDecode", true);
@@ -2335,6 +2357,7 @@ impl<'d> Compiler<'d> {
             None => self.alloc(nib, e),
         };
         nib.all.push(id);
+        self.runtime_attributes(nib, id, e)?;
         nib.a.boolean(id, "UIEnabled", !no(e, "enabled"));
         if let Some(si) = e.attr("systemItem") {
             let v = match si {
@@ -2485,7 +2508,7 @@ impl<'d> Compiler<'d> {
             if let Some(arr) = e
                 .children
                 .iter()
-                .find(|c| c.attr("key") == Some(plural_key))
+                .find(|c| c.name == plural_key || c.attr("key") == Some(plural_key))
             {
                 for b in arr.children_named("barButtonItem") {
                     items.push(self.bar_button(nib, b)?);
@@ -3059,7 +3082,19 @@ impl<'d> Compiler<'d> {
             templates.push((t, s));
         }
 
-        // Navigation and tab bar items first (they belong to this nib).
+        // Controller-owned items must exist before resolving outlets and actions.
+        let toolbar_items = vc
+            .children
+            .iter()
+            .find(|c| c.name == "toolbarItems" || c.attr("key") == Some("toolbarItems"));
+        if let Some(toolbar) = toolbar_items {
+            let mut items = Vec::new();
+            for button in toolbar.children_named("barButtonItem") {
+                items.push(self.bar_button(nib, button)?);
+            }
+            let array = nib.a.array("NSArray", &items);
+            nib.a.obj(id, "UIToolbarItems", array);
+        }
         let navbar_el = vc.keyed("navigationBar", "navigationBar");
         if let Some(tb) = vc.keyed("tabBarItem", "tabBarItem") {
             let t = self.tab_bar_item(nib, tb)?;
@@ -3284,10 +3319,14 @@ impl<'d> Compiler<'d> {
             nib.outlet("viewController", *t, id);
             nib.all.push(*t);
         }
-        // Bar button items in the navigation item trigger segues with perform:.
-        if let Some(ni) = vc.keyed("navigationItem", "navigationItem") {
+        // Controller-owned bar buttons can send actions or trigger segues.
+        for group in vc
+            .keyed("navigationItem", "navigationItem")
+            .into_iter()
+            .chain(toolbar_items)
+        {
             let mut items = Vec::new();
-            ni.walk(&mut |x| {
+            group.walk(&mut |x| {
                 if x.name == "barButtonItem" {
                     items.push(x);
                 }

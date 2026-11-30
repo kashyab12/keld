@@ -885,12 +885,20 @@ fn compile_bundles(env: &Env, out: &mut Outputs) -> Result<(), ApiError> {
         }
         // Xcode gives package resource bundles an Info.plist; CoreUI needs the
         // bundle identifier to find the bundle's asset catalog.
-        if !dest.join("Info.plist").is_file() {
+        let plist = dest.join("Info.plist");
+        let mut info = if plist.is_file() {
+            crate::plistw::Plist::parse(&fsutil::read(&plist)?)
+                .map_err(|e| fail(format!("{}: {e}", plist.display())))?
+        } else {
+            crate::plistw::Plist::dict()
+        };
+        // SwiftPM can emit only CFBundleDevelopmentRegion for localized targets.
+        if !info.contains("CFBundleIdentifier") {
             let name = fsutil::stem(b);
             let (pkg, target) = name
                 .split_once('_')
                 .unwrap_or((name.as_str(), name.as_str()));
-            let info = crate::plistw::Plist::dict()
+            let defaults = crate::plistw::Plist::dict()
                 .set("CFBundleDevelopmentRegion", "en")
                 .set(
                     "CFBundleIdentifier",
@@ -907,7 +915,8 @@ fn compile_bundles(env: &Env, out: &mut Outputs) -> Result<(), ApiError> {
                 .set("DTPlatformVersion", env.sdk.version.as_str())
                 .set("DTSDKName", format!("iphonesimulator{}", env.sdk.version))
                 .set("MinimumOSVersion", env.deployment_target);
-            fsutil::write(&dest.join("Info.plist"), info.to_xml())?;
+            crate::infoplist::merge(&mut info, &defaults);
+            fsutil::write(&plist, info.to_xml())?;
         }
         result.push(dest);
     }
