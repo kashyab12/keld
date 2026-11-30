@@ -144,18 +144,31 @@ index cf4d934..7c6113c 100644
          }
      }
 diff --git a/Tests/AssetKitTests/CSIWriterTests.swift b/Tests/AssetKitTests/CSIWriterTests.swift
-index 00c17a9..69e8137 100644
+index 00c17a9..aedf742 100644
 --- a/Tests/AssetKitTests/CSIWriterTests.swift
 +++ b/Tests/AssetKitTests/CSIWriterTests.swift
-@@ -52,7 +52,7 @@ struct CSIWriterTests {
+@@ -50,14 +50,14 @@ struct CSIWriterTests {
+         #expect(data.count >= 184)
+     }
 
-     @Test("Color CSI body starts with COLR magic and four IEEE-754 doubles")
+-    @Test("Color CSI body starts with COLR magic and four IEEE-754 doubles")
++    @Test("Named color payload follows the CSI header and tagged values")
      func colorBody() {
 -        let body = ColorBody(red: 1, green: 0, blue: 0.5, alpha: 1, colorSpaceID: 0)
 +        let body = ColorBody(components: [1, 0, 0.5, 1], colorSpaceID: 0)
          let data = CSIWriter.color(name: "Accent", body: body)
-         // CSI header is 184 bytes; body starts at offset 184
-         #expect(data.count >= 184 + 4 + 4 + 4 + 4 + 8 * 4)
+-        // CSI header is 184 bytes; body starts at offset 184
+-        #expect(data.count >= 184 + 4 + 4 + 4 + 4 + 8 * 4)
+-        let payloadStart = 184
+-        let magic = data.subdata(in: payloadStart..<(payloadStart + 4))
+-        #expect(Array(magic) == Array("COLR".utf8))
++        // The two tagged values occupy 16 and 12 bytes after the CSI header.
++        let payload = data.dropFirst(CSIHeader.length + 28)
++        #expect(payload.count == 16 + 8 * 4)
++        #expect(Array(payload.prefix(4)) == Array("RLOC".utf8))
++        #expect(Array(payload.dropFirst(4).prefix(12)) == [1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0])
+     }
+ }
 diff --git a/Tests/AssetKitTests/CatalogLoaderTests.swift b/Tests/AssetKitTests/CatalogLoaderTests.swift
 index a0f55f8..c121175 100644
 --- a/Tests/AssetKitTests/CatalogLoaderTests.swift
