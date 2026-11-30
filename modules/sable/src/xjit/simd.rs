@@ -416,7 +416,7 @@ fn int_conv(st: &mut State, w: u32, sf: bool, fl: &mut u32) -> R<()> {
                     let a = vs(st, n, 64);
                     let mut f2 = 0;
                     let r = js_convert(a, &mut f2);
-                    *fl |= f2 & !soft::IXC & !soft::IOC;
+                    *fl |= f2;
                     let exact = f2 == 0;
                     setx(st, d, r, false);
                     st.set_nzcv(if exact { 1 << 30 } else { 0 });
@@ -473,7 +473,9 @@ fn js_convert(a: u64, fl: &mut u32) -> u64 {
     let r = if sign { int.wrapping_neg() } else { int } as u32;
     let fits =
         (r as i32 as i64) == if sign { -(int as i128) } else { int as i128 } as i64 && e < 32;
-    if frac || !fits {
+    if !fits {
+        *fl |= soft::IOC;
+    } else if frac {
         *fl |= soft::IXC;
     }
     u64::from(r)

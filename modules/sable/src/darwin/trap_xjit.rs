@@ -96,6 +96,8 @@ pub fn jit() -> &'static Arc<Jit> {
 }
 
 thread_local! {
+    /// A tagged-access retry is running on this thread (a fault now is fatal).
+    static RETRYING: Cell<bool> = const { Cell::new(false) };
     /// This thread's guest state while it runs guest code.
     static CURRENT: Cell<*mut State> = const { Cell::new(std::ptr::null_mut()) };
 }
@@ -143,6 +145,9 @@ pub fn install_handlers() {
                 | sys::SA_ONSTACK
                 | if sig == sys::SIGUSR1 || sig == sys::SIGUSR2 || sig == sys::SIGPROF {
                     sys::SA_RESTART
+                } else if sig == sys::SIGSEGV {
+                    // a fault inside the tagged-access retry must reach us
+                    sys::SA_NODEFER
                 } else {
                     0
                 }) as i32,
@@ -237,16 +242,32 @@ fn snapshot(uc: *mut u8) -> Option<(State, u64)> {
 }
 
 extern "C" fn signal(sig: i32, info: *mut u8, uc: *mut u8) {
-    if sig == sys::SIGSEGV || sig == sys::SIGBUS {
+    // si_code 128 (SI_KERNEL): a general-protection fault, here a
+    // non-canonical address.
+    let code = if info.is_null() {
+        0
+    } else {
+        unsafe { *(info.add(8) as *const i32) }
+    };
+    if sig == sys::SIGSEGV && RETRYING.with(|r| r.get()) {
+        RETRYING.with(|r| r.set(false));
+        super::log("xjit: fault while redoing a tagged-pointer access");
+        host_fault(sig, info, uc);
+    }
+    if sig == sys::SIGSEGV && code == 128 {
         // A tagged (top-byte) guest pointer reached a translated access: arm64
         // EL0 ignores the top byte, x86-64 raises #GP. Redo that one access.
         let cur = CURRENT.with(|c| c.get());
-        if !cur.is_null()
-            && let Some(j) = JIT.get()
-            && j.in_code(greg(uc, REG_RIP))
-            // SAFETY: this thread's ucontext gregs and its live state.
-            && unsafe { j.retry_untagged(uc.add(GREGS) as *mut u64, &mut *cur) }
-        {
+        RETRYING.with(|r| r.set(true));
+        let ok = match JIT.get() {
+            Some(j) if !cur.is_null() && j.in_code(greg(uc, REG_RIP)) => {
+                // SAFETY: this thread's ucontext gregs and its live state.
+                unsafe { j.retry_untagged(uc.add(GREGS) as *mut u64, &mut *cur) }
+            }
+            _ => false,
+        };
+        RETRYING.with(|r| r.set(false));
+        if ok {
             return;
         }
     }
