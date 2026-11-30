@@ -455,6 +455,11 @@ pub fn main(args: &[String]) -> i32 {
             std::env::set_var("SIMCTL_CHILD_DYLD_INSERT_LIBRARIES", lib);
             // tells the agent it can make Sable's agent calls
             std::env::set_var("SIMCTL_CHILD_SABLE_AGENT_HOST", "sable");
+            // wall-clock start (µs since the epoch): the agent's launch timeline
+            let t0 = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_micros());
+            std::env::set_var("SIMCTL_CHILD_SABLE_T0_US", t0.to_string());
         }
     }
     TRACE_BT.store(std::env::var("SABLE_TRACE_BT").is_ok(), Ordering::Relaxed);
