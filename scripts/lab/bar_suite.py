@@ -136,7 +136,7 @@ def main(o, lab):
     if o.target == 'x86':
         # x86_64 runs the real runtime under xjit; the probe app stops after 30 s.
         probe = lab.remote(st, 'cd /lab && SABLE_EXIT_AFTER=30 /lab/target/release/sable sim --root /lab/apple/runtime/RuntimeRoot /lab/apple/apps/UIKitTemplate.app/UIKitTemplate 2>&1 | tail -3; echo rc=$?', check=False).decode()
-        res = linux(lab, o.target, o, st) if 'rc=0' in probe and 'not' not in probe else {'error': 'sable sim cannot run the real runtime on x86_64 yet', 'log_tail': probe}
+        res = linux(lab, o.target, o, st) if 'rc=0' in probe and 'not supported' not in probe else {'error': 'sable sim cannot run the real runtime on x86_64 yet', 'log_tail': probe}
         return report(lab, o.target, st, res)
     res = linux(lab, o.target, o, st)
     return report(lab, o.target, st, res)

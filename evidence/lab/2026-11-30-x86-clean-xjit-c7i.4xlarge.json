@@ -1,0 +1,258 @@
+{
+ "meta": {
+  "target": "x86-clean-xjit",
+  "instance_type": "c7i.4xlarge",
+  "usd_per_hour": 0.714,
+  "region": "us-east-2",
+  "commit": "a96ce1566f5cb0f20b906c45da6a36b316c77885",
+  "measured_at": "2026-11-30T11:24:50+00:00"
+ },
+ "result": {
+  "host": {
+   "uname": "7.0.0-1018-aws",
+   "machine": "x86_64",
+   "cpus": 16,
+   "mem_gb": 30.8,
+   "loadavg_start": [
+    "0.12",
+    "0.24",
+    "1.09"
+   ],
+   "page_size": 4096,
+   "runtime": "24B8117",
+   "cpu": "Intel(R) Xeon(R) Platinum 8488C",
+   "loadavg_end": [
+    "10.61",
+    "12.20",
+    "6.21"
+   ]
+  },
+  "device": "iPhone 18 Pro",
+  "density_animation": "small",
+  "apps": [
+   {
+    "app": "SandboxDemo",
+    "cold_launch_s": {
+     "runs": [
+      3.824,
+      3.824,
+      3.878
+     ],
+     "median": 3.824
+    },
+    "warm_launch_s": {
+     "runs": [
+      3.15,
+      3.165,
+      3.203,
+      3.15,
+      3.161
+     ],
+     "median": 3.161,
+     "best": 3.15
+    },
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2373
+     ],
+     "identical_pct": 99.7794,
+     "within8_pct": 99.8744,
+     "mean_abs": 0.0347
+    },
+    "idle_cpu_pct": 3.4,
+    "memory": {
+     "rss_mb": 750.4,
+     "pss_mb": 652.1,
+     "uss_mb": 555.8,
+     "private_dirty_mb": 145.7
+    },
+    "tap_to_frame_ms": {
+     "n": 40,
+     "p50": 12.4,
+     "p99": 121.9,
+     "max": 121.9
+    },
+    "fps_continuous": {
+     "fps": 24.1,
+     "input_rate_hz": 30,
+     "cpu_pct": 99.1
+    },
+    "fps_animation_small": {
+     "fps": 58.8,
+     "cpu_pct": 8.9
+    },
+    "fps_animation_full": {
+     "fps": 13.2,
+     "cpu_pct": 100.0
+    }
+   },
+   {
+    "app": "UIKitTemplate",
+    "cold_launch_s": {
+     "runs": [
+      1.959,
+      1.963,
+      1.971
+     ],
+     "median": 1.963
+    },
+    "warm_launch_s": {
+     "runs": [
+      1.348,
+      1.356,
+      1.358,
+      1.357,
+      1.355
+     ],
+     "median": 1.356,
+     "best": 1.348
+    },
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2622
+     ],
+     "identical_pct": 100.0,
+     "within8_pct": 100.0,
+     "mean_abs": 0.0
+    },
+    "idle_cpu_pct": 1.4,
+    "memory": {
+     "rss_mb": 417.7,
+     "pss_mb": 370.5,
+     "uss_mb": 325.4,
+     "private_dirty_mb": 72.8
+    },
+    "fps_animation_small": {
+     "fps": 58.8,
+     "cpu_pct": 4.5
+    },
+    "fps_animation_full": {
+     "fps": 43.4,
+     "cpu_pct": 100.2
+    }
+   }
+  ],
+  "density": {
+   "app": "SandboxDemo",
+   "rows": [
+    {
+     "n": 1,
+     "launched": 1,
+     "all_first_frames_s": 3.22,
+     "launch_s_median": 3.206,
+     "fps_median": 56.6,
+     "fps_min": 56.6,
+     "tap_ms_p50": 12.1,
+     "tap_ms_p99": 31.2,
+     "cpu_pct_per_app": 76.4,
+     "pss_mb_median": 620.3,
+     "uss_mb_median": 516.1,
+     "pss_mb_total": 620.3,
+     "mem_available_drop_mb": 280.1,
+     "loadavg": [
+      "0.63",
+      "0.50",
+      "1.02"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 4,
+     "launched": 4,
+     "all_first_frames_s": 3.3,
+     "launch_s_median": 3.286,
+     "fps_median": 55.9,
+     "fps_min": 55.6,
+     "tap_ms_p50": 12.4,
+     "tap_ms_p99": 202.0,
+     "cpu_pct_per_app": 81.8,
+     "pss_mb_median": 354.45,
+     "uss_mb_median": 160.85000000000002,
+     "pss_mb_total": 1420.8,
+     "mem_available_drop_mb": 1114.0,
+     "loadavg": [
+      "1.22",
+      "0.64",
+      "1.06"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 16,
+     "launched": 16,
+     "all_first_frames_s": 6.11,
+     "launch_s_median": 6.051,
+     "fps_median": 43.7,
+     "fps_min": 42.8,
+     "tap_ms_p50": 17.6,
+     "tap_ms_p99": 371.9,
+     "cpu_pct_per_app": 89.3,
+     "pss_mb_median": 284.15,
+     "uss_mb_median": 157.6,
+     "pss_mb_total": 4563.9,
+     "mem_available_drop_mb": 4402.2,
+     "loadavg": [
+      "4.04",
+      "1.33",
+      "1.27"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 32,
+     "launched": 32,
+     "all_first_frames_s": 12.84,
+     "launch_s_median": 12.216,
+     "fps_median": 20.3,
+     "fps_min": 14.6,
+     "tap_ms_p50": 29.0,
+     "tap_ms_p99": 1629.8,
+     "cpu_pct_per_app": 51.2,
+     "pss_mb_median": 269.4,
+     "uss_mb_median": 154.0,
+     "pss_mb_total": 8627.9,
+     "mem_available_drop_mb": 8604.6,
+     "loadavg": [
+      "14.62",
+      "4.32",
+      "2.27"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 64,
+     "launched": 64,
+     "all_first_frames_s": 26.75,
+     "launch_s_median": 25.515,
+     "fps_median": 3.8,
+     "fps_min": 0.5,
+     "tap_ms_p50": 281.3,
+     "tap_ms_p99": 5058.6,
+     "cpu_pct_per_app": 31.9,
+     "pss_mb_median": 261.85,
+     "uss_mb_median": 152.0,
+     "pss_mb_total": 16785.1,
+     "mem_available_drop_mb": 17109.0,
+     "loadavg": [
+      "39.95",
+      "12.84",
+      "5.35"
+     ],
+     "crashed": []
+    }
+   ],
+   "max_n_30fps": 16,
+   "max_n_60fps": 0
+  }
+ }
+}
