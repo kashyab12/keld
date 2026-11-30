@@ -117,17 +117,36 @@ static id sable_display_configuration_build(double pw, double ph, double scale) 
     // virtual display as an external, rectangular, non-rotating screen.
     // Rebuild it with the identity of the device's built-in main display
     // (type main, display 1, as the Simulator reports it).
-    id ident = INIT(long, BOOL, unsigned, long, unsigned, int, BOOL, id, BOOL, BOOL, id)(
-        [cls("FBSDisplayIdentity") alloc],
-        sel_registerName("_initWithType:UIKitMainLike:displayID:connectionType:connectionSeed:pid:external:uniqueIdentifier:secure:alwaysConnected:root:"),
-        0, YES, 1, 0, 0, 0, NO, nil, NO, YES, nil);
-    SEL full = sel_registerName("_initWithIdentity:hardwareIdentifier:name:deviceName:seed:comparable:tags:currentMode:preferredMode:otherModes:"
-                                "cloningSupported:overscanned:overscanCompensation:safeOverscanRatio:pixelSize:nativeBounds:bounds:pixelDensity:"
-                                "latency:originatingConfiguration:validityCheck:");
-    id main = ident ? INIT(id, id, id, id, unsigned, BOOL, long, id, id, id, BOOL, BOOL, long, CGSize, CGSize, CGRect, CGRect, id, double, id, long)(
-                          [cls("FBSDisplayConfiguration") alloc], full, ident, nil, @"LCD", @"primary", 1, NO, 0, mode, mode, [NSSet set], NO, NO, 0,
-                          CGSizeMake(0.9, 0.9), CGSizeMake(pw, ph), native, bounds, nil, 0.0, nil, 0)
-                    : nil;
+    // The initializers differ by runtime version; use the one the class has.
+    // iOS 27 added alwaysConnected: to the identity and pixelDensity: to the
+    // configuration.
+    Class identityClass = cls("FBSDisplayIdentity"), configurationClass = cls("FBSDisplayConfiguration");
+    SEL ident27 = sel_registerName("_initWithType:UIKitMainLike:displayID:connectionType:connectionSeed:pid:external:uniqueIdentifier:secure:alwaysConnected:root:");
+    SEL ident26 = sel_registerName("_initWithType:UIKitMainLike:displayID:connectionType:connectionSeed:pid:external:uniqueIdentifier:secure:root:");
+    id ident = nil;
+    if ([identityClass instancesRespondToSelector:ident27])
+        ident = INIT(long, BOOL, unsigned, long, unsigned, int, BOOL, id, BOOL, BOOL, id)([identityClass alloc], ident27, 0, YES, 1, 0, 0, 0, NO, nil, NO, YES, nil);
+    else if ([identityClass instancesRespondToSelector:ident26])
+        ident = INIT(long, BOOL, unsigned, long, unsigned, int, BOOL, id, BOOL, id)([identityClass alloc], ident26, 0, YES, 1, 0, 0, 0, NO, nil, NO, nil);
+    else
+        sable_log(@"probe: no known FBSDisplayIdentity initializer; using the virtual display's identity");
+    SEL full27 = sel_registerName("_initWithIdentity:hardwareIdentifier:name:deviceName:seed:comparable:tags:currentMode:preferredMode:otherModes:"
+                                  "cloningSupported:overscanned:overscanCompensation:safeOverscanRatio:pixelSize:nativeBounds:bounds:pixelDensity:"
+                                  "latency:originatingConfiguration:validityCheck:");
+    SEL full26 = sel_registerName("_initWithIdentity:hardwareIdentifier:name:deviceName:seed:comparable:tags:currentMode:preferredMode:otherModes:"
+                                  "cloningSupported:overscanned:overscanCompensation:safeOverscanRatio:pixelSize:nativeBounds:bounds:"
+                                  "latency:originatingConfiguration:validityCheck:");
+    id main = nil;
+    if (ident && [configurationClass instancesRespondToSelector:full27])
+        main = INIT(id, id, id, id, unsigned, BOOL, long, id, id, id, BOOL, BOOL, long, CGSize, CGSize, CGRect, CGRect, id, double, id, long)(
+            [configurationClass alloc], full27, ident, nil, @"LCD", @"primary", 1, NO, 0, mode, mode, [NSSet set], NO, NO, 0,
+            CGSizeMake(0.9, 0.9), CGSizeMake(pw, ph), native, bounds, nil, 0.0, nil, 0);
+    else if (ident && [configurationClass instancesRespondToSelector:full26])
+        main = INIT(id, id, id, id, unsigned, BOOL, long, id, id, id, BOOL, BOOL, long, CGSize, CGSize, CGRect, CGRect, double, id, long)(
+            [configurationClass alloc], full26, ident, nil, @"LCD", @"primary", 1, NO, 0, mode, mode, [NSSet set], NO, NO, 0,
+            CGSizeMake(0.9, 0.9), CGSizeMake(pw, ph), native, bounds, 0.0, nil, 0);
+    else if (ident)
+        sable_log(@"probe: no known FBSDisplayConfiguration initializer; using the builder's configuration");
     sable_log([NSString stringWithFormat:@"display configuration %@", main ?: cfg]);
     return main ?: cfg;
 }
@@ -1074,7 +1093,7 @@ static void sable_render(void) {
         sable_w = (size_t)sable_device().pw;
         sable_h = (size_t)sable_device().ph;
         // tell Sable the screen, for input bounds (points)
-        sable_call(4, (long)sable_w, (long)sable_h, (long)(scale * 1000), 0);
+        sable_call(5, (long)sable_w, (long)sable_h, (long)(scale * 1000), 0); // display()
         sable_pixels = calloc(sable_w * sable_h, 4);
         sable_last = calloc(sable_w * sable_h, 4);
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -1855,6 +1874,7 @@ static void sable_trace_links(void) {
         return orig2(c, sel_registerName("displayLinkWithTarget:selector:"), t, s);
     }));
     m = class_getInstanceMethod(meta, sel_registerName("_displayLinkWithDisplay:target:selector:skipsOverrides:"));
+    if (!m) return; // iOS 26 and earlier
     __block id (*orig3)(id, SEL, id, id, SEL, BOOL) = (id (*)(id, SEL, id, id, SEL, BOOL))method_getImplementation(m);
     method_setImplementation(m, imp_implementationWithBlock(^id(id c, id d, id t, SEL s, BOOL o) {
         sable_log([NSString stringWithFormat:@"link ctor _displayLinkWithDisplay target=%@ %s from %@", [t class], sel_getName(s), [NSThread callStackSymbols][2]]);
@@ -1887,6 +1907,54 @@ static void sable_trace_getter(void) {
     }));
 }
 
+// --- Version probes: MIG routine numbers ---
+// Routine numbers in backboardd's MIG subsystems move between runtime
+// versions (BKSDisplay GetMainScreenInfo is 6001012 on iOS 26, 6001013 on
+// iOS 27). The app's own client stub knows its number: MIG checks that the
+// reply id is the request id + 100, so the stub builds that constant. Scan
+// the public entry point and what it calls (a few levels) for a movz/movk
+// pair making a value in the subsystem's reply range.
+static long sable_scan_mig(const uint32_t *f, long lo, long hi, int depth) {
+    uint32_t reg[32] = {0};
+    const uint32_t *callees[16];
+    int nc = 0;
+    for (int k = 0; k < 160; k++) {
+        uint32_t w = f[k];
+        if ((w & 0x7f800000) == 0x52800000 || (w & 0x7f800000) == 0x72800000) { // movz / movk
+            int sh = ((w >> 21) & 3) * 16, r = w & 31;
+            uint32_t imm = ((w >> 5) & 0xffff) << sh;
+            reg[r] = (w & 0x7f800000) == 0x52800000 ? imm : ((reg[r] & ~(0xffffu << sh)) | imm);
+            if (reg[r] >= lo && reg[r] < hi) return reg[r];
+        } else if ((w & 0x7c000000) == 0x14000000) { // b / bl
+            if (nc < 16) callees[nc++] = f + k + ((int32_t)(w << 6) >> 6);
+            if (!(w & 0x80000000)) break; // b: a tail call ends this function
+        } else if (w == 0xd65f03c0) { // ret
+            break;
+        }
+    }
+    for (int i = 0; depth > 0 && i < nc; i++) {
+        long r = sable_scan_mig(callees[i], lo, hi, depth - 1);
+        if (r >= 0) return r;
+    }
+    return -1;
+}
+
+static void sable_probe_mig_routines(void) {
+    static const struct { const char *symbol, *routine; long subsystem; } probes[] = {
+        {"BKSDisplayServicesGetMainScreenInfo", "BKSDisplayGetMainScreenInfo", 6001000},
+    };
+    dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+    for (size_t i = 0; i < sizeof probes / sizeof probes[0]; i++) {
+        const uint32_t *f = dlsym(RTLD_DEFAULT, probes[i].symbol);
+        long reply = f ? sable_scan_mig(f, probes[i].subsystem + 100, probes[i].subsystem + 200, 3) : -1;
+        if (reply < 0) {
+            sable_log([NSString stringWithFormat:@"probe: no MIG routine number for %s", probes[i].symbol]);
+            continue;
+        }
+        sable_call(4, (long)probes[i].routine, reply - 100, 0, 0);
+    }
+}
+
 __attribute__((constructor)) static void sable_agent_init(void) {
     sable_log([NSString stringWithFormat:@"loaded at %.0f ms", sable_ms()]);
     sable_trace_getter();
@@ -1898,6 +1966,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
         sable_start_input();
         return;
     }
+    sable_probe_mig_routines();
     sable_local_contexts();
     sable_device_context();
     sable_config_display();

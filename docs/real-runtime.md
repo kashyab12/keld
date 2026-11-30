@@ -90,6 +90,7 @@ Environment:
 | variable | meaning |
 |---|---|
 | `SABLE_SIM_HOST_LIBS` | use the `libsystem_{kernel,platform,pthread}.dylib` in this directory instead of Sable's own, e.g. copies of a Mac's `/usr/lib/system` to compare ([libsystem.md](libsystem.md)) |
+| `SABLE_SIM_DYLD_CACHE` | the runtime's dyld shared cache directory, for runtimes that ship none (iOS 26 and earlier): the one CoreSimulator built on the Mac ("Runtime versions") |
 | `SABLE_SIM_CACHE` | writable directory for the TPIDRRO rewrite index (the 2 GB cache text is scanned once, later launches reuse the list) |
 | `SABLE_SIM_HOME` | the simulated device's home (`HOME`, `CFFIXED_USER_HOME`, `TMPDIR`); default `/tmp/sable-sim-home` |
 | `SIMCTL_CHILD_X=v` | passes `X=v` to the guest, as `simctl spawn` does |
@@ -790,9 +791,40 @@ dispatch state exists, so it is probably a timing-dependent race that
 faster launches expose. A larger sample of 40 + 40 launches reproduced it
 in neither mode.
 
+## Runtime versions
+
+Tested: iOS 26.5, 27.0, 27.1 and 27.2, including the two device-specific
+iPhone Duo runtimes ([support-matrix.md](support-matrix.md#runtime-versions)).
+Behaviour that differs between them is chosen by detection or probes, never
+by build ID:
+
+| Difference | iOS 27 | iOS 26 | How Sable handles it |
+|---|---|---|---|
+| dyld shared cache | in the runtime root, `System/Library/Caches/com.apple.dyld` | none shipped; CoreSimulator builds it on the Mac at first boot, under `/Library/Developer/CoreSimulator/Caches/dyld/<macOS build>/<runtime id>.<build>/` | `loader::shared_cache_dir` uses the runtime's own cache, else `SABLE_SIM_DYLD_CACHE`, else refuses with that path. `sable runtime import` finds the Mac's cache or takes `--dyld-cache DIR`, and launches pass it on |
+| cache image records | mtime and inode are 0 | each dylib's mtime and inode; dyld_sim uses the cached copy only if `stat` matches | `dyldcache.rs` reads the records, and the host-dyld `stat` helper reports the recorded identity for runtime dylibs. A bind-mounted or copied runtime keeps mtimes but not inodes; without this, dyld_sim loads CoreFoundation from disk, and Foundation then recurses until the stack overflows |
+| BKSDisplay `GetMainScreenInfo` MIG routine | 6001013 | 6001012 | the agent reads the number from the app's own client stub (the reply-id check `request + 100`) and hands it to Sable (agent call 4) |
+| `FBSDisplayIdentity` initializer | `...secure:alwaysConnected:root:` | `...secure:root:` | the agent uses whichever the class responds to |
+| `FBSDisplayConfiguration` initializer | has `pixelDensity:` | no `pixelDensity:` | same |
+| `+[CADisplayLink _displayLinkWithDisplay:target:selector:skipsOverrides:]` | present | absent | already optional |
+| async XPC replies | | libdispatch finds the reply bookkeeping in the receive trailer's context (`MACH_RCV_TRAILER_CTX`) | Sable's trailers now carry the receiving port's context (correct for every version) |
+| `host_statistics` (MIG 216) | not called | called once | unimplemented; the app carries on |
+
+No difference showed up in these runs in the dyld_sim `SyscallHelpers`
+table (version 18 serves all of them), BSD and Mach trap numbers, the
+commpage, kqueue and workloops, libxpc's launchd pipe protocol, or the scene
+and QuartzCore APIs the agent uses: no new unimplemented call appeared except
+`host_statistics`. A one-off check of every selector the agent names against
+each runtime's classes (run inside each real Simulator) found only the three
+missing on iOS 26 listed above.
+
+Tools: `scripts/version-matrix.sh --device UDID OUT` runs one row (milestone 1,
+both apps on the real Simulator and under Sable, per-pixel diffs);
+`scripts/sim-app-run.py` runs one app under `sable sim` with a tap and keeps
+the frames; `scripts/sim-symbolize.py` finds a Mac-built cache by itself.
+
 ## Not verified
 
-- Only the iOS 27.2 (24B8117) runtime, only OrbStack's Linux 7.0 arm64 VM on
+- Runtimes iOS 26.5 to 27.2 only ("Runtime versions"); only OrbStack's Linux 7.0 arm64 VM on
   an M3 Max. Nothing ran on Graviton or any non-Apple host. Whether to run
   Apple's runtime on non-Apple servers is a licensing decision, not made here.
 - The real-Simulator side of the input comparison injects the touch inside
@@ -805,7 +837,8 @@ in neither mode.
 - Launch and CPU numbers come from a heavily loaded shared Mac; they were
   not repeated on a quiet machine or on Graviton.
 - Runtime versions: `sable sim` reads `SystemVersion.plist` and refuses
-  runtimes other than iOS 27 unless `SABLE_ALLOW_UNTESTED_RUNTIME=1` is set.
-  Only 27.2 (24B8117) was run.
+  versions outside the tested set (26.5, 27.0, 27.1, 27.2) unless
+  `SABLE_ALLOW_UNTESTED_RUNTIME=1` is set. iOS 17, 18, 26.0–26.4 and the 27.3
+  betas were not run.
 - The interpreter and JIT engines do not run simulator binaries; `sable sim`
   is native only.

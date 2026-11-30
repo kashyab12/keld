@@ -9,7 +9,10 @@
 //!   BASE+2 log(cstring)
 //!   BASE+3 wait_input(record128*, capacity) -> kind (crate::input: touches with
 //!          phases and up to 5 fingers, HID keys, buttons, orientation; 3 quit)
-//!   BASE+4 display(width_px, height_px, scale * 1000): the screen the app
+//!   BASE+4 mig_routine(name cstring, number): the number this runtime's client
+//!          stub uses for a MIG routine Sable serves (they move between iOS
+//!          versions; the agent reads them from the app's own frameworks)
+//!   BASE+5 display(width_px, height_px, scale * 1000): the screen the app
 //!          runs on (from its device type), for input bounds
 //!
 //! Frames go to the shared-memory frame ring (`--frame-ring`/`--frame-notify`,
@@ -290,8 +293,18 @@ pub fn call(n: u64, frame: &mut Frame) -> Ret {
             }
             Ret::Raw(0)
         }
-        3 => wait_input(a[0], a[1]),
         4 => {
+            let name = read_cstr(a[0]);
+            match super::services::set_routine(&name, a[1] as u32) {
+                true => Ret::Raw(0),
+                false => {
+                    log(&format!("agent: unknown MIG routine {name}"));
+                    Ret::Raw(u64::MAX)
+                }
+            }
+        }
+        3 => wait_input(a[0], a[1]),
+        5 => {
             if a[0] > 0 && a[1] > 0 && a[2] > 0 {
                 *DISPLAY.lock().unwrap() = Some((a[0] as f64, a[1] as f64, a[2] as f64 / 1000.0));
             }

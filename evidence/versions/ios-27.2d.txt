@@ -1,0 +1,11 @@
+iOS 27.2 (24B91016s) on iPhone Duo
+UIKitTemplate sable: {"first_frame_s": 11.747861862182617, "frames_before_tap": 1, "frames_after_tap": 0, "exit": -9, "running_until_quit": true}
+UIKitTemplate before: 1398x2034 rows 162..1932: identical 98.8591%, within 2 99.7612%, within 8 99.7650%, mean abs diff 0.4994/255, max 255
+UIKitTemplate after: 1398x2034 rows 162..1932: identical 98.8530%, within 2 99.7490%, within 8 99.7532%, mean abs diff 0.5246/255, max 255
+UIKitTemplate tap changed sable frame: no
+UIKitTemplate tap changed real frame (below status bar): identical 99.9376%, within 2 99.9386%, within 8 99.9411%, mean abs diff 0.0968/255, max 255
+SandboxDemo sable: {"first_frame_s": 6.828369140625, "frames_before_tap": 1, "frames_after_tap": 18, "exit": -9, "running_until_quit": true}
+SandboxDemo before: 1398x2034 rows 162..1782: identical 95.4821%, within 2 97.8075%, within 8 99.0190%, mean abs diff 1.6968/255, max 255
+SandboxDemo after: 1398x2034 rows 162..1782: identical 95.4807%, within 2 97.8075%, within 8 99.0190%, mean abs diff 1.6969/255, max 255
+SandboxDemo tap changed sable frame: yes
+SandboxDemo tap changed real frame (below status bar): identical 99.2389%, within 2 99.2405%, within 8 99.2437%, mean abs diff 1.8571/255, max 255
