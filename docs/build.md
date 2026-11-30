@@ -288,17 +288,16 @@ OpenAppleMacros provides them (tracking Xcode 27.0): SwiftUI (`@State`,
 and `@Previewable` expand to nothing, which is fine for a running app).
 A patch adds SwiftData's
 (`@Model`, `@Attribute`, `@Relationship`, `@Transient`, `@ModelActor`,
-`#Index`, `#Unique`, and the `@_PersistedProperty` /
+`#Index`, `#Unique`, `@Query` (declared by SwiftUI's SwiftData overlay), and the `@_PersistedProperty` /
 `@_TransformablePersistedProperty` accessors `@Model` attaches), written to
 expand to what Xcode 27.2's plugin produces: `-dump-macro-expansions` of
 both, for models with defaults, optionals, `let`s, attributes, relationships,
 transient and transformable properties, indexes and unique constraints,
-non-final classes and a model actor, are identical.
+non-final classes, a model actor and `@Query` with sort, filter, animation
+and fetch descriptor arguments, are identical.
 Observation, Foundation (`#Predicate`, `#Expression`) and Swift's own macros
 come with the open-source toolchain. Package macros (swift-syntax based) are
 built by SwiftPM for the host and loaded through SwiftPM's own plugin flags.
-
-(`@Query` is a property wrapper, not a macro, and needs nothing.)
 
 Not supported: the AppIntents macros (`@AppIntent(schema:)`,
 `@AppEntity(schema:)`, `@AppEnum(schema:)`, the assistant schema macros,
@@ -404,7 +403,8 @@ Results (linux/arm64; full table, amd64 rows, times and screenshots in
 | iOSSampleApp (MIT) | UIKit, FeedKit | crashes at launch on iOS 27 in both builds (no scene lifecycle) | 8.2s / 1.9s | 39.9s / 10.1s |
 
 Clean builds on both sides start from resolved packages and a warm SDK module
-cache; the very first build after `sable sdk import` also compiles the SDK's
+cache (the local sable numbers for package projects predate `--clean`
+rebuilding packages as Xcode's clean does; see the lab numbers below); the very first build after `sable sdk import` also compiles the SDK's
 Swift interfaces (about a minute for SwiftUI on this Mac).
 
 ## Running what you built
@@ -430,6 +430,17 @@ Swift interfaces (about a minute for SwiftUI on this Mac).
   template, SimpleLogin and Hackers.
 
 ## Platforms and timing
+
+On the lab (Graviton c8g.4xlarge against Xcode 27.2 on an M4 EC2 Mac;
+[evidence/build/LAB.md](../evidence/build/LAB.md)): with a warm SDK module
+cache, sable's clean builds of the two templates take 0.6 s against Xcode's
+1.6 s, and incremental builds 0.5-1.3 s against 1.0-2.4 s; package-heavy
+clean builds are slower (Hackers 15.2 s vs 10.5 s, SimpleLogin 30.5 s vs
+11.8 s: SwiftPM's native build system compiles the packages less in parallel
+than Xcode). The first build after an SDK import is much slower (65 s for a
+template, 3 minutes for SimpleLogin) because the open-source compiler builds
+the SDK's modules from their interfaces; Xcode ships them prebuilt. That cost
+is paid once per SDK and shared by every project.
 
 The sable-build image builds for linux/arm64 and linux/amd64 from the same
 Dockerfile. Both are checked on the corpus; amd64 ran under emulation on an

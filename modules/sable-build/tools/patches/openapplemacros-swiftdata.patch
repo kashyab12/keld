@@ -38,10 +38,10 @@ index 09e5b3c..364fb37 100644
  ] }
 diff --git a/Sources/SwiftDataMacros/Macros.swift b/Sources/SwiftDataMacros/Macros.swift
 new file mode 100644
-index 0000000..cf44c52
+index 0000000..3961fa7
 --- /dev/null
 +++ b/Sources/SwiftDataMacros/Macros.swift
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,16 @@
 +import OpenAppleMacrosBase
 +
 +package var all: [Macro.Type] {
@@ -55,14 +55,15 @@ index 0000000..cf44c52
 +        PersistentModelActorMacro.self,
 +        IndexMacro.self,
 +        UniqueConstraintsMacro.self,
++        QueryMacro.self,
 +    ]
 +}
 diff --git a/Sources/SwiftDataMacros/ModelMacro.swift b/Sources/SwiftDataMacros/ModelMacro.swift
 new file mode 100644
-index 0000000..534bce5
+index 0000000..22c1076
 --- /dev/null
 +++ b/Sources/SwiftDataMacros/ModelMacro.swift
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,428 @@
 +import OpenAppleMacrosBase
 +
 +// SwiftData's @Model and its helpers, expanding to what Apple's SwiftDataMacros
@@ -456,5 +457,38 @@ index 0000000..534bce5
 +        in context: some MacroExpansionContext
 +    ) throws -> [ExtensionDeclSyntax] {
 +        [try ExtensionDeclSyntax("extension \(raw: type.trimmedDescription): SwiftData.ModelActor {\n}")]
++    }
++}
++
++/// `@Query` (declared by SwiftUI's SwiftData overlay, implemented in
++/// SwiftDataMacros): a `SwiftData.Query` stored beside the property, and a
++/// getter reading its value.
++struct QueryMacro: PeerMacro, AccessorMacro {
++    static func expansion(
++        of node: AttributeSyntax,
++        providingPeersOf declaration: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [DeclSyntax] {
++        guard let v = declaration.as(VariableDeclSyntax.self), let b = v.bindings.first,
++              let id = b.pattern.as(IdentifierPatternSyntax.self) else { return [] }
++        guard let type = b.typeAnnotation?.type.trimmedDescription else {
++            throw MacroError("@Query requires a type annotation, such as [Item]")
++        }
++        let args = node.arguments?.trimmedDescription ?? ""
++        return ["private(set) var _\(raw: id.identifier.trimmedDescription): SwiftData.Query<\(raw: type).Element, \(raw: type)> = .init(\(raw: args))"]
++    }
++
++    static func expansion(
++        of node: AttributeSyntax,
++        providingAccessorsOf declaration: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [AccessorDeclSyntax] {
++        guard let v = declaration.as(VariableDeclSyntax.self), let b = v.bindings.first,
++              let id = b.pattern.as(IdentifierPatternSyntax.self) else { return [] }
++        return ["""
++        get {
++            _\(raw: id.identifier.trimmedDescription).wrappedValue
++        }
++        """]
 +    }
 +}
