@@ -205,7 +205,7 @@ def script(cell, t0, seconds, rnd):
     end = t0 + seconds
     while time.monotonic() < end:
         time.sleep(rnd.uniform(0.6, 1.6))
-        if cell.app.get('tap') and rnd.random() < 0.7:
+        if cell.app.get('tap') and (cell.app.get('taps_only') or rnd.random() < 0.7):
             x, y = cell.app['tap'](d)
             cell.touch('began', x, y)
             time.sleep(0.12)
@@ -221,13 +221,18 @@ def script(cell, t0, seconds, rnd):
             cell.touch('ended', x0 + dx * n * d['w'] * .025, y0 + dy * n * d['h'] * .012)
 
 
+def _nav_y(d):  # the navigation bar's middle: below the status bar
+    return {'island': 84, 'notch': 70}.get(d['cutout'], 42 if d['idiom'] == 'phone' else 50)
+
+
 APPS = [
     {'name': 'SandboxDemo', 'tap': lambda d: (d['w'] / 2 + 50, d['h'] * 449 / 874)},
-    {'name': 'UIKitTemplate'},
-    {'name': 'SandboxDemo', 'animation': 'small', 'tap': lambda d: (d['w'] / 2 + 50, d['h'] * 449 / 874)},
-    {'name': 'UIKitTemplate', 'animation': 'small'},
-    # Forecast is left out: it crashes at launch in its own code (Forecast+0x397c) on every runtime so far
+    {'name': 'SwiftDataTemplate', 'tap': lambda d: (d['w'] - 113, _nav_y(d)), 'taps_only': True},  # "+" adds a row (SwiftData on SQLite)
     {'name': 'InputLab'},
+    {'name': 'Hackers'},
+    {'name': 'SandboxDemo', 'animation': 'small', 'tap': lambda d: (d['w'] / 2 + 50, d['h'] * 449 / 874)},
+    {'name': 'SimpleLogin', 'tap': lambda d: (d['w'] / 2, d['h'] * 411 / 874)},
+    # UIKitTemplate (an empty screen by design) and Forecast (crashes at launch in its own code) are left out
 ]
 
 
@@ -249,7 +254,7 @@ def main():
     rnd = random.Random(7)
     devs = [PADS[i % len(PADS)] for i in range(a.pads)] + [DEVICES[i % len(DEVICES)] for i in range(a.cells - a.pads)]
     rts = sorted(d for d in (os.path.join(APPLE, n) for n in os.listdir(APPLE) if n.startswith('runtime')) if os.path.exists(f'{d}/VERSION')) if a.versions else [f'{APPLE}/runtime']
-    PAD_APPS = [x for x in APPS if x['name'] in ('SandboxDemo', 'InputLab')]  # UIKitTemplate's screen is empty by design
+    PAD_APPS = [x for x in APPS if x['name'] in ('SandboxDemo', 'InputLab', 'SwiftDataTemplate')]
     cells = [Cell(i, dv, (PAD_APPS[i % len(PAD_APPS)] if dv in PADS else APPS[i % len(APPS)]), a, rts[(i // len(APPS) + i) % len(rts)])
              for i, dv in enumerate(devs)]
     t_launch = time.monotonic()
@@ -317,7 +322,7 @@ def main():
     versions = sorted({(c.ios, c.build) for c in cells}, key=lambda v: [int(x) for x in v[0].split('.')])
     runtimes = ', '.join(f'{v} ({b})' for v, b in versions)
     title = a.title or f'{n} real iOS apps at once under Sable on one Linux server'
-    sub = f'unmodified Simulator apps on iOS {runtimes}, {os.uname().machine} Linux, {host}; real frames, real time; circles are the touches sent. (The dark shape low on SandboxDemo is its tab-bar glass, not yet rendered.)'
+    sub = f'unmodified Simulator apps on iOS {runtimes}, {os.uname().machine} Linux, {host}; real frames, real time; circles are the touches sent.'
     ff = subprocess.Popen(['ffmpeg', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{CW}x{CH}', '-r', str(a.fps), '-i', '-',
                            '-c:v', 'libx264', '-preset', 'medium', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', a.out], stdin=subprocess.PIPE)
     base = Image.new('RGB', (CW, CH), (24, 24, 27))
