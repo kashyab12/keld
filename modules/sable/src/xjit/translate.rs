@@ -66,6 +66,11 @@ pub(crate) struct Block {
     pub pc_map: Vec<(u32, u64, u32)>,
     /// Block-local register allocation (guest -> host, 0xff none).
     pub local: [u8; 32],
+    /// imm64 fields holding the helper's host address (process-specific).
+    pub helper_sites: Vec<usize>,
+    /// Every guest word the translation depends on, as (PC, word): a stored
+    /// translation is valid where guest memory still holds exactly these.
+    pub check: Vec<(u64, u32)>,
     /// Offset of the stub an invalidated block's entry is redirected to.
     pub dead_off: usize,
 }
@@ -513,6 +518,7 @@ struct Tr<'o> {
     /// Pass 1: (instruction index, guest register, is V) of every counted use,
     /// and the index of the last branch back to the loop head.
     use_log: Vec<(u16, u8, bool)>,
+    helper_sites: Vec<usize>,
     last_loop: Option<usize>,
     /// V locals written through vstore by the current instruction.
     vstored: u32,
@@ -527,12 +533,14 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
     // branches (loop back-edges), so a loop spread over two blocks becomes one
     // self-looping block whose registers stay live.
     let mut pcs = Vec::new();
+    let mut check = Vec::new();
     let mut followed = 0;
     let mut at = pc;
     loop {
         // SAFETY: guest code is mapped at mem_base + pc for every PC the guest
         // can branch to; a bad PC faults like the native fetch would.
         let mut w = unsafe { ((mem_base.wrapping_add(at)) as *const u32).read_unaligned() };
+        check.push((at, w));
         let mut next = at + 4;
         if !opts.count && followed < 2 && is_cond_branch(w) && words.len() + 16 < opts.max_block {
             let target = cond_target(at, w);
@@ -557,6 +565,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
     // A CBZ/TBZ side exit keeps NZCV live only if its target may read it
     // before writing it: scan the target (within the branch's own page, so
     // only memory the guest is running from is read).
+    let peeked = std::cell::RefCell::new(Vec::new());
     let target_reads = |from: u64, t: u64| -> bool {
         for k in 0..12u64 {
             let at = t.wrapping_add(4 * k);
@@ -565,6 +574,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             }
             // SAFETY: the page holding the branch itself is mapped guest code.
             let w = unsafe { ((mem_base.wrapping_add(at)) as *const u32).read_unaligned() };
+            peeked.borrow_mut().push((at, w));
             let u = flag_use(w);
             if u.reads || ends_block(w) {
                 return true;
@@ -677,6 +687,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             vwrites: 0,
             vreload_pending: 0,
             use_log: Vec::new(),
+            helper_sites: Vec::new(),
             last_loop: None,
             vstored: 0,
         };
@@ -796,6 +807,11 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         reads_flags,
         pc_map: t.pc_map,
         local: t.local,
+        helper_sites: t.helper_sites,
+        check: {
+            check.extend(peeked.into_inner());
+            check
+        },
         dead_off: t.dead_off,
     })
 }
@@ -1160,7 +1176,10 @@ impl Tr<'_> {
         self.a.mov_rr(true, x86::RDI, RBP);
         self.a.mov_ri(x86::RSI, u64::from(self.word));
         self.a.mov_ri(RDX, self.pc);
-        self.a.mov_ri(RAX, interp::xjit_helper as *const () as u64);
+        // MOV RAX, imm64 always (a stored translation patches the address)
+        self.a.bytes(&[0x48, 0xb8]);
+        self.helper_sites.push(self.a.len());
+        self.a.u64(interp::xjit_helper as *const () as u64);
         self.a.call_r(RAX);
         load_mapped(&mut self.a, self.identity);
         self.load_locals(true);
