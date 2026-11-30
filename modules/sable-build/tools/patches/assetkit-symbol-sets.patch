@@ -1,0 +1,1107 @@
+diff --git a/Sources/AssetKit/CAR/BitmapKeys.swift b/Sources/AssetKit/CAR/BitmapKeys.swift
+index e6e4a95..d2daaad 100644
+--- a/Sources/AssetKit/CAR/BitmapKeys.swift
++++ b/Sources/AssetKit/CAR/BitmapKeys.swift
+@@ -32,6 +32,8 @@ enum BitmapKeys {
+             case vector
+             /// `.dataset` assets: a shorter descriptor (actool, Xcode 27.2).
+             case data
++            /// `.symbolset` assets: a longer descriptor (actool, Xcode 27.2).
++            case symbol
+         }
+ 
+         /// Slot 6 of the header (the only header u32 that varies by kind).
+@@ -43,12 +45,21 @@ enum BitmapKeys {
+             switch kind {
+             case .image: return 0x04
+             case .data: return 0x02
++            case .symbol: return 0x0e
+             case .vector, .appIcon: return 0x0e
+             }
+         }
+ 
+         func encode() -> Data {
+             var w = ByteWriter()
++            if kind == .symbol {
++                // 64 bytes, as actool writes it for a symbol set.
++                for v: UInt32 in [1, 0, 0x34, 0x0c, 0xFFFFFFFF, 1, 0x0e, idiomSubtypeCount,
++                                  1, 0x10, 4, 7, 0x20, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF] {
++                    w.writeLE(v)
++                }
++                return w.data
++            }
+             if kind == .data {
+                 // 48 bytes: as the image descriptor, with header sizes
+                 // 0x24/8 and no trailing u32 after the (idiom, subtype) tuple.
+@@ -81,7 +92,7 @@ enum BitmapKeys {
+                 w.writeLE(UInt16(1))            // (u16, u16) tuple
+                 w.writeLE(UInt16(1))
+                 w.writeLE(UInt32(7))
+-            case .image, .vector, .data:
++            case .image, .vector, .data, .symbol:
+                 w.writeLE(UInt16(1))
+                 w.writeLE(UInt16(0))
+                 w.writeLE(UInt32(1))
+@@ -114,7 +125,7 @@ enum BitmapKeys {
+     static func descriptor(forAsset name: String, renditions: [Rendition]) -> Descriptor? {
+         let hasBitmapOrPreservedSource = renditions.contains { rendition in
+             switch rendition.body {
+-            case .bitmap, .preservedSource, .data: return true
++            case .bitmap, .preservedSource, .data, .vectorGlyph, .link, .packedAtlas: return true
+             case .color: return false
+             }
+         }
+@@ -151,6 +162,9 @@ enum BitmapKeys {
+                 return .appIcon
+             }
+         }
++        if renditions.contains(where: { $0.glyph != nil }) {
++            return .symbol
++        }
+         if renditions.allSatisfy({ if case .data = $0.body { return true } else { return false } }) {
+             return .data
+         }
+diff --git a/Sources/AssetKit/CAR/CARLayout.swift b/Sources/AssetKit/CAR/CARLayout.swift
+index 22eee72..b805c49 100644
+--- a/Sources/AssetKit/CAR/CARLayout.swift
++++ b/Sources/AssetKit/CAR/CARLayout.swift
+@@ -23,7 +23,9 @@ struct CARLayout {
+     let usedAppearances: Set<UInt16>
+ 
+     init(renditions: [Rendition]) {
+-        let grouped = Dictionary(grouping: renditions, by: \.name)
++        // Packed atlases are reached only through links; they have no facet.
++        let named = renditions.filter { if case .packedAtlas = $0.body { return false } else { return true } }
++        let grouped = Dictionary(grouping: named, by: \.name)
+         self.assets = grouped.keys.sorted().map { name in
+             // `grouped[name]!` is safe: we are iterating its own keys.
+             let assetRenditions = grouped[name]!
+@@ -51,6 +53,7 @@ struct CARLayout {
+             switch body.kind {
+             case .appIcon: return .appIcon
+             case .image: return .image
++            case .symbol: return .symbol
+             }
+         case .color: return .color
+         // Preserved-source renditions live in the `.image` category at every
+@@ -59,6 +62,7 @@ struct CARLayout {
+         // The source format only shows up in the CSI header's pixelFormat.
+         case .preservedSource: return .image
+         case .data: return .image
++        case .vectorGlyph, .link, .packedAtlas: return .symbol
+         }
+     }
+ }
+diff --git a/Sources/AssetKit/CAR/CARWriter.swift b/Sources/AssetKit/CAR/CARWriter.swift
+index 50effbf..ddd6f27 100644
+--- a/Sources/AssetKit/CAR/CARWriter.swift
++++ b/Sources/AssetKit/CAR/CARWriter.swift
+@@ -25,10 +25,13 @@ struct CARWriter: Sendable {
+         bom.setVariable("CARHEADER", blockID: headerBlockID)
+ 
+         let writer = self
++        let symbolFormat = renditions.contains { $0.glyph != nil }
+         let bodies = try! concurrentMap(renditions) { writer.csiData(for: $0) }
+         let renditionEntries: [BOMTree.Entry] = zip(renditions, bodies).map { rendition, body in
+             BOMTree.Entry(
+-                key: RenditionKey(rendition: rendition).encode(),
++                key: symbolFormat
++                    ? RenditionKey(rendition: rendition).encodeSymbolFormat()
++                    : RenditionKey(rendition: rendition).encode(),
+                 value: body
+             )
+         }
+@@ -50,7 +53,7 @@ struct CARWriter: Sendable {
+         )
+         bom.setVariable("APPEARANCEKEYS", blockID: appearanceTreeID)
+ 
+-        let kfmtBlockID = bom.addBlock(KeyFormatBlock.data())
++        let kfmtBlockID = bom.addBlock(KeyFormatBlock.data(attributes: symbolFormat ? symbolKeyFormat : v1KeyFormat))
+         bom.setVariable("KEYFORMAT", blockID: kfmtBlockID)
+ 
+         let extendedMetadataBlockID = bom.addBlock(ExtendedMetadata.data(deploymentTarget: deploymentTarget))
+@@ -85,6 +88,12 @@ struct CARWriter: Sendable {
+             return CSIWriter.color(name: rendition.name, body: body)
+         case .data(let body):
+             return CSIWriter.data(body: body)
++        case .vectorGlyph(let body):
++            return CSIWriter.vectorGlyph(body: body)
++        case .packedAtlas(let body):
++            return CSIWriter.packedAtlas(body: body, scaleFactor: UInt32(rendition.scale?.factor ?? 1) * 100)
++        case .link(let body):
++            return CSIWriter.link(body: body, scaleFactor: UInt32(rendition.scale?.factor ?? 1) * 100)
+         case .preservedSource(let body):
+             // SVG renditions are scale-free; the reference leaves
+             // scaleFactor=0 for them. JPGs respect the @Nx suffix the same
+diff --git a/Sources/AssetKit/CAR/CSIHeader.swift b/Sources/AssetKit/CAR/CSIHeader.swift
+index 225b26a..30fd03e 100644
+--- a/Sources/AssetKit/CAR/CSIHeader.swift
++++ b/Sources/AssetKit/CAR/CSIHeader.swift
+@@ -31,6 +31,10 @@ enum CSIHeader {
+     /// data assets.
+     static let pixelFormatDATA: UInt32 = 0x44415441
+ 
++    /// `pixelFormat` = 'GA8 ' (file bytes space,8,A,G): 8-bit gray + alpha,
++    /// what actool stores a symbol's pre-rendered sizes in.
++    static let pixelFormatGA8: UInt32 = 0x47413820
++
+     /// Layout types observed in the reference. The names are derived from
+     /// CoreUI symbol names where known.
+     enum Layout: UInt16 {
+@@ -41,6 +45,10 @@ enum CSIHeader {
+         case namedColor = 1009
+         /// Data assets (`.dataset`).
+         case data = 1000
++        /// A symbol's vector glyph (`.symbolset`).
++        case vectorGlyph = 1017
++        case internalLink = 1003
++        case packedImage = 1004
+         /// Used by preserved-source SVG renditions in CoreUI 970. JPG keeps
+         /// `bitmapIcon` because JPEG sits inside CoreUI's bitmap-asset
+         /// category; SVG promotes to its own layout because vector
+diff --git a/Sources/AssetKit/CAR/CSIWriter.swift b/Sources/AssetKit/CAR/CSIWriter.swift
+index df766d4..25b70a0 100644
+--- a/Sources/AssetKit/CAR/CSIWriter.swift
++++ b/Sources/AssetKit/CAR/CSIWriter.swift
+@@ -9,6 +9,9 @@ import Foundation
+ /// COLR block for color).
+ enum CSIWriter {
+     static func bitmap(name: String, body: BitmapBody, scaleFactor: UInt32) -> Data {
++        if body.kind == .symbol {
++            return grayAlpha(body: body, scaleFactor: scaleFactor)
++        }
+         let tvl = CSITVL.encode([
+             .bitmapDescriptor(width: body.width, height: body.height),
+             .destRect(width: body.width, height: body.height),
+@@ -30,7 +33,7 @@ enum CSIWriter {
+         // together appears to mark "rendition is a raster derived from a
+         // vector source", letting CoreUI's runtime branch into the
+         // re-rasterise-from-vector path at non-intrinsic sizes.
+-        var renditionFlags: UInt32 = (body.kind == .image) ? 0x10 : 0x00
++        var renditionFlags: UInt32 = (body.kind == .image) ? 0x10 : (body.kind == .symbol ? 0x14 : 0x00)
+         if body.derivedFromVector {
+             renditionFlags |= 0x104
+         }
+@@ -51,6 +54,91 @@ enum CSIWriter {
+         return header + tvl + payload
+     }
+ 
++    /// One scale's packed symbol sizes (actool's `ZZZZPackedAsset-N.0.1-gamut0`),
++    /// gray + alpha; actool compresses it with deepmap2, this with LZFSE.
++    static func packedAtlas(body: PackedAtlasBody, scaleFactor: UInt32) -> Data {
++        var head = ByteWriter()
++        // 1001 is (1, 0, 0, 0, 0) for packed images in the reference.
++        head.writeLE(UInt32(1001)); head.writeLE(UInt32(20))
++        for v: UInt32 in [1, 0, 0, 0, 0] { head.writeLE(v) }
++        var t = head.data
++        var rest = ByteWriter()
++        rest.writeLE(UInt32(1004)); rest.writeLE(UInt32(8)); rest.writeLE(UInt32(0)); rest.writeLE(Float(1).bitPattern)
++        rest.writeLE(UInt32(1006)); rest.writeLE(UInt32(4)); rest.writeLE(UInt32(1))
++        rest.writeLE(UInt32(1007)); rest.writeLE(UInt32(4)); rest.writeLE(body.width * 2)
++        t.append(rest.data)
++        let payload = MLECBody.encode(width: body.width, height: body.height, pixelsBGRA: body.grayAlpha, bytesPerPixel: 2)
++        let header = CSIHeader.encode(
++            renditionFlags: 0, width: body.width, height: body.height, scaleFactor: scaleFactor,
++            pixelFormat: CSIHeader.pixelFormatGA8, colorSpace: 2, layout: .packedImage,
++            name: body.renditionName, tvlLength: UInt32(t.count), bitmapCount: 1,
++            renditionLength: UInt32(payload.count))
++        return header + t + payload
++    }
++
++    /// A symbol size as a link into its scale's packed atlas (TVL 1010 'INLK').
++    static func link(body: LinkBody, scaleFactor: UInt32) -> Data {
++        var tvl = CSITVL.encode([
++            .bitmapDescriptor(width: body.width, height: body.height),
++            .destRect(width: body.width, height: body.height),
++        ])
++        var l = ByteWriter()
++        l.writeLE(UInt32(1010)); l.writeLE(UInt32(50))
++        l.writeFourCC("KLNI"); l.writeLE(UInt32(0))   // 'INLK' as an LE multi-char constant
++        l.writeLE(body.x); l.writeLE(body.y); l.writeLE(body.width); l.writeLE(body.height)
++        l.writeLE(UInt16(0))
++        l.writeLE(UInt32(20))
++        for (a, v) in [(UInt16(1), UInt16(9)), (2, 181), (12, body.atlasScale), (25, 5)] {
++            l.writeLE(a); l.writeLE(v)
++        }
++        l.writeLE(UInt32(0))
++        tvl.append(l.data)
++        tvl.append(CSITVL.encode([.sliceScale, .bitmapFlag]))
++        let header = CSIHeader.encode(
++            renditionFlags: 0x04, width: body.width, height: body.height, scaleFactor: scaleFactor,
++            pixelFormat: CSIHeader.pixelFormatGA8, colorSpace: 2, layout: .internalLink,
++            name: body.renditionName, tvlLength: UInt32(tvl.count), bitmapCount: 1,
++            renditionLength: 0)
++        return header + tvl
++    }
++
++    /// A symbol's pre-rendered size: 8-bit gray + alpha (premultiplied ink
++    /// coverage in alpha, gray 0), in the gray colour space, as actool writes
++    /// them; UIKit masks with it. RGB bitmaps here draw as filled rectangles.
++    static func grayAlpha(body: BitmapBody, scaleFactor: UInt32) -> Data {
++        var ga = [UInt8](repeating: 0, count: Int(body.width) * Int(body.height) * 2)
++        var i = 0, o = 0
++        while i + 3 < body.pixelsBGRA.count {
++            ga[o] = 0
++            ga[o + 1] = body.pixelsBGRA[i + 3]
++            i += 4; o += 2
++        }
++        var tvl = CSITVL.encode([
++            .bitmapDescriptor(width: body.width, height: body.height),
++            .destRect(width: body.width, height: body.height),
++            .sliceScale,
++            .bitmapFlag,
++        ])
++        var bpr = ByteWriter()
++        bpr.writeLE(UInt32(1007)); bpr.writeLE(UInt32(4)); bpr.writeLE((body.width * 2 + 15) & ~15)
++        tvl.append(bpr.data)
++        let payload = MLECBody.encode(width: body.width, height: body.height, pixelsBGRA: ga, bytesPerPixel: 2)
++        let header = CSIHeader.encode(
++            renditionFlags: 0x04,
++            width: body.width,
++            height: body.height,
++            scaleFactor: scaleFactor,
++            pixelFormat: CSIHeader.pixelFormatGA8,
++            colorSpace: 2,
++            layout: .bitmapIcon,
++            name: body.renditionName,
++            tvlLength: UInt32(tvl.count),
++            bitmapCount: 1,
++            renditionLength: UInt32(payload.count)
++        )
++        return header + tvl + payload
++    }
++
+     /// Preserved-source rendition for `.svg` and `.jpg`. The CSI header is
+     /// the same shape as for bitmaps (184 bytes) but several fields encode
+     /// "not a decoded bitmap": dimensions, scaleFactor (for SVG), and
+@@ -142,6 +230,35 @@ enum CSIWriter {
+         return header + tvl.data + envelope
+     }
+ 
++    /// A symbol's vector glyph, as actool writes it (Xcode 27.2): flags 0x4,
++    /// pixel format 'SVG ', layout 1017, TVL 1004/1006, the glyph metrics in
++    /// 1018 and 1019 = (1, 0, 0), and the SVG text in a raw DWAR envelope.
++    static func vectorGlyph(body: VectorGlyphBody) -> Data {
++        var tvl = ByteWriter()
++        tvl.writeLE(UInt32(1004)); tvl.writeLE(UInt32(8))
++        tvl.writeLE(UInt32(0)); tvl.writeLE(Float(1).bitPattern)
++        tvl.writeLE(UInt32(1006)); tvl.writeLE(UInt32(4)); tvl.writeLE(UInt32(1))
++        tvl.writeLE(UInt32(1018)); tvl.writeLE(UInt32(body.metrics.count * 4))
++        for m in body.metrics { tvl.writeLE(m) }
++        tvl.writeLE(UInt32(1019)); tvl.writeLE(UInt32(12))
++        tvl.writeLE(UInt32(1)); tvl.writeLE(UInt32(0)); tvl.writeLE(UInt32(0))
++        let envelope = DWAREnvelope.encode(flags: 0, payload: [UInt8](body.svg))
++        let header = CSIHeader.encode(
++            renditionFlags: 0x04,
++            width: 0,
++            height: 0,
++            scaleFactor: 100,
++            pixelFormat: CSIHeader.pixelFormatSVG,
++            colorSpace: 0,
++            layout: .vectorGlyph,
++            name: body.renditionName,
++            tvlLength: UInt32(tvl.data.count),
++            bitmapCount: 1,
++            renditionLength: UInt32(envelope.count)
++        )
++        return header + tvl.data + envelope
++    }
++
+     static func color(name: String, body: ColorBody) -> Data {
+         let payload = colorBody(body: body)
+         // As actool writes named colours (checked against Xcode 27.2 output):
+diff --git a/Sources/AssetKit/CAR/FacetKeys.swift b/Sources/AssetKit/CAR/FacetKeys.swift
+index 4839792..40de6ed 100644
+--- a/Sources/AssetKit/CAR/FacetKeys.swift
++++ b/Sources/AssetKit/CAR/FacetKeys.swift
+@@ -27,6 +27,8 @@ enum FacetKeys {
+         case appIcon
+         case image
+         case color
++        /// A symbol: as an image, plus deployment target 5.
++        case symbol
+ 
+         func pairs(identifier: UInt16) -> [(UInt16, UInt16)] {
+             switch self {
+@@ -42,6 +44,13 @@ enum FacetKeys {
+                     (UInt16(AttributeID.part.rawValue), RenditionKey.Part.image.rawValue),
+                     (UInt16(AttributeID.identifier.rawValue), identifier),
+                 ]
++            case .symbol:
++                return [
++                    (UInt16(AttributeID.element.rawValue), RenditionKey.Element.bitmap.rawValue),
++                    (UInt16(AttributeID.part.rawValue), RenditionKey.Part.image.rawValue),
++                    (UInt16(AttributeID.identifier.rawValue), identifier),
++                    (UInt16(AttributeID.deploymentTarget.rawValue), 5),
++                ]
+             case .color:
+                 return [
+                     (UInt16(AttributeID.element.rawValue), RenditionKey.Element.bitmap.rawValue),
+diff --git a/Sources/AssetKit/CAR/KeyFormat.swift b/Sources/AssetKit/CAR/KeyFormat.swift
+index 292ce33..8f178ec 100644
+--- a/Sources/AssetKit/CAR/KeyFormat.swift
++++ b/Sources/AssetKit/CAR/KeyFormat.swift
+@@ -15,8 +15,18 @@ enum AttributeID: UInt32 {
+     case idiom = 15
+     case subtype = 16
+     case identifier = 17
++    case deploymentTarget = 25
++    case glyphWeight = 26
++    case glyphSize = 27
+ }
+ 
++/// The key format actool writes when the catalog has symbol sets (Xcode 27.2).
++let symbolKeyFormat: [AttributeID] = [
++    .appearance, .localization, .scale, .idiom, .subtype,
++    .glyphWeight, .glyphSize, .dimension2, .deploymentTarget,
++    .identifier, .element, .part,
++]
++
+ /// Attribute order CoreUI 970 emits in `KEYFORMAT` (and which the rendition key
+ /// tuple positions mirror exactly). Order is significant: CoreUI binary-searches
+ /// rendition keys by raw byte comparison after packing them into this slot
+diff --git a/Sources/AssetKit/CAR/MLECBody.swift b/Sources/AssetKit/CAR/MLECBody.swift
+index 8164c57..b2f92c0 100644
+--- a/Sources/AssetKit/CAR/MLECBody.swift
++++ b/Sources/AssetKit/CAR/MLECBody.swift
+@@ -23,8 +23,8 @@ import Foundation
+ /// single chunk covering the whole image. The 3-chunk split is mimicry
+ /// rather than a correctness requirement: CoreUI accepts both layouts.
+ enum MLECBody {
+-    static func encode(width: UInt32, height: UInt32, pixelsBGRA: [UInt8]) -> Data {
+-        let bytesPerRow = Int(width) * 4
++    static func encode(width: UInt32, height: UInt32, pixelsBGRA: [UInt8], bytesPerPixel: Int = 4) -> Data {
++        let bytesPerRow = Int(width) * bytesPerPixel
+         let canChunkInThree = height % 3 == 0
+         let chunkCount: UInt32 = canChunkInThree ? 3 : 1
+         let rowsPerChunk = height / chunkCount
+@@ -40,7 +40,7 @@ enum MLECBody {
+         var w = ByteWriter()
+         w.writeFourCC("MLEC")
+         w.writeLE(UInt32(3))                    // compressionType = 3 (LZFSE)
+-        w.writeLE(UInt32(4))                    // bytesPerPixel (BGRA8 = 4)
++        w.writeLE(UInt32(bytesPerPixel))        // bytesPerPixel (BGRA8 = 4, GA8 = 2)
+         w.writeLE(chunkCount)
+ 
+         for chunk in chunks {
+diff --git a/Sources/AssetKit/CAR/RenditionKey.swift b/Sources/AssetKit/CAR/RenditionKey.swift
+index 506566e..302cb35 100644
+--- a/Sources/AssetKit/CAR/RenditionKey.swift
++++ b/Sources/AssetKit/CAR/RenditionKey.swift
+@@ -16,6 +16,10 @@ struct RenditionKey: Hashable, Sendable {
+     var identifier: UInt16
+     var element: UInt16
+     var part: UInt16
++    var glyphWeight: UInt16 = 0
++    var glyphSize: UInt16 = 0
++    /// kCRThemeDeploymentTargetName: 5 (2019) on symbol renditions.
++    var deploymentTarget: UInt16 = 0
+ 
+     /// CoreUI element IDs that v1 emits. Values dumped from reference
+     /// `Assets.car` produced by actool (Xcode 26 / CoreUI 970).
+@@ -39,6 +43,8 @@ struct RenditionKey: Hashable, Sendable {
+         /// Named colours (`.colorset`), as actool writes them (Xcode 27.2):
+         /// element 85, part 217. Without these UIColor(named:) finds nothing.
+         case namedColor = 217
++        /// A symbol's vector glyph (`.symbolset`).
++        case vectorGlyph = 59
+     }
+ 
+     init(rendition: Rendition) {
+@@ -48,6 +54,11 @@ struct RenditionKey: Hashable, Sendable {
+         self.idiom = rendition.idiom.rawValueByte
+         self.subtype = 0
+         self.identifier = UInt16(FacetKeys.nameHash(rendition.name) & 0xFFFF)
++        if let g = rendition.glyph {
++            self.glyphWeight = g.weight
++            self.glyphSize = g.size
++            self.deploymentTarget = 5
++        }
+         switch rendition.body {
+         case .bitmap(let body):
+             self.element = Element.bitmap.rawValue
+@@ -62,11 +73,28 @@ struct RenditionKey: Hashable, Sendable {
+                 self.part = Part.image.rawValue
+                 // Generic image assets don't use Dimension2 at all.
+                 self.dimension2 = 0
++            case .symbol:
++                self.part = Part.image.rawValue
++                self.dimension2 = rendition.glyph?.index ?? 0
+             }
+         case .color:
+             self.element = Element.bitmap.rawValue
+             self.part = Part.namedColor.rawValue
+             self.dimension2 = 0
++        case .packedAtlas:
++            self.element = 9
++            self.part = Part.image.rawValue
++            self.dimension2 = 0
++            self.identifier = 0
++            self.deploymentTarget = 5
++        case .link:
++            self.element = Element.bitmap.rawValue
++            self.part = Part.image.rawValue
++            self.dimension2 = rendition.glyph?.index ?? 0
++        case .vectorGlyph:
++            self.element = Element.bitmap.rawValue
++            self.part = Part.vectorGlyph.rawValue
++            self.dimension2 = 0
+         case .data:
+             // actool keys data assets like generic images (85/181).
+             self.element = Element.bitmap.rawValue
+@@ -112,6 +140,16 @@ struct RenditionKey: Hashable, Sendable {
+         self.part = part
+     }
+ 
++    /// The key in actool's symbol key format (see `symbolKeyFormat`).
++    func encodeSymbolFormat() -> Data {
++        var w = ByteWriter()
++        for v in [appearance, localization, scale, idiom, subtype, glyphWeight, glyphSize,
++                  dimension2, deploymentTarget, identifier, element, part] {
++            w.writeLE(v)
++        }
++        return w.data
++    }
++
+     func encode() -> Data {
+         var w = ByteWriter()
+         w.writeLE(appearance)
+diff --git a/Sources/AssetKit/Catalog/CatalogLoader.swift b/Sources/AssetKit/Catalog/CatalogLoader.swift
+index eaa20a9..688b18c 100644
+--- a/Sources/AssetKit/Catalog/CatalogLoader.swift
++++ b/Sources/AssetKit/Catalog/CatalogLoader.swift
+@@ -5,9 +5,16 @@ struct LoadedCatalog: Sendable {
+     var imageSets: [LoadedImageSet]
+     var colorSets: [LoadedColorSet]
+     var dataSets: [LoadedDataSet] = []
++    var symbolSets: [LoadedSymbolSet] = []
+     var appIcon: LoadedAppIcon?
+ }
+ 
++struct LoadedSymbolSet: Sendable {
++    var name: String
++    var directory: URL
++    var contents: SymbolSetContents
++}
++
+ struct LoadedDataSet: Sendable {
+     var name: String
+     var directory: URL
+@@ -47,6 +54,7 @@ struct CatalogLoader: Sendable {
+         var imageSets: [LoadedImageSet] = []
+         var colorSets: [LoadedColorSet] = []
+         var dataSets: [LoadedDataSet] = []
++        var symbolSets: [LoadedSymbolSet] = []
+         var appIcons: [LoadedAppIcon] = []
+ 
+         try walk(url, fileManager: fm) { entry in
+@@ -59,6 +67,9 @@ struct CatalogLoader: Sendable {
+             case "colorset":
+                 let contents = try decode(ColorSetContents.self, at: entry, decoder: decoder)
+                 colorSets.append(LoadedColorSet(name: name, directory: entry, contents: contents))
++            case "symbolset":
++                let contents = try decode(SymbolSetContents.self, at: entry, decoder: decoder)
++                symbolSets.append(LoadedSymbolSet(name: name, directory: entry, contents: contents))
+             case "dataset":
+                 let contents = try decode(DataSetContents.self, at: entry, decoder: decoder)
+                 dataSets.append(LoadedDataSet(name: name, directory: entry, contents: contents))
+@@ -81,6 +92,7 @@ struct CatalogLoader: Sendable {
+             imageSets: imageSets,
+             colorSets: colorSets,
+             dataSets: dataSets,
++            symbolSets: symbolSets,
+             appIcon: appIcons.first
+         )
+     }
+@@ -109,7 +121,7 @@ struct CatalogLoader: Sendable {
+             let values = try child.resourceValues(forKeys: [.isDirectoryKey])
+             guard values.isDirectory == true else { continue }
+             let ext = child.pathExtension
+-            if ["imageset", "colorset", "dataset", "appiconset"].contains(ext) {
++            if ["imageset", "colorset", "dataset", "symbolset", "appiconset"].contains(ext) {
+                 try visit(child)
+             } else {
+                 try walk(child, fileManager: fm, visit: visit)
+diff --git a/Sources/AssetKit/Rendition/Rendition.swift b/Sources/AssetKit/Rendition/Rendition.swift
+index 3cd50fb..a988f12 100644
+--- a/Sources/AssetKit/Rendition/Rendition.swift
++++ b/Sources/AssetKit/Rendition/Rendition.swift
+@@ -6,6 +6,11 @@ struct Rendition: Sendable {
+         case color(ColorBody)
+         case preservedSource(PreservedSourceBody)
+         case data(DataBody)
++        case vectorGlyph(VectorGlyphBody)
++        /// Symbol sizes packed into one gray + alpha image per scale.
++        case packedAtlas(PackedAtlasBody)
++        /// A symbol size: a rect in its scale's packed atlas.
++        case link(LinkBody)
+     }
+ 
+     var name: String
+@@ -14,6 +19,41 @@ struct Rendition: Sendable {
+     var appearance: Appearance?
+     var gamut: Gamut?
+     var body: Body
++    /// Symbol renditions: glyph weight and size, and the cached glyph size index.
++    var glyph: GlyphKey? = nil
++}
++
++/// Key attributes of a symbol (`.symbolset`) rendition, as actool writes them.
++struct GlyphKey: Sendable, Hashable {
++    /// kCRThemeGlyphWeightName (4 = regular).
++    var weight: UInt16 = 4
++    /// kCRThemeGlyphSizeName (2 = medium).
++    var size: UInt16 = 2
++    /// Dimension2: which of the pre-rendered point sizes (0, 1, 2).
++    var index: UInt16 = 0
++}
++
++struct PackedAtlasBody: Sendable {
++    var width: UInt32
++    var height: UInt32
++    /// Gray, alpha per pixel.
++    var grayAlpha: [UInt8]
++    var renditionName: String
++}
++
++struct LinkBody: Sendable {
++    var x: UInt32, y: UInt32, width: UInt32, height: UInt32
++    /// The atlas's scale (its key's scale attribute).
++    var atlasScale: UInt16
++    var renditionName: String
++}
++
++/// A custom symbol's vector glyph: the template's glyph re-normalised to a
++/// tight SVG at the 17 pt reference size, plus its metrics (TVL 1018).
++struct VectorGlyphBody: Sendable {
++    var svg: Data
++    var metrics: [UInt32]
++    var renditionName: String
+ }
+ 
+ struct BitmapBody: Sendable {
+@@ -28,6 +68,10 @@ struct BitmapBody: Sendable {
+         /// `element=85, part=181`. Used by UIImage(named:) for generic image
+         /// assets from an `.imageset`.
+         case image
++        /// `element=85, part=181` with glyph keys: a symbol's pre-rendered
++        /// point sizes. CoreUI needs them to find the symbol; UIKit draws the
++        /// vector glyph.
++        case symbol
+     }
+ 
+     var width: UInt32
+diff --git a/Sources/AssetKit/Rendition/SymbolRenderer.swift b/Sources/AssetKit/Rendition/SymbolRenderer.swift
+new file mode 100644
+index 0000000..ea0a355
+--- /dev/null
++++ b/Sources/AssetKit/Rendition/SymbolRenderer.swift
+@@ -0,0 +1,475 @@
++import Foundation
++
++/// `.symbolset` (custom SF Symbols), as actool writes them (Xcode 27.2):
++///
++/// - a vector glyph rendition (part 59): the template's Regular-M glyph,
++///   re-normalised into an SVG cropped to the glyph's bounding box at the
++///   17 pt reference size, with its metrics. UIKit draws symbols from it, at
++///   any size and weight;
++/// - the glyph pre-rendered at 15, 17 and 20 pt at 1x, 2x and 3x (part 181,
++///   with glyph keys). CoreUI needs these to find the symbol at all. actool
++///   packs them into deepmap2 atlases referenced by link renditions; plain
++///   bitmaps work the same (checked on the Simulator: UIKit draws the vector
++///   glyph even when the pre-rendered pixels are wrong).
++///
++/// Only the Regular-M glyph is used (as actool does for templates that
++/// provide just that one; other weights are interpolated by UIKit from it).
++enum SymbolRenderer {
++    static let referencePointSize = 17.0
++    static let pointSizes: [(index: UInt16, points: Double)] = [(0, 15), (1, 17), (2, 20)]
++    /// SF Pro's cap height at 17 pt; a template's cap line maps onto it.
++    static let referenceCapHeight = 11.9782
++
++    struct Glyph {
++        var paths: [String]
++        var minX: Double, minY: Double, maxX: Double, maxY: Double
++        var capHeight: Double
++    }
++
++    static func renditions(for set: LoadedSymbolSet, svgRasterizer: any SVGRasterizer) throws -> [Rendition] {
++        var out: [Rendition] = []
++        for entry in set.contents.symbols {
++            guard let filename = entry.filename else { continue }
++            let url = set.directory.appendingPathComponent(filename)
++            let text = try String(contentsOf: url, encoding: .utf8)
++            let glyph = try parse(text, asset: set.name, filename: filename)
++            let s = referenceCapHeight / glyph.capHeight
++            let w = (glyph.maxX - glyph.minX) * s
++            let h = (glyph.maxY - glyph.minY) * s
++            let svg = """
++            <?xml version="1.0" encoding="UTF-8"?>
++            <svg version="1.1" viewBox="0 0 \(num(w)) \(num(h))"><defs><style>.defaults{-sfsymbols-draws-as:monochrome;}</style></defs>\
++            <g id="s" transform="matrix(\(num(s)) 0 0 \(num(s)) \(num(-glyph.minX * s)) \(num(-glyph.minY * s)))">\(glyph.paths.joined())</g></svg>
++
++            """
++            let svgData = Data(svg.utf8)
++            let f = { (x: Double) in Float(x).bitPattern }
++            let metrics: [UInt32] = [
++                3, UInt32(referencePointSize),
++                f(glyph.maxY * s), f(glyph.capHeight * s),
++                0, f(0.5 * s), f(1.1621), f(0.5 * s), f(1.1621),
++                // No pre-rendered sizes advertised (actool lists 15, 17 and
++                // 20 pt): UIKit then always draws the vector glyph, which
++                // matches actool's output pixel for pixel on the Simulator.
++                // The links below still have to exist for CoreUI to find the
++                // symbol; the atlas they point into is never drawn.
++                0,
++            ]
++            out.append(Rendition(
++                name: set.name, idiom: entry.idiom, scale: .x1, appearance: nil, gamut: nil,
++                body: .vectorGlyph(VectorGlyphBody(svg: svgData, metrics: metrics, renditionName: filename)),
++                glyph: GlyphKey(index: 0)
++            ))
++            for scale in [Scale.x1, .x2, .x3] {
++                // Each point size rendered, then packed side by side (2 px apart)
++                // into this scale's atlas, which links point into.
++                var sizes: [(index: UInt16, w: UInt32, h: UInt32, alpha: [UInt8])] = []
++                for size in pointSizes {
++                    let k = size.points / referencePointSize * Double(scale.factor)
++                    let pw = UInt32(max(1, (w * k + 1e-4).rounded(.up)))
++                    let ph = UInt32(max(1, (h * k + 1e-4).rounded(.up)))
++                    let decoded: (UInt32, UInt32, [UInt8])
++                    do {
++                        let png = try svgRasterizer.rasterize(svgData: svgData, pixelWidth: pw, pixelHeight: ph)
++                        decoded = try PNGSource.decodeBGRA(png)
++                    } catch {
++                        throw XCAssetCompilerError.svgRasterizationFailed(
++                            asset: set.name, filename: filename, underlying: String(describing: error))
++                    }
++                    var alpha = [UInt8](repeating: 0, count: Int(decoded.0 * decoded.1))
++                    for p in 0..<alpha.count { alpha[p] = decoded.2[p * 4 + 3] }
++                    sizes.append((size.index, decoded.0, decoded.1, alpha))
++                }
++                let pad: UInt32 = 2
++                let atlasW = sizes.reduce(pad) { $0 + $1.w + pad }
++                let atlasH = (sizes.map(\.h).max() ?? 1) + 2 * pad
++                var ga = [UInt8](repeating: 0, count: Int(atlasW * atlasH) * 2)
++                var x = pad
++                for s in sizes {
++                    for row in 0..<s.h {
++                        for col in 0..<s.w {
++                            let o = (Int(row + pad) * Int(atlasW) + Int(x + col)) * 2
++                            let a = s.alpha[Int(row * s.w + col)]
++                            ga[o] = a; ga[o + 1] = a
++                        }
++                    }
++                    out.append(Rendition(
++                        name: set.name, idiom: entry.idiom, scale: scale, appearance: nil, gamut: nil,
++                        body: .link(LinkBody(x: x, y: pad, width: s.w, height: s.h,
++                                             atlasScale: UInt16(scale.factor), renditionName: filename)),
++                        glyph: GlyphKey(index: s.index)
++                    ))
++                    x += s.w + pad
++                }
++                let atlasName = "ZZZZPackedAsset-\(scale.factor).0.1-gamut0"
++                out.append(Rendition(
++                    name: atlasName, idiom: .universal, scale: scale, appearance: nil, gamut: nil,
++                    body: .packedAtlas(PackedAtlasBody(width: atlasW, height: atlasH, grayAlpha: ga,
++                                                       renditionName: atlasName)),
++                    glyph: GlyphKey(weight: 0, size: 0, index: 0)
++                ))
++            }
++        }
++        return out
++    }
++
++    /// One packed atlas per scale for the whole catalog (actool's layout):
++    /// each symbol set's atlas is placed to the right of the previous ones,
++    /// and its links are moved with it.
++    static func mergeAtlases(_ perSet: [[Rendition]]) -> [Rendition] {
++        var out: [Rendition] = []
++        var atlases: [UInt16: (w: UInt32, h: UInt32, parts: [(x: UInt32, body: PackedAtlasBody)], template: Rendition)] = [:]
++        for set in perSet {
++            var offsets: [UInt16: UInt32] = [:]
++            for r in set {
++                if case .packedAtlas(let a) = r.body {
++                    let scale = UInt16(r.scale?.factor ?? 1)
++                    var entry = atlases[scale] ?? (0, 0, [], r)
++                    offsets[scale] = entry.w
++                    entry.parts.append((entry.w, a))
++                    entry.w += a.width
++                    entry.h = max(entry.h, a.height)
++                    atlases[scale] = entry
++                }
++            }
++            for var r in set {
++                switch r.body {
++                case .packedAtlas:
++                    continue
++                case .link(var l):
++                    l.x += offsets[l.atlasScale] ?? 0
++                    r.body = .link(l)
++                    out.append(r)
++                default:
++                    out.append(r)
++                }
++            }
++        }
++        for scale in atlases.keys.sorted() {
++            let e = atlases[scale]!
++            var ga = [UInt8](repeating: 0, count: Int(e.w * e.h) * 2)
++            for part in e.parts {
++                for row in 0..<part.body.height {
++                    let src = Int(row * part.body.width) * 2
++                    let dst = (Int(row) * Int(e.w) + Int(part.x)) * 2
++                    ga.replaceSubrange(dst..<(dst + Int(part.body.width) * 2),
++                                       with: part.body.grayAlpha[src..<(src + Int(part.body.width) * 2)])
++                }
++            }
++            var r = e.template
++            r.body = .packedAtlas(PackedAtlasBody(width: e.w, height: e.h, grayAlpha: ga,
++                                                  renditionName: "ZZZZPackedAsset-\(scale).0.1-gamut0"))
++            out.append(r)
++        }
++        return out
++    }
++
++    /// "0.17", "-0.34", "16.15": up to four decimals, trailing zeros dropped.
++    static func num(_ x: Double) -> String {
++        var s = String(format: "%.4f", x)
++        while s.contains(".") && (s.hasSuffix("0") || s.hasSuffix(".")) { s.removeLast() }
++        return s == "-0" ? "0" : s
++    }
++
++    // MARK: - Template
++
++    static func parse(_ text: String, asset: String, filename: String) throws -> Glyph {
++        func fail(_ why: String) -> XCAssetCompilerError {
++            .svgRasterizationFailed(asset: asset, filename: filename, underlying: why)
++        }
++        // Regular-M (classic templates), else Regular-S or Regular-L (variable
++        // templates carry only one scale); the guides follow the scale.
++        var found: (Range<String.Index>, String)?
++        for scale in ["M", "S", "L"] {
++            if let r = text.range(of: #"<g[^>]*id="Regular-"# + scale + #""[^>]*>"#, options: .regularExpression) {
++                found = (r, scale)
++                break
++            }
++        }
++        guard let (groupStart, scale) = found else {
++            throw fail("the symbol template has no Regular-M, Regular-S or Regular-L glyph")
++        }
++        let groupTag = String(text[groupStart])
++        var tx = 0.0, ty = 0.0
++        if let m = groupTag.range(of: #"matrix\(([^)]*)\)"#, options: .regularExpression) {
++            let nums = numbers(String(groupTag[m]).dropFirst(7).dropLast())
++            if nums.count == 6 { tx = nums[4]; ty = nums[5] }
++        } else if let m = groupTag.range(of: #"translate\(([^)]*)\)"#, options: .regularExpression) {
++            let nums = numbers(String(groupTag[m]).dropFirst(10).dropLast())
++            if nums.count >= 1 { tx = nums[0] }
++            if nums.count >= 2 { ty = nums[1] }
++        }
++        // The group's contents up to its matching </g>.
++        var depth = 1
++        var i = groupStart.upperBound
++        var end = text.endIndex
++        while i < text.endIndex {
++            guard let next = text.range(of: #"</?g[\s>]"#, options: .regularExpression, range: i..<text.endIndex) else { break }
++            if text[next].hasPrefix("</") { depth -= 1 } else { depth += 1 }
++            if depth == 0 { end = next.lowerBound; break }
++            i = next.upperBound
++        }
++        let body = String(text[groupStart.upperBound..<end])
++        var paths: [String] = []
++        var bbox = BBox()
++        var search = body.startIndex
++        while let r = body.range(of: #"<path\b[^>]*/>"#, options: .regularExpression, range: search..<body.endIndex) {
++            let el = String(body[r])
++            if let d = attribute("d", in: el) {
++                PathBounds.extend(&bbox, d)
++                // Only the geometry (as actool re-serialises it): editors'
++                // own attributes (sodipodi:, inkscape:) would need their
++                // namespaces, which the normalised SVG does not declare.
++                var out = "<path d=\"\(d)\""
++                for keep in ["fill-rule", "clip-rule"] {
++                    if let v = attribute(keep, in: el) { out += " \(keep)=\"\(v)\"" }
++                }
++                paths.append(out + "/>")
++            }
++            search = r.upperBound
++        }
++        if paths.isEmpty || !bbox.valid {
++            throw fail("the Regular-\(scale) glyph has no paths (shapes must be converted to paths)")
++        }
++        // Guides: baseline and cap line of the M scale, from their "M x y L x y" paths.
++        func guideY(_ id: String) -> Double? {
++            guard let r = text.range(of: #"<path[^>]*id=""# + id + #""[^>]*>"#, options: .regularExpression),
++                  let d = attribute("d", in: String(text[r])) else { return nil }
++            let n = numbers(Substring(d))
++            return n.count >= 2 ? n[1] : nil
++        }
++        let baseline = guideY("Baseline-" + scale) ?? ty
++        let capline = guideY("Capline-" + scale) ?? (baseline - 70.459)
++        let capHeight = baseline - capline
++        guard capHeight > 0 else { throw fail("the template's Capline-\(scale) is not above Baseline-\(scale)") }
++        // Path coordinates are relative to the group origin (left margin, baseline).
++        let dy = ty - baseline
++        _ = tx
++        return Glyph(paths: paths, minX: bbox.minX, minY: bbox.minY + dy, maxX: bbox.maxX, maxY: bbox.maxY + dy,
++                     capHeight: capHeight)
++    }
++
++    static func attribute(_ name: String, in element: String) -> String? {
++        guard let r = element.range(of: "\\s" + name + #"="[^"]*""#, options: .regularExpression) else { return nil }
++        let a = element[r]
++        guard let q = a.firstIndex(of: "\"") else { return nil }
++        return String(a[a.index(after: q)..<a.index(before: a.endIndex)])
++    }
++
++    static func numbers(_ s: Substring) -> [Double] {
++        var out: [Double] = []
++        var cur = ""
++        for ch in s {
++            if ch.isNumber || ch == "." || ch == "-" || ch == "e" || ch == "E" || ch == "+" {
++                if (ch == "-" || ch == "+") && !cur.isEmpty && !(cur.hasSuffix("e") || cur.hasSuffix("E")) {
++                    if let v = Double(cur) { out.append(v) }
++                    cur = ""
++                }
++                if ch == "." && cur.contains(".") && !(cur.contains("e") || cur.contains("E")) {
++                    if let v = Double(cur) { out.append(v) }
++                    cur = ""
++                }
++                cur.append(ch)
++            } else {
++                if let v = Double(cur) { out.append(v) }
++                cur = ""
++            }
++        }
++        if let v = Double(cur) { out.append(v) }
++        return out
++    }
++}
++
++struct BBox {
++    var minX = Double.infinity, minY = Double.infinity, maxX = -Double.infinity, maxY = -Double.infinity
++    var valid: Bool { minX <= maxX && minY <= maxY }
++    mutating func add(_ x: Double, _ y: Double) {
++        minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
++    }
++}
++
++/// Bounding box of SVG path data: lines, cubic and quadratic Béziers (with
++/// their extrema), and elliptical arcs (sampled).
++enum PathBounds {
++    static func extend(_ b: inout BBox, _ d: String) {
++        var tokens: [Character] = []
++        var nums: [Double] = []
++        // Split into (command, numbers) groups.
++        var groups: [(Character, [Double])] = []
++        var cmd: Character? = nil
++        var buf = ""
++        func flushNumbers() {
++            if !buf.isEmpty {
++                nums.append(contentsOf: SymbolRenderer.numbers(Substring(buf)))
++                buf = ""
++            }
++        }
++        for ch in d {
++            if ch.isLetter && ch != "e" && ch != "E" {
++                flushNumbers()
++                if let c = cmd { groups.append((c, nums)) }
++                cmd = ch; nums = []
++                tokens.append(ch)
++            } else {
++                buf.append(ch == "," ? " " : ch)
++            }
++        }
++        flushNumbers()
++        if let c = cmd { groups.append((c, nums)) }
++
++        var x = 0.0, y = 0.0, sx = 0.0, sy = 0.0
++        var lastCtrl: (Double, Double)? = nil
++        var lastQuad: (Double, Double)? = nil
++        for (c, n) in groups {
++            let rel = c.isLowercase
++            let C = Character(c.uppercased())
++            var k = 0
++            func next(_ count: Int) -> [Double]? {
++                guard k + count <= n.count else { return nil }
++                defer { k += count }
++                return Array(n[k..<(k + count)])
++            }
++            repeat {
++                switch C {
++                case "M":
++                    guard let p = next(2) else { break }
++                    x = rel ? x + p[0] : p[0]; y = rel ? y + p[1] : p[1]
++                    sx = x; sy = y; b.add(x, y)
++                    // Further pairs are line-tos.
++                    while let q = next(2) {
++                        x = rel ? x + q[0] : q[0]; y = rel ? y + q[1] : q[1]; b.add(x, y)
++                    }
++                    lastCtrl = nil; lastQuad = nil
++                case "L":
++                    while let p = next(2) {
++                        x = rel ? x + p[0] : p[0]; y = rel ? y + p[1] : p[1]; b.add(x, y)
++                    }
++                    lastCtrl = nil; lastQuad = nil
++                case "H":
++                    while let p = next(1) { x = rel ? x + p[0] : p[0]; b.add(x, y) }
++                    lastCtrl = nil; lastQuad = nil
++                case "V":
++                    while let p = next(1) { y = rel ? y + p[0] : p[0]; b.add(x, y) }
++                    lastCtrl = nil; lastQuad = nil
++                case "C", "S":
++                    while true {
++                        var c1: (Double, Double)
++                        let c2: (Double, Double), e: (Double, Double)
++                        if C == "C" {
++                            guard let p = next(6) else { break }
++                            let o = rel ? (x, y) : (0, 0)
++                            c1 = (o.0 + p[0], o.1 + p[1]); c2 = (o.0 + p[2], o.1 + p[3]); e = (o.0 + p[4], o.1 + p[5])
++                        } else {
++                            guard let p = next(4) else { break }
++                            let o = rel ? (x, y) : (0, 0)
++                            c1 = lastCtrl.map { (2 * x - $0.0, 2 * y - $0.1) } ?? (x, y)
++                            c2 = (o.0 + p[0], o.1 + p[1]); e = (o.0 + p[2], o.1 + p[3])
++                        }
++                        cubic(&b, (x, y), c1, c2, e)
++                        lastCtrl = c2; lastQuad = nil
++                        x = e.0; y = e.1
++                    }
++                case "Q", "T":
++                    while true {
++                        let q: (Double, Double), e: (Double, Double)
++                        if C == "Q" {
++                            guard let p = next(4) else { break }
++                            let o = rel ? (x, y) : (0, 0)
++                            q = (o.0 + p[0], o.1 + p[1]); e = (o.0 + p[2], o.1 + p[3])
++                        } else {
++                            guard let p = next(2) else { break }
++                            let o = rel ? (x, y) : (0, 0)
++                            q = lastQuad.map { (2 * x - $0.0, 2 * y - $0.1) } ?? (x, y)
++                            e = (o.0 + p[0], o.1 + p[1])
++                        }
++                        // Degree-elevate to a cubic.
++                        let c1 = (x + 2.0 / 3.0 * (q.0 - x), y + 2.0 / 3.0 * (q.1 - y))
++                        let c2 = (e.0 + 2.0 / 3.0 * (q.0 - e.0), e.1 + 2.0 / 3.0 * (q.1 - e.1))
++                        cubic(&b, (x, y), c1, c2, e)
++                        lastQuad = q; lastCtrl = nil
++                        x = e.0; y = e.1
++                    }
++                case "A":
++                    while let p = next(7) {
++                        let e = rel ? (x + p[5], y + p[6]) : (p[5], p[6])
++                        arc(&b, (x, y), p[0], p[1], p[2], p[3] != 0, p[4] != 0, e)
++                        x = e.0; y = e.1
++                    }
++                    lastCtrl = nil; lastQuad = nil
++                case "Z":
++                    x = sx; y = sy
++                    lastCtrl = nil; lastQuad = nil
++                default:
++                    break
++                }
++            } while false
++        }
++        _ = tokens
++    }
++
++    static func cubic(_ b: inout BBox, _ p0: (Double, Double), _ p1: (Double, Double),
++                      _ p2: (Double, Double), _ p3: (Double, Double)) {
++        b.add(p0.0, p0.1); b.add(p3.0, p3.1)
++        func at(_ t: Double, _ a: Double, _ b1: Double, _ c: Double, _ d: Double) -> Double {
++            let u = 1 - t
++            return u * u * u * a + 3 * u * u * t * b1 + 3 * u * t * t * c + t * t * t * d
++        }
++        for axis in 0..<2 {
++            let a0 = axis == 0 ? p0.0 : p0.1, a1 = axis == 0 ? p1.0 : p1.1
++            let a2 = axis == 0 ? p2.0 : p2.1, a3 = axis == 0 ? p3.0 : p3.1
++            // Derivative: 3[(a1-a0)(1-t)^2 + 2(a2-a1)t(1-t) + (a3-a2)t^2] = 0
++            let A = -a0 + 3 * a1 - 3 * a2 + a3
++            let B = 2 * (a0 - 2 * a1 + a2)
++            let C = a1 - a0
++            var roots: [Double] = []
++            if abs(A) < 1e-12 {
++                if abs(B) > 1e-12 { roots.append(-C / B) }
++            } else {
++                let disc = B * B - 4 * A * C
++                if disc >= 0 {
++                    let sq = disc.squareRoot()
++                    roots.append((-B + sq) / (2 * A)); roots.append((-B - sq) / (2 * A))
++                }
++            }
++            for t in roots where t > 0 && t < 1 {
++                let x = at(t, p0.0, p1.0, p2.0, p3.0), y = at(t, p0.1, p1.1, p2.1, p3.1)
++                b.add(x, y)
++            }
++        }
++    }
++
++    /// SVG elliptical arc, endpoint parameterisation (SVG 1.1 F.6.5), sampled.
++    static func arc(_ b: inout BBox, _ p0: (Double, Double), _ rxIn: Double, _ ryIn: Double,
++                    _ phiDeg: Double, _ large: Bool, _ sweep: Bool, _ p1: (Double, Double)) {
++        b.add(p0.0, p0.1); b.add(p1.0, p1.1)
++        var rx = abs(rxIn), ry = abs(ryIn)
++        if rx == 0 || ry == 0 { return }
++        let phi = phiDeg * .pi / 180
++        let cphi = cos(phi), sphi = sin(phi)
++        let dx = (p0.0 - p1.0) / 2, dy = (p0.1 - p1.1) / 2
++        let x1 = cphi * dx + sphi * dy, y1 = -sphi * dx + cphi * dy
++        let lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry)
++        if lambda > 1 { rx *= lambda.squareRoot(); ry *= lambda.squareRoot() }
++        let num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1
++        let den = rx * rx * y1 * y1 + ry * ry * x1 * x1
++        var co = den == 0 ? 0 : max(0, num / den).squareRoot()
++        if large == sweep { co = -co }
++        let cx1 = co * rx * y1 / ry, cy1 = -co * ry * x1 / rx
++        let cx = cphi * cx1 - sphi * cy1 + (p0.0 + p1.0) / 2
++        let cy = sphi * cx1 + cphi * cy1 + (p0.1 + p1.1) / 2
++        func angle(_ ux: Double, _ uy: Double, _ vx: Double, _ vy: Double) -> Double {
++            let a = atan2(ux * vy - uy * vx, ux * vx + uy * vy)
++            return a
++        }
++        let t1 = angle(1, 0, (x1 - cx1) / rx, (y1 - cy1) / ry)
++        var dt = angle((x1 - cx1) / rx, (y1 - cy1) / ry, (-x1 - cx1) / rx, (-y1 - cy1) / ry)
++        if !sweep && dt > 0 { dt -= 2 * .pi } else if sweep && dt < 0 { dt += 2 * .pi }
++        let steps = 64
++        for i in 0...steps {
++            let t = t1 + dt * Double(i) / Double(steps)
++            let x = cx + rx * cos(t) * cphi - ry * sin(t) * sphi
++            let y = cy + rx * cos(t) * sphi + ry * sin(t) * cphi
++            b.add(x, y)
++        }
++    }
++}
+diff --git a/Sources/AssetKit/Schema/Contents.swift b/Sources/AssetKit/Schema/Contents.swift
+index 584e03c..cf4d934 100644
+--- a/Sources/AssetKit/Schema/Contents.swift
++++ b/Sources/AssetKit/Schema/Contents.swift
+@@ -123,6 +123,14 @@ struct AppIconContents: Codable, Sendable {
+     var info: CatalogContents.Info
+ }
+ 
++struct SymbolSetContents: Codable, Sendable {
++    struct SymbolEntry: Codable, Sendable {
++        var idiom: Idiom
++        var filename: String?
++    }
++    var symbols: [SymbolEntry]
++}
++
+ struct DataSetContents: Codable, Sendable {
+     struct DataEntry: Codable, Sendable {
+         var idiom: Idiom
+diff --git a/Sources/AssetKit/XCAssetCompiler.swift b/Sources/AssetKit/XCAssetCompiler.swift
+index 21b93df..87ef79b 100644
+--- a/Sources/AssetKit/XCAssetCompiler.swift
++++ b/Sources/AssetKit/XCAssetCompiler.swift
+@@ -91,6 +91,9 @@ public struct XCAssetCompiler: Sendable {
+         for colorSet in loaded.colorSets {
+             renditions.append(contentsOf: try ColorRenderer.renditions(for: colorSet))
+         }
++        renditions.append(contentsOf: SymbolRenderer.mergeAtlases(try concurrentMap(loaded.symbolSets, { set in
++            try SymbolRenderer.renditions(for: set, svgRasterizer: rasterizer)
++        })))
+         for dataSet in loaded.dataSets {
+             renditions.append(contentsOf: try DataRenderer.renditions(for: dataSet))
+         }

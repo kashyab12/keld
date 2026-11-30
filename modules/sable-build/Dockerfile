@@ -12,12 +12,15 @@ RUN cargo build --release --bin sable && cp target/release/sable /sable
 
 FROM swift:6.4.3-bookworm AS tools
 # OpenAppleMacros (MIT): open SwiftUIMacros/PreviewsMacros/FoundationModelsMacros, plus
-# SwiftDataMacros and AppIntentsMacros from patches/openapplemacros-modules.patch.
+# SwiftDataMacros, AppIntentsMacros and FoundationMacros (swift-foundation's, built for
+# Apple's Foundation) from patches/openapplemacros-modules.patch.
 COPY modules/sable-build/tools/patches /patches
 RUN git clone https://github.com/xtool-org/OpenAppleMacros /oam && cd /oam && \
     git checkout b29af51df1f1d6d4168c73955ad247ca1d1866ad && \
     git apply /patches/openapplemacros-entry-optional.patch && \
     git apply /patches/openapplemacros-modules.patch && \
+    git clone --depth 1 --branch swift-6.4.3-RELEASE https://github.com/swiftlang/swift-foundation /sf && \
+    cp /sf/Sources/FoundationMacros/PredicateMacro.swift /sf/Sources/FoundationMacros/BundleMacro.swift Sources/FoundationMacros/ && \
     swift build -c release --product OpenAppleMacrosServer --static-swift-stdlib && \
     cp "$(swift build -c release --show-bin-path)/OpenAppleMacrosServer" /OpenAppleMacrosServer && \
     for m in $(ls -d Sources/*Macros | xargs -n1 basename); do echo $m >> /macro-modules; done
@@ -27,13 +30,14 @@ RUN cd /tools && swift package resolve && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-color-rendition.patch && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-data-sets.patch && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-parallel.patch && \
+    patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-symbol-sets.patch && \
     swift build -c release --product sable-actool --static-swift-stdlib && \
     cp "$(swift build -c release --show-bin-path)/sable-actool" /sable-actool
 
 FROM swift:6.4.3-bookworm
 # Upstream LLVM lld: the Swift toolchain's own lld refuses every Mach-O platform.
 RUN apt-get update && apt-get install -y --no-install-recommends wget gnupg ca-certificates \
-        librsvg2-bin poppler-utils xz-utils cpio && \
+        librsvg2-bin poppler-utils xz-utils cpio unzip libheif-examples && \
     wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor > /usr/share/keyrings/llvm.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-21 main" \
         > /etc/apt/sources.list.d/llvm.list && \
@@ -48,7 +52,8 @@ RUN mkdir -p /opt/sable/lib/plugins && \
     mkdir -p /opt/sable/libexec/darwin-bin && \
     ln -s /usr/lib/llvm-21/bin/llvm-libtool-darwin /opt/sable/libexec/darwin-bin/libtool && \
     ln -s /usr/lib/llvm-21/bin/llvm-lipo /opt/sable/libexec/darwin-bin/lipo && \
-    ln -s /usr/lib/llvm-21/bin/ld64.lld /opt/sable/libexec/darwin-bin/ld64.lld
+    ln -s /usr/lib/llvm-21/bin/ld64.lld /opt/sable/libexec/darwin-bin/ld64.lld && \
+    ln -s /usr/lib/llvm-21/bin/dsymutil /opt/sable/libexec/darwin-bin/dsymutil
 COPY --from=rust /sable /opt/sable/bin/sable
 ENV PATH=/opt/sable/bin:$PATH SABLE_BUILD_TOOLS=/opt/sable
 WORKDIR /work
