@@ -628,11 +628,13 @@ def main():
     ss.add_argument('--timeout', type=int, default=1800, help='seconds per N')
     ap_ = sub.add_parser('apps')
     ap_.add_argument('--ref', default='main')
-    ap_.add_argument('--target', choices=LINUX, help='copy to this box only (default: every Linux box that is up)')
+    ap_.add_argument('--target', help='copy to this box only, e.g. graviton-clean or graviton-NAME (default: every Linux box that is up)')
     ap_.add_argument('--no-build', action='store_true', help='copy what the Mac host built last')
     for sp in (u, s, b, x, d):
         sp.add_argument('--name', help='Linux targets: a separate box TARGET-NAME with its own tags, state and cloned data volume')
     o = p.parse_args()
+    if o.op == 'apps' and o.target and kind(o.target) not in TARGETS:
+        sys.exit(f'--target {o.target}: not a Linux box (graviton, x86, their -clean boxes, or one with -NAME)')
     # `lab ssh graviton --name N cmd`: the command is argparse.REMAINDER, which swallows --name
     if o.op == 'ssh' and o.cmd[:1] == ['--name'] and len(o.cmd) > 1:
         o.name, o.cmd = o.cmd[1], o.cmd[2:]
