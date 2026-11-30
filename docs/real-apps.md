@@ -72,6 +72,11 @@ prints a `warning:` and `sable device ls` marks the phone `STUCK`.
 Framed screenshots (`--frame`) are larger than the screen. The output says
 where the screen sits in the image: subtract that offset before you tap.
 
+From source: `sable build PATH --run` builds a SwiftPM package or Xcode
+project on this host and runs it (`sable docs build`). In the viewer, **Run
+project** does the same with a live build log. A failed build lists each
+compiler error by file and line, with a hint naming the first one to fix.
+
 Watch live in a browser at `http://127.0.0.1:7480/` (one phone in its device
 frame, with clicks and drags) or `/dashboard` (every phone).
 

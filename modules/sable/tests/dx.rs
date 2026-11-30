@@ -1449,3 +1449,62 @@ fn device_types_frames_and_touches() {
         assert!(r[0] + r[2] <= iw && r[1] + r[3] <= ih);
     }
 }
+
+#[test]
+fn build_jobs_report_failures_with_a_log() {
+    let d = start("builds");
+    let (status, v) = call(
+        &d,
+        "POST",
+        "/v1/builds",
+        Some(Json::obj().set("path", "/no/such/project")),
+    );
+    assert_eq!(status, 400, "{}", v.pretty());
+    assert!(v.get("error").unwrap().str("hint").is_some());
+    let empty = d.home.join("empty-project");
+    std::fs::create_dir_all(&empty).unwrap();
+    let job = ok(
+        &d,
+        "POST",
+        "/v1/builds",
+        Some(
+            Json::obj()
+                .set("path", empty.to_str().unwrap())
+                .set("run", false),
+        ),
+    );
+    let id = job.str("id").unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        let v = ok(&d, "GET", &format!("/v1/builds/{id}"), None);
+        if matches!(v.str("state"), Some("done" | "failed")) {
+            break v;
+        }
+        assert!(Instant::now() < deadline, "build job did not finish");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(done.str("state"), Some("failed"), "{}", done.pretty());
+    let err = done.get("error").unwrap().get("error").unwrap();
+    assert!(
+        err.str("message").is_some() && err.str("hint").is_some(),
+        "{}",
+        done.pretty()
+    );
+    let r = http::request(
+        &d.addr,
+        "GET",
+        &format!("/v1/builds/{id}/log?follow=1"),
+        "",
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    let log = String::from_utf8_lossy(&r.body().unwrap()).into_owned();
+    assert!(
+        log.starts_with("$ sable build") && log.contains("build failed"),
+        "{log}"
+    );
+    let all = ok(&d, "GET", "/v1/builds", None);
+    assert_eq!(all.as_array().len(), 1);
+}
