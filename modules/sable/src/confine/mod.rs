@@ -31,26 +31,7 @@ pub mod policy;
 pub mod profile;
 pub mod seal;
 pub mod seccomp;
-#[cfg(target_arch = "aarch64")]
 pub mod sim;
-
-/// `sable sim` on x86_64 runs guest code under xjit; its policy (x86 numbers,
-/// the code cache's mappings) is not written yet, so the process is not
-/// confined and says so.
-#[cfg(target_arch = "x86_64")]
-pub mod sim {
-    pub fn snapshot() {}
-    pub fn confine(_root: &str, _exe: &str) -> Result<(), String> {
-        crate::darwin::log("sandbox: not confined (x86_64 sim policy not written yet)");
-        Ok(())
-    }
-    pub fn child() -> Result<(), String> {
-        Ok(())
-    }
-    pub fn launch_root(_launch: &[(String, String)]) -> Option<String> {
-        None
-    }
-}
 
 /// No host-split filter under xjit: guest calls never reach the host kernel.
 ///
@@ -113,6 +94,9 @@ pub struct Spec {
     pub host_ranges: Option<Vec<(u64, u64)>>,
     /// Seccomp's action for a refused host call.
     pub deny: u32,
+    /// Host code to seal, when not `host_ranges` (x86_64 sim: no IP test,
+    /// but the snapshot before any guest image was mapped).
+    pub seal: Option<Vec<(u64, u64)>>,
 }
 
 impl Spec {
@@ -125,6 +109,7 @@ impl Spec {
             rw_files: vec![],
             host_ranges: None,
             deny: bpf::RET_TRAP,
+            seal: None,
         }
     }
     pub fn ro(&mut self, p: impl Into<PathBuf>) -> &mut Self {
@@ -190,6 +175,9 @@ impl Report {
         s
     }
 }
+
+/// Whether this process installed the allowlist (a zygote child adds its own).
+static SECCOMP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The host ranges of the installed filter, for the SIGSYS handler.
 static HOST: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
@@ -278,9 +266,9 @@ pub fn apply(spec: &Spec) -> Result<Report, String> {
         }
         Err(e) => r.miss("landlock", e, mode)?,
     }
-    let seal_ranges = match &spec.host_ranges {
-        Some(r) => r.clone(),
-        None => host_code_ranges(),
+    let seal_ranges = match (&spec.seal, &spec.host_ranges) {
+        (Some(r), _) | (None, Some(r)) => r.clone(),
+        (None, None) => host_code_ranges(),
     };
     {
         let ranges = &seal_ranges;
@@ -305,6 +293,7 @@ pub fn apply(spec: &Spec) -> Result<Report, String> {
         let _ = HOST.set(h.clone());
     }
     seccomp::install(&prog)?;
+    SECCOMP_ON.store(true, std::sync::atomic::Ordering::Relaxed);
     r.ok(format!(
         "seccomp {} calls ({} instructions{})",
         p.entries.len(),
@@ -333,7 +322,6 @@ fn route_only(spec: &Spec, r: &mut Report) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_arch = "aarch64")]
 /// A narrowing layer for a forked zygote child: no more fork, and Landlock
 /// limited to its own launch's files.
 pub fn narrow_child(rw: &[PathBuf], rw_files: &[PathBuf]) -> Result<String, String> {
@@ -365,7 +353,7 @@ pub fn narrow_child(rw: &[PathBuf], rw_files: &[PathBuf]) -> Result<String, Stri
         Err(e) if mode() == Mode::Strict => return Err(e),
         Err(e) => out.push(format!("landlock not narrowed ({e})")),
     }
-    if std::env::var("SABLE_SECCOMP").as_deref() != Ok("off") && HOST.get().is_some() {
+    if SECCOMP_ON.load(std::sync::atomic::Ordering::Relaxed) {
         // the template's filter allows fork; a child's does not
         let mut p = policy::policy(Role::Sim, network());
         p.host_ranges = HOST.get().cloned();
@@ -376,14 +364,11 @@ pub fn narrow_child(rw: &[PathBuf], rw_files: &[PathBuf]) -> Result<String, Stri
     Ok(out.join("; "))
 }
 
-#[cfg(target_arch = "aarch64")]
 /// Read-only paths a template recorded for its children.
 static NARROW_RO: OnceLock<Vec<PathBuf>> = OnceLock::new();
-#[cfg(target_arch = "aarch64")]
 pub fn set_narrow_ro(v: Vec<PathBuf>) {
     let _ = NARROW_RO.set(v);
 }
-#[cfg(target_arch = "aarch64")]
 fn narrow_ro() -> Vec<PathBuf> {
     NARROW_RO.get().cloned().unwrap_or_default()
 }
@@ -398,7 +383,10 @@ pub fn host_exec_ranges() -> Vec<(u64, u64)> {
         let (Some(range), Some(perms)) = (f.next(), f.next()) else {
             continue;
         };
-        if !perms.contains('x') {
+        // memfds (Sable's own libsystem images, xjit's code cache) are not
+        // host code to seal or route: the guest's images, or remapped on fork;
+        // x86's [vsyscall] page is the kernel's, not a mapping mseal can seal
+        if !perms.contains('x') || line.contains("/memfd:") || line.contains("[vsyscall]") {
             continue;
         }
         let Some((a, b)) = range.split_once('-') else {
@@ -422,7 +410,11 @@ pub fn host_code_ranges() -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     for line in maps.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 6 || !f[1].contains('x') || !(f[5].starts_with('/') || f[5] == "[vdso]") {
+        if f.len() < 6
+            || !f[1].contains('x')
+            || f[5].starts_with("/memfd:")
+            || !(f[5].starts_with('/') || f[5] == "[vdso]")
+        {
             continue;
         }
         if let Some((a, b)) = f[0].split_once('-')
@@ -492,8 +484,7 @@ pub unsafe fn refused_host_call(info: *const u8, args: [u64; 3], set_x0: impl Fn
     true
 }
 
-#[cfg(target_arch = "aarch64")]
-fn dec(mut v: u64, out: &mut [u8; 12]) -> &[u8] {
+pub(crate) fn dec(mut v: u64, out: &mut [u8; 12]) -> &[u8] {
     let mut i = out.len();
     loop {
         i -= 1;

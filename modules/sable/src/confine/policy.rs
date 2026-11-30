@@ -114,7 +114,7 @@ pub fn policy(role: Role, network: Network) -> Policy {
     allow(&mut v, "munmap");
     allow(&mut v, "mremap"); // realloc of large buffers; keeps protection
     allow(&mut v, "madvise"); // thread stacks, Darwin madvise
-    allow(&mut v, "mincore"); // runtime prefetch: which pages are resident
+    allow(&mut v, "mincore"); // darwin::prefetch: which of our own file pages are resident
     allow(&mut v, "brk"); // malloc
     // Files: Landlock decides which paths.
     allow(&mut v, "openat");
@@ -239,6 +239,11 @@ pub fn policy(role: Role, network: Network) -> Policy {
             vec![eq(0, 39)],             // PR_GET_NO_NEW_PRIVS
         ],
     );
+    if role == Role::Template && cfg!(target_arch = "x86_64") {
+        // xjit: a forked launch gets its own copy of the code cache
+        // (Jit::after_fork), a fresh memfd mapped RW and RX, never both
+        allow(&mut v, "memfd_create");
+    }
     if role == Role::Template {
         // A forked launch narrows itself (confine::narrow_child): a new
         // filter and a Landlock layer can only take privileges away.

@@ -1355,3 +1355,47 @@ spin-then-sleep doorbells. That is the design to implement.
 - **The Darwin personality becomes the boundary.** Every Mach message and
   syscall argument parser in K faces the app directly, and has to be fuzzed
   as the product layer's parsers are ([security.md](security.md)).
+
+### 7.6 Step 1 built: direct entry (SABLE_TRAP=direct)
+
+The entry half of 7.2 is in the engine, behind `SABLE_TRAP=direct`
+(`darwin/direct.rs`), still in one process. Every `svc #0x80` Sable maps is
+rewritten into a branch to a per-site island, which calls Sable's existing
+dispatch without a signal. x18 (Apple's reserved platform register) points at
+the thread's context. The calls that rewrite the whole frame (workqueue
+park, sigreturn, thread exit) keep the trap through a real `svc` in the island.
+Where the sites are decided how easy this was: the 2 GB shared cache holds
+exactly one `svc #0x80` and dyld_sim none, so nearly every guest call goes
+through Sable's own libsystem images and stubs, which Sable maps beside an
+island window. A Foundation run rewrites 607 sites and leaves none out of
+reach.
+
+Measured on a clean c8g.4xlarge (`graviton-clean-sec`: no macOS files,
+Sable's libsystem, load under 1.7), signal and direct interleaved, two bar
+runs each:
+
+| | signal (today) | direct |
+|---|---|---|
+| Mach trap round trip (trapbench) | 1327-1339 ns | 69 ns |
+| getppid (one host syscall) | 1603-1609 ns | 304-307 ns |
+| kevent, nothing ready | 2223-2244 ns | 941-947 ns |
+| SandboxDemo warm launch (median of 5) | 646 / 644 ms | 610 / 600 ms |
+| SandboxDemo cold launch | 1.21 / 1.21 s | 1.15 / 1.16 s |
+| UIKitTemplate warm launch | 399 / 394 ms | 371 / 367 ms |
+| CPU under 30 taps a second | 37% | 33% |
+| animation, small / full | 59.6-59.7 / 59.2-59.5 fps | 59.6-59.7 / 60.4 fps |
+| tap to frame p50 / p99 | 21.5, 12.8 / 40.6, 40.3 ms | 21.1, 24.0 / 36.4, 42.3 ms |
+| PSS | 454 / 289 MB | 454 / 289 MB |
+
+So the direct entry by itself takes 30-45 ms (6-7%) off a warm launch and
+10% of the CPU an app burns under input. It does not change frame rate or
+tap latency, whose misses against [bar.md](bar.md) (tap p99 under 16 ms;
+warm launch under 300 ms) lie elsewhere. The real-runtime, zygote, sandbox
+and dx suites pass in direct mode, and `tests/direct.rs` checks that the
+fixtures print exactly what they print on the trap path.
+
+Next are steps 2 and 3. Step 2 serves the call on a paired Sable thread
+through the slot, with spin-then-futex waits, still in one process. That
+measures the doorbell on real apps; 7.3 projects about 0.4 µs a call, which
+is what this step saved. Step 3 moves that thread into the supervisor
+process.

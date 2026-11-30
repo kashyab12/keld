@@ -306,3 +306,51 @@ pub fn num(name: &str) -> Option<u32> {
 pub fn name(nr: u32) -> &'static str {
     HOST.iter().find(|&&(_, v)| v == nr).map_or("", |&(n, _)| n)
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_name_the_policy_uses_has_a_number_on_both_architectures() {
+        // names only one architecture has (x86's older calls) are listed here
+        let x86_only = [
+            "open",
+            "stat",
+            "lstat",
+            "access",
+            "rename",
+            "mkdir",
+            "rmdir",
+            "unlink",
+            "readlink",
+            "symlink",
+            "chmod",
+            "poll",
+            "select",
+            "pipe",
+            "dup2",
+            "time",
+            "fork",
+            "vfork",
+            "mknod",
+            "arch_prctl",
+        ];
+        let arm_only = ["io_setup"];
+        for (n, _) in super::AARCH64 {
+            assert!(
+                arm_only.contains(n) || super::X86_64.iter().any(|(m, _)| m == n),
+                "{n} is in the aarch64 table only"
+            );
+        }
+        for (n, _) in super::X86_64 {
+            assert!(
+                x86_only.contains(n) || super::AARCH64.iter().any(|(m, _)| m == n),
+                "{n} is in the x86_64 table only"
+            );
+        }
+        for t in [super::AARCH64, super::X86_64] {
+            for (i, (n, _)) in t.iter().enumerate() {
+                assert!(!t[..i].iter().any(|(m, _)| m == n), "{n} twice");
+            }
+        }
+    }
+}

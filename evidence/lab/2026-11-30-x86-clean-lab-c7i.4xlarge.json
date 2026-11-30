@@ -1,0 +1,237 @@
+{
+ "meta": {
+  "target": "x86-clean-lab",
+  "instance_type": "c7i.4xlarge",
+  "usd_per_hour": 0.714,
+  "region": "us-east-2",
+  "commit": "886d81217ff7fd1ab0bd23233803dbd141070107",
+  "measured_at": "2026-11-30T09:26:58+00:00"
+ },
+ "result": {
+  "host": {
+   "uname": "7.0.0-1018-aws",
+   "machine": "x86_64",
+   "cpus": 16,
+   "mem_gb": 30.8,
+   "loadavg_start": [
+    "0.04",
+    "0.29",
+    "0.20"
+   ],
+   "page_size": 4096,
+   "runtime": "24B8117",
+   "cpu": "Intel(R) Xeon(R) Platinum 8488C",
+   "loadavg_end": [
+    "2.32",
+    "1.05",
+    "0.51"
+   ]
+  },
+  "device": "iPhone 18 Pro",
+  "density_animation": "small",
+  "apps": [
+   {
+    "app": "SandboxDemo",
+    "cold_launch_s": {
+     "runs": [
+      4.654,
+      4.693,
+      4.656
+     ],
+     "median": 4.656
+    },
+    "warm_launch_s": {
+     "runs": [
+      4.119,
+      4.131,
+      4.114,
+      4.122,
+      4.11
+     ],
+     "median": 4.119,
+     "best": 4.11
+    },
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2373
+     ],
+     "identical_pct": 99.7794,
+     "within8_pct": 99.8744,
+     "mean_abs": 0.0347
+    },
+    "idle_cpu_pct": 4.4,
+    "memory": {
+     "rss_mb": 684.6,
+     "pss_mb": 590.3,
+     "uss_mb": 498.0,
+     "private_dirty_mb": 133.4
+    },
+    "tap_to_frame_ms": {
+     "n": 40,
+     "p50": 13.4,
+     "p99": 121.5,
+     "max": 121.5
+    },
+    "fps_continuous": {
+     "fps": 7.3,
+     "input_rate_hz": 30,
+     "cpu_pct": 101.4
+    },
+    "fps_animation_small": {
+     "fps": 56.3,
+     "cpu_pct": 15.0
+    },
+    "fps_animation_full": {
+     "fps": 2.0,
+     "cpu_pct": 100.0
+    }
+   },
+   {
+    "app": "UIKitTemplate",
+    "cold_launch_s": {
+     "runs": [
+      5.362,
+      2.006,
+      1.933
+     ],
+     "median": 2.006
+    },
+    "warm_launch_s": {
+     "runs": [
+      1.475,
+      1.476,
+      1.485,
+      1.509,
+      1.478
+     ],
+     "median": 1.478,
+     "best": 1.475
+    },
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2622
+     ],
+     "identical_pct": 100.0,
+     "within8_pct": 100.0,
+     "mean_abs": 0.0
+    },
+    "idle_cpu_pct": 1.2,
+    "memory": {
+     "rss_mb": 399.6,
+     "pss_mb": 354.2,
+     "uss_mb": 311.0,
+     "private_dirty_mb": 58.9
+    },
+    "fps_animation_small": {
+     "fps": 59.0,
+     "cpu_pct": 4.0
+    },
+    "fps_animation_full": {
+     "fps": 33.6,
+     "cpu_pct": 100.1
+    }
+   }
+  ],
+  "density": {
+   "app": "SandboxDemo",
+   "rows": [
+    {
+     "n": 1,
+     "launched": 1,
+     "all_first_frames_s": 4.14,
+     "launch_s_median": 4.135,
+     "fps_median": 29.1,
+     "fps_min": 29.1,
+     "tap_ms_p50": 31.1,
+     "tap_ms_p99": 456.3,
+     "cpu_pct_per_app": 90.7,
+     "pss_mb_median": 590.2,
+     "uss_mb_median": 490.8,
+     "pss_mb_total": 590.2,
+     "mem_available_drop_mb": 245.4,
+     "loadavg": [
+      "0.68",
+      "0.50",
+      "0.31"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 2,
+     "launched": 2,
+     "all_first_frames_s": 4.2,
+     "launch_s_median": 4.177,
+     "fps_median": 28.6,
+     "fps_min": 28.6,
+     "tap_ms_p50": 36.0,
+     "tap_ms_p99": 439.9,
+     "cpu_pct_per_app": 92.0,
+     "pss_mb_median": 417.75,
+     "uss_mb_median": 141.9,
+     "pss_mb_total": 835.5,
+     "mem_available_drop_mb": 504.7,
+     "loadavg": [
+      "0.64",
+      "0.50",
+      "0.31"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 4,
+     "launched": 4,
+     "all_first_frames_s": 4.29,
+     "launch_s_median": 4.258,
+     "fps_median": 28.2,
+     "fps_min": 28.0,
+     "tap_ms_p50": 34.1,
+     "tap_ms_p99": 465.7,
+     "cpu_pct_per_app": 93.4,
+     "pss_mb_median": 329.1,
+     "uss_mb_median": 141.5,
+     "pss_mb_total": 1314.0,
+     "mem_available_drop_mb": 1005.0,
+     "loadavg": [
+      "1.26",
+      "0.65",
+      "0.36"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 8,
+     "launched": 8,
+     "all_first_frames_s": 4.69,
+     "launch_s_median": 4.597,
+     "fps_median": 24.8,
+     "fps_min": 24.3,
+     "tap_ms_p50": 34.3,
+     "tap_ms_p99": 493.4,
+     "cpu_pct_per_app": 96.8,
+     "pss_mb_median": 284.6,
+     "uss_mb_median": 141.0,
+     "pss_mb_total": 2271.7,
+     "mem_available_drop_mb": 2048.6,
+     "loadavg": [
+      "3.05",
+      "1.09",
+      "0.51"
+     ],
+     "crashed": []
+    }
+   ],
+   "max_n_30fps": 0,
+   "max_n_60fps": 0
+  }
+ }
+}

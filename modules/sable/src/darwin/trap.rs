@@ -171,10 +171,15 @@ pub fn install_altstack() {
         let tp: u64;
         core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp);
         *(base as *mut u64) = tp;
+        // the rest of the first page is this thread's direct-call context
+        // (direct.rs): x18 in guest code points here
+        *((base + super::direct::ENTRY as usize) as *mut u64) = super::direct::entry_address();
+        ALT_BASE.with(|b| b.set(base as u64));
+        let from = super::direct::STACK_FROM as usize;
         let ss = StackT {
-            sp: (base + 64) as *mut c_void,
+            sp: (base + from) as *mut c_void,
             flags: 0,
-            size: ALT_SIZE - 64,
+            size: ALT_SIZE - from,
         };
         assert!(
             sys::sigaltstack(&ss, std::ptr::null_mut()) == 0,
@@ -260,6 +265,15 @@ pub fn after_fork() {}
 /// Native execution needs no translation invalidation (see mem::patch_exec).
 pub fn code_changed(_addr: u64, _len: u64) {}
 
+thread_local! {
+    static ALT_BASE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub fn enter(regs: &GuestRegs) -> ! {
-    unsafe { sable_darwin_enter(regs) }
+    let mut r = regs.clone();
+    if super::direct::enabled() {
+        // the platform register: guest code never uses it (direct.rs)
+        r.x[18] = ALT_BASE.with(|b| b.get());
+    }
+    unsafe { sable_darwin_enter(&r) }
 }

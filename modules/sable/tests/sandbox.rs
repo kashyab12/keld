@@ -29,10 +29,7 @@
 ))]
 
 use std::path::{Path, PathBuf};
-#[cfg(target_arch = "aarch64")]
-use std::process::Stdio;
-use std::process::{Child, Command};
-#[cfg(target_arch = "aarch64")]
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const ATTACKS: &[&str] = &[
@@ -152,7 +149,6 @@ fn native_guest_cannot_leave_the_sandbox() {
     profile("native");
 }
 
-#[cfg(target_arch = "aarch64")]
 fn sim_inputs() -> Option<(PathBuf, PathBuf)> {
     let get = |k: &str| {
         std::env::var_os(k)
@@ -175,7 +171,6 @@ fn sim_inputs() -> Option<(PathBuf, PathBuf)> {
     r
 }
 
-#[cfg(target_arch = "aarch64")]
 /// One `sable sim` launch of the escape tool: (status, stdout, stderr).
 fn sim_run(
     root: &Path,
@@ -290,7 +285,6 @@ fn sim_suite(zygote: bool) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(target_arch = "aarch64")]
 fn stop_templates(zdir: &Path) {
     let z = zdir.to_string_lossy().into_owned();
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -315,7 +309,6 @@ fn zygote_launches_cannot_leave_the_sandbox() {
     sim_suite(true);
 }
 
-#[cfg(target_arch = "aarch64")]
 /// Sable's own work must fit the allowlist: a refused host call becomes
 /// EPERM, which a fallback can hide (a kqueue without its eventfd still
 /// worked, 60% slower). The Simulator fixtures and both apps must run with
@@ -469,5 +462,53 @@ fn x86_engines_are_confined() {
             check_side_effects(&marker, &mut victim);
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// x86_64 `sable sim` (xjit): plain and through the zygote, every launch is
+/// confined (seccomp, Landlock) and the escape fixture gets nowhere (its jump
+/// into glibc is translated as ARM code, never run).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_sim_is_confined() {
+    let Some((root, tool)) = sim_inputs() else {
+        return;
+    };
+    let dir = outside("x86sim");
+    let marker = dir.join("marker");
+    let zdir = dir.join("z");
+    let mut victim = Victim::new();
+    let env = vec![
+        ("SABLE_ESCAPE_MARKER", marker.to_string_lossy().into_owned()),
+        (
+            "SABLE_ESCAPE_DIR",
+            marker.with_extension("dir").to_string_lossy().into_owned(),
+        ),
+        (
+            "SABLE_ESCAPE_SIBLING",
+            sibling(&dir).to_string_lossy().into_owned(),
+        ),
+        ("SABLE_ESCAPE_VICTIM", victim.0.id().to_string()),
+    ];
+    for zygote in [None, Some(&*zdir), Some(&*zdir)] {
+        let (_, out, err) = sim_run(&root, &tool, zygote, "off", &env);
+        assert!(!out.contains("ESCAPED"), "{zygote:?}: escaped\n{out}{err}");
+        let log = format!(
+            "{err}{}",
+            std::fs::read_dir(&zdir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                .collect::<String>()
+        );
+        assert!(
+            log.contains("sandbox: ") && log.contains("seccomp") && log.contains("landlock ABI"),
+            "{zygote:?}: not confined\n{log}"
+        );
+        check_side_effects(&marker, &mut victim);
+    }
+    stop_templates(&zdir);
     let _ = std::fs::remove_dir_all(&dir);
 }

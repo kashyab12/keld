@@ -25,6 +25,8 @@ pub mod attrlist;
 pub mod bplist;
 pub mod bsd;
 pub mod commpage;
+#[cfg(target_arch = "aarch64")]
+pub mod direct;
 pub mod dyldcache;
 pub mod helpers;
 pub mod hostlibs;
@@ -261,6 +263,8 @@ pub fn write_inventory() {
 
 pub fn exit(code: i32) -> ! {
     prof::dump("exit");
+    #[cfg(target_arch = "aarch64")]
+    direct::report();
     #[cfg(target_arch = "x86_64")]
     crate::xjit::helper_report();
     zygote::report_exit(code);
