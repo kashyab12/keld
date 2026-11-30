@@ -386,10 +386,10 @@ pub fn patch_exec(addr: u64, len: u64, path: Option<&str>, off: u64) {
             _ => continue,
         };
         unsafe { *p = new };
+        // only the rewritten word: cache maintenance over the whole range
+        // would fault in every page of a 2 GB cache on every launch
+        sys::flush_icache(p as u64, 4);
         n += 1;
-    }
-    if n > 0 {
-        sys::flush_icache(addr, len);
     }
     PATCHED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
