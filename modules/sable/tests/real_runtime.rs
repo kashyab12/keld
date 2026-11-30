@@ -272,10 +272,20 @@ fn check_no_macos_files(runtime_root: &Path) {
         std::env::var_os("SABLE_SIM_HOST_LIBS").is_none(),
         "SABLE_SIM_HOST_LIBS is set: the run would use other host libraries than Sable's"
     );
+    // The source tree may be bind-mounted from a developer's Mac. Its ignored
+    // output directories (cargo's target/ and artifacts/) can hold macOS
+    // builds of Sable or of earlier experiments; the run never opens them, so
+    // they don't count. Tracked sources are still scanned.
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let skip: Vec<PathBuf> = ["/proc", "/sys", "/dev"]
         .iter()
         .map(PathBuf::from)
         .chain([runtime_root.canonicalize().unwrap()])
+        .chain(
+            ["target", "artifacts"]
+                .iter()
+                .filter_map(|d| workspace.join(d).canonicalize().ok()),
+        )
         .collect();
     let mut found = Vec::new();
     let mut scanned = 0usize;
