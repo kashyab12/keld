@@ -113,11 +113,14 @@ done
 rm -rf "$WORK/devicetype"
 mkdir -p "$WORK/devicetype/Contents"
 cp -R "$DTYPE_DIR/Contents/Resources" "$DTYPE_DIR/Contents/Info.plist" "$WORK/devicetype/Contents/"
+# the same, under its own name, for sabled's import (tests/real_input.rs)
+rm -rf "$WORK/devicetypes"; mkdir -p "$WORK/devicetypes"
+cp -R "$WORK/devicetype" "$WORK/devicetypes/$(basename "$DTYPE_DIR")"
 APP_ENV="-e SABLE_SIM_NO_APPS=1"
 if [ "$APPS" = 1 ]; then
   scripts/build-sim-apps.sh "$WORK/apps" >/dev/null
   scripts/build-sim-agent.sh "$WORK/agent" >/dev/null
-  APP_ENV="-e SABLE_SIM_APPS=/sim/apps -e SABLE_SIM_AGENT=/sim/agent/libSableAgent.dylib -e SABLE_SIM_DEVICE_TYPE=/sim/devicetype -e SABLE_SIM_FRAMES=/sim/frames"
+  APP_ENV="-e SABLE_SIM_APPS=/sim/apps -e SABLE_SIM_AGENT=/sim/agent/libSableAgent.dylib -e SABLE_SIM_DEVICE_TYPE=/sim/devicetype -e SABLE_SIM_DEVICE_TYPES=/sim/devicetypes -e SABLE_SIM_FRAMES=/sim/frames"
 fi
 
 # 2. oracle
@@ -149,6 +152,7 @@ sim_docker() {
     -v "$WORK/apps":/sim/apps:ro \
     -v "$WORK/agent":/sim/agent:ro \
     -v "$WORK/devicetype":/sim/devicetype:ro \
+    -v "$WORK/devicetypes":/sim/devicetypes:ro \
     -v "$WORK/frames":/sim/frames \
     -e SABLE_SIM_ROOT=/sim/root -e SABLE_SIM_FIXTURES=/sim/bin \
     -e SABLE_SIM_CACHE=/sim/cache -e SABLE_REQUIRE_SIM=1 "$@"
@@ -165,7 +169,7 @@ fi
 
 # 4. Sable natively on linux/arm64, its own host libraries, no macOS files
 sim_docker -e SABLE_REQUIRE_NO_MACOS=1 "$IMAGE" \
-  sh -c 'uname -m && cargo test --release -p sable --test real_runtime --test zygote -- --nocapture --test-threads 1' || status=1
+  sh -c "uname -m && cargo test --release -p sable --test real_runtime --test zygote $([ "$APPS" = 1 ] && echo --test real_input) -- --nocapture --test-threads 1" || status=1
 
 echo "work dir: $WORK"
 exit $status

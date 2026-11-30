@@ -1342,6 +1342,21 @@ static void sable_inject_touches(uint64_t now, int phase, int n, const double *x
 // it does for keys from a hardware keyboard. (Enqueued like touches, a key
 // event from a sender without a registered keyboard device is dropped.)
 // Under Sable the text itself is delivered through UIKeyInput (see below).
+// -1 unknown, 1 UIKit's keyboard inserts a key's text itself, 0 it does not
+static int sable_uikit_inserts_text = -1;
+
+// The responder's text and caret, to see whether a key changed them; nil when
+// the responder does not expose its text (UITextInput).
+static NSString *sable_text_state(id r) {
+    if (![r conformsToProtocol:@protocol(UITextInput)]) return nil;
+    id<UITextInput> ti = r;
+    UITextRange *all = [ti textRangeFromPosition:ti.beginningOfDocument toPosition:ti.endOfDocument];
+    NSString *text = all ? [ti textInRange:all] : nil;
+    UITextRange *sel = ti.selectedTextRange;
+    NSInteger caret = sel ? [ti offsetFromPosition:ti.beginningOfDocument toPosition:sel.start] : -1;
+    return [NSString stringWithFormat:@"%ld|%@", (long)caret, text ?: @""];
+}
+
 static void sable_inject_key(uint64_t when, uint32_t usage, BOOL down) {
     if (!sable_hid_load()) return;
     UIApplication *app = UIApplication.sharedApplication;
@@ -1359,15 +1374,25 @@ static void sable_inject_key(uint64_t when, uint32_t usage, BOOL down) {
         NSString *text = MSG(id)(ev, sel_registerName("_modifiedInput"));
         BOOL isDelete = MSG(BOOL)(ev, sel_registerName("_isDeleteKey"));
         long mods = MSG(long)(ev, sel_registerName("_modifierFlags"));
+        BOOL deliver = down && getenv("SABLE_AGENT_HOST") && !(mods & (UIKeyModifierCommand | UIKeyModifierControl));
+        id r = deliver ? MSG(id)(app, sel_registerName("_responderForKeyEvents")) : nil;
+        NSString *before = sable_uikit_inserts_text == 0 ? nil : sable_text_state(r);
         MSG(void, id)(app, pressSel, ev);
-        // Under Sable the keyboard's input manager (the InputUI process,
-        // com.apple.inputservice.keyboardui) is absent, so UIKit's keyboard
-        // turns the key into no text. Deliver the key's text to the first
-        // responder through UIKeyInput, as the keyboard would at the end.
-        if (down && getenv("SABLE_AGENT_HOST") && !(mods & (UIKeyModifierCommand | UIKeyModifierControl))) {
-            id r = MSG(id)(app, sel_registerName("_responderForKeyEvents"));
-            if ([r conformsToProtocol:@protocol(UIKeyInput)]) {
-                NSString *t = [text isEqual:@"\r"] ? @"\n" : text;
+        // Whether UIKit's keyboard turns the key into text depends on the
+        // runtime: on iOS 27, without the keyboard's input manager (the InputUI
+        // process) it inserts nothing; on iOS 26 it inserts the text itself,
+        // inside -_handleKeyboardPressEvent:. So the agent looks: it delivers
+        // the key's text through UIKeyInput, as the keyboard would at the end,
+        // only when UIKit left the responder's text as it was. The first
+        // printable key on a responder that exposes its text settles it.
+        if (deliver && [r conformsToProtocol:@protocol(UIKeyInput)] && sable_uikit_inserts_text != 1) {
+            NSString *t = [text isEqual:@"\r"] ? @"\n" : text;
+            BOOL printable = !isDelete && t.length && ![t isEqual:@"\n"];
+            if (before && ![before isEqual:sable_text_state(r)]) {
+                sable_log(@"input: UIKit's keyboard inserts text itself on this runtime; the agent does not");
+                sable_uikit_inserts_text = 1;
+            } else {
+                if (printable && before) sable_uikit_inserts_text = 0;
                 // Ask first, as UIKeyboardImpl does: for a newline this is where
                 // a text field runs -textFieldShouldReturn: and EditingDidEndOnExit.
                 SEL ask = sel_registerName("keyboardInput:shouldInsertText:isMarkedText:");
@@ -1622,6 +1647,24 @@ static void sable_log_events(void) {
             [t appendFormat:@" phase=%ld at %@ view=%@", (long)u.phase, NSStringFromCGPoint([u locationInView:nil]), [u.view class]];
         sable_log([NSString stringWithFormat:@"event type=%ld%@", (long)e.type, t]);
         orig(win, sel_registerName("sendEvent:"), e);
+        // SABLE_AGENT_LOG_GESTURES=1: every window, and each recognizer the
+        // touch reached with its state, after UIKit handled the event
+        if (getenv("SABLE_AGENT_LOG_GESTURES")) {
+            for (UITouch *u in e.allTouches) {
+                if (u.phase != UITouchPhaseBegan && u.phase != UITouchPhaseEnded) continue;
+                NSMutableString *g = [NSMutableString string];
+                for (UIGestureRecognizer *r in u.gestureRecognizers)
+                    [g appendFormat:@" %@(state %ld, enabled %d, view %@)", [r class], (long)r.state, r.enabled, [r.view class]];
+                sable_log([NSString stringWithFormat:@"gestures phase=%ld:%@", (long)u.phase, g]);
+            }
+            SEL allSel = sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+            if (e.allTouches.anyObject.phase == UITouchPhaseBegan && [objc_getClass("UIWindow") respondsToSelector:allSel]) {
+                id all = MSG(id, BOOL, BOOL)(objc_getClass("UIWindow"), allSel, YES, NO);
+                for (UIWindow *w in all)
+                    sable_log([NSString stringWithFormat:@"window %@ level %g hidden %d frame %@ user %d", [w class], w.windowLevel, w.hidden,
+                                                         NSStringFromCGRect(w.frame), w.userInteractionEnabled]);
+            }
+        }
     }));
 }
 

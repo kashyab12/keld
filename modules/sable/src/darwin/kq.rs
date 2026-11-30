@@ -528,14 +528,22 @@ fn service() {
             if !kq.workloop || kq.servicer {
                 continue;
             }
-            let mut evs: Vec<Kev> = Vec::new();
-            if let (Some(r), true) = (kq.request, kq.request_active) {
+            let mut evs: Vec<Kev> = collect(kq, 15, 0, |_| true);
+            // A servicer runs on behalf of the workloop's thread request, so the
+            // request comes with every delivery while it is registered, not only
+            // the first after it was armed (EV_CLEAR): libdispatch drains the
+            // workloop's queue from a servicer only when the request is in the
+            // list, and otherwise asserts (_dispatch_root_queue_drain_deferred_wlh,
+            // seen intermittently on iOS 26 and 27 when a port knote fired after
+            // the request had been delivered once).
+            if let Some(r) = kq.request
+                && (kq.request_active || !evs.is_empty())
+            {
                 let mut e = r;
                 e.flags &= !(EV_ADD | EV_ENABLE | EV_DELETE | EV_DISABLE | EV_RECEIPT);
-                evs.push(e);
+                evs.insert(0, e);
                 kq.request_active = false;
             }
-            evs.extend(collect(kq, 16 - evs.len(), 0, |_| true));
             if !evs.is_empty() {
                 kq.servicer = true;
                 deliveries.push((*id, evs));

@@ -4,11 +4,12 @@
 //! pinch and buttons, checked against the app's own frames and logs.
 //!
 //! Needs Linux arm64 and files that never enter the repository (as
-//! tests/real_runtime.rs): SABLE_SIM_ROOT (RuntimeRoot), SABLE_SIM_HOST_LIBS,
-//! SABLE_SIM_AGENT (scripts/build-sim-agent.sh), SABLE_SIM_DEVICE_TYPE
+//! tests/real_runtime.rs): SABLE_SIM_ROOT (RuntimeRoot), SABLE_SIM_AGENT (scripts/build-sim-agent.sh), SABLE_SIM_DEVICE_TYPE
 //! (an iPhone .simdevicetype) and SABLE_SIM_APPS (scripts/build-sim-apps.sh
 //! output: SandboxDemo.app, InputLab.app). Skipped without them, unless
-//! SABLE_REQUIRE_SIM=1.
+//! SABLE_REQUIRE_SIM=1. Optional: SABLE_SIM_HOST_LIBS (the Mac's libsystem
+//! instead of Sable's own) and SABLE_SIM_DYLD_CACHE (the dyld shared cache
+//! CoreSimulator built on the Mac, for runtimes that ship none: iOS 26).
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use sabled::http;
 use sabled::json::Json;
@@ -20,7 +21,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_sable");
 
 struct Env {
     root: String,
-    host_libs: String,
+    host_libs: Option<String>,
+    dyld_cache: Option<String>,
     agent: String,
     device_type: String,
     apps: PathBuf,
@@ -31,16 +33,18 @@ fn env() -> Option<Env> {
     let e = (|| {
         Some(Env {
             root: get("SABLE_SIM_ROOT")?,
-            host_libs: get("SABLE_SIM_HOST_LIBS")?,
+            host_libs: get("SABLE_SIM_HOST_LIBS"),
+            dyld_cache: get("SABLE_SIM_DYLD_CACHE"),
             agent: get("SABLE_SIM_AGENT")?,
-            device_type: get("SABLE_SIM_DEVICE_TYPE")?,
+            // sabled imports NAME.simdevicetype or a directory of them
+            device_type: get("SABLE_SIM_DEVICE_TYPES").or_else(|| get("SABLE_SIM_DEVICE_TYPE"))?,
             apps: get("SABLE_SIM_APPS")?.into(),
         })
     })();
     if e.is_none() {
         assert!(
             std::env::var("SABLE_REQUIRE_SIM").as_deref() != Ok("1"),
-            "SABLE_REQUIRE_SIM=1 but SABLE_SIM_ROOT/HOST_LIBS/AGENT/DEVICE_TYPE/APPS are not all set"
+            "SABLE_REQUIRE_SIM=1 but SABLE_SIM_ROOT/AGENT/DEVICE_TYPE/APPS are not all set"
         );
         eprintln!("real runtime not available: skipped");
     }
@@ -126,7 +130,18 @@ fn ok(d: &Daemon, method: &str, path: &str, body: Option<Json>) -> Json {
     v
 }
 
+/// The device's screen in points (it depends on the device type).
+fn screen_size(d: &Daemon, dev: &str) -> (i64, i64) {
+    let v = ok(d, "GET", &format!("/v1/devices/{dev}"), None);
+    let s = v.get("screen").unwrap();
+    (
+        s.num("width").unwrap() as i64,
+        s.num("height").unwrap() as i64,
+    )
+}
+
 fn raw_screen(d: &Daemon, dev: &str) -> Vec<u8> {
+    let (w, h) = screen_size(d, dev);
     let r = http::request(
         &d.addr,
         "GET",
@@ -140,11 +155,11 @@ fn raw_screen(d: &Daemon, dev: &str) -> Vec<u8> {
     assert_eq!(r.status, 200);
     assert_eq!(
         r.headers.get("x-sable-width").map(String::as_str),
-        Some("402")
+        Some(w.to_string().as_str())
     );
     assert_eq!(
         r.headers.get("x-sable-height").map(String::as_str),
-        Some("874")
+        Some(h.to_string().as_str())
     );
     r.body().unwrap()
 }
@@ -188,7 +203,8 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
             Json::obj()
                 .set("path", e.root.as_str())
                 .set("reference", true)
-                .set("host_libs", e.host_libs.as_str())
+                .set("host_libs", e.host_libs.as_deref())
+                .set("dyld_cache", e.dyld_cache.as_deref())
                 .set("agent", e.agent.as_str())
                 .set("device_type", e.device_type.as_str())
                 .set("accept_apple_license", true),
@@ -244,12 +260,14 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         "{}",
         run.pretty()
     );
+    let (sw, sh) = screen_size(&d, &dev);
     let before = raw_screen(&d, &dev);
     let tap = ok(
         &d,
         "POST",
         &format!("/v1/devices/{dev}/tap"),
-        Some(Json::obj().set("x", 251).set("y", 449)),
+        // SandboxDemo's "+": 50 pt right of the middle, 449/874 of the way down
+        Some(Json::obj().set("x", sw / 2 + 50).set("y", sh * 449 / 874)),
     );
     assert!(
         tap.num("frames_presented").unwrap() >= 1.0,
@@ -285,12 +303,25 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
                 .set("device", dev.as_str()),
         ),
     );
+    // InputLab lays out from the safe area and the width, and logs where to touch
+    wait_log(&d, &dev, "lab: layout field");
+    let at: Vec<i64> = logs(&d, &dev)
+        .lines()
+        .find_map(|l| {
+            l.split_once("lab: layout field ")
+                .map(|(_, r)| r.to_string())
+        })
+        .unwrap()
+        .split_whitespace()
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    let (field, card) = ((at[0], at[1]), (at[2], at[3]));
     let blank = raw_screen(&d, &dev);
     ok(
         &d,
         "POST",
         &format!("/v1/devices/{dev}/tap"),
-        Some(Json::obj().set("x", 201).set("y", 128)),
+        Some(Json::obj().set("x", field.0).set("y", field.1)),
     );
     wait_log(&d, &dev, "lab: editing began");
     ok(
@@ -313,10 +344,10 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         &format!("/v1/devices/{dev}/swipe"),
         Some(
             Json::obj()
-                .set("start_x", 201)
-                .set("start_y", 524)
-                .set("end_x", 281)
-                .set("end_y", 624)
+                .set("start_x", card.0)
+                .set("start_y", card.1)
+                .set("end_x", card.0 + 80)
+                .set("end_y", card.1 + 100)
                 .set("duration_ms", 500),
         ),
     );
@@ -327,8 +358,8 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         &format!("/v1/devices/{dev}/long_press"),
         Some(
             Json::obj()
-                .set("x", 271)
-                .set("y", 614)
+                .set("x", card.0 + 70)
+                .set("y", card.1 + 90)
                 .set("duration_ms", 900),
         ),
     );
@@ -337,7 +368,12 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         &d,
         "POST",
         &format!("/v1/devices/{dev}/pinch"),
-        Some(Json::obj().set("x", 271).set("y", 614).set("scale", 1.6)),
+        Some(
+            Json::obj()
+                .set("x", card.0 + 70)
+                .set("y", card.1 + 90)
+                .set("scale", 1.6),
+        ),
     );
     wait_log(&d, &dev, "lab: pinch ended");
     ok(
