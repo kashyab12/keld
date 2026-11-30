@@ -713,7 +713,25 @@ pub struct Renderer {
     src: (usize, usize),
     xs: Vec<(u32, u32)>,
     ys: Vec<(u32, u32)>,
-    prev: Vec<u8>,
+    // hashes of the last screen in 32-pixel chunks of each row: what changed,
+    // without keeping a copy of the screen (0.4 MB instead of 12.6 MB at 3x)
+    prev: Vec<u64>,
+}
+
+const CHUNK: usize = 32;
+
+fn chunk_hash(px: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let (words, rest) = px.as_chunks::<8>();
+    for w in words {
+        h = (h ^ u64::from_le_bytes(*w))
+            .wrapping_mul(0x0000_0100_0000_01b3)
+            .rotate_left(29);
+    }
+    for b in rest {
+        h = (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 impl Renderer {
@@ -817,22 +835,32 @@ impl Renderer {
         if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
             return None;
         }
-        let dirty_src = if self.src != (sw, sh) {
+        let chunks = sw.div_ceil(CHUNK);
+        let fresh = self.src != (sw, sh);
+        if fresh {
             self.tables(sw, sh);
-            self.prev = vec![0; sw * sh * 4];
-            PxRect {
-                x0: 0,
-                y0: 0,
-                x1: sw,
-                y1: sh,
-            }
-        } else {
-            diff_rect(&self.prev, src, sw, sh)?
-        };
-        // copy the changed rows into prev
+            self.prev = vec![0; chunks * sh];
+        }
         let row = sw * 4;
-        self.prev[dirty_src.y0 * row..dirty_src.y1 * row]
-            .copy_from_slice(&src[dirty_src.y0 * row..dirty_src.y1 * row]);
+        let mut dirty: Option<PxRect> = None;
+        for y in 0..sh {
+            for c in 0..chunks {
+                let (x0, x1) = (c * CHUNK, ((c + 1) * CHUNK).min(sw));
+                let h = chunk_hash(&src[y * row + x0 * 4..y * row + x1 * 4]);
+                let slot = &mut self.prev[y * chunks + c];
+                if *slot != h || fresh {
+                    *slot = h;
+                    let r = PxRect {
+                        x0,
+                        y0: y,
+                        x1,
+                        y1: y + 1,
+                    };
+                    dirty = Some(dirty.map_or(r, |d| d.union(r)));
+                }
+            }
+        }
+        let dirty_src = dirty?;
         // output columns/rows whose samples overlap the changed source pixels
         let overlap = |t: &[(u32, u32)], lo: usize, hi: usize| -> Option<(usize, usize)> {
             let a = t
@@ -1037,7 +1065,8 @@ mod tests {
             }
             let dirty = r.update(&src, sw, sh).unwrap();
             assert!(
-                (dirty.x1 - dirty.x0) as f64 <= 12.0 * k + 2.0
+                // x: changes are found per 32-pixel chunk (here 576..640 = 21.3 pt)
+                (dirty.x1 - dirty.x0) as f64 <= 22.0 * k + 2.0
                     && (dirty.y1 - dirty.y0) as f64 <= 12.0 * k + 2.0,
                 "{dirty:?}"
             );

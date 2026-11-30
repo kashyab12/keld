@@ -15,6 +15,7 @@ W=$HOME/dxbench
 R=/lab/apple/runtime/RuntimeRoot DT=/lab/apple/devicetypes
 AG=${SABLE_BENCH_AGENT:-/srv/sable/libSableAgent.dylib} APP=/srv/apps/SandboxDemo.app
 SECS=${SABLE_BENCH_SECS:-20}
+BUILDS=${SABLE_BENCH_BUILDS:-base new}   # which builds to measure
 export RUSTUP_HOME=/lab/rustup CARGO_HOME=/lab/cargo PATH=/lab/cargo/bin:$PATH
 mkdir -p "$W"
 for b in base new; do
@@ -53,10 +54,10 @@ measure() { # build label mode query targets...
   echo "{\"build\":\"$b\",\"group\":\"$label\",${r#\{}" | tee -a "$OUT"
 }
 
-: >"$OUT"
+: >>"$OUT"
 DASH='frame=1&scale=0.6&bg=111114'
 VIEW='frame=1&touches=1&scale=2&bg=16161a'
-for b in base new; do
+for b in $BUILDS; do
   start $b 7601 "" "$IDLE"; start $b 7602 small "$SMALL"; start $b 7603 full "$FULL"
   sleep 5
   modes="mjpeg ws"; [ $b = new ] && modes="mjpeg ws tiles"

@@ -2322,6 +2322,31 @@ fn route(
             }
         }
         ("GET", ["v1", "runtimes"]) => ok(Json::Arr(runtime::list(&d.paths))),
+        ("GET", ["v1", "builds"]) => ok(crate::builds::list()),
+        ("POST", ["v1", "builds"]) => {
+            local_paths(req)?;
+            let b = body_json(req)?;
+            let job = crate::builds::start(d, &b)?;
+            Ok(Some(Reply::Bytes(
+                "application/json",
+                job.to_string().into_bytes(),
+                vec![],
+            )))
+        }
+        ("GET", ["v1", "builds", id]) => ok(crate::builds::get(id)?.json()),
+        ("GET", ["v1", "builds", id, "log"]) => {
+            let job = crate::builds::get(id)?;
+            if matches!(req.q("follow"), Some("1" | "true")) {
+                crate::builds::follow(&job, stream);
+                return Ok(None);
+            }
+            let (lines, _) = job.lines(0, Duration::ZERO);
+            Ok(Some(Reply::Bytes(
+                "text/plain; charset=utf-8",
+                (lines.join("\n") + "\n").into_bytes(),
+                vec![],
+            )))
+        }
         ("GET", ["dashboard"]) => Ok(Some(Reply::Bytes(
             "text/html; charset=utf-8",
             DASHBOARD.as_bytes().to_vec(),
@@ -2692,27 +2717,33 @@ fn stream_mjpeg(
         return;
     }
     let mut sent = 0u64;
-    live_images(
-        app,
-        spec,
-        look,
-        true,
-        fps,
-        &|| false,
-        &mut |img, w, h, _, n| {
-            let jpeg = codec::jpeg_from_bgra(img, w, h, quality);
-            let head = format!(
-                "--sableframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Sable-Frame: {n}\r\n\r\n",
-                jpeg.len()
-            );
-            let ok = stream.write_all(head.as_bytes()).is_ok()
-                && stream.write_all(&jpeg).is_ok()
-                && stream.write_all(b"\r\n").is_ok()
-                && stream.flush().is_ok();
-            sent += 1;
-            ok && sent < limit
-        },
-    );
+    // An idle stream writes nothing, so look for the client hanging up.
+    let probe = stream.try_clone().ok();
+    let gone = || {
+        let Some(p) = &probe else { return false };
+        let mut b = [0u8; 1];
+        let _ = p.set_nonblocking(true);
+        let r = p.peek(&mut b);
+        let _ = p.set_nonblocking(false);
+        match r {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        }
+    };
+    live_images(app, spec, look, true, fps, &gone, &mut |img, w, h, _, n| {
+        let jpeg = codec::jpeg_from_bgra(img, w, h, quality);
+        let head = format!(
+            "--sableframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Sable-Frame: {n}\r\n\r\n",
+            jpeg.len()
+        );
+        let ok = stream.write_all(head.as_bytes()).is_ok()
+            && stream.write_all(&jpeg).is_ok()
+            && stream.write_all(b"\r\n").is_ok()
+            && stream.flush().is_ok();
+        sent += 1;
+        ok && sent < limit
+    });
 }
 
 fn follow_logs(path: &Path, initial: &str, stream: &mut TcpStream) {
