@@ -260,12 +260,46 @@ def bar_mac(lab, o, st):
     return bar_suite.report(lab, 'mac', st, res, extra={'simulator': sim, 'sim_baseline': base, 'markdown': md})
 
 
+SWEEP = r"""#!/bin/zsh
+# The Simulator sweep, run detached on the Mac host (a disowned job, HUP ignored), so nothing on the controlling side can stop
+# it half way. Each N: wait for a quiet host, then scripts/baselines/sim_baseline.py N under a hard alarm.
+# Stops at the first N that times out, fails or stops holding the target. The VM is stopped for it and
+# started again at the end. Progress: ~/lab/out/sim-sweep.log; state: ~/lab/out/sim-sweep.state.
+trap "" HUP
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer MAKO_THREAD_DATA_DIR=$HOME/lab/out SIM_BUILD_DIR=$HOME/lab/out/baselines
+eval "$(/opt/homebrew/bin/brew shellenv)"
+L=$HOME/lab/out/sim-sweep.log; S=$HOME/lab/out/sim-sweep.state
+echo running > $S
+limactl stop sable >/dev/null 2>&1
+cd $HOME/lab/src
+for n in ${=NS}; do
+  for i in $(seq 90); do l=$(sysctl -n vm.loadavg | awk '{print $2}'); awk "BEGIN{exit !($l < 1.5)}" && break; sleep 10; done
+  echo "== N=$n start $(date -u +%FT%TZ) load $(sysctl -n vm.loadavg)" >> $L
+  perl -e 'alarm shift; exec @ARGV' $TIMEOUT python3 scripts/baselines/sim_baseline.py $n --settle 60 --load-limit 3 --max-n $n >> $L 2>&1
+  rc=$?
+  echo "== N=$n exit $rc $(date -u +%FT%TZ)" >> $L
+  if [ $rc -ne 0 ]; then
+    for u in $(grep -ohE "[0-9A-F-]{36}" $HOME/lab/out/baselines/created-simulators.txt 2>/dev/null | sort -u); do
+      xcrun simctl shutdown $u >/dev/null 2>&1; xcrun simctl delete $u >/dev/null 2>&1; done
+    echo "== stopped at N=$n (exit $rc$( [ $rc -eq 142 ] && echo ', timed out' ))" >> $L; break
+  fi
+  f=$(ls -td $HOME/lab/out/baselines/sim/*/ | head -1)n$n.json
+  h=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['holds_target'])" $f 2>/dev/null)
+  echo "== N=$n holds_target $h" >> $L
+  [ "$h" = True ] || break
+done
+limactl start sable >/dev/null 2>&1
+echo "done $(date -u +%FT%TZ)" > $S
+"""
+
+
 def sim_sweep(o, lab):
-    """`lab simsweep`: only the Simulator sweep, each N under a hard timeout; the VM is stopped for it
-    and started again after. Progress: ~/lab/out/sim-sweep.log on the Mac host."""
+    """`lab simsweep`: start the detached Simulator sweep on the Mac host (or --status: its progress)."""
     st = lab.load('mac')
-    sh(lab, st, 'limactl stop sable >/dev/null 2>&1', check=False)
-    try:
-        print(sim_baseline(lab, st, o.ns, o.timeout))
-    finally:
-        sh(lab, st, 'limactl start sable >/dev/null 2>&1', check=False)
+    if o.status:
+        print(sh(lab, st, 'cat ~/lab/out/sim-sweep.state; grep "^==\\|^N=" ~/lab/out/sim-sweep.log | tail -30', check=False).decode())
+        return
+    sh(lab, st, 'mkdir -p ~/lab/out && cat > ~/lab/bin-sim-sweep.zsh && chmod +x ~/lab/bin-sim-sweep.zsh', input=SWEEP.encode())
+    sh(lab, st, f'grep -q running ~/lab/out/sim-sweep.state 2>/dev/null && pgrep -f bin-sim-sweep >/dev/null && {{ echo already running; exit 0; }}; '
+                f': > ~/lab/out/sim-sweep.log; NS="{o.ns.replace(",", " ")}" TIMEOUT={o.timeout} ~/lab/bin-sim-sweep.zsh </dev/null >>~/lab/out/sim-sweep.log 2>&1 &! '
+                'sleep 2; cat ~/lab/out/sim-sweep.state', stream=True)
