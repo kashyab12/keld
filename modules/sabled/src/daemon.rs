@@ -1201,6 +1201,17 @@ impl Daemon {
                 instance::log_diagnosis(&log)
             ))
             .hint(REAL_APP_FAILED_HINT);
+            if let Some((symbol, framework)) = instance::missing_symbol(&log, &app.path) {
+                // an API newer than this runtime: the app's deployment target, not Sable
+                let ios = runtime::get(&self.paths, record.str("runtime").unwrap_or(""))
+                    .and_then(|rt| rt.str("version").map(str::to_string))
+                    .unwrap_or_else(|| "this version".into());
+                let min = app.info.str("MinimumOSVersion").unwrap_or("unknown");
+                err = err.hint(format!(
+                    "{} calls {symbol} in {framework}, which iOS {ios} does not have: the app needs a newer iOS than this phone's runtime (its MinimumOSVersion is {min}, below what it really uses). This is the app's build, not Sable: run it on a phone with a newer runtime (`sable device create --runtime 'iOS 27.2'`, `sable runtime ls`), or build it for iOS {ios} (deployment target, `if #available` around the newer API)",
+                    app.bundle_id
+                ));
+            }
             if kind == "profile" {
                 err = err.hint(format!(
                     "the lines above are the engine's reason: usually the app uses UIKit beyond Sable's subset. {} (The app stays installed: `sable app uninstall {}`, MCP uninstall_app.)",

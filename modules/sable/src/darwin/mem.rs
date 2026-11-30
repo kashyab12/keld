@@ -176,6 +176,10 @@ pub fn map_anon(addr: Option<u64>, len: u64, prot: i32, align: u64, tag: u32) ->
         Some(a) => a,
         None => space.reserve(len, align).ok_or(12)?,
     };
+    SHARED
+        .lock()
+        .unwrap()
+        .retain(|&(a, l)| a + l <= addr || a >= addr + len);
     let p = unsafe {
         sys::mmap(
             addr as *mut c_void,
@@ -201,6 +205,68 @@ pub fn map_anon(addr: Option<u64>, len: u64, prot: i32, align: u64, tag: u32) ->
         },
     );
     Ok(addr)
+}
+
+/// Ranges whose pages are shared anonymous memory (aliased by a
+/// `mach_vm_remap` that did not copy): remapping them again only adds an
+/// alias.
+static SHARED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Map `len` bytes at `dst` (or anywhere) that alias the pages at `src`, as
+/// XNU's vm_remap with copy FALSE does: both addresses then see each
+/// other's writes. Private anonymous pages cannot be aliased on Linux, so
+/// the source range first moves onto shared anonymous pages holding the
+/// same bytes; then `mremap` with an old size of 0 duplicates that mapping.
+pub fn alias(src: u64, dst: Option<u64>, len: u64, align: u64, prot: i32) -> Result<u64, i32> {
+    let len = round_up(len, PAGE);
+    let already = SHARED
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|&(a, l)| src >= a && src + len <= a + l);
+    if !already {
+        let tmp = unsafe {
+            sys::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc_rw(),
+                sys::MAP_SHARED | sys::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if tmp == sys::MAP_FAILED {
+            return Err(sys::errno());
+        }
+        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, tmp as *mut u8, len as usize) };
+        // MREMAP_MAYMOVE | MREMAP_FIXED: the shared pages replace the private ones
+        sys::call(sys::nr::MREMAP, [tmp as u64, len, len, 3, src, 0])?;
+        let _ = protect(src, len, prot);
+        SHARED.lock().unwrap().push((src, len));
+    }
+    let dst = match dst {
+        Some(d) => d,
+        None => SPACE.lock().unwrap().reserve(len, align).ok_or(12)?,
+    };
+    sys::call(sys::nr::MREMAP, [src, 0, len, 3, dst, 0])?;
+    let _ = protect(dst, len, prot);
+    SHARED.lock().unwrap().push((dst, len));
+    SPACE.lock().unwrap().record(
+        dst,
+        len,
+        Region {
+            len,
+            prot,
+            path: None,
+            file_off: 0,
+            tag: super::kstats::TAG_REMAP,
+        },
+    );
+    Ok(dst)
+}
+
+fn libc_rw() -> i32 {
+    host_prot(3)
 }
 
 pub fn fd_path(fd: i32) -> Option<String> {
@@ -359,6 +425,11 @@ pub fn protect(addr: u64, len: u64, prot: i32) -> Result<(), i32> {
 
 pub fn unmap(addr: u64, len: u64) -> Result<(), i32> {
     let len = round_up(len, 0x1000);
+    // the range is private again
+    SHARED
+        .lock()
+        .unwrap()
+        .retain(|&(a, l)| a + l <= addr || a >= addr + len);
     let mut space = SPACE.lock().unwrap();
     // Keep the range reserved so the arena never hands it to the host.
     let p = unsafe {

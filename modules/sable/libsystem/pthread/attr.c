@@ -373,6 +373,7 @@ EXPORT int posix_spawnattr_set_qos_class_np(void **attr, unsigned cls) {
 #define WQ_FLAG_THREAD_KEVENT 0x00080000
 #define WQ_FLAG_THREAD_EVENT_MANAGER 0x00100000
 #define WQ_FLAG_THREAD_WORKLOOP 0x00400000
+#define WQ_FLAG_THREAD_COOPERATIVE 0x01000000
 #define WQ_KEVENT_LIST_LEN 16
 #define KEVENT_QOS_SIZE 72
 
@@ -485,6 +486,9 @@ static uint32_t wq_priority(int flags) {
   if (flags & WQ_FLAG_THREAD_KEVENT) pp |= PP_NEEDS_UNBIND;
   if (flags & WQ_FLAG_THREAD_EVENT_MANAGER) return pp | PP_EVENT_MANAGER;
   if (flags & WQ_FLAG_THREAD_OVERCOMMIT) pp |= PP_OVERCOMMIT;
+  /* a thread for the cooperative pool (Swift concurrency): libdispatch
+   * drains the cooperative root queue only when the priority says so */
+  if (flags & WQ_FLAG_THREAD_COOPERATIVE) pp |= PP_COOPERATIVE;
   if (flags & WQ_FLAG_THREAD_PRIO_QOS) return pp_make(flags & WQ_FLAG_THREAD_PRIO_MASK, 0, pp);
   if (flags & WQ_FLAG_THREAD_PRIO_SCHED) return pp | PP_SCHED_PRI | (uint32_t)(flags & WQ_FLAG_THREAD_PRIO_MASK);
   return pp_make(4, 0, pp);

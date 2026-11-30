@@ -433,6 +433,7 @@ fn wq_new_thread(item: Item) {
                     unreachable!()
                 }
             };
+            crate::trace!("wq: new thread {port:#x} runs flags {:#x}", item.flags);
             if constrained_qos(item.flags) != 0 {
                 let q = constrained_qos(item.flags) as u8;
                 super::cur(|t| t.wq_qos = q);
@@ -628,6 +629,7 @@ fn wq_park(frame: &mut Frame) -> Ret {
 fn wq_run(frame: &mut Frame, mut item: Item) -> Ret {
     item.flags |= 0x0002_0000; // REUSE
     let (port, stack_lo) = super::cur(|t| (t.port, t.stack.0));
+    crate::trace!("wq: thread {port:#x} runs flags {:#x}", item.flags);
     super::cur(|t| {
         t.servicing = item.kqid;
         t.manager = item.flags & 0x0010_0000 != 0;

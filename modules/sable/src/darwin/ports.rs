@@ -487,6 +487,28 @@ pub fn send_right_out(s: &mut Space, name: u32, disp: u32) {
     }
 }
 
+/// Send rights to `name` held by another Sable process (a peer over the
+/// Mach bridge, bridge.rs) count as in transit: `delta` > 0 adds them, < 0
+/// takes them back (the peer gave them back or went away), which may send
+/// the no-senders notification.
+pub fn remote_rights(name: u32, delta: i32) {
+    with(|s| {
+        let Some(p) = s.ports.get_mut(&name) else {
+            return;
+        };
+        if !p.tracked {
+            return;
+        }
+        if delta >= 0 {
+            p.transit += delta as u32;
+        } else {
+            p.transit = p.transit.saturating_sub(delta.unsigned_abs());
+            maybe_no_senders(s, name);
+        }
+    });
+    wake();
+}
+
 /// A queued message carrying a send right of `name` is received: the right
 /// comes back into this task under the same name.
 pub fn send_right_in(s: &mut Space, name: u32) {

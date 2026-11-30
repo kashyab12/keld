@@ -1,0 +1,12 @@
+getaddrinfo localhost: rc 0, 127.0.0.1 yes, ::1 yes
+getaddrinfo 127.0.0.1 http: rc 0, port 80
+getifaddrs: rc 0, lo0 up+loopback: link yes, 127.0.0.1/8 yes, ::1 yes
+if_nametoindex lo0: nonzero, back to lo0
+socket: connect 0, 'HTTP/1.1 200 OK', body 'hello from /raw
+'
+NSURLSession: status 200, text/plain, body 'hello from /session
+'
+nw_connection: ready
+nw_connection: 'HTTP/1.1 200 OK', body 'hello from /nw
+'
+done

@@ -265,7 +265,8 @@ pub fn handle(m: &[u8]) -> Option<Vec<u8>> {
                         }
                     }
                 }
-                206 => {
+                // 805: libxpc's check-in of a listener for a MachService (type 6)
+                206 | 805 => {
                     // bootstrap_check_in: the guest provides this service
                     let port = super::services::check_in(&name);
                     crate::trace!("launchd: check-in of service \"{name}\": port {port:#x}");

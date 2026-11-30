@@ -23,9 +23,11 @@
 pub mod agent;
 pub mod attrlist;
 pub mod bplist;
+pub mod bridge;
 pub mod bsd;
 pub mod cacheopt;
 pub mod commpage;
+pub mod daemons;
 #[cfg(target_arch = "aarch64")]
 pub mod direct;
 pub mod dyldcache;
@@ -38,6 +40,7 @@ pub mod loader;
 pub mod mach;
 pub mod mem;
 pub mod names;
+pub mod net;
 pub mod ports;
 pub mod prefetch;
 pub mod prof;
@@ -329,7 +332,10 @@ pub fn exit(code: i32) -> ! {
     #[cfg(target_arch = "aarch64")]
     direct::report();
     #[cfg(target_arch = "x86_64")]
-    crate::xjit::helper_report();
+    {
+        crate::xjit::helper_report();
+        trap::cache_flush();
+    }
     zygote::report_exit(code);
     write_inventory();
     unsafe { sys::_exit(code) }
@@ -599,6 +605,9 @@ pub fn main(args: &[String]) -> i32 {
     let mut zygote_prewarm = false;
     // arguments a template is built from, and per-launch settings
     let mut template_args: Vec<String> = vec![];
+    let mut broker: Option<String> = None;
+    let mut broker_home: Option<String> = None;
+    let mut bridge_fd: Option<u64> = None;
     let mut launch: Vec<(String, String)> = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -651,6 +660,20 @@ pub fn main(args: &[String]) -> i32 {
             }
             "--root" => {
                 root = args.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--broker" => {
+                // the daemon broker (daemons.rs): --broker SOCKET --root R [--home DIR]
+                broker = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--home" => {
+                broker_home = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--bridge-fd" => {
+                // a daemon: its client connections arrive on this descriptor
+                bridge_fd = args.get(i + 1).and_then(|v| v.parse().ok());
                 i += 2;
             }
             "--trace" => {
@@ -734,6 +757,10 @@ pub fn main(args: &[String]) -> i32 {
         }
     }
     let rest = &args[i..];
+    if let Some(sock) = broker {
+        let home = broker_home.unwrap_or_else(|| format!("{sock}.home"));
+        return daemons::broker(&sock, &root, &home);
+    }
     template_args.extend(rest.iter().cloned());
     if let (Some(dir), false) = (&zygote_dir, rest.is_empty() || root.is_empty()) {
         if std::env::var("SABLE_TIMING").is_ok_and(|v| v == "1") {
@@ -762,6 +789,11 @@ pub fn main(args: &[String]) -> i32 {
         );
         return 2;
     }
+    // system daemons: a broker of our own unless sabled gave us one; a
+    // daemon serves the connections its broker hands it
+    if bridge_fd.is_none() {
+        daemons::prepare(&root);
+    }
     // namespaces and cgroup need a single-threaded process (confine/mod.rs)
     prof::mark("sandbox: early layers");
     let _ = commpage::ncpus(); // reads the cgroup quota while /sys is still open
@@ -770,6 +802,9 @@ pub fn main(args: &[String]) -> i32 {
         return 125;
     }
     prof::mark("sandbox: early layers done");
+    if let Some(fd) = bridge_fd {
+        daemons::serve_broker_fd(fd);
+    }
     TRACE.store(trace, Ordering::Relaxed);
     if std::env::var("SABLE_SECURITY_TEST_LEAK").as_deref() == Ok("1") {
         // tests/sandbox.rs: the exploit fixture's stand-in for an info leak

@@ -283,17 +283,33 @@ Supported: image sets (PNG at 1x/2x/3x, sRGB and Display P3, dark and light
 appearances; SVG rasterised with `rsvg-convert` plus the preserved vector;
 JPEG; PDF, rasterised to @1x/@2x/@3x PNGs at the PDF's page size with
 poppler's `pdftocairo`, as actool does for iOS), colour sets (sRGB and Display P3, hex or float components, appearances),
-app icon sets (per-size, or single-size as above), data sets, and folders with
+app icon sets (per-size, or single-size as above), data sets, symbol sets
+(custom SF Symbols, below), and folders with
 "provides namespace". Images are stored LZFSE-compressed instead of actool's
 deepmap2, which UIKit decodes the same way; a corpus image differs from
 actool's in 0.05% of the screen along anti-aliased edges.
 
+Custom SF Symbols (`.symbolset`, a third AssetKit patch): actool writes a
+"Vector Glyph" rendition (part 59, layout 1017) holding the template's
+Regular-M glyph re-normalised to an SVG cropped to its bounding box at the
+17 pt reference size, with its metrics (baseline, cap line), plus the glyph
+pre-rendered at 15, 17 and 20 pt in 1x/2x/3x, packed into deepmap2 atlases
+behind link renditions, all keyed in a 12-attribute key format (glyph weight,
+glyph size, deployment target). Tested on the Simulator: CoreUI needs the
+link renditions to find a symbol at all (a catalog with the vector glyph
+alone gives `UIImage(named:)` nil), but UIKit draws the vector glyph (links
+pointed at the wrong atlas pixels change nothing visible) unless the metrics
+advertise pre-rendered sizes, and then only at exactly those sizes. So sable
+writes the same normalised SVG (byte-identical to actool's for the probes;
+the path bounding box comes from an SVG path parser with Bézier extrema and
+arcs), links into gray + alpha atlases compressed with LZFSE instead of
+deepmap2, and advertises no pre-rendered sizes: UIKit draws every size and
+weight from the vector, and SymbolShowcase matches Xcode's build (0.004%).
+
 Not supported: preserved vector data for PDFs (they are rasterised; images
-do not scale beyond 3x without loss), symbol image sets (custom SF Symbols:
-actool writes a "Vector Glyph" rendition with the glyph's outlines, baseline
-and capline, plus each weight and size pre-rasterised at three point sizes
-and scales into deepmap2-compressed packed atlases; none of that is written
-yet, so `Image("custom.symbol")` finds nothing), sticker packs, image stacks and texture sets, AR resources,
+do not scale beyond 3x without loss), symbol templates' other weights and
+scales (the Regular-M glyph is used; UIKit derives the rest, as for
+single-glyph templates), multicolor/hierarchical symbol layers, sticker packs, image stacks and texture sets, AR resources,
 per-device-class and memory/graphics-class variants beyond idiom and scale,
 and alternate app icons.
 
@@ -421,6 +437,7 @@ Results (linux/arm64; full table, amd64 rows, times and screenshots in
 | UIKitTemplate | Xcode UIKit template (storyboards) | 0.000% | 2.5s / 1.0s | 14.0s / 5.7s |
 | SwiftUITemplate | Xcode SwiftUI template | 0.000% | 10.4s / 1.1s | 35.6s / 30.4s |
 | SwiftDataTemplate | Xcode SwiftUI + SwiftData template (`@Model`, `@Query`) | 0.000% | first build 51.1s (SwiftData interfaces) | 17.6s |
+| SymbolShowcase | custom SF Symbols at several sizes and weights, SwiftUI and UIKit | 0.004% | - | - |
 | StoryboardShowcase | tab bar, navigation, prototype and static cells, storyboard references, segues, xib, controls, constraints, colour and data assets | 0.000-0.048% (6 screens) | 1.2s / 0.5s | 5.8s / 2.0s |
 | SandboxDemo | iphone-sandbox demo-app, plain Swift sources | 0.000% | 12.9s / 1.8s | 4.2s (swiftc script) |
 | PackageShowcase | SwiftPM app: executable target, Bundle.module, package asset catalog, remote package | no Xcode reference; launches | 65.8s / 7.7s | - |
@@ -433,6 +450,33 @@ Clean builds on both sides start from resolved packages and a warm SDK module
 cache (the local sable numbers for package projects predate `--clean`
 rebuilding packages as Xcode's clean does; see the lab numbers below); the very first build after `sable sdk import` also compiles the SDK's
 Swift interfaces (about a minute for SwiftUI on this Mac).
+
+## Rebuilding and watching
+
+- No change, no work: after each successful build `sable build` records a
+  fingerprint of everything the build depends on (every file under the
+  repository's top or the project's folder by path, size and modification
+  time, leaving out build output, VCS data and per-user Xcode state; the SDK,
+  compiler, sable and the request). A build whose fingerprint matches, and
+  whose app is still there, returns the last product at once: 50-60 ms on a
+  Graviton (95-105 ms with `docker exec`) for the corpus projects, against
+  Xcode's 1.0-2.4 s no-op build. `--clean` always builds; a project of more
+  than 50,000 files skips the check.
+- `sable build PATH --watch [-d PHONE]` builds and runs the app through
+  sabled's build jobs, follows the app's own log, and on every saved change
+  (files settled, polled every 250 ms) builds and relaunches it on the same
+  phone. Measured on a Graviton with the SwiftUI template: save to relaunched
+  app in 1.5 s (0.54 s of it the build). Each build appears in the viewer,
+  which follows builds started anywhere (`--watch`, MCP, other clients) and
+  then streams the running app's log.
+
+## Popular open-source apps
+
+Six widely used apps (IceCubesApp, NetNewsWire, mastodon-ios, wikipedia-ios, Pocket Casts,
+DuckDuckGo) are the next build corpus: IceCubesApp builds, NetNewsWire compiles and links, and the
+rest stop at the gaps listed with each in
+[evidence/build/COMPAT.md](../evidence/build/COMPAT.md), most often packages that rely on Xcode's
+implicit resource rules.
 
 ## Running what you built
 

@@ -100,6 +100,8 @@ Environment:
 | `SABLE_WATCHDOG=N` | after N s, every guest thread prints where it is (guest PC, or the call it is blocked in) |
 | `SABLE_INVENTORY=f.tsv` | write the call inventory on exit |
 | `SABLE_EXIT_AFTER=N` | stop after N s (for apps), status 124 |
+| `SABLE_NETWORK=off\|loopback\|on\|open` | the app's network: none, its own loopback (default; needs user namespaces), the internet without private, link-local and metadata addresses, or the host's network unfiltered. sabled sets it from `SABLE_PHONE_NETWORK` (default `on`) |
+| `SABLE_DAEMONS=off`, `SABLE_DAEMON_SERVICES=a,b` | the runtime's daemons behind the Mach bridge (default service: `com.apple.trustd`; [daemons.md](daemons.md)) |
 | `SABLE_CPUS=N` | the CPUs this phone may use (hw.ncpu, QOS_MAX_PARALLELISM, the workqueue's constrained pool); default: affinity mask and cgroup quota. sabled sets it from `SABLE_PHONE_CPUS` (default 1) |
 | `SABLE_KSTATS=N` | every N s, log guest memory by VM tag (mapped/resident), Mach ports by kind with queued messages, kqueues and stranded workloops; `SABLE_KSTATS_DISPATCH=1` adds the commonest `dc_func` in libdispatch's continuation heap (for leaks) |
 | `SABLE_TIMING=1` | launch milestones on stderr, `[timing] +N ms NAME (cpu N ms)`: entering dyld_sim, before initializers, main, first frame |
@@ -369,7 +371,9 @@ inventory and answered with ESRCH unless Sable provides the service
 `SABLE_SCREEN_*`) and an IOKit main port whose requests fail. No cfprefsd
 runs: Sable sets `__CFPREFERENCES_AVOID_DAEMON=1`, CoreFoundation's own
 daemon-less mode, which runs a "direct" cfprefsd in-process over anonymous
-XPC between threads.
+XPC between threads. trustd is the runtime's own, run as a separate Sable
+process behind a Mach bridge, and networking (interfaces, routing sockets,
+name resolution) is answered by the Darwin layer: [daemons.md](daemons.md).
 
 ## Milestone 1: Foundation tools
 

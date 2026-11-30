@@ -88,11 +88,38 @@ pub fn jit() -> &'static Arc<Jit> {
             identity: true,
             ..Options::from_env()
         })
+        .inspect(|j| {
+            // Translations persist under the patch cache (writable inside the
+            // sandbox): SABLE_XJIT_CACHE=0 turns this off, or names another root.
+            let root = match std::env::var("SABLE_XJIT_CACHE") {
+                Ok(v) if v == "0" => None,
+                Ok(v) => Some(std::path::PathBuf::from(v)),
+                Err(_) => std::env::var_os("SABLE_SIM_CACHE")
+                    .map(|c| std::path::PathBuf::from(c).join("xjit")),
+            };
+            if let Some(root) = root
+                && let Err(e) = j.enable_cache(&root)
+            {
+                super::log(&format!("xjit: translation cache off: {e}"));
+            }
+        })
         .unwrap_or_else(|e| {
             super::log(&format!("xjit: {e}"));
             unsafe { sys::_exit(125) }
         })
     })
+}
+
+/// Write out stored translations (at exit).
+pub fn cache_flush() {
+    if let Some(j) = JIT.get() {
+        let (loaded, stored) = j.cache_flush();
+        if std::env::var_os("SABLE_TIMING").is_some() {
+            super::log(&format!(
+                "xjit: translation cache: {loaded} blocks reused, {stored} stored"
+            ));
+        }
+    }
 }
 
 thread_local! {

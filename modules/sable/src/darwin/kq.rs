@@ -1,7 +1,8 @@
 //! kqueue: kevent, kevent64, kevent_qos and the workqueue kqueue that
 //! libdispatch's event manager and dispatch sources run on.
 //!
-//! Filters: EVFILT_USER, EVFILT_MACHPORT, EVFILT_TIMER, EVFILT_READ/WRITE.
+//! Filters: EVFILT_USER, EVFILT_MACHPORT, EVFILT_TIMER, EVFILT_READ/WRITE,
+//! EVFILT_SOCK (a socket's connection events, from poll and the TCP state).
 //! Others (PROC, SIGNAL, VNODE, VM, EXCEPT, FS) register but never fire.
 //! Knotes on the workqueue kqueue (KEVENT_FLAG_WORKQ) are delivered to
 //! workqueue threads with WQ_FLAG_THREAD_KEVENT, exactly as XNU does, by a
@@ -20,6 +21,7 @@ pub const EVFILT_WRITE: i16 = -2;
 pub const EVFILT_TIMER: i16 = -7;
 pub const EVFILT_MACHPORT: i16 = -8;
 pub const EVFILT_USER: i16 = -10;
+pub const EVFILT_SOCK: i16 = -13;
 
 const EV_ADD: u16 = 0x1;
 const EV_DELETE: u16 = 0x2;
@@ -141,6 +143,8 @@ struct Knote {
     period_ns: u64,
     /// thread port of the workqueue thread handling it (-1: handed out, 0: none)
     owner: i64,
+    /// EVFILT_SOCK with EV_CLEAR: the NOTE_* states already reported
+    sock_seen: u32,
 }
 
 #[derive(Default)]
@@ -388,7 +392,8 @@ fn timerfd_arm(due: std::time::Duration) -> bool {
 }
 
 /// Wait until a descriptor is ready, a poke arrives or `wait` passes.
-fn poll_wait(fds: &[(i32, bool)], wait: std::time::Duration) {
+/// `fds`: (descriptor, poll events) the service thread waits on.
+fn poll_wait(fds: &[(i32, i32)], wait: std::time::Duration) {
     let poke = POKE_FD.load(std::sync::atomic::Ordering::Relaxed);
     let tfd = TIMER_FD.load(std::sync::atomic::Ordering::Relaxed);
     let mut p: Vec<[i32; 2]> = Vec::with_capacity(fds.len() + 2);
@@ -396,8 +401,8 @@ fn poll_wait(fds: &[(i32, bool)], wait: std::time::Duration) {
     if tfd >= 0 {
         p.push([tfd, 1]);
     }
-    for (fd, write) in fds {
-        p.push([*fd, if *write { 4 } else { 1 }]);
+    for (fd, events) in fds {
+        p.push([*fd, *events]);
     }
     let ts = [wait.as_secs() as i64, wait.subsec_nanos() as i64];
     unsafe {
@@ -668,6 +673,7 @@ fn apply(kq: &mut Kq, c: &Kev) -> i32 {
                 deadline_ns: None,
                 period_ns: 0,
                 owner: 0,
+                sock_seen: 0,
             });
             kq.notes.len() - 1
         }
@@ -796,6 +802,18 @@ fn ready(n: &Knote, now: u64) -> Option<Kev> {
             }
             Some(ev)
         }
+        EVFILT_SOCK => {
+            let mut now = super::socket::sock_events(n.kev.ident) & n.kev.fflags;
+            if n.kev.flags & EV_CLEAR != 0 {
+                now &= !n.sock_seen;
+            }
+            if now == 0 {
+                return None;
+            }
+            ev.fflags = now;
+            ev.data = 0;
+            Some(ev)
+        }
         _ => None,
     }
 }
@@ -813,6 +831,9 @@ fn consumed(kq: &mut Kq, i: usize, owner: i64) -> bool {
     }
     if f & EV_CLEAR != 0 && n.kev.filter == EVFILT_USER {
         n.fired = false;
+    }
+    if n.kev.filter == EVFILT_SOCK {
+        n.sock_seen = super::socket::sock_events(n.kev.ident);
     }
     if n.kev.filter == EVFILT_TIMER {
         // the next expiration on the timer's own schedule (the count of
@@ -851,7 +872,7 @@ fn collect(kq: &mut Kq, max: usize, owner: i64, filter: impl Fn(&Knote) -> bool)
 }
 
 /// The next timer deadline and the descriptors to watch.
-fn next_deadline(kq: &Kq) -> (Option<u64>, Vec<(i32, bool)>) {
+fn next_deadline(kq: &Kq) -> (Option<u64>, Vec<(i32, i32)>) {
     let mut d: Option<u64> = None;
     let mut fds = Vec::new();
     for n in &kq.notes {
@@ -862,7 +883,19 @@ fn next_deadline(kq: &Kq) -> (Option<u64>, Vec<(i32, bool)>) {
             d = Some(d.map_or(t, |x: u64| x.min(t)));
         }
         if matches!(n.kev.filter, EVFILT_READ | EVFILT_WRITE) {
-            fds.push((n.kev.ident as i32, n.kev.filter == EVFILT_WRITE));
+            // POLLOUT / POLLIN
+            fds.push((
+                n.kev.ident as i32,
+                if n.kev.filter == EVFILT_WRITE { 4 } else { 1 },
+            ));
+        }
+        if n.kev.filter == EVFILT_SOCK {
+            // a connect completes as writable (POLLOUT, only while it has
+            // not); closes as POLLRDHUP, resets as POLLERR/POLLHUP (always
+            // reported). Not POLLIN: unread data would wake it for nothing.
+            let fd = n.kev.ident;
+            let connected = super::socket::sock_events(fd) & 0x800 != 0;
+            fds.push((fd as i32, if connected { 0x2000 } else { 0x2000 | 4 }));
         }
     }
     (d, fds)
@@ -883,7 +916,7 @@ fn service() {
     loop {
         let s = g.as_mut().unwrap();
         let mut wait = std::time::Duration::from_millis(500);
-        let mut poll_fds: Vec<(i32, bool)> = Vec::new();
+        let mut poll_fds: Vec<(i32, i32)> = Vec::new();
         if POKE_FD.load(std::sync::atomic::Ordering::Relaxed) >= 0 {
             // from here pokes also count in the eventfd (it was in use last time)
             POLLING.store(true, std::sync::atomic::Ordering::Release);

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="3300" height="2200">
+ <!--glyph: "custom.ring", point size: 100.0, font version: "21.0d5e1", template writer version: "138.0.0"-->
+ <style>.defaults {-sfsymbols-draws-as:monochrome}</style>
+ <g id="Notes">
+  <text x="263" y="292">Weight/Scale Variations</text>
+ </g>
+ <g id="Guides">
+  <path id="Capline-S" d="M263 625.541 L3036 625.541" stroke="black" stroke-width="0.5"/>
+  <path id="H-reference" d="M339.256 696 L371.03 607.264 L383.66 607.264 L415.434 696 Z" fill="black"/>
+  <path id="Baseline-S" d="M263 696 L3036 696" stroke="black" stroke-width="0.5"/>
+  <path id="Capline-M" d="M263 1220.54 L3036 1220.54" stroke="black" stroke-width="0.5"/>
+  <path id="Baseline-M" d="M263 1291 L3036 1291" stroke="black" stroke-width="0.5"/>
+  <path id="Capline-L" d="M263 1815.54 L3036 1815.54" stroke="black" stroke-width="0.5"/>
+  <path id="Baseline-L" d="M263 1886 L3036 1886" stroke="black" stroke-width="0.5"/>
+  <path id="left-margin-Regular-M" d="M1391 1197 L1391 1314" stroke="#00AEEF" stroke-width="0.5"/>
+  <path id="right-margin-Regular-M" d="M1490 1197 L1490 1314" stroke="#00AEEF" stroke-width="0.5"/>
+ </g>
+ <g id="Symbols">
+  <g id="Regular-M" transform="matrix(1 0 0 1 1391 1291)">
+   <path d="M50 -80 C72 -80 90 -62 90 -40 C90 -18 72 0 50 0 C28 0 10 -18 10 -40 C10 -62 28 -80 50 -80 Z M50 -68 a28 28 0 1 0 0.01 0 Z"/><path d="M45 -45 q5 -10 10 0 t10 0 h-20 z"/>
+  </g>
+ </g>
+</svg>

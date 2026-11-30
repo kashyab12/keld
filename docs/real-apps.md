@@ -108,6 +108,11 @@ are usually harmless, and counts them. `--verbose` shows them.
 - An app can stop drawing after typing followed by a swipe. Sable warns when
   this happens; relaunch the app (`sable app launch BUNDLE_ID`) to recover.
 - Volume buttons, rotation and opening URLs return `not_supported`.
+- Apps reach the internet over HTTP and HTTPS (certificates checked by the
+  runtime's own trustd). sabled's default `SABLE_PHONE_NETWORK=on` refuses
+  private, link-local and metadata addresses (EHOSTUNREACH, logged): a
+  server on your LAN or on this host needs `SABLE_PHONE_NETWORK=open`. See
+  `sable docs daemons`.
 
 The full table is in `sable docs support-matrix`, and the HTTP and MCP
 interface in `sable docs api`.

@@ -35,10 +35,20 @@ pub fn check_in(name: &str) -> u32 {
         .or_insert_with(|| mach::new_port(Kind::Receive))
 }
 
+/// The receive port the guest checked in for `name`, if it has.
+pub fn checked_in(name: &str) -> Option<u32> {
+    CHECKED_IN
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(name).copied())
+}
+
 /// Whether a bootstrap lookup of `name` succeeds under Sable (including
 /// services the guest checked in itself, such as an in-process render server).
 pub fn provided(name: &str) -> bool {
-    SINKS.contains(&name)
+    super::daemons::served(name)
+        || SINKS.contains(&name)
         || PROVIDED.contains(&name)
         || CHECKED_IN
             .lock()
@@ -55,6 +65,10 @@ pub fn lookup(name: &str) -> Option<u32> {
         .and_then(|m| m.get(name).copied())
     {
         return Some(p);
+    }
+    if super::daemons::served(name) {
+        // a daemon from the runtime, over the bridge (daemons.rs)
+        return super::daemons::lookup(name);
     }
     if SINKS.contains(&name) {
         let mut g = PORTS.lock().unwrap();

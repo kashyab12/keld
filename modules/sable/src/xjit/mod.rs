@@ -20,6 +20,8 @@ pub mod interp;
 pub mod linux;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod macho;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod pcache;
 pub mod simd;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod translate;
@@ -576,6 +578,8 @@ mod runtime {
         tramp_end: usize,
         translated: u64,
         guest_insns: u64,
+        /// Stored translations (SABLE_SIM_CACHE / enable_cache).
+        pcache: Option<super::pcache::PCache>,
     }
 
     /// A translator instance: one code cache shared by every thread running
@@ -647,6 +651,7 @@ mod runtime {
                     tramp_end: entry + entry_code.len(),
                     translated: 0,
                     guest_insns: 0,
+                    pcache: None,
                 }),
                 opts,
                 entry_fn,
@@ -720,6 +725,7 @@ mod runtime {
             else {
                 return false;
             };
+
             let fixed: &[(u8, u8)] = if self.opts.identity {
                 &translate::MAP_ID
             } else {
@@ -843,7 +849,58 @@ mod runtime {
         /// memfd is shared with the parent and its other children).
         pub fn after_fork(&self) -> Result<(), String> {
             let mut inner = self.inner.lock().unwrap();
+            if let Some(c) = inner.pcache.as_mut() {
+                c.after_fork();
+            }
             inner.cache.privatize()
+        }
+
+        /// Store translations under `root` and reuse them across processes:
+        /// a subdirectory per translator build, CPU features and options.
+        pub fn enable_cache(&self, root: &std::path::Path) -> Result<(), String> {
+            let exe = std::env::current_exe().and_then(std::fs::metadata);
+            let mut key = Vec::new();
+            if let Ok(m) = &exe {
+                use std::os::unix::fs::MetadataExt;
+                key.extend(m.len().to_le_bytes());
+                key.extend(m.mtime().to_le_bytes());
+                key.extend(m.mtime_nsec().to_le_bytes());
+                key.extend(m.ino().to_le_bytes());
+            } else {
+                return Err("xjit cache: cannot identify the sable binary".into());
+            }
+            for f in [
+                std::is_x86_feature_detected!("avx512vl"),
+                std::is_x86_feature_detected!("avx2"),
+                std::is_x86_feature_detected!("fma"),
+                std::is_x86_feature_detected!("sse4.1"),
+                std::env::var("SABLE_XJIT_VREGS").is_ok_and(|v| v == "0"),
+                self.opts.chain,
+                self.opts.count,
+                self.opts.interp_all,
+                self.opts.identity,
+                self.opts.ras,
+            ] {
+                key.push(f as u8);
+            }
+            key.extend((self.opts.max_block as u64).to_le_bytes());
+            key.push(super::pcache::FORMAT);
+            let fp = super::pcache::fnv(0, &key);
+            let c = super::pcache::PCache::open(&root.join(format!("{fp:016x}")))?;
+            self.inner.lock().unwrap().pcache = Some(c);
+            Ok(())
+        }
+
+        /// Write out stored translations not yet on disk; (loaded, stored).
+        pub fn cache_flush(&self) -> (u64, u64) {
+            let mut inner = self.inner.lock().unwrap();
+            match inner.pcache.as_mut() {
+                Some(c) => {
+                    c.flush();
+                    (c.loaded, c.stored)
+                }
+                None => (0, 0),
+            }
         }
 
         /// Drop every translation (no thread may be running guest code).
@@ -873,7 +930,16 @@ mod runtime {
             if let Some(&(at, _)) = inner.blocks.get(&pc) {
                 return Ok(at);
             }
-            let block = translate::translate(pc, mem_base, &self.opts)?;
+            let block = match inner.pcache.as_mut().and_then(|c| c.lookup(pc, mem_base)) {
+                Some(b) => b,
+                None => {
+                    let b = translate::translate(pc, mem_base, &self.opts)?;
+                    if let Some(c) = inner.pcache.as_mut() {
+                        c.record(pc, &b);
+                    }
+                    b
+                }
+            };
             let at = inner.cache.alloc(block.code.len())?;
             let mut code = block.code;
             let base = inner.cache.rx_addr(at);
@@ -890,13 +956,20 @@ mod runtime {
                 let site = u64::from_le_bytes(code[*field..field + 8].try_into().unwrap());
                 code[*field..field + 8].copy_from_slice(&(base + site).to_le_bytes());
             }
+            for &field in &block.helper_sites {
+                let helper = interp::xjit_helper as *const () as u64;
+                code[field..field + 8].copy_from_slice(&helper.to_le_bytes());
+            }
             inner.cache.write(at, &code);
-            if let Some(dir) = std::env::var_os("SABLE_XJIT_DUMP") {
+            static DUMP: std::sync::OnceLock<Option<std::ffi::OsString>> =
+                std::sync::OnceLock::new();
+            static PERFMAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if let Some(dir) = DUMP.get_or_init(|| std::env::var_os("SABLE_XJIT_DUMP")) {
                 // Debug: raw x86 of each block, named by guest PC and host address.
                 let path = std::path::Path::new(&dir).join(format!("{at:08x}-{pc:x}.bin"));
                 let _ = std::fs::write(path, &code);
             }
-            if std::env::var_os("SABLE_XJIT_PERFMAP").is_some() {
+            if *PERFMAP.get_or_init(|| std::env::var_os("SABLE_XJIT_PERFMAP").is_some()) {
                 // Debug: perf's /tmp/perf-PID.map, one line per block, named by guest PC.
                 use std::io::Write;
                 if let Ok(mut f) = std::fs::OpenOptions::new()

@@ -383,6 +383,39 @@ impl Project {
 
     /// Local packages that live in the project's groups (dragged-in folders with
     /// a Package.swift) — Xcode treats them as local package references.
+    /// Folders of every header the project references (file references and
+    /// file-system-synchronized folders): what Xcode's header map makes
+    /// findable by bare file name (`#import "Name.h"`).
+    pub fn header_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| o.str("isa") == Some("PBXFileReference"))
+            .filter(|(_, o)| {
+                let p = o.str("path").unwrap_or("");
+                p.ends_with(".h") || p.ends_with(".hpp")
+            })
+            .filter_map(|(id, _)| self.file_path(id))
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect();
+        for (id, o) in &self.objects {
+            if o.str("isa") == Some("PBXFileSystemSynchronizedRootGroup")
+                && let Some(root) = self.file_path(id)
+            {
+                for f in crate::fsutil::walk_files(&root) {
+                    if matches!(crate::fsutil::ext(&f).as_str(), "h" | "hpp")
+                        && let Some(d) = f.parent()
+                    {
+                        dirs.push(d.to_path_buf());
+                    }
+                }
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    }
+
     pub fn group_packages(&self) -> Vec<PathBuf> {
         self.objects
             .iter()
@@ -392,6 +425,22 @@ impl Project {
             })
             .filter_map(|(id, _)| self.file_path(id))
             .filter(|p| p.join("Package.swift").is_file())
+            .chain(
+                // Packages inside file-system-synchronized folders (Xcode 16+
+                // treats them as local packages): the folder or its subfolders.
+                self.objects
+                    .iter()
+                    .filter(|(_, o)| o.str("isa") == Some("PBXFileSystemSynchronizedRootGroup"))
+                    .filter_map(|(id, _)| self.file_path(id))
+                    .flat_map(|d| {
+                        let mut v = vec![d.clone()];
+                        if let Ok(rd) = std::fs::read_dir(&d) {
+                            v.extend(rd.flatten().map(|e| e.path()));
+                        }
+                        v
+                    })
+                    .filter(|p| p.join("Package.swift").is_file()),
+            )
             .collect()
     }
 
