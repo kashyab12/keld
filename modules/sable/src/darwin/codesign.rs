@@ -151,15 +151,6 @@ pub fn own() -> &'static Identity {
     })
 }
 
-/// The identity of process `pid`, as this process can know it: its own, or
-/// that of a client connected over the Mach bridge (daemons.rs).
-pub fn of_pid(pid: u32) -> Option<Identity> {
-    if pid == 0 || pid == unsafe { super::sys::getpid() } as u32 {
-        return Some(own().clone());
-    }
-    super::daemons::peer(pid).map(|p| p.identity)
-}
-
 /// csops CS_OPS_IDENTITY: a blob of an 8-byte header (0, big-endian length)
 /// and the NUL-terminated identifier, as XNU builds it.
 pub fn identity_blob(identifier: &str) -> Vec<u8> {

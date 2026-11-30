@@ -69,6 +69,12 @@ fn launch_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
 /// SABLE_SIM_*.
 fn ro_paths(exe: &Path) -> Vec<PathBuf> {
     let mut ro = vec![bundle_of(exe)];
+    if let Some(images) = std::env::var_os("SABLE_DAEMON_IMAGES") {
+        let images = PathBuf::from(images);
+        if !too_wide(&images) {
+            ro.push(images);
+        }
+    }
     for k in [
         "SABLE_SIM_HOST_LIBS",
         "SABLE_SIM_DYLD_CACHE",

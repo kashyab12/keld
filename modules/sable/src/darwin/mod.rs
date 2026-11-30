@@ -774,7 +774,13 @@ pub fn main(args: &[String]) -> i32 {
             "home".into(),
             std::env::var("SABLE_SIM_HOME").unwrap_or_else(|_| "/tmp/sable-sim-home".into()),
         ));
-        return zygote::client(dir, &template_args, &launch, zygote_prewarm);
+        if !zygote_prewarm {
+            daemons::prepare(&root);
+            if let Ok(sock) = std::env::var("SABLE_DAEMON_SOCK") {
+                launch.push(("broker".into(), sock));
+            }
+        }
+        return zygote::client(dir, &template_args, &launch, zygote_prewarm, &rest[0]);
     }
     if rest.is_empty() || root.is_empty() {
         eprintln!(
@@ -786,6 +792,9 @@ pub fn main(args: &[String]) -> i32 {
     // daemon serves the connections its broker hands it
     if bridge_fd.is_none() {
         daemons::prepare(&root);
+        if !zygote::serving() {
+            daemons::register_launch(unsafe { sys::getpid() } as u32, &rest[0]);
+        }
     }
     // namespaces and cgroup need a single-threaded process (confine/mod.rs)
     prof::mark("sandbox: early layers");

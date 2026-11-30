@@ -34,6 +34,23 @@ pub struct Sema {
     pub cv: Condvar,
 }
 
+/// The kernel keeps a bridged sender's audit identity with its message,
+/// including while a short receive buffer leaves it queued.
+#[derive(Clone, Debug)]
+pub struct QueuedMessage {
+    pub bytes: Vec<u8>,
+    sender: Option<[u32; 8]>,
+}
+
+impl From<Vec<u8>> for QueuedMessage {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            sender: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Kind {
     Task,
@@ -73,7 +90,7 @@ pub enum Kind {
 
 pub struct Port {
     pub kind: Kind,
-    pub queue: VecDeque<Vec<u8>>,
+    pub queue: VecDeque<QueuedMessage>,
     pub context: u64,
     /// Port sets this port belongs to (a port may be in several).
     pub sets: Vec<u32>,
@@ -114,7 +131,7 @@ pub fn stats() -> String {
             .map(|(n, p)| {
                 (
                     p.queue.len(),
-                    p.queue.iter().map(|m| m.len()).sum(),
+                    p.queue.iter().map(|m| m.bytes.len()).sum(),
                     *n,
                     format!("{:?}", std::mem::discriminant(&p.kind)),
                 )
@@ -657,9 +674,13 @@ fn destroy(name: u32) {
 /// Queue a message, already in the form its receiver sees, on `name`.
 /// False when there is no such port.
 pub fn enqueue(name: u32, m: Vec<u8>) -> bool {
+    enqueue_from(name, m, None)
+}
+
+pub fn enqueue_from(name: u32, bytes: Vec<u8>, sender: Option<[u32; 8]>) -> bool {
     let ok = with(|s| match s.ports.get_mut(&name) {
         Some(p) => {
-            p.queue.push_back(m);
+            p.queue.push_back(QueuedMessage { bytes, sender });
             true
         }
         None => false,
@@ -677,7 +698,7 @@ pub fn rekind(name: u32, kind: Kind) -> Option<Vec<Vec<u8>>> {
     let r = with(|s| {
         let p = s.ports.get_mut(&name)?;
         p.kind = kind;
-        let q: Vec<Vec<u8>> = p.queue.drain(..).collect();
+        let q: Vec<Vec<u8>> = p.queue.drain(..).map(|m| m.bytes).collect();
         let sets = std::mem::take(&mut p.sets);
         for set in sets {
             if let Some(Kind::PortSet(m)) = s.ports.get_mut(&set).map(|p| &mut p.kind) {
@@ -839,7 +860,7 @@ pub fn fire_timers() -> Option<std::time::Duration> {
                     let mut m = vec![0u8; 48];
                     m[4..8].copy_from_slice(&48u32.to_le_bytes());
                     m[12..16].copy_from_slice(&name.to_le_bytes());
-                    p.queue.push_back(m);
+                    p.queue.push_back(m.into());
                 }
                 true
             }
@@ -1069,7 +1090,7 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
                     super::ports::send_right_out(s, name, disp);
                 }
                 let p = s.ports.get_mut(&remote).unwrap();
-                p.queue.push_back(m);
+                p.queue.push_back(m.into());
                 p.sets.clone()
             });
             MSG_CV.notify_all();
@@ -1110,7 +1131,7 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
                 r[4..8].copy_from_slice(&len.to_le_bytes());
                 let sets = with(|s| {
                     s.ports.get_mut(&local).map_or(vec![], |p| {
-                        p.queue.push_back(r);
+                        p.queue.push_back(r.into());
                         p.sets.clone()
                     })
                 });
@@ -1131,7 +1152,7 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
                     r[12..16].copy_from_slice(&local.to_le_bytes());
                     let sets = with(|s| {
                         s.ports.get_mut(&local).map_or(vec![], |p| {
-                            p.queue.push_back(r);
+                            p.queue.push_back(r.into());
                             p.sets.clone()
                         })
                     });
@@ -1157,7 +1178,7 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
                     r[20..24].copy_from_slice(&(id + 100).to_le_bytes());
                     let sets = with(|s| match s.ports.get_mut(&local) {
                         Some(p) => {
-                            p.queue.push_back(r);
+                            p.queue.push_back(r.into());
                             Some(p.sets.clone())
                         }
                         None => None,
@@ -1241,12 +1262,12 @@ pub fn queued(name: u32) -> Option<(u32, usize)> {
         members.into_iter().find_map(|m| {
             s.ports
                 .get(&m)
-                .and_then(|p| p.queue.front().map(|q| (m, q.len())))
+                .and_then(|p| p.queue.front().map(|q| (m, q.bytes.len())))
         })
     })
 }
 
-fn find_message(s: &mut Space, name: u32) -> Result<Option<(u32, Vec<u8>)>, u32> {
+fn find_message(s: &mut Space, name: u32) -> Result<Option<(u32, QueuedMessage)>, u32> {
     let members = match s.ports.get(&name).map(|p| &p.kind) {
         None | Some(Kind::DeadName) | Some(Kind::SendOnce(_)) => return Err(MACH_RCV_INVALID_NAME),
         Some(Kind::PortSet(m)) => m.clone(),
@@ -1271,30 +1292,36 @@ fn receive(buf: u64, rcv_size: u32, name: u32, timeout_ns: Option<u64>, opts: u6
         let s = g.as_mut().unwrap();
         match find_message(s, name) {
             Err(e) => return e,
-            Ok(Some((port, m))) => {
+            Ok(Some((port, message))) => {
+                let m = &message.bytes;
                 let elements = ((opts >> 24) & 0xf) as usize;
                 let tsize = [8usize, 12, 20, 52, 60, 68, 68, 68][elements.min(7)];
                 if m.len() + tsize > rcv_size as usize {
                     if opts & 4 != 0 {
                         // MACH_RCV_LARGE: leave it queued, report the size
                         let need = (m.len() + tsize) as u32;
-                        s.ports.get_mut(&port).unwrap().queue.push_front(m);
+                        s.ports.get_mut(&port).unwrap().queue.push_front(message);
                         wr32(buf + 4, need);
                         return MACH_RCV_TOO_LARGE;
                     }
                     return MACH_RCV_TOO_LARGE;
                 }
-                for name in super::ports::carried_send_rights(&m) {
+                for name in super::ports::carried_send_rights(m) {
                     super::ports::send_right_in(s, name);
                 }
                 if s.ports.get(&port).is_some_and(|p| p.qlimit > 0) {
                     MSG_CV.notify_all(); // a sender may be waiting for room
                 }
-                wr_bytes(buf, &m);
+                wr_bytes(buf, m);
                 let mut trailer = vec![0u8; tsize];
                 trailer[4..8].copy_from_slice(&(tsize as u32).to_le_bytes());
                 if tsize >= 52 {
-                    for (i, v) in audit_token().iter().enumerate() {
+                    for (i, v) in message
+                        .sender
+                        .unwrap_or_else(audit_token)
+                        .iter()
+                        .enumerate()
+                    {
                         trailer[20 + i * 4..24 + i * 4].copy_from_slice(&v.to_le_bytes());
                     }
                 }

@@ -17,11 +17,9 @@
 //! Simulator device runs its own (containermanagerd: app group containers
 //! under Containers/Shared/AppGroup); the others once per broker.
 //!
-//! A client says who it is when it connects: the bridge's hello carries the
-//! service name, then (NUL-separated) the phone's data directory, its pid,
-//! its signing identifier, its cdhash (hex) and its entitlements. A daemon answers csops and
-//! proc_info about that pid from it (codesign.rs), as XNU answers about a
-//! client from the kernel's record of its signature.
+//! The launcher's record supplies the phone home and executable. The broker
+//! identifies the connecting process with Linux SO_PEERCRED and gives the
+//! daemon its peer's identity over the broker control socket.
 
 use super::sys::{self, nr};
 use std::collections::HashMap;
@@ -77,17 +75,7 @@ pub fn lookup(name: &str) -> Option<u32> {
             return Some(p);
         }
     }
-    // who is asking (see the module comment)
-    let me = super::codesign::own();
-    let cdhash: String = me.cdhash.iter().map(|b| format!("{b:02x}")).collect();
-    let hello = format!(
-        "{name}\0{}\0{}\0{}\0{cdhash}\0{}",
-        std::env::var("SABLE_SIM_HOME").unwrap_or_default(),
-        unsafe { sys::getpid() },
-        me.identifier,
-        String::from_utf8_lossy(&me.entitlements)
-    );
-    let p = super::bridge::connect(&broker_socket()?, &hello)?;
+    let p = super::bridge::connect(&broker_socket()?, name)?;
     crate::trace!("daemons: {name} is port {p:#x}");
     m.insert(name.to_string(), p);
     Some(p)
@@ -95,94 +83,144 @@ pub fn lookup(name: &str) -> Option<u32> {
 
 // ---- daemon side ----
 
-/// A client connected to this daemon, as it introduced itself.
-#[derive(Clone, Debug)]
+/// The launcher writes this record before running guest code. For a forked
+/// app the unconfined launch proxy writes it for the child it just started.
+/// The broker checks the Linux process start time before using the record.
+fn start_time(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(19)?
+            .to_owned(),
+    )
+}
+
+fn record_path(sock: &str, pid: u32) -> std::path::PathBuf {
+    std::path::Path::new(sock)
+        .with_extension("clients")
+        .join(pid.to_string())
+}
+
+pub fn register_launch(pid: u32, exe: &str) -> Option<std::path::PathBuf> {
+    let path = record_path(&broker_socket()?, pid);
+    let exe = std::fs::canonicalize(exe).ok()?;
+    let home = std::env::var("SABLE_SIM_HOME").unwrap_or_else(|_| "/tmp/sable-sim-home".into());
+    std::fs::create_dir_all(&home).ok()?;
+    let home = std::fs::canonicalize(home).ok()?;
+    let record = format!(
+        "{}\0{}\0{}",
+        start_time(pid)?,
+        home.to_str()?,
+        exe.to_str()?
+    );
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, record).ok()?;
+    std::fs::rename(tmp, &path).ok()?;
+    Some(path)
+}
+
+struct Client {
+    token: [u32; 8],
+    home: String,
+    exe: String,
+}
+
+fn client(sock: &str, fd: u64) -> Option<Client> {
+    let mut cred = [0u32; 3]; // Linux ucred: pid, uid, gid
+    let mut len = 12u32;
+    sys::call(
+        nr::GETSOCKOPT,
+        [
+            fd,
+            1,
+            17,
+            cred.as_mut_ptr() as u64,
+            &mut len as *mut _ as u64,
+            0,
+        ],
+    )
+    .ok()?;
+    let [pid, uid, gid] = cred;
+    let record = std::fs::read_to_string(record_path(sock, pid)).ok()?;
+    let mut fields = record.splitn(3, '\0');
+    let start = start_time(pid)?;
+    if fields.next()? != start {
+        return None;
+    }
+    let version = start.parse::<u64>().ok()? as u32;
+    Some(Client {
+        token: [uid, uid, gid, uid, gid, pid, pid, version],
+        home: fields.next()?.into(),
+        exe: fields.next()?.into(),
+    })
+}
+
+#[derive(Clone)]
 pub struct Peer {
-    pub conn: u32,
-    pub pid: u32,
-    pub home: String,
+    pub token: [u32; 8],
+    pub exe: String,
     pub identity: super::codesign::Identity,
 }
 
-static PEERS: Mutex<Vec<Peer>> = Mutex::new(Vec::new());
+static PEERS: Mutex<Vec<(u32, Peer)>> = Mutex::new(Vec::new());
 
-/// Record the client of `conn` from its hello; returns the service name.
-fn register_peer(conn: u32, hello: &str) -> String {
-    let mut f = hello.splitn(6, '\0');
-    let name = f.next().unwrap_or("").to_string();
-    let home = f.next().unwrap_or("").to_string();
-    let pid = f.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let identifier = f.next().unwrap_or("").to_string();
-    let hex = f.next().unwrap_or("");
-    let mut cdhash = [0u8; 20];
-    for (k, b) in cdhash.iter_mut().enumerate() {
-        *b = hex
-            .get(k * 2..k * 2 + 2)
-            .and_then(|h| u8::from_str_radix(h, 16).ok())
-            .unwrap_or(0);
-    }
-    let entitlements = f.next().unwrap_or("").as_bytes().to_vec();
-    if pid != 0 {
-        let mut v = PEERS.lock().unwrap();
-        v.retain(|p| p.pid != pid);
-        v.push(Peer {
-            conn,
-            pid,
-            home,
-            identity: super::codesign::Identity {
-                identifier,
-                entitlements,
-                cdhash,
-            },
-        });
-    }
-    name
-}
-
-/// A client of this daemon by pid. A message that came over the bridge
-/// still carries this process's own audit token (mach.rs), so a daemon
-/// asking about its own pid while exactly one client is connected means
-/// that client.
 pub fn peer(pid: u32) -> Option<Peer> {
-    let v = PEERS.lock().unwrap();
-    if let Some(p) = v.iter().find(|p| p.pid == pid) {
-        return Some(p.clone());
-    }
-    None
-}
-
-/// The one client connected to this daemon, if there is exactly one.
-pub fn sole_peer() -> Option<Peer> {
-    let mut v = PEERS.lock().unwrap();
-    v.retain(|p| super::bridge::connected(p.conn));
-    (v.len() == 1).then(|| v[0].clone())
+    PEERS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, p)| p.token[5] == pid)
+        .map(|(_, p)| p.clone())
 }
 
 /// `--bridge-fd N`: the broker hands this daemon its client connections on
 /// N; each is served on a thread of its own once the guest has checked the
 /// service in.
-static IS_DAEMON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether this process is a daemon serving bridge clients.
-pub fn is_daemon() -> bool {
-    IS_DAEMON.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 pub fn serve_broker_fd(fd: u64) {
-    IS_DAEMON.store(true, std::sync::atomic::Ordering::Relaxed);
     super::thread::spawn_host("bridge-accept", move || {
         loop {
-            let mut buf = [0u8; 256];
+            let mut buf = [0u8; 8192];
             let Some((n, cfd)) = recv_fd(fd, &mut buf) else {
                 break;
             };
             let Some(cfd) = cfd else { continue };
-            let _ = n;
+            // The control channel belongs to the broker. A client hello
+            // carries only the service name and cannot change the peer.
+            let Some((service, metadata)) =
+                buf[..n].split_at_checked(32).and_then(|(token, rest)| {
+                    let mut audit = [0u32; 8];
+                    for (v, b) in audit.iter_mut().zip(token.chunks_exact(4)) {
+                        *v = u32::from_le_bytes(b.try_into().ok()?);
+                    }
+                    let (service, exe) = std::str::from_utf8(rest).ok()?.split_once('\0')?;
+                    Some((service.to_owned(), (audit, exe.to_owned())))
+                })
+            else {
+                let _ = sys::call(nr::CLOSE, [cfd, 0, 0, 0, 0, 0]);
+                continue;
+            };
             let conn = super::bridge::attach(cfd);
+            let (audit, exe) = metadata;
+            if !exe.is_empty() {
+                let identity = std::fs::read(&exe)
+                    .map(|b| super::codesign::parse(&b))
+                    .unwrap_or_default();
+                PEERS.lock().unwrap().push((
+                    conn,
+                    Peer {
+                        token: audit,
+                        exe,
+                        identity,
+                    },
+                ));
+            }
             super::thread::spawn_host("bridge", move || {
-                super::bridge::serve(conn, |hello| {
-                    let name = register_peer(conn, hello);
-                    let name = name.as_str();
+                super::bridge::serve(conn, Some(audit), |name| {
+                    if name != service {
+                        return None;
+                    }
                     // the guest checks its services in early; wait for it
                     for _ in 0..300 {
                         if let Some(p) = super::services::checked_in(name) {
@@ -191,7 +229,8 @@ pub fn serve_broker_fd(fd: u64) {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     None
-                })
+                });
+                PEERS.lock().unwrap().retain(|(id, _)| *id != conn);
             });
         }
         // the broker went away: so does this daemon
@@ -316,6 +355,10 @@ struct Running {
 pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
     let daemons = launch_daemons(root);
     let allowed = services_allowed();
+    let clients = std::path::Path::new(sock).with_extension("clients");
+    if std::fs::create_dir_all(&clients).is_err() {
+        return 1;
+    }
     let _ = std::fs::remove_file(sock);
     let lfd = match sys::call(nr::SOCKET, [1, 1 | 0o2000000, 0, 0, 0, 0]) {
         Ok(fd) => fd,
@@ -338,7 +381,7 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
         return 1;
     }
     let exe = std::env::current_exe().map_or("sable".into(), |p| p.to_string_lossy().into_owned());
-    let mut running: HashMap<String, Running> = HashMap::new();
+    let mut running: HashMap<(String, String), Running> = HashMap::new();
     loop {
         // the listening socket and stdin (closed when the owner exits)
         // struct pollfd { int fd; short events; short revents; }
@@ -357,21 +400,32 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
             continue;
         };
         // the client's hello names the service; peek, the daemon reads it
-        let mut head = vec![0u8; 64 * 1024];
-        let n = sys::call(
-            nr::RECVFROM,
-            [c, head.as_mut_ptr() as u64, head.len() as u64, 0x2, 0, 0],
-        )
-        .unwrap_or(0) as usize;
-        let hello = if n > 5 && head[4] == 1 {
-            let len = (u32::from_le_bytes(head[0..4].try_into().unwrap()) as usize).min(n) - 1;
-            String::from_utf8_lossy(&head[5..5 + len.min(n - 5)]).into_owned()
-        } else {
-            String::new()
+        // MSG_WAITALL for a short fixed header: a stream may split the
+        // hello across writes. Peek so the daemon's bridge can consume it.
+        let peek = |buf: &mut [u8]| {
+            sys::call(
+                nr::RECVFROM,
+                [c, buf.as_mut_ptr() as u64, buf.len() as u64, 0x102, 0, 0],
+            )
+            .ok()
+                == Some(buf.len() as u64)
         };
-        let mut parts = hello.split('\0');
-        let service = parts.next().unwrap_or("").to_string();
-        let phone = parts.next().unwrap_or("").to_string();
+        let mut head = [0u8; 5];
+        let service = (|| {
+            if !peek(&mut head) || head[4] != 1 {
+                return None;
+            }
+            let size = u32::from_le_bytes(head[..4].try_into().ok()?) as usize;
+            if !(2..=256).contains(&size) {
+                return None;
+            }
+            let mut buf = vec![0; size + 4];
+            if !peek(&mut buf) {
+                return None;
+            }
+            String::from_utf8(buf[5..].to_vec()).ok()
+        })()
+        .unwrap_or_default();
         let d = daemons
             .iter()
             .find(|d| d.services.contains(&service))
@@ -382,14 +436,20 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
             continue;
         };
         // a per-device daemon: one per phone, at home in the phone's data
-        let per_device = PER_DEVICE.contains(&service.as_str()) && !phone.is_empty();
-        let key = if per_device {
-            format!("{}@{phone}", d.label)
-        } else {
-            d.label.clone()
-        };
+        let per_device = PER_DEVICE.contains(&service.as_str());
+        let client = client(sock, c);
+        if per_device && client.is_none() {
+            let _ = sys::call(nr::CLOSE, [c, 0, 0, 0, 0, 0]);
+            continue;
+        }
+        let phone = client
+            .as_ref()
+            .filter(|_| per_device)
+            .map(|p| p.home.as_str())
+            .unwrap_or("");
+        let key = (d.label.clone(), phone.to_owned());
         let dhome = if per_device {
-            phone.clone()
+            phone.to_owned()
         } else {
             format!("{home}/{}", d.label)
         };
@@ -400,8 +460,16 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
             }
         }
         if !running.contains_key(&key) {
-            let log = format!("{home}/{}.log", key.replace('/', "_"));
-            match start(&exe, root, &dhome, &log, sock, d) {
+            let log = format!("{home}/{}{}.log", d.label, phone.replace('/', "_"));
+            match start(
+                &exe,
+                root,
+                &dhome,
+                &log,
+                sock,
+                d,
+                client.as_ref().filter(|_| per_device),
+            ) {
                 Some(r) => {
                     eprintln!(
                         "sable broker: started {} (pid {}) for {service}",
@@ -417,7 +485,17 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
             }
         }
         let r = &running[&key];
-        if !send_fd(r.ctl, service.as_bytes(), c) {
+        let mut data = Vec::new();
+        let token = client.as_ref().map(|p| p.token).unwrap_or([0; 8]);
+        for v in token {
+            data.extend(v.to_le_bytes());
+        }
+        data.extend(service.as_bytes());
+        data.push(0);
+        if let Some(client) = &client {
+            data.extend(client.exe.as_bytes());
+        }
+        if !send_fd(r.ctl, &data, c) {
             eprintln!("sable broker: cannot hand a connection to {}", d.label);
         }
         let _ = sys::call(nr::CLOSE, [c, 0, 0, 0, 0, 0]);
@@ -436,7 +514,15 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
     0
 }
 
-fn start(exe: &str, root: &str, dhome: &str, log: &str, sock: &str, d: &Daemon) -> Option<Running> {
+fn start(
+    exe: &str,
+    root: &str,
+    dhome: &str,
+    log: &str,
+    sock: &str,
+    d: &Daemon,
+    client: Option<&Client>,
+) -> Option<Running> {
     let mut sv = [0i32; 2];
     // SOCK_SEQPACKET: one hand-off per message
     sys::call(
@@ -468,6 +554,20 @@ fn start(exe: &str, root: &str, dhome: &str, log: &str, sock: &str, d: &Daemon) 
         if k.starts_with("SIMCTL_CHILD_") && !k.starts_with("SIMCTL_CHILD_OS_ACTIVITY_") {
             cmd.env_remove(k);
         }
+    }
+    if let Some(client) = client {
+        // Packaged apps are launched from sabled's immutable bundle store.
+        // A standalone broker grants only the first client's executable.
+        let bundles = sabled::store::Paths::from_env().home.join("bundles");
+        let path = std::path::Path::new(&client.exe);
+        cmd.env(
+            "SABLE_DAEMON_IMAGES",
+            if path.starts_with(&bundles) {
+                &bundles
+            } else {
+                path
+            },
+        );
     }
     for (k, v) in &d.env {
         cmd.env(format!("SIMCTL_CHILD_{k}"), v);

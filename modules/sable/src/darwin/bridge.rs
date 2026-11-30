@@ -590,7 +590,7 @@ pub fn attach(fd: u64) -> u32 {
 }
 
 /// The reader loop of a connection (run on its own host thread).
-pub fn serve(conn: u32, on_hello: impl Fn(&str) -> Option<u32>) {
+pub fn serve(conn: u32, sender: Option<[u32; 8]>, on_hello: impl Fn(&str) -> Option<u32>) {
     let fd = with(|s| s.conns.get(&conn).map(|c| c.fd));
     let Some(fd) = fd else { return };
     while let Some((ty, p)) = read_frame(fd) {
@@ -607,7 +607,7 @@ pub fn serve(conn: u32, on_hello: impl Fn(&str) -> Option<u32>) {
                 conn_send(conn, F_PORT, &out);
             }
             F_MSG => match decode_msg(conn, &p) {
-                Some((dest, m)) => deliver(dest, m),
+                Some((dest, m)) => deliver(dest, m, sender),
                 None => crate::trace!("bridge: bad message on connection {conn}"),
             },
             F_DEAD => {
@@ -630,13 +630,13 @@ pub fn serve(conn: u32, on_hello: impl Fn(&str) -> Option<u32>) {
     closed(conn);
 }
 
-fn deliver(dest: u32, m: Vec<u8>) {
+fn deliver(dest: u32, m: Vec<u8>, sender: Option<[u32; 8]>) {
     match mach::kind_of(dest) {
         Some(Kind::Remote { .. }) | Some(Kind::DeadName) | None => {
             crate::trace!("bridge: message for {dest:#x} has nowhere to go");
         }
         Some(_) => {
-            mach::enqueue(dest, m);
+            mach::enqueue_from(dest, m, sender);
         }
     }
 }
@@ -794,11 +794,6 @@ pub fn connect(sock: &str, service: &str) -> Option<u32> {
         closed(conn);
         return None;
     }
-    super::thread::spawn_host("bridge", move || serve(conn, |_| None));
+    super::thread::spawn_host("bridge", move || serve(conn, None, |_| None));
     port
-}
-
-/// Whether connection `conn` is still open (daemons.rs: which clients remain).
-pub fn connected(conn: u32) -> bool {
-    with(|s| s.conns.get(&conn).is_some_and(|c| c.alive))
 }

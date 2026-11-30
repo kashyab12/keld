@@ -65,7 +65,7 @@ fn post(s: &mut Space, port: u32, id: u32, body: Option<u32>) {
     m[4..8].copy_from_slice(&len.to_le_bytes());
     if let Some(p) = s.ports.get_mut(&port) {
         if holds_receive(&p.kind) {
-            p.queue.push_back(m);
+            p.queue.push_back(m.into());
         }
     }
 }
@@ -108,7 +108,7 @@ pub fn destroy_receive(s: &mut Space, name: u32) {
         }
     }
     let p = s.ports.get_mut(&name).unwrap();
-    let queued: Vec<Vec<u8>> = p.queue.drain(..).collect();
+    let queued: Vec<Vec<u8>> = p.queue.drain(..).map(|m| m.bytes).collect();
     if !p.tracked {
         s.ports.remove(&name);
         release_queue(s, queued);

@@ -929,15 +929,19 @@ fn csops(a: &[u64; 8], by_token: bool) -> Ret {
     // csops(pid, ops, addr, size) / csops_audittoken(pid, ops, addr, size, token)
     let (pid, ops, addr, size) = (a[0] as u32, a[1], a[2], a[3]);
     let me = unsafe { sys::getpid() } as u32;
-    // A daemon asking by audit token about a message's sender: its own pid
-    // there stands for the one connected client (daemons.rs `peer`).
-    let peer = if by_token && (pid == me || pid == 0) && super::daemons::is_daemon() {
-        super::daemons::sole_peer()
-    } else if pid != me && pid != 0 {
+    let peer = if pid != 0 && pid != me {
         super::daemons::peer(pid)
     } else {
         None
     };
+    if by_token
+        && a[4] != 0
+        && let Some(p) = &peer
+    {
+        if super::rd32(a[4] + 20) != pid || super::rd32(a[4] + 28) != p.token[7] {
+            return Ret::Err(3);
+        }
+    }
     let put_blob = |blob: &[u8]| -> Ret {
         if (size as usize) < blob.len() {
             if size >= 8 {
@@ -1039,7 +1043,19 @@ fn entitlements_blob(addr: u64, size: u64) -> Ret {
 fn proc_info(a: &[u64; 8]) -> Ret {
     // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
     let (call, flavor, buf, size) = (a[0], a[2], a[4], a[5] as usize);
-    let pid = unsafe { sys::getpid() } as u32;
+    let me = unsafe { sys::getpid() } as u32;
+    let pid = match a[1] as u32 {
+        0 => me,
+        pid => pid,
+    };
+    let peer = (pid != me).then(|| super::daemons::peer(pid)).flatten();
+    if call == 2 && pid != me && peer.is_none() {
+        return Ret::Err(3);
+    }
+    let exe_path = || {
+        peer.as_ref()
+            .map_or_else(|| super::config().exe.clone(), |p| p.exe.clone())
+    };
     let put = |bytes: &[u8]| -> Ret {
         if size < bytes.len() {
             return Ret::Err(12);
@@ -1048,12 +1064,7 @@ fn proc_info(a: &[u64; 8]) -> Ret {
         Ret::Ok(bytes.len() as u64)
     };
     let comm = || {
-        let exe = super::config()
-            .exe
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_string();
+        let exe = exe_path().rsplit('/').next().unwrap_or("").to_string();
         let mut c = [0u8; 16];
         let n = exe.len().min(15);
         c[..n].copy_from_slice(&exe.as_bytes()[..n]);
@@ -1062,7 +1073,7 @@ fn proc_info(a: &[u64; 8]) -> Ret {
     match (call, flavor) {
         (2, 11) => {
             // PROC_PIDPATHINFO
-            let p = super::config().exe.clone();
+            let p = exe_path();
             let p = std::fs::canonicalize(&p)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or(p);
@@ -1076,7 +1087,7 @@ fn proc_info(a: &[u64; 8]) -> Ret {
             let mut d = vec![0u8; 56];
             d[16..24].copy_from_slice(&(0x5ab1_0000u64 + pid as u64).to_le_bytes());
             d[24..32].copy_from_slice(&1u64.to_le_bytes());
-            d[32..36].copy_from_slice(&1u32.to_le_bytes());
+            d[32..36].copy_from_slice(&peer.as_ref().map_or(1, |p| p.token[7]).to_le_bytes());
             put(&d)
         }
         (2, 13) => {

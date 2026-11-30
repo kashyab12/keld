@@ -188,6 +188,7 @@ struct Request {
     profile: Option<String>,
     t0_us: Option<String>,
     home: Option<String>,
+    broker: Option<String>,
 }
 
 fn parse_request(b: &[u8]) -> Request {
@@ -209,6 +210,7 @@ fn parse_request(b: &[u8]) -> Request {
             "profile" => r.profile = Some(v),
             "t0_us" => r.t0_us = Some(v),
             "home" => r.home = Some(v),
+            "broker" => r.broker = Some(v),
             _ => {}
         }
     }
@@ -412,6 +414,15 @@ fn child(stream: UnixStream, r: Request, fds: &[i32]) {
     }
     let mut s = unsafe { std::fs::File::from_raw_fd(libc_dup(fd)) };
     let _ = writeln!(s, "pid {me}");
+    if let Some(broker) = r.broker {
+        unsafe {
+            std::env::set_var("SABLE_DAEMON_SOCK", broker);
+        }
+        let mut ready = [0];
+        if s.read_exact(&mut ready).is_err() || ready != [1] {
+            super::exit(125);
+        }
+    }
     // the client went away: so does this launch
     super::thread::spawn_host("zygote-client", move || {
         let mut b = [0u8; 64];
@@ -805,6 +816,7 @@ pub fn client(
     template_args: &[String],
     launch: &[(String, String)],
     prewarm: bool,
+    exe: &str,
 ) -> i32 {
     let _ = std::fs::create_dir_all(dir);
     // the template's sandbox must allow every launch's files (confine/sim.rs)
@@ -851,6 +863,7 @@ pub fn client(
     }
     let mut lines = std::io::BufReader::new(&stream);
     let mut status = 137;
+    let mut record = None;
     loop {
         let mut line = String::new();
         match std::io::BufRead::read_line(&mut lines, &mut line) {
@@ -868,6 +881,12 @@ pub fn client(
             }
             let pid: i32 = p.parse().unwrap_or(0);
             CHILD.store(pid, Ordering::SeqCst);
+            if launch.iter().any(|(k, _)| k == "broker") {
+                record = super::daemons::register_launch(pid as u32, exe);
+                if (&stream).write_all(&[1]).is_err() {
+                    break;
+                }
+            }
             if let Ok(f) = std::env::var("SABLE_ZYGOTE_PIDFILE") {
                 let _ = std::fs::write(f, format!("{pid}\n"));
             }
@@ -877,6 +896,9 @@ pub fn client(
             eprintln!("sable sim: zygote: {e}");
             status = 125;
         }
+    }
+    if let Some(path) = record {
+        let _ = std::fs::remove_file(path);
     }
     status
 }
