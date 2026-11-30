@@ -714,7 +714,9 @@ fork server.
 
 `scripts/launch-bench.py` (launch to the first frame on the ring's FIFO, 9
 runs each) and `scripts/density-bench.py --zygote DIR --prewarm`, in
-linux/arm64 Docker on the shared Mac. Before is 155f9ad with its own agent.
+linux/arm64 Docker on the shared Mac. Before is 155f9ad with its own agent;
+after is 12757c3 with the agent of that commit (before the compositor
+rendering in f8df780, which was not measured here).
 Plain is `sable sim` without the fork server. Cold builds the template and
 then forks. Warm forks from a parked template. The runtime's files are in
 the page cache in every mode. Two sessions: Mac load average about 30–80,
