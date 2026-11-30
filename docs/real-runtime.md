@@ -104,6 +104,7 @@ Environment:
 | `SABLE_ZYGOTE_PIDFILE=F` | with `--zygote`: write the pid of the process running the app (the forked child) to F |
 | `SABLE_SIM_PREFETCH=0` | do not record or prefetch the runtime ranges a launch touches (see "Cold start from disk") |
 | `SABLE_ZYGOTE_FORK_AT=main` | park templates at `main` instead of before the initializers (measurement only: children then share one seeded RNG, see below) |
+| `SABLE_TRAP=signal` | guest calls trap with SIGSYS instead of the default direct calls (darwin/direct.rs: svc rewritten into islands; about 20x cheaper per call) |
 | `SABLE_SECCOMP=off` | no syscall allowlist; guest calls are still trapped (debugging only) |
 | `SABLE_SANDBOX=off\|strict` | turn off every sandbox layer, or refuse to run when one cannot be applied ([security.md](security.md)) |
 | `SABLE_NETWORK=off\|loopback\|on` | the app's network: none, a private loopback (default), or the host's |
