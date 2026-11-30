@@ -94,7 +94,7 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
                 no("the sable-profile runtime has no URL handling"),
             )
     } else if store::sim_backend_available() && agent {
-        Json::obj()
+        let mut caps = Json::obj()
             .set("launch", yes())
             .set("terminate", yes())
             .set("logs", yes())
@@ -102,15 +102,17 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             .set("stream", yes())
             .set("tap", yes())
             .set("long_press", yes())
-            .set("photo_picker", no("the photo library requires a separate picker process"))
-            .set("document_picker", no("file selection requires a separate picker process"))
             .set("swipe", note(SWIPE_NOTE))
             .set("pinch", yes())
             .set("type_text", note("keys go through UIKit's hardware-keyboard path; the text reaches the first responder through UIKeyInput (no autocorrect or predictive text: the keyboard's input manager runs in an InputUI process Sable does not have)"))
             .set("press_key", yes())
             .set("press_button", note("home and lock move the app to the background (lock again, or launch_app, to return); volume buttons are not supported: there is no system volume service"))
             .set("rotate", no("the real runtime renders portrait frames only for now"))
-            .set("open_url", no("opening URLs needs LaunchServices and SpringBoard, which Sable does not provide yet"))
+            .set("open_url", no("opening URLs needs LaunchServices and SpringBoard, which Sable does not provide yet"));
+        for &(service, reason) in instance::VIEW_SERVICE_LIMITS {
+            caps = caps.set(service, no(reason));
+        }
+        caps
     } else if store::sim_backend_available() {
         let why = "this runtime has no Sable agent, so apps run headless: build it on a Mac (scripts/build-sim-agent.sh) and re-import the runtime with --agent DYLIB";
         let mut caps = Json::obj()
@@ -1394,11 +1396,6 @@ impl Daemon {
                 }
             }
         };
-        if let Some(picker) = app.picker_refused_since(t0) {
-            return Err(ApiError::not_supported(format!(
-                "{picker} requires a separate service process"
-            )));
-        }
         if let Some(status) = app.exited() {
             return Err(ApiError::app_failed(format!(
                 "the app exited while handling input ({status}).\n{}",
@@ -1445,6 +1442,9 @@ impl Daemon {
         }
         use std::sync::atomic::Ordering::Relaxed;
         let real = app.backend != "profile";
+        if let Some((service, reason)) = app.service_refused_since(t0) {
+            return Err(ApiError::not_supported(format!("{service}: {reason}")));
+        }
         let quiet = if real && after == before {
             app.quiet_actions.fetch_add(1, Relaxed) + 1
         } else {

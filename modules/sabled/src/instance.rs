@@ -86,9 +86,25 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+/// Operations the in-process view services can decline while handling input.
+pub const VIEW_SERVICE_LIMITS: &[(&str, &str)] = &[
+    (
+        "document_picker",
+        "file selection requires a separate picker process",
+    ),
+    (
+        "photo_picker",
+        "the photo library requires a separate picker process",
+    ),
+    (
+        "pasteboard_copy",
+        "Copy requires this phone's pasteboard service",
+    ),
+];
+
 #[derive(Default)]
 struct Progress {
-    refused: Option<(Instant, &'static str)>,
+    refused: Option<(Instant, &'static str, &'static str)>,
     frames: u64,
     exited: Option<String>,
     /// Bumped on every touch event (for overlays that follow fingers).
@@ -360,13 +376,12 @@ impl Instance {
                     if line == "exit" {
                         break;
                     }
-                    let refused = match line.as_str() {
-                        "not_supported document_picker" => Some("document_picker"),
-                        "not_supported photo_picker" => Some("photo_picker"),
-                        _ => None,
-                    };
-                    if let Some(picker) = refused {
-                        reader.progress.lock().unwrap().refused = Some((Instant::now(), picker));
+                    if let Some(name) = line.strip_prefix("not_supported ")
+                        && let Some(&(service, reason)) =
+                            VIEW_SERVICE_LIMITS.iter().find(|(key, _)| *key == name)
+                    {
+                        reader.progress.lock().unwrap().refused =
+                            Some((Instant::now(), service, reason));
                         reader.changed.notify_all();
                         continue;
                     }
@@ -677,13 +692,13 @@ impl Instance {
         p.arrived.iter().find(|(m, _)| *m > n).map(|(_, t)| *t)
     }
 
-    pub fn picker_refused_since(&self, start: Instant) -> Option<&'static str> {
+    pub fn service_refused_since(&self, start: Instant) -> Option<(&'static str, &'static str)> {
         self.progress
             .lock()
             .unwrap()
             .refused
-            .filter(|(time, _)| *time >= start)
-            .map(|(_, picker)| picker)
+            .filter(|(time, _, _)| *time >= start)
+            .map(|(_, service, reason)| (service, reason))
     }
 
     pub fn frames(&self) -> u64 {

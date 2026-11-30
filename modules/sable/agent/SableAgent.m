@@ -1039,12 +1039,6 @@ static void sable_dlopen_experiment(void) {
 // out-of-process host can replace one later. Services that must stay out of
 // process (the photo and document pickers: the app may only see what the
 // user picked) are refused with a clear not_supported log line instead.
-typedef struct {
-    const char *bundle_id;
-    const char *executable; // under the runtime root
-    void (*install)(void);  // hooks the UIKit side to this host
-} sable_service;
-
 static BOOL sable_service_load(const char *executable) {
     static NSMutableDictionary *loaded;
     if (!loaded) loaded = [NSMutableDictionary dictionary];
@@ -1134,8 +1128,29 @@ static void sable_cp_dismiss_eyedropper(id impl, SEL _cmd, BOOL animated) {
     if (content) MSG(void, BOOL)(content, sel_registerName("dismissEyedropper:"), animated);
 }
 static id sable_cp_remote_sheet(id impl, SEL _cmd) { return nil; }
+// On a device the service sends the start and end of a selection across
+// processes. In process they can reach UIKit's color queue in the same
+// display update. Deliver those boundaries before another selection or
+// dismissal can replace the queue's last value. UIKit still coalesces moves.
+static const char sable_cp_tracking_key = 0;
+static void (*sable_cp_original_pick)(id, SEL, id, id, BOOL);
+static void sable_cp_pick(id impl, SEL cmd, id color, id space, BOOL changing) {
+    BOOL began = changing && !objc_getAssociatedObject(impl, &sable_cp_tracking_key);
+    objc_setAssociatedObject(impl, &sable_cp_tracking_key, changing ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    sable_cp_original_pick(impl, cmd, color, space, changing);
+    if (began || !changing) {
+        id picker = MSG(id)(impl, sel_registerName("delegateColorPickerViewController"));
+        SEL getQueue = sel_registerName("colorQueue");
+        id queue = [picker respondsToSelector:getQueue] ? MSG(id)(picker, getQueue) : nil;
+        SEL fire = sel_registerName("_updateLinkFired");
+        if ([queue respondsToSelector:fire]) MSG(void)(queue, fire);
+    }
+}
 static void sable_cp_install(void) {
     Class impl = objc_getClass("_UIColorPickerSceneHostingImpl");
+    SEL selected = sel_registerName("_pickerDidSelectColor:colorSpace:isVolatile:");
+    Method pick = class_getInstanceMethod(impl, selected);
+    if (pick) sable_cp_original_pick = (void *)method_setImplementation(pick, (IMP)sable_cp_pick);
     struct { const char *sel; IMP imp; } m[] = {
         {"setupRemoteHosting", (IMP)sable_cp_setup},
         {"setRemoteSelectedColor:", (IMP)sable_cp_set_color},
@@ -1162,14 +1177,15 @@ static void sable_share_update(id interactor, SEL _cmd) {
     MSG(void, id)(manager, sel_registerName("updateActivitiesWithContext:"), context);
     NSMutableArray *actions = [NSMutableArray array], *shares = [NSMutableArray array];
     for (UIActivity *activity in MSG(id)(manager, sel_registerName("orderedActivities"))) {
+        // AirDrop requires the system transfer service and a destination.
+        if ([activity.activityType isEqualToString:UIActivityTypeAirDrop]) continue;
         id proxy = MSG(id, id)([objc_getClass("_UIHostActivityProxy") alloc],
                                sel_registerName("initWithActivity:"), activity);
         if (!proxy) continue;
-        // AirDrop requires the system transfer service and a destination.
-        if ([activity.activityType isEqualToString:UIActivityTypeAirDrop]) continue;
         id title = MSG(id, id)([objc_getClass("SFProxyText") alloc], sel_registerName("initWithText:"), activity.activityTitle);
         MSG(void, id)(proxy, sel_registerName("setActivityTitle:"), title);
-        [([[activity class] activityCategory] == UIActivityCategoryShare ? shares : actions) addObject:proxy];
+        NSMutableArray *group = [[activity class] activityCategory] == UIActivityCategoryShare ? shares : actions;
+        [group addObject:proxy];
     }
     id config = [objc_getClass("UISDShareSheetSessionConfiguration") new];
     MSG(void, id)(config, sel_registerName("setActionProxies:"), actions);
@@ -1184,24 +1200,55 @@ static void sable_share_perform(id interactor, SEL _cmd, id identifier) {
     id activity = MSG(id, id)(manager, sel_registerName("activityForIdentifier:"), identifier);
     if (activity) MSG(void, id)(interactor, sel_registerName("performActivity:"), activity);
 }
-static void sable_share_install(void) {
-    dlopen("/System/Library/PrivateFrameworks/ShareSheet.framework/ShareSheet", RTLD_LAZY);
-    Class cls = objc_getClass("SHSheetContext");
-    Method method = cls ? class_getInstanceMethod(cls, sel_registerName("useRemoteUIService")) : NULL;
-    if (method) method_setImplementation(method, (IMP)sable_bool_no);
-    cls = objc_getClass("SHSheetInteractor");
-    method = class_getInstanceMethod(cls, sel_registerName("requestServiceUpdate"));
-    if (method) method_setImplementation(method, (IMP)sable_share_update);
-    method = class_getInstanceMethod(cls, sel_registerName("performActionActivityWithIdentifier:"));
-    if (method) method_setImplementation(method, (IMP)sable_share_perform);
-    method = class_getInstanceMethod(cls, sel_registerName("performShareActivityWithIdentifier:"));
-    if (method) method_setImplementation(method, (IMP)sable_share_perform);
+// UIKit's Copy activity reports success even if its pasteboard connection
+// failed. Until each phone has a working pasteboard, finish the real
+// activity through UIKit's failure path, preserving its completion handler.
+static void sable_share_copy(id activity, SEL cmd) {
+    sable_call(6, 3, 0, 0, 0);
+    NSError *error = [NSError errorWithDomain:@"SableViewServiceError" code:3
+        userInfo:@{NSLocalizedDescriptionKey: @"not_supported: Copy requires this phone's pasteboard service"}];
+    MSG(void, BOOL, id, id)(activity, sel_registerName("activityDidFinish:items:error:"), NO, nil, error);
 }
 
-static const sable_service sable_services[] = {
-    {"com.apple.UIKit.ColorPickerUIService", "/Applications/ColorPickerUIService.app/ColorPickerUIService", sable_cp_install},
-    {"com.apple.SharingUIService", NULL, sable_share_install},
+static void sable_share_install(void) {
+    Class context = objc_getClass("SHSheetContext"), interactor = objc_getClass("SHSheetInteractor");
+    Method remote = class_getInstanceMethod(context, sel_registerName("useRemoteUIService"));
+    Method update = class_getInstanceMethod(interactor, sel_registerName("requestServiceUpdate"));
+    Method action = class_getInstanceMethod(interactor, sel_registerName("performActionActivityWithIdentifier:"));
+    Method share = class_getInstanceMethod(interactor, sel_registerName("performShareActivityWithIdentifier:"));
+    Method copy = class_getInstanceMethod(objc_getClass("UICopyToPasteboardActivity"), @selector(performActivity));
+    if (!remote || !update || !action || !share || !copy) {
+        sable_log(@"not_supported: this ShareSheet framework has no local activity presenter");
+        return;
+    }
+    class_replaceMethod(objc_getClass("UICopyToPasteboardActivity"), @selector(performActivity),
+                        (IMP)sable_share_copy, method_getTypeEncoding(copy));
+    method_setImplementation(remote, (IMP)sable_bool_no);
+    method_setImplementation(update, (IMP)sable_share_update);
+    method_setImplementation(action, (IMP)sable_share_perform);
+    method_setImplementation(share, (IMP)sable_share_perform);
+}
+
+// Install when the class is loaded. Some pickers set up their host during
+// initialization, before the app asks to present them.
+static struct {
+    const char *controller;
+    void (*install)(void);
+    dispatch_once_t once;
+} sable_services[] = {
+    {"UIColorPickerViewController", sable_cp_install, 0},
+    {"UIActivityViewController", sable_share_install, 0},
 };
+
+static void sable_prepare_services(UIViewController *controller) {
+    if (getenv("SABLE_NO_SERVICE_HOSTS")) return;
+    for (size_t i = 0; i < sizeof sable_services / sizeof sable_services[0]; i++) {
+        Class cls = objc_lookUpClass(sable_services[i].controller);
+        if (cls && (!controller || [controller isKindOfClass:cls])) {
+            dispatch_once(&sable_services[i].once, ^{ sable_services[i].install(); });
+        }
+    }
+}
 
 // These controllers broker access to user files or photos. They cannot
 // share an address space with the requesting app.
@@ -1216,14 +1263,14 @@ static void sable_present_service(id self, SEL cmd, UIViewController *controller
         sable_call(6, service, 0, 0, 0);
         return;
     }
+    sable_prepare_services(controller);
     sable_present(self, cmd, controller, animated, completion);
 }
 
 static void sable_service_hosts(void) {
     Method present = class_getInstanceMethod(UIViewController.class, @selector(presentViewController:animated:completion:));
     sable_present = (void *)method_setImplementation(present, (IMP)sable_present_service);
-    if (getenv("SABLE_NO_SERVICE_HOSTS")) return;
-    for (size_t i = 0; i < sizeof sable_services / sizeof sable_services[0]; i++) sable_services[i].install();
+    sable_prepare_services(nil);
 }
 
 static void sable_display_links(void) {

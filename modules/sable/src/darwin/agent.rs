@@ -15,7 +15,7 @@
 //!   BASE+5 display(width_px, height_px, scale * 1000): the screen the app
 //!          runs on (from its device type), for input bounds
 //!
-//!   BASE+6 unsupported_picker(kind): 1 for documents, 2 for photos.
+//!   BASE+6 unsupported_service(kind): 1 for documents, 2 for photos, 3 for Copy.
 //!
 //! Frames go to the shared-memory frame ring (`--frame-ring`/`--frame-notify`,
 //! ui::FrameRing, sized to the app's real screen) or, without a ring, to
@@ -314,16 +314,24 @@ pub fn call(n: u64, frame: &mut Frame) -> Ret {
             Ret::Raw(0)
         }
         6 => {
-            let picker = match a[0] {
-                1 => "document_picker",
-                2 => "photo_picker",
+            let (service, reason) = match a[0] {
+                1 => (
+                    "document_picker",
+                    "file selection requires a separate picker process",
+                ),
+                2 => (
+                    "photo_picker",
+                    "the photo library requires a separate picker process",
+                ),
+                3 => (
+                    "pasteboard_copy",
+                    "Copy requires this phone's pasteboard service",
+                ),
                 _ => return Ret::Raw(u64::MAX),
             };
-            log(&format!(
-                "not_supported: {picker} requires a separate service process"
-            ));
+            log(&format!("not_supported: {service}: {reason}"));
             if let Some(ring) = STATE.lock().unwrap().ring.as_mut() {
-                let _ = writeln!(ring.notify, "not_supported {picker}");
+                let _ = writeln!(ring.notify, "not_supported {service}");
             }
             Ret::Raw(0)
         }

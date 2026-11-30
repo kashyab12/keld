@@ -279,27 +279,34 @@ pub fn fd_path(fd: i32) -> Option<String> {
 /// executables load into the app as bundles. dyld refuses to dlopen a main
 /// executable, so the Mach-O header's filetype reads MH_BUNDLE in memory
 /// (header reads and mappings of offset 0); the file is not changed.
-const IN_PROCESS_SERVICES: &[&str] = &["ColorPickerUIService", "SharingUIService"];
+const COLOR_PICKER: &str = "Applications/ColorPickerUIService.app/ColorPickerUIService";
 
 pub fn is_in_process_service(path: &str) -> bool {
-    IN_PROCESS_SERVICES
-        .iter()
-        .any(|n| path.ends_with(&format!("/Applications/{n}.app/{n}")))
+    if !path.ends_with(COLOR_PICKER) {
+        return false;
+    }
+    static SERVICE_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> =
+        std::sync::OnceLock::new();
+    SERVICE_PATH
+        .get_or_init(|| {
+            let root = &super::CONFIG.get()?.root;
+            std::fs::canonicalize(std::path::Path::new(root).join(COLOR_PICKER)).ok()
+        })
+        .as_deref()
+        == Some(std::path::Path::new(path))
 }
 
-/// Rewrite MH_EXECUTE (2) to MH_BUNDLE (8) in a copy of a header at `buf`
-/// holding file bytes [off, off + len).
+/// dyld reads the file type with pread and maps the header privately.
 pub fn bundle_header(buf: u64, off: u64, len: u64) {
     const FILETYPE: u64 = 12;
-    if off > FILETYPE || off + len < FILETYPE + 4 {
+    if off > FILETYPE || len < FILETYPE + 4 - off {
         return;
     }
-    let p = (buf + FILETYPE - off) as *mut u32;
     unsafe {
-        let magic = std::ptr::read_unaligned((buf + 0u64.saturating_sub(off)) as *const u32);
-        if off == 0 && magic != 0xfeed_facf {
+        if off == 0 && std::ptr::read_unaligned(buf as *const u32) != 0xfeed_facf {
             return;
         }
+        let p = (buf + (FILETYPE - off)) as *mut u32;
         if std::ptr::read_unaligned(p) == 2 {
             std::ptr::write_unaligned(p, 8);
         }
@@ -323,12 +330,14 @@ pub fn map_file(
         None => space.reserve(round_up(len, PAGE), PAGE).ok_or(12)?,
     };
     let exec = prot & sys::PROT_EXEC != 0;
-    let first = if exec {
+    let path = fd_path(fd);
+    let header = off == 0 && len >= 16 && path.as_deref().is_some_and(is_in_process_service);
+    let first = if exec || header {
         sys::PROT_READ | sys::PROT_WRITE
     } else {
         host_prot(prot)
     };
-    let flags = if shared && !exec {
+    let flags = if shared && !exec && !header {
         sys::MAP_SHARED
     } else {
         sys::MAP_PRIVATE
@@ -346,25 +355,18 @@ pub fn map_file(
     if p == sys::MAP_FAILED {
         return Err(sys::errno());
     }
-    let path = fd_path(fd);
-    if off == 0 && path.as_deref().is_some_and(is_in_process_service) {
-        if !exec {
-            unsafe {
-                sys::mprotect(
-                    addr as *mut c_void,
-                    0x1000,
-                    sys::PROT_READ | sys::PROT_WRITE,
-                )
-            };
-        }
-        bundle_header(addr, 0, len.min(0x1000));
-        if !exec {
-            unsafe { sys::mprotect(addr as *mut c_void, 0x1000, host_prot(prot)) };
-        }
+    if header {
+        bundle_header(addr, 0, len);
     }
     if exec {
         patch_exec(addr, len, path.as_deref(), off);
-        unsafe { sys::mprotect(addr as *mut c_void, maplen as usize, host_prot(prot)) };
+    }
+    if (exec || header)
+        && unsafe { sys::mprotect(addr as *mut c_void, maplen as usize, host_prot(prot)) } != 0
+    {
+        let error = sys::errno();
+        unsafe { sys::munmap(addr as *mut c_void, maplen as usize) };
+        return Err(error);
     }
     space.record(
         addr,

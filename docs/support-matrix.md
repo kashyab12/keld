@@ -306,3 +306,24 @@ glass and update-scheduler frame source (StoryboardShowcase, SwiftDataTemplate).
   first.
 - The daemon is not a security boundary for hostile apps. It listens on
   loopback by default and refuses any other address without a bearer token.
+
+### System pickers and the share sheet
+
+On iOS 27.2, Sable hosts the color picker and the share sheet inside the
+app. The color picker uses Apple's picker UI and delivers selection and
+finish events to the app's delegate. The share sheet runs activities from
+the app and returns their results through `completionWithItemsHandler`.
+Dismissing the sheet without choosing an activity returns a cancelled
+result. The available rows depend on the services on the phone. AirDrop
+and activities supplied by other installed apps require external services.
+
+| Operation | Status on a real-runtime phone |
+| --- | --- |
+| Copy in the share sheet | `not_supported` until the phone has its own pasteboard with client identity and consent. UIKit calls the app's completion handler with an error and `completed == false`. |
+| Photo library picker | `not_supported`. The photo library must stay in a separate picker process. |
+| Document picker | `not_supported`. The file provider must give the app access only to the selected documents. |
+
+An input action that triggers one of these refusals returns
+`not_supported`. The app log records the reason. FlowLab exercises these
+paths with `-flow color-delegate`, `share`, `share-custom`, `photo` and
+`document`.

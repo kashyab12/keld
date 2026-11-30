@@ -450,7 +450,7 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             // a view service's executable reads as a bundle (mem.rs)
             if let Ret::Ok(n) = r
                 && a[3] < 16
-                && n + a[3] >= 16
+                && n >= 16 - a[3]
                 && mem::fd_path(a[0] as i32).is_some_and(|p| mem::is_in_process_service(&p))
             {
                 mem::bundle_header(a[1], a[3], n);
