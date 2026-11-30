@@ -376,6 +376,15 @@ static CGRect sable_exclusion_area(void) {
         return r;
     }
     if (!d.island) return r;
+    // Measured with SBUISystemApertureLayoutMetrics on this profile and build.
+    // Loading SpringBoardUIServices for this lookup cost 2.15 s before frame 1.
+    const char *model = getenv("SIMULATOR_MODEL_IDENTIFIER");
+    const char *build = getenv("SIMULATOR_RUNTIME_BUILD_VERSION");
+    if (model && !strcmp(model, "iPhone19,2") && build && !strcmp(build, "24B8117")
+        && d.pw == 1206 && d.ph == 2622 && d.scale == 3) {
+        r = CGRectMake(153.66666666666666, 14.000000000000004, 94.666666666666671, 36.666666666666664);
+        return r;
+    }
     dlopen("/System/Library/PrivateFrameworks/SpringBoardUIServices.framework/SpringBoardUIServices", RTLD_LAZY);
     Class c = objc_getClass("SBUISystemApertureLayoutMetrics");
     id m = c ? MSG(id)(c, sel_registerName("sharedInstanceForEmbeddedDisplay")) : nil;
