@@ -1,0 +1,140 @@
+diff --git a/Sources/AssetKit/CAR/BitmapKeys.swift b/Sources/AssetKit/CAR/BitmapKeys.swift
+index d2daaad..482b222 100644
+--- a/Sources/AssetKit/CAR/BitmapKeys.swift
++++ b/Sources/AssetKit/CAR/BitmapKeys.swift
+@@ -8,19 +8,17 @@ import Foundation
+ /// - The tree is `isPathInternal = true` and uses a `blockSize` of 1024.
+ /// - Each leaf entry's "key" slot is an INLINE u32 NameIdentifier (not a
+ ///   block pointer like other trees).
+-/// - Each value is a 52-byte descriptor block.
++/// - Each value describes the rendition attributes available for one asset.
+ ///
+ /// Without this tree present, `UIImage(named:)` returns nil on device even
+ /// though `assetutil --info` parses the file cleanly and FACETKEYS/RENDITIONS
+ /// resolve correctly. SpringBoard's appicon-render path does NOT depend on
+ /// BITMAPKEYS (the home icon still renders via the loose-PNG fallback).
+ enum BitmapKeys {
+-    /// The 52-byte descriptor. Layout was derived by diffing actool's outputs
+-    /// for `.appiconset` vs `.imageset` (bitmap) vs `.imageset` (vector)
+-    /// renditions. The first 7 u32s are header-like; only slot 6 varies
+-    /// across asset kinds. The remaining 6 vary by asset kind.
+     struct Descriptor {
+         var kind: Kind
++        /// Slot 6: bit N is set when a rendition is keyed at scale N.
++        var scaleMask: UInt32
+         /// Number of distinct (idiom, subtype) tuples this asset is keyed on.
+         var idiomSubtypeCount: UInt32
+
+@@ -36,25 +34,11 @@ enum BitmapKeys {
+             case symbol
+         }
+
+-        /// Slot 6 of the header (the only header u32 that varies by kind).
+-        /// `0x04` for bitmap-source assets (PNG, JPG); `0x0e` for vector
+-        /// sources (SVG). AppIcon keeps `0x0e` -- we have no reference dump
+-        /// for appicon-only catalogs to confirm which value it expects, and
+-        /// the current value is verified end-to-end on device.
+-        private var assetKindMarker: UInt32 {
+-            switch kind {
+-            case .image: return 0x04
+-            case .data: return 0x02
+-            case .symbol: return 0x0e
+-            case .vector, .appIcon: return 0x0e
+-            }
+-        }
+-
+         func encode() -> Data {
+             var w = ByteWriter()
+             if kind == .symbol {
+                 // 64 bytes, as actool writes it for a symbol set.
+-                for v: UInt32 in [1, 0, 0x34, 0x0c, 0xFFFFFFFF, 1, 0x0e, idiomSubtypeCount,
++                for v: UInt32 in [1, 0, 0x34, 0x0c, 0xFFFFFFFF, 1, scaleMask, idiomSubtypeCount,
+                                   1, 0x10, 4, 7, 0x20, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF] {
+                     w.writeLE(v)
+                 }
+@@ -63,7 +47,7 @@ enum BitmapKeys {
+             if kind == .data {
+                 // 48 bytes: as the image descriptor, with header sizes
+                 // 0x24/8 and no trailing u32 after the (idiom, subtype) tuple.
+-                for v: UInt32 in [1, 0, 0x24, 8, 0xFFFFFFFF, 1, assetKindMarker, idiomSubtypeCount] {
++                for v: UInt32 in [1, 0, 0x24, 8, 0xFFFFFFFF, 1, scaleMask, idiomSubtypeCount] {
+                     w.writeLE(v)
+                 }
+                 w.writeLE(UInt16(1))
+@@ -77,7 +61,7 @@ enum BitmapKeys {
+             w.writeLE(UInt32(9))
+             w.writeLE(UInt32(0xFFFFFFFF))
+             w.writeLE(UInt32(1))
+-            w.writeLE(assetKindMarker)
++            w.writeLE(scaleMask)
+             // Variable section. Values come from the actool reference.
+             //   AppIcon  : [u32=2, u16=1, u16=1, u32=7]
+             //   Image    : [u32=1, u16=1, u16=0, u32=1]
+@@ -143,7 +127,10 @@ enum BitmapKeys {
+             return (idiom << 16) | subtype
+         })
+
+-        return Descriptor(kind: kind, idiomSubtypeCount: UInt32(idiomSubtypes.count))
++        let scaleMask = renditions.reduce(UInt32(0)) { mask, rendition in
++            mask | (1 << (rendition.scale?.rawValueByte ?? 0))
++        }
++        return Descriptor(kind: kind, scaleMask: scaleMask, idiomSubtypeCount: UInt32(idiomSubtypes.count))
+     }
+
+     /// AppIcon takes precedence over Vector takes precedence over Image:
+diff --git a/Sources/AssetKit/Rendition/ImageRenderer.swift b/Sources/AssetKit/Rendition/ImageRenderer.swift
+index 05e6107..9256da9 100644
+--- a/Sources/AssetKit/Rendition/ImageRenderer.swift
++++ b/Sources/AssetKit/Rendition/ImageRenderer.swift
+@@ -26,7 +26,7 @@ enum ImageRenderer {
+                 let ctx = PNGSource.Context(
+                     assetName: set.name,
+                     idiom: image.idiom,
+-                    scale: image.scale,
++                    scale: image.scale ?? .x1,
+                     appearance: appearance,
+                     gamut: image.displayGamut ?? .sRGB,
+                     filename: filename,
+@@ -49,7 +49,7 @@ enum ImageRenderer {
+                 let ctx = JPEGSource.Context(
+                     assetName: set.name,
+                     idiom: image.idiom,
+-                    scale: image.scale,
++                    scale: image.scale ?? .x1,
+                     appearance: appearance,
+                     filename: filename
+                 )
+diff --git a/Tests/AssetKitTests/BitmapScaleTests.swift b/Tests/AssetKitTests/BitmapScaleTests.swift
+new file mode 100644
+index 0000000..0f5dc3f
+--- /dev/null
++++ b/Tests/AssetKitTests/BitmapScaleTests.swift
+@@ -0,0 +1,28 @@
++import Foundation
++import Testing
++@testable import AssetKit
++
++@Suite("Image scale lookup")
++struct BitmapScaleTests {
++    @Test("The descriptor advertises exactly the populated image scales")
++    func scaleMask() throws {
++        let directory = try #require(Bundle.module.url(forResource: "AppIcon",
++            withExtension: "appiconset", subdirectory: "Fixtures/Test.xcassets"))
++        func check(_ files: [Scale?], _ expected: UInt8) throws {
++            let images = files.map { scale in
++                ImageSetContents.Image(idiom: .universal, scale: scale, filename: "icon@2x.png")
++            } + [ImageSetContents.Image(idiom: .universal, scale: .x2, filename: nil)]
++            let contents = ImageSetContents(images: images, info: .init(version: 1, author: "test"))
++            let set = LoadedImageSet(name: "ScaleProbe", directory: directory, contents: contents)
++            let renditions = try ImageRenderer.renditions(for: set, svgRasterizer: StubSVGRasterizer())
++            #expect(renditions.map { RenditionKey(rendition: $0).scale } == files.map { ($0 ?? .x1).rawValueByte })
++            let descriptor = try #require(BitmapKeys.descriptor(forAsset: set.name, renditions: renditions))
++            #expect(Array(descriptor.encode()[24..<28]) == [expected, 0, 0, 0])
++        }
++        try check([.x1], 0x02)
++        try check([.x2], 0x04)
++        try check([.x3], 0x08)
++        try check([.x1, .x3], 0x0a)
++        try check([nil], 0x02)
++    }
++}
