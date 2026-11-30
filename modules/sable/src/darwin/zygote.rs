@@ -59,6 +59,7 @@ unsafe extern "C" {
     fn setsid() -> i32;
     fn signal(sig: i32, h: usize) -> usize;
     fn poll(fds: *mut c_void, n: u64, timeout: i32) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
 }
 
 #[repr(C)]
@@ -268,6 +269,11 @@ pub fn fork_point(at: ForkAt) {
     };
     // children are reaped by the kernel; clients learn their status directly
     unsafe { signal(SIGCHLD, SIG_IGN) };
+    // and the prefetch helper that may have ended before that
+    while unsafe {
+        waitpid(-1, std::ptr::null_mut(), 1 /* WNOHANG */)
+    } > 0
+    {}
     let base = base_of(&path).to_string();
     let _ = std::fs::write(
         format!("{base}.pid"),

@@ -52,6 +52,7 @@ pub fn wait() {
 }
 
 unsafe extern "C" {
+    fn fork() -> i32;
     fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
 }
 
@@ -194,6 +195,12 @@ pub fn start(root: &str, build: &str, exe: &str) {
     };
     let threads = env_n("SABLE_SIM_PREFETCH_THREADS", 8).max(1);
     let chunk = env_n("SABLE_SIM_PREFETCH_CHUNK_KB", 256).max(16) << 10;
+    // A zygote template must fork with one thread: there the reads run in a
+    // helper process instead (the page cache they fill is the same).
+    let helper = super::zygote::serving() && unsafe { fork() } == 0;
+    if super::zygote::serving() && !helper {
+        return;
+    }
     *RUNNING.lock().unwrap() = threads;
     for _ in 0..threads {
         let (jobs, next, done, bytes) = (jobs.clone(), next.clone(), done.clone(), bytes.clone());
@@ -269,6 +276,13 @@ pub fn start(root: &str, build: &str, exe: &str) {
                 ));
             }
         });
+    }
+    if helper {
+        let mut g = RUNNING.lock().unwrap();
+        while *g > 0 {
+            g = DONE_CV.wait(g).unwrap();
+        }
+        unsafe { sys::_exit(0) };
     }
     // SABLE_SIM_PREFETCH_WAIT=1: dyld starts once its own phase is read
     if std::env::var("SABLE_SIM_PREFETCH_WAIT").as_deref() == Ok("1") {
