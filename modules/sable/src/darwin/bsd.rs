@@ -157,6 +157,23 @@ fn put_stat(dst: u64, s: &[u8; 128]) {
     wr_bytes(dst, &d);
 }
 
+/// fchown without changing ownership on the host: the guest runs as the
+/// host user, which may only "change" a file to the owner and group it
+/// already has (-1 keeps one), so that succeeds and anything else is EPERM.
+fn fchown(fd: u64, uid: u32, gid: u32) -> Ret {
+    let mut st = [0u8; 128];
+    if let Err(e) = sys::stat_generic(nr::FSTAT, [fd, 0, 0, 0, 0, 0], &mut st) {
+        return Ret::Err(errno(e));
+    }
+    let cur_uid = u32::from_le_bytes(st[24..28].try_into().unwrap());
+    let cur_gid = u32::from_le_bytes(st[28..32].try_into().unwrap());
+    if (uid == u32::MAX || uid == cur_uid) && (gid == u32::MAX || gid == cur_gid) {
+        Ret::Ok(0)
+    } else {
+        Ret::Err(1)
+    }
+}
+
 fn do_stat(dfd: u64, path: u64, buf: u64, flags: u64) -> Ret {
     let mut st = [0u8; 128];
     let p = if path == 0 { c"".as_ptr() as u64 } else { path };
@@ -462,6 +479,12 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         15 => lx(nr::FCHMODAT, [AT_FDCWD_LINUX, a[0], a[1], 0, 0, 0]),
         124 => lx(nr::FCHMOD, [a[0], a[1], 0, 0, 0, 0]),
+        123 => fchown(a[0], a[1] as u32, a[2] as u32),
+        441 => {
+            // guarded_open_np(path, guard, guardflags, flags, mode): an open; Sable
+            // does not enforce file-descriptor guards
+            lx(nr::OPENAT, [AT_FDCWD_LINUX, a[0], open_flags(a[3]), a[4], 0, 0])
+        }
         37 => {
             if a[1] == 0 {
                 ok(0)

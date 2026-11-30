@@ -1164,7 +1164,7 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
         }
         3405 => {
             let flavor = u32_at(m, b);
-            let cnt = u32_at(m, b + 4) as usize;
+            let cnt = (u32_at(m, b + 4) as usize).min(256);
             let mut info = vec![0u8; cnt * 4];
             let (r, n) = task_info_bytes(flavor, &mut info);
             let mut body = (n as u32).to_le_bytes().to_vec();
@@ -1173,7 +1173,7 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
         }
         3612 => {
             let flavor = u32_at(m, b);
-            let cnt = u32_at(m, b + 4) as usize;
+            let cnt = (u32_at(m, b + 4) as usize).min(256);
             let mut info = vec![0u8; cnt * 4];
             let (r, n) = thread_info_bytes(flavor, &mut info);
             let mut body = (n as u32).to_le_bytes().to_vec();
@@ -1182,7 +1182,7 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
         }
         3618 | 3421 => {
             // thread_policy_get / task_policy_get(thread, flavor, count, get_default) -> info, count, get_default
-            let cnt = u32_at(m, b + 4) as usize;
+            let cnt = (u32_at(m, b + 4) as usize).min(256);
             let mut body = (cnt as u32).to_le_bytes().to_vec();
             body.extend(vec![0u8; cnt * 4]);
             body.extend(1u32.to_le_bytes());
@@ -1200,15 +1200,16 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
         200 => {
             // host_info(host, flavor, count)
             let flavor = u32_at(m, b);
-            let cnt = u32_at(m, b + 4) as usize;
+            let cnt = (u32_at(m, b + 4) as usize).min(256);
             let mut info = vec![0u8; cnt * 4];
             let n = host_info_bytes(flavor, &mut info);
             let mut body = (n as u32).to_le_bytes().to_vec();
             body.extend(&info[..n * 4]);
             reply_with(if n == 0 { KERN_INVALID_ARGUMENT } else { 0 }, &body)
         }
-        219 => {
-            let cnt = u32_at(m, b + 4) as usize;
+        216 | 219 => {
+            // host_statistics / host_statistics64: counters Sable does not keep, zero
+            let cnt = (u32_at(m, b + 4) as usize).min(256);
             let mut body = (cnt as u32).to_le_bytes().to_vec();
             body.extend(vec![0u8; cnt * 4]);
             reply_with(0, &body)
