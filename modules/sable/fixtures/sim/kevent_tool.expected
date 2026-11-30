@@ -9,7 +9,7 @@ enabled after trigger: n=1 [ident=3 filter=-10 flags=0x28 fflags=0 data=0 udata=
 receipt add: n=1 [ident=9 filter=-10 flags=0x4040 fflags=0 data=0 udata=0x1234]
 delete missing: n=1 [ident=77 filter=-10 flags=0x4042 fflags=0 data=2 udata=0x1234]
 enable missing: n=1 [ident=78 filter=-10 flags=0x4004 fflags=0 data=2 udata=0x1234]
-oneshot timer: n=1 [ident=10 filter=-7 flags=0x30 fflags=0 data=1 udata=0x1234]
+oneshot timer (data clamped to 1): n=1 [ident=10 filter=-7 flags=0x30 fflags=0 data=1 udata=0x1234]
 oneshot gone: n=1 [ident=10 filter=-7 flags=0x4042 fflags=0 data=2 udata=0x1234]
 periodic timer after 55 ms: n=1 expirations>=4:1
 pipe empty: n=0
