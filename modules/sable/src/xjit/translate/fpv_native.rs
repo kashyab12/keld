@@ -64,7 +64,7 @@ impl Tr<'_> {
         if q {
             self.vload(x, n);
         } else {
-            self.a.movq_load(x, vreg(n));
+            self.vload_lo(x, n);
         }
     }
     fn bcast32(&mut self, x: u8, v: u32) {
@@ -274,6 +274,7 @@ impl Tr<'_> {
         self.load_sized(RAX, vlane(n, idx << size), size);
         self.a.mov_mr(true, vreg(d), RAX);
         self.a.mov_mi32(true, vlane(d, 8), 0);
+        self.vc_drop(d);
         true
     }
 

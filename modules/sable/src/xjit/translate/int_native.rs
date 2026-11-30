@@ -72,15 +72,10 @@ impl Tr<'_> {
     }
 
     fn vld(&mut self, x: u8, n: u32) {
-        self.a.movdqu_load(x, vreg(n));
+        self.vload(x, n);
     }
     fn vst(&mut self, d: u32, x: u8, q: bool) {
-        if q {
-            self.a.movdqu_store(vreg(d), x);
-        } else {
-            self.a.movq_store(vreg(d), x);
-            self.a.mov_mi32(true, vlane(d, 8), 0);
-        }
+        self.vstore(d, x, q);
     }
     /// x = 128-bit constant (clobbers RAX).
     fn vconst(&mut self, x: u8, lo: u64, hi: u64) {
@@ -175,7 +170,7 @@ impl Tr<'_> {
             _ => return false,
         };
         self.vld(X0, n);
-        self.a.sse(P66, op, X0, Rm::Mem(vreg(m)));
+        self.a.sse(P66, op, X0, self.vsrc(m));
         self.vst(d, X0, q);
         true
     }
@@ -232,7 +227,7 @@ impl Tr<'_> {
         if q {
             self.vld(X0, m);
             self.a
-                .sse_imm(P66, &[0x3a, 0x0f], X0, Rm::Mem(vreg(n)), imm4 as u8); // PALIGNR
+                .sse_imm(P66, &[0x3a, 0x0f], X0, self.vsrc(n), imm4 as u8); // PALIGNR
         } else {
             self.a.movq_load(X0, vreg(n));
             self.a.movq_load(X1, vreg(m));
@@ -277,7 +272,7 @@ impl Tr<'_> {
             _ => return false,
         };
         self.vld(X0, n);
-        self.a.sse(P66, mul, X0, Rm::Mem(vreg(m)));
+        self.a.sse(P66, mul, X0, self.vsrc(m));
         self.vld(X1, d);
         let op = if u { psub(size) } else { padd(size) };
         self.a.sse(P66, op, X1, Rm::Reg(X0));
@@ -481,6 +476,7 @@ impl Tr<'_> {
         }
         if q {
             self.a.movq_store(vlane(d, 8), X0);
+            self.vc_drop(d);
         } else {
             self.vst(d, X0, false);
         }

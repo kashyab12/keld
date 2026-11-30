@@ -368,6 +368,23 @@ def special_cases(rng, out):
             c['v'] = [shifts() for _ in range(32)]
         elif vk == 'half':
             c['v'] = [halves() for _ in range(32)]
+    # Sequences over v0-v5 for the V-register cache in translated code: cache
+    # aware forms, forms with a slow path, raw writers (MOVI, INS, DUP, lane
+    # loads) and non-aware scalar FP, so stale copies would show.
+    seq_t = [0x4ea08400, 0x6ea08400, 0x4e609400, 0x6e60c000, 0x2e60c000, 0x4e405800, 0x6f300400,  # ADD/SUB/MLA/UMULL/UZP2/USHR
+             0x4f105400, 0x6e612800, 0x2e612800, 0x6e201c00, 0x4ea01c00, 0x4e20cc00, 0x6ea0e400,  # SHL/SQXTUN/EOR/ORR/FMLA/FCMGT
+             0x4ea0c800, 0x4e21d800, 0x6f00e400, 0x4f04e400, 0x4e040400, 0x6e0c0400, 0x5e0c0400,  # FCMGT0/SCVTF/MOVI/DUP/INS/DUP s
+             0x1e202800, 0x1e212800, 0x4e183c00, 0x6e004000, 0x4ea04400, 0x6e60b400, 0x0e200800]  # FADD s/d, UMOV, EXT, USHL, SQRDMULH, REV64
+    for _ in range(200):
+        ws = []
+        for _ in range(12):
+            t = rng.choice(seq_t)
+            ws.append(t | rng.randrange(6) | rng.randrange(6) << 5 | (rng.randrange(6) << 16 if t & 0x0e200400 == 0x0e200400 else 0))
+        ws.append(0x3dc00280 | rng.randrange(6))  # LDR q, [x20]
+        ws.append(0x4e608400 | rng.randrange(6) | rng.randrange(6) << 5 | rng.randrange(6) << 16)
+        add(ws, 'simd_vcache_seq')
+        out[-1]['v'] = [fpv(False) if i % 2 else halves() for i in range(32)]
+
     for _ in range(100):
         rt = rng.choice([0, 1, 5, 20, 29, 30])
         add([0xd50b7420 | rt], 'dc_zva')

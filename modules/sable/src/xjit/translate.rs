@@ -388,6 +388,14 @@ struct Tr<'o> {
     flushed_at: Option<usize>,
     /// The current instruction's flag result must be stored to State.
     store_flags: bool,
+    /// Write-through cache of guest V registers in xmm8-15 (0xff: none):
+    /// State always holds the value, the xmm copy only saves the reload.
+    vc: [u8; 32],
+    vc_rr: u8,
+    /// This instruction kept the V cache exact (set by cache-aware emitters).
+    vaware: bool,
+    /// This instruction has a slow path (helper), so the cache must go.
+    vno: bool,
 }
 
 pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block, String> {
@@ -499,6 +507,10 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             flushed: None,
             flushed_at: None,
             store_flags: true,
+            vc: [0xff; 32],
+            vc_rr: 0,
+            vaware: false,
+            vno: false,
         };
         // Patchable entry: an 8-byte NOP that invalidation replaces, in one
         // aligned 8-byte store, with a jump to the dead-block stub.
@@ -946,6 +958,15 @@ impl Tr<'_> {
     // ---------- dispatch ----------
     /// Translate one instruction; true if it ended the block.
     fn insn(&mut self, w: u32) -> bool {
+        self.vaware = false;
+        self.vno = false;
+        let ended = self.insn_inner(w);
+        if !self.vaware || self.vno {
+            self.vc = [0xff; 32];
+        }
+        ended
+    }
+    fn insn_inner(&mut self, w: u32) -> bool {
         if let Some((at, need)) = self.pend_need
             && self.cur > at + 1
         {
