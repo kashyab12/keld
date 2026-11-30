@@ -1781,6 +1781,14 @@ impl<'d> Compiler<'d> {
             "UICollectionViewCellNibDict",
             "UICollectionViewCellPrototypeNibExternalObjects",
         )?;
+        let supplementary: Vec<_> = e.children_named("collectionReusableView").collect();
+        self.prototypes(
+            nib,
+            id,
+            &supplementary,
+            "UICollectionViewSupplementaryViewNibDict",
+            "UICollectionViewSupplementaryViewPrototypeNibExternalObjects",
+        )?;
         nib.a
             .boolean(id, "UICollectionViewPrefetchingEnabled", true);
         Ok(())
@@ -1803,7 +1811,21 @@ impl<'d> Compiler<'d> {
         let mut nib_pairs = Vec::new();
         let mut ext_pairs = Vec::new();
         for cell in cells {
-            let reuse = cell.attr("reuseIdentifier").unwrap_or("").to_string();
+            let reuse = cell.attr("reuseIdentifier").unwrap_or("");
+            let registration = match (cell.name.as_str(), cell.attr("key")) {
+                ("collectionReusableView", Some("sectionHeaderView")) => {
+                    format!("UICollectionElementKindSectionHeader/{reuse}")
+                }
+                ("collectionReusableView", Some("sectionFooterView")) => {
+                    format!("UICollectionElementKindSectionFooter/{reuse}")
+                }
+                ("collectionReusableView", kind) => {
+                    return Err(format!(
+                        "unsupported collection supplementary view kind {kind:?}"
+                    ));
+                }
+                _ => reuse.to_string(),
+            };
             let mut child = Nib::new(None);
             let mut els = Vec::new();
             collect_ids(cell, &mut els, true, true);
@@ -1826,7 +1848,7 @@ impl<'d> Compiler<'d> {
             }
             let ups = child.upstream.clone();
             let bytes = child.finish();
-            let k = nib.a.string(&reuse);
+            let k = nib.a.string(&registration);
             let uinib = nib.a.add("UINib");
             nib.a
                 .boolean(uinib, "captureEnclosingNIBBundleOnDecode", true);

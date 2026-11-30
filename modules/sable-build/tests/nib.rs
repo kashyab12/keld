@@ -246,6 +246,37 @@ fn controller_owns_toolbar_and_grouped_navigation_buttons() {
 }
 
 #[test]
+fn collection_header_and_footer_can_share_a_reuse_identifier() {
+    let dir = tmp("collection-supplementary");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("Collection.xib");
+    std::fs::write(
+        &src,
+        r#"<document><objects><collectionView id="collection">
+        <collectionReusableView key="sectionHeaderView" id="header" reuseIdentifier="Section"/>
+        <collectionReusableView key="sectionFooterView" id="footer" reuseIdentifier="Section"/>
+    </collectionView></objects></document>"#,
+    )
+    .unwrap();
+    let out = dir.join("Collection.nib");
+    sable_build::nib::compile_xib(&src, &out, "Reader").unwrap();
+    let data = std::fs::read(out).unwrap();
+    let (classes, keys) = decode(&data);
+    assert_eq!(classes.iter().filter(|c| *c == "UINib").count(), 2);
+    for key in [
+        "UICollectionViewSupplementaryViewNibDict",
+        "UICollectionViewSupplementaryViewPrototypeNibExternalObjects",
+    ] {
+        assert!(keys.iter().any(|k| k == key), "{key}");
+    }
+    let text = String::from_utf8_lossy(&data);
+    for kind in ["Header", "Footer"] {
+        assert!(text.contains(&format!("UICollectionElementKindSection{kind}/Section")));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn xib_with_custom_class_and_outlets() {
     let out = tmp("badge").join("BadgeView.nib");
     sable_build::nib::compile_xib(
