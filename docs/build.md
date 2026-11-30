@@ -152,7 +152,9 @@ identifier, segue destinations), controllers reached only by relationship
 segues embedded in their parent's nib, one nib per controller view loaded with
 the controller as File's Owner, cross-nib references through
 `UpstreamPlaceholder-N` proxies, segue templates, prototype cells as nested
-nibs, and the Info.plist mapping identifiers to nib names. What each element
+nibs, static cells inline in the table's nib, storyboard references, and the
+Info.plist mapping identifiers to nib names (and references to other
+storyboards). What each element
 encodes to was taken from ibtool's own output (Xcode 27.2), read with an
 original NIBArchive reader, and is checked by loading on Apple's Simulator:
 the corpus storyboards render identically.
@@ -166,6 +168,12 @@ Supported:
   large titles, hidden bars) and tab bar controllers; navigation items (title,
   prompt, left/right/back bar button items, large title mode); tab bar items
   (title, image, selected image, system items, badge).
+- Storyboard references (`viewControllerPlaceholder`): to another
+  storyboard's initial controller or to one by identifier, as a tab, a
+  navigation root or a segue destination. ibtool's encoding: a
+  `UIStoryboardViewControllerPlaceholder` where the controller would be, and
+  `UIViewControllerIdentifiersToExternalStoryboardReferences` in the
+  storyboard's Info.plist, which UIKit follows at runtime.
 - Segues: relationship (root, view controllers), show, show detail, push,
   presentation and popover (presentation and transition styles, animates),
   embed (container views), custom (segue class); triggered from controls,
@@ -176,7 +184,11 @@ Supported:
   borderedProminent with title, subtitle, image, padding, placement, corner
   style, size, base colours), image view, stack view, scroll view, table view
   (plain, grouped, inset grouped; prototype cells with content view, styles,
-  accessories, selection), collection view (flow layout: item size, spacing,
+  accessories, selection; static cells in sections with header and footer
+  titles and row heights, archived as ibtool does: a `UITableViewDataSource`
+  of sections and rows behind the controller's `staticDataSource` outlet,
+  cells inline, cell-triggered segues and outlets into cells; styled cells'
+  own labels as `UITableViewLabel`s that the cell lays out), collection view (flow layout: item size, spacing,
   scroll direction, insets, estimated size; prototype cells), text field,
   text view, switch, slider, stepper, segmented control, activity indicator,
   progress view, page control, navigation bar, toolbar, tab bar, search bar,
@@ -204,10 +216,9 @@ Supported:
 
 Not supported (reported as an error naming the element):
 
-- static table view cells, custom collection view layout classes in the
-  storyboard, split view, page view, AVKit and SwiftUI hosting controller
-  scenes, view controllers inside xibs, storyboard references to other
-  storyboards, unwind segues (skipped with no template);
+- custom collection view layout classes in the storyboard, split view, page
+  view, AVKit and SwiftUI hosting controller scenes, view controllers inside
+  xibs, unwind segues (skipped with no template);
 - attributed strings (their plain characters are used), symbol image
   configurations, trait variations (`variation` blocks) and size classes
   beyond the base values, per-language storyboard localisation from
@@ -238,6 +249,12 @@ the loose app icon PNGs SpringBoard reads and the Info.plist additions
   the rendition key and facet carry element 85, part 217 and scale 1, as
   actool writes them. Before it, `UIColor(named:)` returned nil and the accent
   colour was ignored;
+- a second patch that adds data sets (`NSDataAsset`): each file kept
+  verbatim in a `DATA`-format rendition (layout 1000) with its type
+  identifier, keyed like an image (element 85, part 181), with actool's
+  shorter BITMAPKEYS descriptor; the type comes from Contents.json's
+  `universal-type-identifier`, else from the file extension. `assetutil`
+  reads it as actool's own (same type, UTI, size and digest);
 - Swift asset symbols (`ColorResource`, `ImageResource`, `UIColor`, `Color`,
   `ShapeStyle` and `UIImage` extensions), generated like Xcode's
   `GeneratedAssetSymbols.swift`.
@@ -246,14 +263,17 @@ Supported: image sets (PNG at 1x/2x/3x, sRGB and Display P3, dark and light
 appearances; SVG rasterised with `rsvg-convert` plus the preserved vector;
 JPEG; PDF, rasterised to @1x/@2x/@3x PNGs at the PDF's page size with
 poppler's `pdftocairo`, as actool does for iOS), colour sets (sRGB and Display P3, hex or float components, appearances),
-app icon sets (per-size, or single-size as above), and folders with
+app icon sets (per-size, or single-size as above), data sets, and folders with
 "provides namespace". Images are stored LZFSE-compressed instead of actool's
 deepmap2, which UIKit decodes the same way; a corpus image differs from
 actool's in 0.05% of the screen along anti-aliased edges.
 
 Not supported: preserved vector data for PDFs (they are rasterised; images
-do not scale beyond 3x without loss), data sets, symbol image sets (custom SF
-Symbols), sticker packs, image stacks and texture sets, AR resources,
+do not scale beyond 3x without loss), symbol image sets (custom SF Symbols:
+actool writes a "Vector Glyph" rendition with the glyph's outlines, baseline
+and capline, plus each weight and size pre-rasterised at three point sizes
+and scales into deepmap2-compressed packed atlases; none of that is written
+yet, so `Image("custom.symbol")` finds nothing), sticker packs, image stacks and texture sets, AR resources,
 per-device-class and memory/graphics-class variants beyond idiom and scale,
 and alternate app icons.
 
@@ -266,11 +286,23 @@ OpenAppleMacros provides them (tracking Xcode 27.0): SwiftUI (`@State`,
 `@Entry`, `@Animatable`, `@AnimatableIgnored`), FoundationModels
 (`@Generable`, `@Guide`, `@SessionPropertyEntry`), and Previews (`#Preview`
 and `@Previewable` expand to nothing, which is fine for a running app).
+A patch adds SwiftData's
+(`@Model`, `@Attribute`, `@Relationship`, `@Transient`, `@ModelActor`,
+`#Index`, `#Unique`, `@Query` (declared by SwiftUI's SwiftData overlay), and the `@_PersistedProperty` /
+`@_TransformablePersistedProperty` accessors `@Model` attaches), written to
+expand to what Xcode 27.2's plugin produces: `-dump-macro-expansions` of
+both, for models with defaults, optionals, `let`s, attributes, relationships,
+transient and transformable properties, indexes and unique constraints,
+non-final classes, a model actor and `@Query` with sort, filter, animation
+and fetch descriptor arguments, are identical.
 Observation, Foundation (`#Predicate`, `#Expression`) and Swift's own macros
 come with the open-source toolchain. Package macros (swift-syntax based) are
 built by SwiftPM for the host and loaded through SwiftPM's own plugin flags.
 
-Not supported: SwiftData (`@Model`, `@Query`, ...), AppIntents, TipKit and
+Not supported: the AppIntents macros (`@AppIntent(schema:)`,
+`@AppEntity(schema:)`, `@AppEnum(schema:)`, the assistant schema macros,
+`@ComputedProperty`, `@DeferredProperty`, `@UnionValue`; App Intents written
+with the protocols alone, the common form, compile), TipKit and
 StateReporting macros; a project using them fails to compile with the
 compiler's "plugin not found" error.
 
@@ -362,7 +394,8 @@ Results (linux/arm64; full table, amd64 rows, times and screenshots in
 |---|---|---|---|---|
 | UIKitTemplate | Xcode UIKit template (storyboards) | 0.000% | 2.5s / 1.0s | 14.0s / 5.7s |
 | SwiftUITemplate | Xcode SwiftUI template | 0.000% | 10.4s / 1.1s | 35.6s / 30.4s |
-| StoryboardShowcase | tab bar, navigation, table cells, segues, xib, controls, constraints, asset catalog | 0.000-0.048% (3 screens) | 3.5s / 1.8s | 21.7s / 11.5s |
+| SwiftDataTemplate | Xcode SwiftUI + SwiftData template (`@Model`, `@Query`) | 0.000% | first build 51.1s (SwiftData interfaces) | 17.6s |
+| StoryboardShowcase | tab bar, navigation, prototype and static cells, storyboard references, segues, xib, controls, constraints, colour and data assets | 0.000-0.048% (6 screens) | 1.2s / 0.5s | 5.8s / 2.0s |
 | SandboxDemo | iphone-sandbox demo-app, plain Swift sources | 0.000% | 12.9s / 1.8s | 4.2s (swiftc script) |
 | PackageShowcase | SwiftPM app: executable target, Bundle.module, package asset catalog, remote package | no Xcode reference; launches | 65.8s / 7.7s | - |
 | Hackers (MIT) | SwiftUI, 6 local packages, iOS 26 | 0.204% (= Xcode vs Xcode) | 34.3s / 1.5s | 62.3s / 6.2s |
@@ -371,32 +404,44 @@ Results (linux/arm64; full table, amd64 rows, times and screenshots in
 | iOSSampleApp (MIT) | UIKit, FeedKit | crashes at launch on iOS 27 in both builds (no scene lifecycle) | 8.2s / 1.9s | 39.9s / 10.1s |
 
 Clean builds on both sides start from resolved packages and a warm SDK module
-cache; the very first build after `sable sdk import` also compiles the SDK's
+cache (the local sable numbers for package projects predate `--clean`
+rebuilding packages as Xcode's clean does; see the lab numbers below); the very first build after `sable sdk import` also compiles the SDK's
 Swift interfaces (about a minute for SwiftUI on this Mac).
 
 ## Running what you built
 
-- `sable build --run [-d DEVICE] [--engine E]` builds, then does exactly what
-  `sable run APP` does (start the daemon if needed, create or boot a phone,
-  install, launch) and prints the same output.
+- `sable build --run [-d PHONE] [--type T] [--ios V] [--engine E]` builds,
+  then does what `sable run APP` does (start the daemon if needed, create or
+  boot a phone, install, launch) and prints the same output.
 - MCP: `build` returns the build result; `build_and_run` builds, installs and
-  launches on a phone (`phone`, `engine`), and returns a screenshot like every
-  action (`screenshot`, `format`). Both take `path`, `scheme`, `target`,
-  `configuration`, `sdk` and `clean`. A build error comes back as the tool
-  error with the compiler's diagnostics.
-- Status (checked in linux/arm64 Docker with the iOS 27.2 runtime imported by
-  reference): `sable build PATH --run -d ios` and one MCP `build_and_run
-  {path, phone}` call build on Linux, install and launch the app on Sable's
-  real runtime (the app runs through `UIApplicationMain`). The screenshot is
-  not available yet: the engine renders real apps (real-runtime.md,
-  Milestone 2), but sabled still starts the real runtime without the agent,
-  device type, frame ring and input FIFO (`modules/sabled/src/instance.rs`,
-  the `sim` launch) and reports `not_supported` for screenshots on that
-  runtime. `build_and_run` then returns the build and launch result with
-  that reason instead of failing. Until sabled wires frames, use
-  `sable build --simulator` on a Mac to see the app on Apple's Simulator.
+  launches on a phone and returns a screenshot like every action
+  (`screenshot`, `format`). Both take `path`, `scheme`, `target`,
+  `configuration`, `sdk` and `clean`; `build_and_run` also takes `phone`, or
+  `device` and `ios` as `start_phone` does. A build error comes back as the
+  tool error with the compiler's diagnostics.
+- Which phone: without `phone`, a phone on the imported iOS runtime of the
+  SDK's version (else the newest imported iOS runtime) is reused or made. The
+  built-in sable-profile runtime runs only apps written against Sable's UIKit
+  subset, never an app built from an Xcode project or package.
+- Checked on a clean Graviton (c8g.4xlarge, Ubuntu 24.04, the sable-build
+  image built there, the SDK imported from a partial Xcode.app holding only
+  the SDK and the toolchain's iOS-simulator libraries, the iOS 27.2 runtime by
+  reference): one MCP `build_and_run {path}` call each built, installed,
+  launched and returned a screenshot of the UIKit template, the SwiftUI
+  template, SimpleLogin and Hackers.
 
 ## Platforms and timing
+
+On the lab (Graviton c8g.4xlarge against Xcode 27.2 on an M4 EC2 Mac;
+[evidence/build/LAB.md](../evidence/build/LAB.md)): with a warm SDK module
+cache, sable's clean builds of the two templates take 0.6 s against Xcode's
+1.6 s, and incremental builds 0.5-1.3 s against 1.0-2.4 s; package-heavy
+clean builds are slower (Hackers 15.2 s vs 10.5 s, SimpleLogin 30.5 s vs
+11.8 s: SwiftPM's native build system compiles the packages less in parallel
+than Xcode). The first build after an SDK import is much slower (65 s for a
+template, 3 minutes for SimpleLogin) because the open-source compiler builds
+the SDK's modules from their interfaces; Xcode ships them prebuilt. That cost
+is paid once per SDK and shared by every project.
 
 The sable-build image builds for linux/arm64 and linux/amd64 from the same
 Dockerfile. Both are checked on the corpus; amd64 ran under emulation on an

@@ -21,6 +21,8 @@
                     <connections>
                         <segue destination="nav-00-ctl" kind="relationship" relationship="viewControllers" id="rel-00-nav"/>
                         <segue destination="ctl-00-vcl" kind="relationship" relationship="viewControllers" id="rel-00-ctl"/>
+                        <segue destination="nav-01-set" kind="relationship" relationship="viewControllers" id="rel-01-set"/>
+                        <segue destination="ref-00-mor" kind="relationship" relationship="viewControllers" id="rel-01-mor"/>
                     </connections>
                 </tabBarController>
                 <placeholder placeholderIdentifier="IBFirstResponder" id="tbf-00-rsp" userLabel="First Responder" sceneMemberID="firstResponder"/>
@@ -221,9 +223,142 @@
             </objects>
             <point key="canvasLocation" x="100" y="600"/>
         </scene>
+        <scene sceneID="nvs-01-set">
+            <objects>
+                <navigationController id="nav-01-set" sceneMemberID="viewController">
+                    <tabBarItem key="tabBarItem" title="Settings" image="gear" catalog="system" id="tbi-01-set"/>
+                    <navigationBar key="navigationBar" contentMode="scaleToFill" id="nvb-01-set">
+                        <rect key="frame" x="0.0" y="59" width="393" height="44"/>
+                        <autoresizingMask key="autoresizingMask"/>
+                    </navigationBar>
+                    <connections>
+                        <segue destination="stc-00-tvc" kind="relationship" relationship="rootViewController" id="rel-01-root"/>
+                    </connections>
+                </navigationController>
+                <placeholder placeholderIdentifier="IBFirstResponder" id="fr1-01-set" userLabel="First Responder" sceneMemberID="firstResponder"/>
+            </objects>
+        </scene>
+        <scene sceneID="sts-00-scn">
+            <objects>
+                <tableViewController id="stc-00-tvc" customClass="SettingsViewController" customModule="StoryboardShowcase" customModuleProvider="target" sceneMemberID="viewController">
+                    <tableView key="view" clipsSubviews="YES" contentMode="scaleToFill" alwaysBounceVertical="YES" dataMode="static" style="insetGrouped" separatorStyle="default" rowHeight="-1" estimatedRowHeight="-1" sectionHeaderHeight="18" estimatedSectionHeaderHeight="-1" sectionFooterHeight="18" estimatedSectionFooterHeight="-1" id="stt-00-tbl">
+                        <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                        <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                        <color key="backgroundColor" systemColor="systemGroupedBackgroundColor"/>
+                        <sections>
+                            <tableViewSection headerTitle="Network" footerTitle="Footer text" id="sec-00-net">
+                                <cells>
+                                    <tableViewCell clipsSubviews="YES" contentMode="scaleToFill" preservesSuperviewLayoutMargins="YES" selectionStyle="default" accessoryType="disclosureIndicator" indentationWidth="10" textLabel="lbl-00-wif" style="IBUITableViewCellStyleDefault" id="cel-00-wif">
+                                        <rect key="frame" x="20" y="55.333" width="353" height="43.667"/>
+                                        <autoresizingMask key="autoresizingMask"/>
+                                        <tableViewCellContentView key="contentView" opaque="NO" clipsSubviews="YES" multipleTouchEnabled="YES" contentMode="center" preservesSuperviewLayoutMargins="YES" insetsLayoutMarginsFromSafeArea="NO" tableViewCell="cel-00-wif" id="ccv-00-wif">
+                                            <rect key="frame" x="0.0" y="0.0" width="322.333" height="43.667"/>
+                                            <autoresizingMask key="autoresizingMask"/>
+                                            <subviews>
+                                                <label opaque="NO" multipleTouchEnabled="YES" contentMode="left" insetsLayoutMarginsFromSafeArea="NO" text="Wi-Fi" textAlignment="natural" lineBreakMode="tailTruncation" baselineAdjustment="alignBaselines" adjustsFontSizeToFit="NO" id="lbl-00-wif">
+                                                    <rect key="frame" x="20" y="0.0" width="294.333" height="43.667"/>
+                                                    <autoresizingMask key="autoresizingMask"/>
+                                                    <fontDescription key="fontDescription" type="system" pointSize="17"/>
+                                                    <nil key="textColor"/>
+                                                    <nil key="highlightedColor"/>
+                                                </label>
+                                            </subviews>
+                                        </tableViewCellContentView>
+                                        <connections>
+                                            <segue destination="ref-01-det" kind="show" identifier="showAbout" id="seg-00-det"/>
+                                        </connections>
+                                    </tableViewCell>
+                                    <tableViewCell clipsSubviews="YES" contentMode="scaleToFill" preservesSuperviewLayoutMargins="YES" selectionStyle="default" indentationWidth="10" textLabel="lbl-01-blt" detailTextLabel="lbl-01-det" style="IBUITableViewCellStyleValue1" id="cel-01-blt">
+                                        <rect key="frame" x="20" y="99" width="353" height="43.667"/>
+                                        <autoresizingMask key="autoresizingMask"/>
+                                        <tableViewCellContentView key="contentView" opaque="NO" clipsSubviews="YES" multipleTouchEnabled="YES" contentMode="center" preservesSuperviewLayoutMargins="YES" insetsLayoutMarginsFromSafeArea="NO" tableViewCell="cel-01-blt" id="ccv-01-blt">
+                                            <rect key="frame" x="0.0" y="0.0" width="353" height="43.667"/>
+                                            <autoresizingMask key="autoresizingMask"/>
+                                            <subviews>
+                                                <label opaque="NO" multipleTouchEnabled="YES" contentMode="left" insetsLayoutMarginsFromSafeArea="NO" text="Bluetooth" textAlignment="natural" lineBreakMode="tailTruncation" baselineAdjustment="alignBaselines" adjustsFontSizeToFit="NO" id="lbl-01-blt">
+                                                    <rect key="frame" x="20" y="12" width="76" height="20.333"/>
+                                                    <autoresizingMask key="autoresizingMask"/>
+                                                    <fontDescription key="fontDescription" type="system" pointSize="17"/>
+                                                    <nil key="textColor"/>
+                                                    <nil key="highlightedColor"/>
+                                                </label>
+                                                <label opaque="NO" multipleTouchEnabled="YES" contentMode="left" insetsLayoutMarginsFromSafeArea="NO" text="On" textAlignment="right" lineBreakMode="tailTruncation" baselineAdjustment="alignBaselines" adjustsFontSizeToFit="NO" id="lbl-01-det">
+                                                    <rect key="frame" x="310" y="12" width="23" height="20.333"/>
+                                                    <autoresizingMask key="autoresizingMask"/>
+                                                    <fontDescription key="fontDescription" type="system" pointSize="17"/>
+                                                    <color key="textColor" systemColor="secondaryLabelColor"/>
+                                                    <nil key="highlightedColor"/>
+                                                </label>
+                                            </subviews>
+                                        </tableViewCellContentView>
+                                    </tableViewCell>
+                                </cells>
+                            </tableViewSection>
+                            <tableViewSection headerTitle="Custom" id="sec-01-cus">
+                                <cells>
+                                    <tableViewCell clipsSubviews="YES" contentMode="scaleToFill" preservesSuperviewLayoutMargins="YES" selectionStyle="none" indentationWidth="10" rowHeight="60" id="cel-02-cus">
+                                        <rect key="frame" x="20" y="200" width="353" height="60"/>
+                                        <autoresizingMask key="autoresizingMask"/>
+                                        <tableViewCellContentView key="contentView" opaque="NO" clipsSubviews="YES" multipleTouchEnabled="YES" contentMode="center" preservesSuperviewLayoutMargins="YES" insetsLayoutMarginsFromSafeArea="NO" tableViewCell="cel-02-cus" id="ccv-02-cus">
+                                            <rect key="frame" x="0.0" y="0.0" width="353" height="60"/>
+                                            <autoresizingMask key="autoresizingMask"/>
+                                            <subviews>
+                                                <switch opaque="NO" contentMode="scaleToFill" horizontalHuggingPriority="750" verticalHuggingPriority="750" contentHorizontalAlignment="center" contentVerticalAlignment="center" on="YES" translatesAutoresizingMaskIntoConstraints="NO" id="swi-02-cus">
+                                                    <rect key="frame" x="284" y="14.666" width="51" height="31"/>
+                                                    <connections>
+                                                        <action selector="toggled:" destination="stc-00-tvc" eventType="valueChanged" id="act-02-swi"/>
+                                                    </connections>
+                                                </switch>
+                                                <label opaque="NO" userInteractionEnabled="NO" contentMode="left" horizontalHuggingPriority="251" verticalHuggingPriority="251" text="Airplane Mode" textAlignment="natural" lineBreakMode="tailTruncation" baselineAdjustment="alignBaselines" adjustsFontSizeToFit="NO" translatesAutoresizingMaskIntoConstraints="NO" id="lbl-02-cus">
+                                                    <rect key="frame" x="20" y="19.666" width="113" height="20.333"/>
+                                                    <fontDescription key="fontDescription" type="system" pointSize="17"/>
+                                                    <nil key="textColor"/>
+                                                    <nil key="highlightedColor"/>
+                                                </label>
+                                            </subviews>
+                                            <constraints>
+                                                <constraint firstItem="lbl-02-cus" firstAttribute="leading" secondItem="ccv-02-cus" secondAttribute="leadingMargin" id="con-02-a"/>
+                                                <constraint firstItem="lbl-02-cus" firstAttribute="centerY" secondItem="ccv-02-cus" secondAttribute="centerY" id="con-02-b"/>
+                                                <constraint firstItem="swi-02-cus" firstAttribute="trailing" secondItem="ccv-02-cus" secondAttribute="trailingMargin" id="con-02-c"/>
+                                                <constraint firstItem="swi-02-cus" firstAttribute="centerY" secondItem="ccv-02-cus" secondAttribute="centerY" id="con-02-d"/>
+                                            </constraints>
+                                        </tableViewCellContentView>
+                                    </tableViewCell>
+                                </cells>
+                            </tableViewSection>
+                        </sections>
+                        <connections>
+                            <outlet property="dataSource" destination="stc-00-tvc" id="out-00-ds"/>
+                            <outlet property="delegate" destination="stc-00-tvc" id="out-00-dl"/>
+                        </connections>
+                    </tableView>
+                    <navigationItem key="navigationItem" title="Settings" id="nvi-00-set"/>
+                    <connections>
+                        <outlet property="airplane" destination="swi-02-cus" id="out-00-air"/>
+                    </connections>
+                </tableViewController>
+                <placeholder placeholderIdentifier="IBFirstResponder" id="fr2-00-stc" userLabel="First Responder" sceneMemberID="firstResponder"/>
+            </objects>
+        </scene>
+        <scene sceneID="rfs-00-scn">
+            <objects>
+                <viewControllerPlaceholder storyboardName="More" id="ref-00-mor" sceneMemberID="viewController">
+                    <tabBarItem key="tabBarItem" title="More" image="ellipsis.circle" catalog="system" id="tbi-02-mor"/>
+                </viewControllerPlaceholder>
+                <placeholder placeholderIdentifier="IBFirstResponder" id="fr3-00-ref" userLabel="First Responder" sceneMemberID="firstResponder"/>
+            </objects>
+        </scene>
+        <scene sceneID="rfs-01-scn">
+            <objects>
+                <viewControllerPlaceholder storyboardName="More" referencedIdentifier="About" id="ref-01-det" sceneMemberID="viewController"/>
+                <placeholder placeholderIdentifier="IBFirstResponder" id="fr4-00-ref" userLabel="First Responder" sceneMemberID="firstResponder"/>
+            </objects>
+        </scene>
     </scenes>
     <resources>
         <image name="Logo" width="200" height="64"/>
+        <image name="ellipsis.circle" catalog="system" width="128" height="123"/>
+        <image name="gear" catalog="system" width="128" height="122"/>
         <image name="list.bullet" catalog="system" width="128" height="88"/>
         <image name="questionmark" catalog="system" width="96" height="128"/>
         <image name="slider.horizontal.3" catalog="system" width="128" height="104"/>

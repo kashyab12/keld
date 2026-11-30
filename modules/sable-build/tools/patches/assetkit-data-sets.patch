@@ -1,0 +1,358 @@
+diff --git a/Sources/AssetKit/CAR/BitmapKeys.swift b/Sources/AssetKit/CAR/BitmapKeys.swift
+index d3e31b4..e6e4a95 100644
+--- a/Sources/AssetKit/CAR/BitmapKeys.swift
++++ b/Sources/AssetKit/CAR/BitmapKeys.swift
+@@ -30,6 +30,8 @@ enum BitmapKeys {
+             case image
+             /// SVG `.imageset` assets — vector source.
+             case vector
++            /// `.dataset` assets: a shorter descriptor (actool, Xcode 27.2).
++            case data
+         }
+ 
+         /// Slot 6 of the header (the only header u32 that varies by kind).
+@@ -40,12 +42,24 @@ enum BitmapKeys {
+         private var assetKindMarker: UInt32 {
+             switch kind {
+             case .image: return 0x04
++            case .data: return 0x02
+             case .vector, .appIcon: return 0x0e
+             }
+         }
+ 
+         func encode() -> Data {
+             var w = ByteWriter()
++            if kind == .data {
++                // 48 bytes: as the image descriptor, with header sizes
++                // 0x24/8 and no trailing u32 after the (idiom, subtype) tuple.
++                for v: UInt32 in [1, 0, 0x24, 8, 0xFFFFFFFF, 1, assetKindMarker, idiomSubtypeCount] {
++                    w.writeLE(v)
++                }
++                w.writeLE(UInt16(1))
++                w.writeLE(UInt16(0))
++                for _ in 0..<3 { w.writeLE(UInt32(0xFFFFFFFF)) }
++                return w.data
++            }
+             w.writeLE(UInt32(1))
+             w.writeLE(UInt32(0))
+             w.writeLE(UInt32(0x28))
+@@ -67,7 +81,7 @@ enum BitmapKeys {
+                 w.writeLE(UInt16(1))            // (u16, u16) tuple
+                 w.writeLE(UInt16(1))
+                 w.writeLE(UInt32(7))
+-            case .image, .vector:
++            case .image, .vector, .data:
+                 w.writeLE(UInt16(1))
+                 w.writeLE(UInt16(0))
+                 w.writeLE(UInt32(1))
+@@ -100,7 +114,7 @@ enum BitmapKeys {
+     static func descriptor(forAsset name: String, renditions: [Rendition]) -> Descriptor? {
+         let hasBitmapOrPreservedSource = renditions.contains { rendition in
+             switch rendition.body {
+-            case .bitmap, .preservedSource: return true
++            case .bitmap, .preservedSource, .data: return true
+             case .color: return false
+             }
+         }
+@@ -137,6 +151,9 @@ enum BitmapKeys {
+                 return .appIcon
+             }
+         }
++        if renditions.allSatisfy({ if case .data = $0.body { return true } else { return false } }) {
++            return .data
++        }
+         for rendition in renditions {
+             if case .preservedSource(let body) = rendition.body, case .svg = body.format {
+                 return .vector
+diff --git a/Sources/AssetKit/CAR/CARLayout.swift b/Sources/AssetKit/CAR/CARLayout.swift
+index 91a19b5..22eee72 100644
+--- a/Sources/AssetKit/CAR/CARLayout.swift
++++ b/Sources/AssetKit/CAR/CARLayout.swift
+@@ -58,6 +58,7 @@ struct CARLayout {
+         // key all reuse the same element/part as a generic PNG imageset.
+         // The source format only shows up in the CSI header's pixelFormat.
+         case .preservedSource: return .image
++        case .data: return .image
+         }
+     }
+ }
+diff --git a/Sources/AssetKit/CAR/CARWriter.swift b/Sources/AssetKit/CAR/CARWriter.swift
+index 4288e0e..f1a4ca4 100644
+--- a/Sources/AssetKit/CAR/CARWriter.swift
++++ b/Sources/AssetKit/CAR/CARWriter.swift
+@@ -81,6 +81,8 @@ struct CARWriter: Sendable {
+             return CSIWriter.bitmap(name: rendition.name, body: body, scaleFactor: scaleFactor)
+         case .color(let body):
+             return CSIWriter.color(name: rendition.name, body: body)
++        case .data(let body):
++            return CSIWriter.data(body: body)
+         case .preservedSource(let body):
+             // SVG renditions are scale-free; the reference leaves
+             // scaleFactor=0 for them. JPGs respect the @Nx suffix the same
+diff --git a/Sources/AssetKit/CAR/CSIHeader.swift b/Sources/AssetKit/CAR/CSIHeader.swift
+index ad38c74..225b26a 100644
+--- a/Sources/AssetKit/CAR/CSIHeader.swift
++++ b/Sources/AssetKit/CAR/CSIHeader.swift
+@@ -27,6 +27,10 @@ enum CSIHeader {
+     /// renderer on the DWAR-wrapped body.
+     static let pixelFormatSVG: UInt32 = 0x53564720
+ 
++    /// `pixelFormat` = 'DATA' as an LE multi-char constant (file bytes A,T,A,D):
++    /// data assets.
++    static let pixelFormatDATA: UInt32 = 0x44415441
++
+     /// Layout types observed in the reference. The names are derived from
+     /// CoreUI symbol names where known.
+     enum Layout: UInt16 {
+@@ -35,6 +39,8 @@ enum CSIHeader {
+         /// pixelFormat selects the decoder, not the layout).
+         case bitmapIcon = 12
+         case namedColor = 1009
++        /// Data assets (`.dataset`).
++        case data = 1000
+         /// Used by preserved-source SVG renditions in CoreUI 970. JPG keeps
+         /// `bitmapIcon` because JPEG sits inside CoreUI's bitmap-asset
+         /// category; SVG promotes to its own layout because vector
+diff --git a/Sources/AssetKit/CAR/CSIWriter.swift b/Sources/AssetKit/CAR/CSIWriter.swift
+index 84bd16b..df766d4 100644
+--- a/Sources/AssetKit/CAR/CSIWriter.swift
++++ b/Sources/AssetKit/CAR/CSIWriter.swift
+@@ -112,6 +112,36 @@ enum CSIWriter {
+         return header + tvl + envelope
+     }
+ 
++    /// Data asset, as actool writes it (Xcode 27.2): pixel format 'DATA',
++    /// layout 1000, scale factor 100, the UTI in TVL 1005, the bytes in a
++    /// raw (flags 0) DWAR envelope.
++    static func data(body: DataBody) -> Data {
++        var tvl = ByteWriter()
++        tvl.writeLE(UInt32(1004)); tvl.writeLE(UInt32(8))
++        tvl.writeLE(UInt32(0)); tvl.writeLE(Float(1).bitPattern)
++        var uti = Array(body.uti.utf8) + [0]
++        let utiLength = UInt32(uti.count)
++        while uti.count % 4 != 0 { uti.append(0) }
++        tvl.writeLE(UInt32(1005)); tvl.writeLE(UInt32(8 + uti.count))
++        tvl.writeLE(utiLength); tvl.writeLE(UInt32(0)); tvl.write(uti)
++        tvl.writeLE(UInt32(1006)); tvl.writeLE(UInt32(4)); tvl.writeLE(UInt32(1))
++        let envelope = DWAREnvelope.encode(flags: 0, payload: [UInt8](body.bytes))
++        let header = CSIHeader.encode(
++            renditionFlags: 0,
++            width: 0,
++            height: 0,
++            scaleFactor: 100,
++            pixelFormat: CSIHeader.pixelFormatDATA,
++            colorSpace: 0,
++            layout: .data,
++            name: "CoreStructuredImage",
++            tvlLength: UInt32(tvl.data.count),
++            bitmapCount: 1,
++            renditionLength: UInt32(envelope.count)
++        )
++        return header + tvl.data + envelope
++    }
++
+     static func color(name: String, body: ColorBody) -> Data {
+         let payload = colorBody(body: body)
+         // As actool writes named colours (checked against Xcode 27.2 output):
+diff --git a/Sources/AssetKit/CAR/RenditionKey.swift b/Sources/AssetKit/CAR/RenditionKey.swift
+index ba5f168..506566e 100644
+--- a/Sources/AssetKit/CAR/RenditionKey.swift
++++ b/Sources/AssetKit/CAR/RenditionKey.swift
+@@ -67,6 +67,11 @@ struct RenditionKey: Hashable, Sendable {
+             self.element = Element.bitmap.rawValue
+             self.part = Part.namedColor.rawValue
+             self.dimension2 = 0
++        case .data:
++            // actool keys data assets like generic images (85/181).
++            self.element = Element.bitmap.rawValue
++            self.part = Part.image.rawValue
++            self.dimension2 = 0
+         case .preservedSource(let body):
+             self.element = Element.bitmap.rawValue
+             self.dimension2 = 0
+diff --git a/Sources/AssetKit/Catalog/CatalogLoader.swift b/Sources/AssetKit/Catalog/CatalogLoader.swift
+index 55b7484..eaa20a9 100644
+--- a/Sources/AssetKit/Catalog/CatalogLoader.swift
++++ b/Sources/AssetKit/Catalog/CatalogLoader.swift
+@@ -4,9 +4,16 @@ struct LoadedCatalog: Sendable {
+     var url: URL
+     var imageSets: [LoadedImageSet]
+     var colorSets: [LoadedColorSet]
++    var dataSets: [LoadedDataSet] = []
+     var appIcon: LoadedAppIcon?
+ }
+ 
++struct LoadedDataSet: Sendable {
++    var name: String
++    var directory: URL
++    var contents: DataSetContents
++}
++
+ struct LoadedImageSet: Sendable {
+     var name: String
+     var directory: URL
+@@ -39,6 +46,7 @@ struct CatalogLoader: Sendable {
+ 
+         var imageSets: [LoadedImageSet] = []
+         var colorSets: [LoadedColorSet] = []
++        var dataSets: [LoadedDataSet] = []
+         var appIcons: [LoadedAppIcon] = []
+ 
+         try walk(url, fileManager: fm) { entry in
+@@ -51,6 +59,9 @@ struct CatalogLoader: Sendable {
+             case "colorset":
+                 let contents = try decode(ColorSetContents.self, at: entry, decoder: decoder)
+                 colorSets.append(LoadedColorSet(name: name, directory: entry, contents: contents))
++            case "dataset":
++                let contents = try decode(DataSetContents.self, at: entry, decoder: decoder)
++                dataSets.append(LoadedDataSet(name: name, directory: entry, contents: contents))
+             case "appiconset":
+                 let contents = try decode(AppIconContents.self, at: entry, decoder: decoder)
+                 appIcons.append(LoadedAppIcon(name: name, directory: entry, contents: contents))
+@@ -69,6 +80,7 @@ struct CatalogLoader: Sendable {
+             url: url,
+             imageSets: imageSets,
+             colorSets: colorSets,
++            dataSets: dataSets,
+             appIcon: appIcons.first
+         )
+     }
+@@ -97,7 +109,7 @@ struct CatalogLoader: Sendable {
+             let values = try child.resourceValues(forKeys: [.isDirectoryKey])
+             guard values.isDirectory == true else { continue }
+             let ext = child.pathExtension
+-            if ["imageset", "colorset", "appiconset"].contains(ext) {
++            if ["imageset", "colorset", "dataset", "appiconset"].contains(ext) {
+                 try visit(child)
+             } else {
+                 try walk(child, fileManager: fm, visit: visit)
+diff --git a/Sources/AssetKit/Rendition/DataRenderer.swift b/Sources/AssetKit/Rendition/DataRenderer.swift
+new file mode 100644
+index 0000000..7f20911
+--- /dev/null
++++ b/Sources/AssetKit/Rendition/DataRenderer.swift
+@@ -0,0 +1,59 @@
++import Foundation
++
++/// `.dataset` entries, one rendition per idiom, keyed at scale 1 as actool does.
++enum DataRenderer {
++    static func renditions(for set: LoadedDataSet) throws -> [Rendition] {
++        var out: [Rendition] = []
++        for entry in set.contents.data {
++            guard let filename = entry.filename else { continue }
++            let url = set.directory.appendingPathComponent(filename)
++            let bytes = try Data(contentsOf: url)
++            out.append(Rendition(
++                name: set.name,
++                idiom: entry.idiom,
++                scale: .x1,
++                appearance: nil,
++                gamut: nil,
++                body: .data(DataBody(
++                    uti: entry.universalTypeIdentifier ?? uti(forExtension: url.pathExtension),
++                    bytes: bytes
++                ))
++            ))
++        }
++        return out
++    }
++
++    /// What actool infers when Contents.json names no type: the system's type
++    /// for the file extension. Common ones are listed; others are public.data.
++    static func uti(forExtension ext: String) -> String {
++        switch ext.lowercased() {
++        case "json": return "public.json"
++        case "txt", "text": return "public.plain-text"
++        case "csv": return "public.comma-separated-values-text"
++        case "xml": return "public.xml"
++        case "html", "htm": return "public.html"
++        case "plist": return "com.apple.property-list"
++        case "png": return "public.png"
++        case "jpg", "jpeg": return "public.jpeg"
++        case "gif": return "com.compuserve.gif"
++        case "pdf": return "com.adobe.pdf"
++        case "svg": return "public.svg-image"
++        case "mp3": return "public.mp3"
++        case "m4a": return "com.apple.m4a-audio"
++        case "wav": return "com.microsoft.waveform-audio"
++        case "caf": return "com.apple.coreaudio-format"
++        case "mp4": return "public.mpeg-4"
++        case "mov": return "com.apple.quicktime-movie"
++        case "zip": return "public.zip-archive"
++        case "bin": return "com.apple.macbinary-archive"
++        case "ttf": return "public.truetype-ttf-font"
++        case "otf": return "public.opentype-font"
++        case "md", "markdown": return "net.daringfireball.markdown"
++        case "yaml", "yml": return "public.yaml"
++        case "js": return "com.netscape.javascript-source"
++        case "css": return "public.css"
++        case "sqlite", "db": return "public.database"
++        default: return "public.data"
++        }
++    }
++}
+diff --git a/Sources/AssetKit/Rendition/Rendition.swift b/Sources/AssetKit/Rendition/Rendition.swift
+index 2175002..3cd50fb 100644
+--- a/Sources/AssetKit/Rendition/Rendition.swift
++++ b/Sources/AssetKit/Rendition/Rendition.swift
+@@ -5,6 +5,7 @@ struct Rendition: Sendable {
+         case bitmap(BitmapBody)
+         case color(ColorBody)
+         case preservedSource(PreservedSourceBody)
++        case data(DataBody)
+     }
+ 
+     var name: String
+@@ -46,6 +47,13 @@ struct BitmapBody: Sendable {
+     var renditionName: String
+ }
+ 
++/// A `.dataset` file, kept verbatim (NSDataAsset). `uti` is what
++/// `NSDataAsset.typeIdentifier` returns.
++struct DataBody: Sendable {
++    var uti: String
++    var bytes: Data
++}
++
+ struct ColorBody: Sendable {
+     var red: Double
+     var green: Double
+diff --git a/Sources/AssetKit/Schema/Contents.swift b/Sources/AssetKit/Schema/Contents.swift
+index ac3271c..584e03c 100644
+--- a/Sources/AssetKit/Schema/Contents.swift
++++ b/Sources/AssetKit/Schema/Contents.swift
+@@ -123,6 +123,20 @@ struct AppIconContents: Codable, Sendable {
+     var info: CatalogContents.Info
+ }
+ 
++struct DataSetContents: Codable, Sendable {
++    struct DataEntry: Codable, Sendable {
++        var idiom: Idiom
++        var filename: String?
++        var universalTypeIdentifier: String?
++
++        enum CodingKeys: String, CodingKey {
++            case idiom, filename
++            case universalTypeIdentifier = "universal-type-identifier"
++        }
++    }
++    var data: [DataEntry]
++}
++
+ struct ColorSetContents: Codable, Sendable {
+     struct ColorEntry: Codable, Sendable {
+         var idiom: Idiom
+diff --git a/Sources/AssetKit/XCAssetCompiler.swift b/Sources/AssetKit/XCAssetCompiler.swift
+index 56beff6..51dc2ba 100644
+--- a/Sources/AssetKit/XCAssetCompiler.swift
++++ b/Sources/AssetKit/XCAssetCompiler.swift
+@@ -91,6 +91,9 @@ public struct XCAssetCompiler: Sendable {
+         for colorSet in loaded.colorSets {
+             renditions.append(contentsOf: try ColorRenderer.renditions(for: colorSet))
+         }
++        for dataSet in loaded.dataSets {
++            renditions.append(contentsOf: try DataRenderer.renditions(for: dataSet))
++        }
+ 
+         var appIconBundle: AppIconBundle?
+         if let appIcon = loaded.appIcon {

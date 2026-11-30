@@ -32,6 +32,7 @@ unsafe extern "C" {
     pub fn free(p: *mut c_void);
     pub fn sysconf(name: c_int) -> c_long;
     pub fn prctl(option: c_int, ...) -> c_int;
+    pub fn mallopt(param: c_int, value: c_int) -> c_int;
 }
 
 pub const PROT_READ: i32 = 1;
@@ -83,6 +84,7 @@ pub fn errno() -> i32 {
 }
 
 /// Linux aarch64 syscall numbers used directly.
+#[cfg(target_arch = "aarch64")]
 pub mod nr {
     pub const GETCWD: i64 = 17;
     pub const DUP: i64 = 23;
@@ -154,6 +156,136 @@ pub mod nr {
     pub const MEMFD_CREATE: i64 = 279;
     pub const SECCOMP: i64 = 277;
     pub const STATX: i64 = 291;
+    pub const STATFS: i64 = 43;
+    pub const FSTATFS: i64 = 44;
+    pub const EVENTFD2: i64 = 19;
+    pub const TIMER_CREATE: i64 = 107;
+    pub const TIMER_SETTIME: i64 = 110;
+}
+
+/// Linux x86-64 syscall numbers (same names; guest code runs under xjit).
+#[cfg(target_arch = "x86_64")]
+pub mod nr {
+    pub const GETCWD: i64 = 79;
+    pub const DUP: i64 = 32;
+    pub const DUP3: i64 = 292;
+    pub const FCNTL: i64 = 72;
+    pub const IOCTL: i64 = 16;
+    pub const MKDIRAT: i64 = 258;
+    pub const UNLINKAT: i64 = 263;
+    pub const SYMLINKAT: i64 = 266;
+    pub const RENAMEAT: i64 = 264;
+    pub const FTRUNCATE: i64 = 77;
+    pub const FACCESSAT: i64 = 269;
+    pub const CHDIR: i64 = 80;
+    pub const FCHDIR: i64 = 81;
+    pub const FCHMOD: i64 = 91;
+    pub const FCHMODAT: i64 = 268;
+    pub const OPENAT: i64 = 257;
+    pub const CLOSE: i64 = 3;
+    pub const PIPE2: i64 = 293;
+    pub const GETDENTS64: i64 = 217;
+    pub const LSEEK: i64 = 8;
+    pub const READ: i64 = 0;
+    pub const WRITE: i64 = 1;
+    pub const READV: i64 = 19;
+    pub const WRITEV: i64 = 20;
+    pub const PREAD64: i64 = 17;
+    pub const PWRITE64: i64 = 18;
+    pub const PPOLL: i64 = 271;
+    pub const READLINKAT: i64 = 267;
+    pub const NEWFSTATAT: i64 = 262;
+    pub const FSTAT: i64 = 5;
+    pub const FSYNC: i64 = 74;
+    pub const UTIMENSAT: i64 = 280;
+    pub const EXIT: i64 = 60;
+    pub const EXIT_GROUP: i64 = 231;
+    pub const FUTEX: i64 = 202;
+    pub const NANOSLEEP: i64 = 35;
+    pub const CLOCK_GETTIME: i64 = 228;
+    pub const KILL: i64 = 62;
+    pub const TGKILL: i64 = 234;
+    pub const UNAME: i64 = 63;
+    pub const GETRLIMIT: i64 = 97;
+    pub const GETTIMEOFDAY: i64 = 96;
+    pub const GETPID: i64 = 39;
+    pub const GETPPID: i64 = 110;
+    pub const GETUID: i64 = 102;
+    pub const GETEUID: i64 = 107;
+    pub const GETGID: i64 = 104;
+    pub const GETEGID: i64 = 108;
+    pub const GETTID: i64 = 186;
+    pub const SOCKET: i64 = 41;
+    pub const SOCKETPAIR: i64 = 53;
+    pub const BIND: i64 = 49;
+    pub const LISTEN: i64 = 50;
+    pub const ACCEPT: i64 = 43;
+    pub const CONNECT: i64 = 42;
+    pub const GETSOCKNAME: i64 = 51;
+    pub const GETPEERNAME: i64 = 52;
+    pub const SENDTO: i64 = 44;
+    pub const RECVFROM: i64 = 45;
+    pub const SETSOCKOPT: i64 = 54;
+    pub const GETSOCKOPT: i64 = 55;
+    pub const SHUTDOWN: i64 = 48;
+    pub const SENDMSG: i64 = 46;
+    pub const RECVMSG: i64 = 47;
+    pub const MMAP: i64 = 9;
+    pub const MPROTECT: i64 = 10;
+    pub const GETRANDOM: i64 = 318;
+    pub const MEMFD_CREATE: i64 = 319;
+    pub const SECCOMP: i64 = 317;
+    pub const STATX: i64 = 332;
+    pub const STATFS: i64 = 137;
+    pub const FSTATFS: i64 = 138;
+    pub const EVENTFD2: i64 = 290;
+    pub const TIMER_CREATE: i64 = 222;
+    pub const TIMER_SETTIME: i64 = 223;
+}
+
+/// Linux `open` flags that differ between aarch64 and x86-64.
+#[cfg(target_arch = "aarch64")]
+pub const O_NOFOLLOW: u64 = 0x8000;
+#[cfg(target_arch = "aarch64")]
+pub const O_DIRECTORY: u64 = 0x4000;
+#[cfg(target_arch = "x86_64")]
+pub const O_NOFOLLOW: u64 = 0x2_0000;
+#[cfg(target_arch = "x86_64")]
+pub const O_DIRECTORY: u64 = 0x1_0000;
+
+/// fstatat/fstat into the generic (aarch64) `struct stat` layout the rest of
+/// the personality reads, whatever the host's own layout is.
+pub fn stat_generic(n: i64, a: [u64; 6], out: &mut [u8; 128]) -> Result<u64, i32> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut a = a;
+        a[if n == nr::FSTAT { 1 } else { 2 }] = out.as_mut_ptr() as u64;
+        call(n, a)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // x86-64: dev, ino, nlink(u64), mode, uid, gid, pad, rdev, size,
+        // blksize(i64), blocks, atime, mtime, ctime (144 bytes)
+        let mut x = [0u8; 144];
+        let mut a = a;
+        a[if n == nr::FSTAT { 1 } else { 2 }] = x.as_mut_ptr() as u64;
+        let r = call(n, a)?;
+        let g = |o: usize, l: usize| x[o..o + l].to_vec();
+        out.fill(0);
+        let mut put = |o: usize, b: &[u8]| out[o..o + b.len()].copy_from_slice(b);
+        put(0, &g(0, 8)); // dev
+        put(8, &g(8, 8)); // ino
+        put(16, &g(24, 4)); // mode
+        put(20, &g(16, 4)); // nlink
+        put(24, &g(28, 4)); // uid
+        put(28, &g(32, 4)); // gid
+        put(32, &g(40, 8)); // rdev
+        put(48, &g(48, 8)); // size
+        put(56, &g(56, 4)); // blksize
+        put(64, &g(64, 8)); // blocks
+        put(72, &g(72, 48)); // atime, mtime, ctime
+        Ok(r)
+    }
 }
 
 /// # Safety
@@ -202,19 +334,38 @@ pub fn write_all(fd: i32, bytes: &[u8]) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 pub fn cntvct() -> u64 {
     let v: u64;
     unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) v) };
     v
 }
 
+#[cfg(target_arch = "aarch64")]
 pub fn cntfrq() -> u64 {
     let v: u64;
     unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v) };
     v
 }
 
+/// x86-64: the guest's generic timer is xjit's (24 MHz, CLOCK_MONOTONIC).
+#[cfg(target_arch = "x86_64")]
+pub fn cntvct() -> u64 {
+    crate::xjit::interp::counter()
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn cntfrq() -> u64 {
+    crate::xjit::interp::CNTFRQ
+}
+
+/// x86-64: translated code is invalidated through `trap::code_changed`; the
+/// host's instruction fetch is coherent.
+#[cfg(target_arch = "x86_64")]
+pub fn flush_icache(_start: u64, _len: u64) {}
+
 /// Make freshly written instructions visible to instruction fetch.
+#[cfg(target_arch = "aarch64")]
 pub fn flush_icache(start: u64, len: u64) {
     let ctr: u64;
     unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr) };

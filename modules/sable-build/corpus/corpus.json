@@ -8,6 +8,14 @@
   "license": "Xcode template output"
  },
  {
+  "name": "SwiftDataTemplate",
+  "kind": "Xcode SwiftUI template with SwiftData storage (@Model, @Query)",
+  "path": "SwiftDataTemplate",
+  "project": "SwiftDataTemplate.xcodeproj",
+  "scheme": "SwiftDataTemplate",
+  "license": "Xcode template output"
+ },
+ {
   "name": "UIKitTemplate",
   "kind": "Xcode UIKit storyboard template",
   "path": "UIKitTemplate",
@@ -17,7 +25,7 @@
  },
  {
   "name": "StoryboardShowcase",
-  "kind": "UIKit storyboards, xib, asset catalog (original)",
+  "kind": "UIKit storyboards, static table cells, storyboard references, xib, asset catalog (original)",
   "path": "StoryboardShowcase",
   "project": "StoryboardShowcase.xcodeproj",
   "scheme": "StoryboardShowcase",
@@ -39,6 +47,27 @@
     "args": [
      "-SableTab",
      "1"
+    ]
+   },
+   {
+    "name": "settings",
+    "args": [
+     "-SableTab",
+     "2"
+    ]
+   },
+   {
+    "name": "about",
+    "args": [
+     "-SableAbout",
+     "1"
+    ]
+   },
+   {
+    "name": "more",
+    "args": [
+     "-SableTab",
+     "3"
     ]
    }
   ]

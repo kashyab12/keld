@@ -14,10 +14,16 @@ docker exec sable cat /data/token     # for clients outside the container
 ## What it needs from the host
 
 - **No privileges.** It runs as uid 10001, works with `--cap-drop ALL` and
-  `--security-opt no-new-privileges`, and needs no devices, KVM or GPU. Guest
-  confinement is the engine's own seccomp filter, which an unprivileged process
-  installs for itself. The container runtime's default seccomp profile has to
-  allow `seccomp(2)`, as Docker's and containerd's defaults do.
+  `--security-opt no-new-privileges`, and needs no devices, KVM or GPU. Every
+  engine process confines itself without privileges: seccomp, Landlock and
+  mseal ([security.md](security.md)). The container runtime's default seccomp
+  profile has to allow `seccomp(2)` and `landlock_*`, as Docker's and
+  containerd's defaults do. Two layers need the host's help: a private
+  network namespace needs unprivileged user namespaces (Docker's default
+  profile and Ubuntu 24.04's AppArmor refuse them; without one, set
+  `SABLE_NETWORK=off` unless apps need the network), and resource limits need
+  a delegated cgroup named by `SABLE_CGROUP`. The launch log says which
+  layers applied.
 - **CPU architecture decides the engine.** Native on arm64, jit on x86_64. The
   real iOS runtime backend needs arm64.
 - **`/dev/shm`** for the frame rings: 4 slots of 1.3 MB per running app.

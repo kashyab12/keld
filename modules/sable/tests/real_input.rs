@@ -4,7 +4,8 @@
 //! pinch and buttons, checked against the app's own frames and logs.
 //!
 //! Needs Linux arm64 and files that never enter the repository (as
-//! tests/real_runtime.rs): SABLE_SIM_ROOT (RuntimeRoot), SABLE_SIM_AGENT (scripts/build-sim-agent.sh), SABLE_SIM_DEVICE_TYPE
+//! tests/real_runtime.rs): SABLE_SIM_ROOT (RuntimeRoot),
+//! SABLE_SIM_AGENT (scripts/build-sim-agent.sh), SABLE_SIM_DEVICE_TYPE
 //! (an iPhone .simdevicetype) and SABLE_SIM_APPS (scripts/build-sim-apps.sh
 //! output: SandboxDemo.app, InputLab.app). Skipped without them, unless
 //! SABLE_REQUIRE_SIM=1. Optional: SABLE_SIM_HOST_LIBS (the Mac's libsystem
@@ -21,6 +22,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_sable");
 
 struct Env {
     root: String,
+    /// Apple's host libraries, or None for Sable's own libsystem.
     host_libs: Option<String>,
     dyld_cache: Option<String>,
     agent: String,
@@ -208,14 +210,22 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         "POST",
         "/v1/runtimes/import",
         Some(
-            Json::obj()
-                .set("path", e.root.as_str())
-                .set("reference", true)
-                .set("host_libs", e.host_libs.as_deref())
-                .set("dyld_cache", e.dyld_cache.as_deref())
-                .set("agent", e.agent.as_str())
-                .set("device_type", e.device_type.as_str())
-                .set("accept_apple_license", true),
+            {
+                let o = Json::obj()
+                    .set("path", e.root.as_str())
+                    .set("reference", true);
+                let o = match &e.host_libs {
+                    Some(h) => o.set("host_libs", h.as_str()),
+                    None => o,
+                };
+                match &e.dyld_cache {
+                    Some(c) => o.set("dyld_cache", c.as_str()),
+                    None => o,
+                }
+            }
+            .set("agent", e.agent.as_str())
+            .set("device_type", e.device_type.as_str())
+            .set("accept_apple_license", true),
         ),
     );
     assert_eq!(rt.bool("ready"), Some(true), "{}", rt.pretty());

@@ -243,6 +243,8 @@ struct Compiler<'d> {
     storyboard: bool,
     named_colors: HashMap<String, &'d Element>,
     system_colors: HashMap<String, &'d Element>,
+    /// Labels a styled table cell uses as its textLabel or detailTextLabel.
+    cell_labels: HashSet<String>,
 }
 
 /// A reference across nibs: an IB object id, or a segue template.
@@ -258,6 +260,8 @@ struct Nib {
     upstream: Vec<(String, Ref)>,
     upstream_id: HashMap<Ref, Id>,
     top: Vec<Id>,
+    /// Top-level objects that follow the others (a static table's data source).
+    late_top: Vec<Id>,
     all: Vec<Id>,
     connections: Vec<Id>,
     kv: Vec<Id>,
@@ -284,6 +288,7 @@ impl Nib {
             upstream: Vec::new(),
             upstream_id: HashMap::new(),
             top: vec![files_owner, first_responder],
+            late_top: Vec::new(),
             all: vec![files_owner, first_responder],
             connections: Vec::new(),
             kv: Vec::new(),
@@ -375,6 +380,7 @@ impl Nib {
         let mut top: Vec<Id> = self.top[..2].to_vec();
         top.extend(&ups);
         top.extend(self.top[2..].iter().copied().filter(|t| !ups.contains(t)));
+        top.extend(&self.late_top);
         let mut all: Vec<Id> = self.all[..2].to_vec();
         all.extend(&ups);
         all.extend(self.all[2..].iter().copied().filter(|t| !ups.contains(t)));
@@ -421,8 +427,10 @@ fn collect_ids<'d>(e: &'d Element, out: &mut Vec<&'d Element>, stop_cells: bool,
     if e.attr("id").is_some() && is_object_element(e) {
         out.push(e);
     }
+    // A static table's cells live in the table's own nib, not in cell nibs.
+    let stop = stop_cells && !(e.name == "tableView" && e.attr("dataMode") == Some("static"));
     for c in &e.children {
-        collect_ids(c, out, stop_cells, false);
+        collect_ids(c, out, stop, false);
     }
 }
 
@@ -496,6 +504,22 @@ impl<'d> Compiler<'d> {
                 }
             }
         }
+        let mut cell_labels = HashSet::new();
+        doc.walk(&mut |x| {
+            if x.name == "tableViewCell" {
+                for k in ["textLabel", "detailTextLabel"] {
+                    if let Some(i) = x.attr(k) {
+                        cell_labels.insert(i.to_string());
+                    }
+                }
+            }
+            if x.name == "label"
+                && matches!(x.attr("key"), Some("textLabel" | "detailTextLabel"))
+                && let Some(i) = x.attr("id")
+            {
+                cell_labels.insert(i.to_string());
+            }
+        });
         Compiler {
             doc,
             by_id,
@@ -504,6 +528,7 @@ impl<'d> Compiler<'d> {
             storyboard,
             named_colors,
             system_colors,
+            cell_labels,
         }
     }
 
@@ -540,6 +565,9 @@ impl<'d> Compiler<'d> {
             && e.name != "viewLayoutGuide"
         {
             "UIClassSwapper"
+        } else if e.name == "label" && e.attr("id").is_some_and(|i| self.cell_labels.contains(i)) {
+            // A styled cell's own label, as UITableViewCell creates it.
+            "UITableViewLabel"
         } else {
             base
         };
@@ -919,6 +947,8 @@ impl<'d> Compiler<'d> {
         }
         if yes(e, "preservesSuperviewLayoutMargins") {
             nib.a.boolean(id, "UIViewPreservesSuperviewMargins", true);
+            // Every edge (top, left, bottom, right), as ibtool archives it.
+            nib.a.int(id, "UIViewPreservesSpecificSuperviewMargins", 15);
         }
         if no(e, "insetsLayoutMarginsFromSafeArea") {
             nib.a.int(id, "UIViewInsetsLayoutMarginsFromSafeArea", 0);
@@ -1156,14 +1186,15 @@ impl<'d> Compiler<'d> {
                 }
                 // Built-in labels and image view of styled cells.
                 let mut builtin = |key: &str, archive_key: &str| -> R<()> {
-                    let found = e
-                        .child("tableViewCellContentView")
-                        .and_then(|cv| cv.child("subviews"))
-                        .and_then(|s| s.children.iter().find(|c| c.attr("key") == Some(key)));
-                    match found
-                        .and_then(|f| f.attr("id"))
-                        .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
-                    {
+                    // Current Xcode names them on the cell (textLabel="id"); older
+                    // documents key the subview itself.
+                    let found = e.attr(key).or_else(|| {
+                        e.child("tableViewCellContentView")
+                            .and_then(|cv| cv.child("subviews"))
+                            .and_then(|s| s.children.iter().find(|c| c.attr("key") == Some(key)))
+                            .and_then(|f| f.attr("id"))
+                    });
+                    match found.and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()) {
                         Some(x) => nib.a.obj(id, archive_key, x),
                         None => nib.a.nil(id, archive_key),
                     }
@@ -1543,11 +1574,6 @@ impl<'d> Compiler<'d> {
     }
 
     fn table(&self, nib: &mut Nib, id: Id, e: &Element) -> R<()> {
-        if e.attr("dataMode") == Some("static") {
-            return Err(
-                "table views with static cells are not supported yet (use prototype cells)".into(),
-            );
-        }
         let style = match e.attr("style") {
             Some("grouped") => 1,
             Some("insetGrouped") => 2,
@@ -1593,6 +1619,9 @@ impl<'d> Compiler<'d> {
         nib.a.f64(id, "UIFillerRowHeight", 0.0);
         nib.a.f64(id, "UISectionHeaderTopPadding", -1.0);
         nib.a.boolean(id, "UIInsetsContentViewsToSafeArea", true);
+        if e.attr("dataMode") == Some("static") {
+            self.static_sections(nib, e)?;
+        }
         let cells: Vec<&Element> = e
             .child("prototypes")
             .map(|p| p.children_named("tableViewCell").collect())
@@ -1605,6 +1634,54 @@ impl<'d> Compiler<'d> {
             "UITableViewCellPrototypeNibExternalObjects",
         )?;
         nib.a.int(id, "UISeparatorInsetReference", 0);
+        Ok(())
+    }
+
+    /// Static cells, as ibtool archives them: a top-level `UITableViewDataSource`
+    /// holding sections of rows, each row its cell (archived in this nib), and the
+    /// controller's `staticDataSource` outlet pointing at it.
+    fn static_sections(&self, nib: &mut Nib, table: &Element) -> R<()> {
+        let mut sections = Vec::new();
+        for sec in table
+            .child("sections")
+            .into_iter()
+            .flat_map(|s| s.children_named("tableViewSection"))
+        {
+            let sid = nib.a.add("UITableViewSection");
+            for (attr, key) in [
+                ("headerTitle", "UITableSectionHeaderTitle"),
+                ("footerTitle", "UITableSectionFooterTitle"),
+            ] {
+                if let Some(t) = sec.attr(attr) {
+                    nib.a.str_key(sid, key, t);
+                }
+            }
+            let mut rows = Vec::new();
+            for cell in sec
+                .child("cells")
+                .into_iter()
+                .flat_map(|c| c.children_named("tableViewCell"))
+            {
+                let row = nib.a.add("UITableViewRow");
+                let cid = self.view(nib, cell)?;
+                nib.a.obj(row, "UITableRowCell", cid);
+                nib.a.f32(
+                    row,
+                    "UITableRowHeight",
+                    f(cell, "rowHeight").unwrap_or(-1.0),
+                );
+                rows.push(row);
+            }
+            let arr = nib.a.array("NSArray", &rows);
+            nib.a.obj(sid, "UITableSectionRows", arr);
+            sections.push(sid);
+        }
+        let ds = nib.a.add("UITableViewDataSource");
+        let arr = nib.a.array("NSArray", &sections);
+        nib.a.obj(ds, "UITableSections", arr);
+        nib.late_top.push(ds);
+        nib.all.push(ds);
+        nib.outlet("staticDataSource", nib.files_owner, ds);
         Ok(())
     }
 
@@ -2731,6 +2808,34 @@ impl<'d> Compiler<'d> {
         let mut info = Plist::dict()
             .set("UIStoryboardVersion", Plist::Int(1))
             .set("UIViewControllerIdentifiersToNibNames", map);
+        let mut refs = Plist::dict();
+        let mut any_ref = false;
+        for vc in vcs.iter().filter(|v| v.name == "viewControllerPlaceholder") {
+            let mut r = Plist::dict().set(
+                "UIReferencedStoryboardName",
+                Plist::Str(vc.attr("storyboardName").unwrap_or("").to_string()),
+            );
+            if let Some(i) = vc.attr("referencedIdentifier") {
+                r.insert(
+                    "UIReferencedControllerIdentifier",
+                    Plist::Str(i.to_string()),
+                );
+            }
+            if let Some(b) = vc.attr("bundleIdentifier") {
+                r.insert(
+                    "UIReferencedStoryboardBundleIdentifier",
+                    Plist::Str(b.to_string()),
+                );
+            }
+            refs.insert(&nib_name(vc), r);
+            any_ref = true;
+        }
+        if any_ref {
+            info.insert(
+                "UIViewControllerIdentifiersToExternalStoryboardReferences",
+                refs,
+            );
+        }
         if let Some(i) = initial
             && let Some(n) = names.get(i)
         {
@@ -2765,6 +2870,41 @@ impl<'d> Compiler<'d> {
         Ok((nib.finish(), view_nibs))
     }
 
+    /// A storyboard reference: UIKit swaps the placeholder for the controller it
+    /// names in another storyboard (Info.plist maps it there).
+    fn encode_reference(
+        &self,
+        nib: &mut Nib,
+        vc: &Element,
+        parent: Option<Id>,
+        names: &HashMap<String, String>,
+        sb_string: Id,
+    ) -> R<Id> {
+        if vc.attr("storyboardName").is_none() {
+            return Err("a storyboard reference without a storyboard name".into());
+        }
+        let proxy = nib.a.add("UIProxyObject");
+        nib.a.obj(proxy, "UIProxiedObjectIdentifier", sb_string);
+        nib.top.push(proxy);
+        nib.all.push(proxy);
+        let id = nib.a.add("UIStoryboardViewControllerPlaceholder");
+        let name = names
+            .get(vc.attr("id").unwrap_or(""))
+            .cloned()
+            .unwrap_or_default();
+        nib.a.str_key(id, "UIStoryboardIdentifier", &name);
+        match parent {
+            Some(p) => nib.a.obj(id, "UIParentViewController", p),
+            None => nib.top.push(id),
+        }
+        nib.all.push(id);
+        // Its tab bar item still belongs to the tab bar that shows it.
+        if let Some(tb) = vc.keyed("tabBarItem", "tabBarItem") {
+            self.tab_bar_item(nib, tb)?;
+        }
+        Ok(id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_vc(
         &self,
@@ -2776,6 +2916,9 @@ impl<'d> Compiler<'d> {
         view_nibs: &mut Vec<(String, Vec<u8>)>,
         sb_string: Id,
     ) -> R<Id> {
+        if vc.name == "viewControllerPlaceholder" {
+            return self.encode_reference(nib, vc, parent, names, sb_string);
+        }
         let base = controller_class(vc)
             .ok_or_else(|| format!("<{}> is not a supported view controller", vc.name))?;
         if matches!(
@@ -3213,6 +3356,7 @@ impl<'d> Compiler<'d> {
                 let up = vn.resolve(&Ref::Segue(sid.clone()));
                 match (s.attr("kind"), trigger.name.as_str()) {
                     (Some("embed"), _) => vn.outlet("containerView", up, tid),
+                    (_, "tableViewCell") => vn.outlet("selectionSegueTemplate", tid, up),
                     (_, "barButtonItem") => vn.event("perform:", tid, up, None),
                     (_, n) if lookup(GESTURES, n).is_some() => vn.event("perform:", tid, up, None),
                     _ => vn.event("perform:", tid, up, Some(64)),

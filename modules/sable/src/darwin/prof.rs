@@ -70,7 +70,7 @@ pub fn arm_thread() {
     // CLOCK_THREAD_CPUTIME_ID
     let r = unsafe {
         sys::raw(
-            107,
+            sys::nr::TIMER_CREATE,
             [3, ev.as_ptr() as u64, &mut id as *mut i32 as u64, 0, 0, 0],
         )
     };
@@ -78,7 +78,12 @@ pub fn arm_thread() {
         return;
     }
     let spec = [0i64, 1_000_000, 0, 1_000_000];
-    unsafe { sys::raw(110, [id as u64, 0, spec.as_ptr() as u64, 0, 0, 0]) };
+    unsafe {
+        sys::raw(
+            sys::nr::TIMER_SETTIME,
+            [id as u64, 0, spec.as_ptr() as u64, 0, 0, 0],
+        )
+    };
 }
 
 pub fn elapsed_ms() -> f64 {
