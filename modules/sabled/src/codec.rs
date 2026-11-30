@@ -399,7 +399,7 @@ pub fn downscale_bgra(bgra: &[u8], width: usize, height: usize, factor: usize) -
             let mut acc = [0u32; 4];
             for dy in 0..factor {
                 let at = ((y * factor + dy) * width + x * factor) * 4;
-                for px in bgra[at..at + factor * 4].chunks_exact(4) {
+                for px in bgra[at..at + factor * 4].as_chunks::<4>().0 {
                     for c in 0..4 {
                         acc[c] += px[c] as u32;
                     }

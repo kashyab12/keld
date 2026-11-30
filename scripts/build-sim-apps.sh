@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build the milestone-2 apps for the iOS Simulator (arm64) into $1 (default:
-# a temp dir): UIKitTemplate (Xcode's iOS App template, UIKit + storyboards,
+# a temp dir): InputLab (an original single-screen input test app),
+# UIKitTemplate (Xcode's iOS App template, UIKit + storyboards,
 # from modules/sable/fixtures/sim/apps/UIKitTemplate) and SandboxDemo (the
 # SwiftUI demo from Verbiflow/iphone-sandbox, fetched with gh, not vendored).
 # The built apps stay on this Mac.
@@ -22,6 +23,13 @@ for sb in Main LaunchScreen; do
 done
 cp "$S/Info.plist" "$A/Info.plist"
 codesign -s - -f "$A" >/dev/null
+
+L=$OUT/InputLab.app
+rm -rf "$L"; mkdir -p "$L"
+xcrun --sdk iphonesimulator swiftc -target $T -sdk "$SDK" -O -parse-as-library -module-name InputLab \
+  modules/sable/fixtures/sim/apps/InputLab/InputLab.swift -o "$L/InputLab"
+cp modules/sable/fixtures/sim/apps/InputLab/Info.plist "$L/Info.plist"
+codesign -s - -f "$L" >/dev/null
 
 D=$OUT/SandboxDemo.app
 rm -rf "$D"; mkdir -p "$D"

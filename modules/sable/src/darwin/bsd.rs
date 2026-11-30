@@ -507,7 +507,8 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             ok(0)
         }
         534 => ok(super::commpage::memsize() / 2),
-        220 | 228 | 461 | 476 | 427 | 499 | 535 | 494 | 483 | 545 => Ret::Err(45),
+        499 => work_interval_ctl(a),
+        220 | 228 | 461 | 476 | 427 | 535 | 494 | 483 | 545 => Ret::Err(45),
         234 | 235 => Ret::Err(93),
         236..=239 => Ret::Err(45),
         240 | 241 => ok(0),
@@ -526,7 +527,34 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         97 | 98 | 104 | 105 | 106 | 30 | 31 | 32 | 133 | 29 | 118 | 134 | 135 | 27 | 28 | 409
         | 413 | 403 | 404 | 401 | 402 => super::socket::call(n, a),
         286 => Ret::Err(3), // gettid: no per-thread credentials assumed (ESRCH), as on a stock kernel
-        186 => Ret::Err(45), // thread_selfcounts: no per-thread PMC counters
+        186 => {
+            // thread_selfcounts(type, buf, nbytes). There are no PMCs, so the
+            // counters are derived from the thread's CPU time: 1 THSC_CPI
+            // {instructions, cycles}; 2 adds user and system time (mach
+            // ticks); 3 adds energy (nJ, 0). Returning ENOTSUP here made a
+            // UIKit update loop that waits for the counters to advance spin
+            // forever (SwiftUI tab switches never completed).
+            let ns = super::sys::now_ns(3); // CLOCK_THREAD_CPUTIME_ID
+            let cycles = ns.saturating_mul(3);
+            let ticks = ns.saturating_mul(super::sys::cntfrq()) / 1_000_000_000;
+            let words: &[u64] = match a[0] {
+                1 => &[cycles, cycles],
+                2 => &[cycles, cycles, ticks, 0],
+                3 => &[cycles, cycles, ticks, 0, 0],
+                _ => return Ret::Err(22),
+            };
+            let len = (a[2] as usize).min(words.len() * 8);
+            if len < 16 {
+                return Ret::Err(22);
+            }
+            let bytes: Vec<u8> = words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .take(len)
+                .collect();
+            super::wr_bytes(a[1], &bytes);
+            Ret::Ok(0)
+        }
         _ => {
             super::unimplemented("bsd", n as i64, super::names::bsd(n), frame);
             return Ret::Err(78);
@@ -1097,4 +1125,40 @@ fn sysctl(a: &[u64; 8]) -> Ret {
     }
     super::log(&format!("sysctl: unknown mib {mib:?}"));
     Ret::Err(2)
+}
+
+/// work_interval_ctl(operation, id, arg, len). Work intervals are scheduler
+/// hints (CLPC); without them UIKit throws "Failed to create work interval"
+/// when a scroll view starts dragging. Creation hands back an id (and, for
+/// joinable intervals, a port); every other operation is accepted.
+fn work_interval_ctl(a: &[u64; 8]) -> Ret {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    const CREATE: u64 = 1;
+    const CREATE2: u64 = 5;
+    match a[0] {
+        CREATE => {
+            if a[2] == 0 || a[3] < 8 {
+                return Ret::Err(22);
+            }
+            super::wr64(a[2], NEXT.fetch_add(1, Ordering::Relaxed));
+            Ret::Ok(0)
+        }
+        CREATE2 => {
+            // struct work_interval_create_params { u64 id; u32 port; u32 create_flags; }
+            if a[2] == 0 || a[3] < 16 {
+                return Ret::Err(22);
+            }
+            let flags = super::rd32(a[2] + 12);
+            let port = if flags & 0x1 != 0 {
+                super::mach::new_port(super::mach::Kind::Receive)
+            } else {
+                0
+            };
+            super::wr64(a[2], NEXT.fetch_add(1, Ordering::Relaxed));
+            super::wr32(a[2] + 8, port);
+            Ret::Ok(0)
+        }
+        _ => Ret::Ok(0),
+    }
 }
