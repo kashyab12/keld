@@ -31,7 +31,15 @@ pub unsafe extern "C" fn xjit_helper(st: *mut State, word: u32, pc: u64) -> u32 
     // SAFETY: translated code passes its own state pointer.
     let st = unsafe { &mut *st };
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    super::mxcsr_fold(st);
+    {
+        super::mxcsr_fold(st);
+        if super::HELPER_STATS.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut m = super::HELPER_COUNTS.lock().unwrap();
+            *m.get_or_insert_with(Default::default)
+                .entry(word & 0xffe0_fc00)
+                .or_insert(0) += 1;
+        }
+    }
     let r = exec(st, word, pc);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     super::mxcsr_enter(st);
@@ -891,7 +899,13 @@ fn system(st: &mut State, w: u32) -> R<()> {
         match reg {
             0x5a10 => st.set_nzcv(v & 0xf000_0000),
             0x5a20 => st.fpcr = v & 0x07ff_9f00,
-            0x5a21 => st.fpsr = v & 0xf800_009f,
+            0x5a21 => {
+                st.fpsr = v & 0xf800_009f;
+                // MXCSR holds flags native FP code raised since the last
+                // clear; they were folded into the old FPSR and must go.
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                super::mxcsr_clear_flags();
+            }
             0x5e82 => st.tpidr = v,
             0x5a15..=0x5a17 => {}
             _ => return Err(Undefined),

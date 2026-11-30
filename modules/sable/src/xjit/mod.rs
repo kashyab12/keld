@@ -226,8 +226,29 @@ mod runtime {
         };
         let fz = if st.fpcr & (1 << 24) != 0 { 0x8040 } else { 0 };
         let v: u32 = 0x1f80 | rc << 13 | fz;
-        // SAFETY: LDMXCSR of a valid control word (reserved bits zero).
-        unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &v, options(nostack, readonly)) };
+        let mut cur: u32 = 0;
+        // SAFETY: STMXCSR into a local; LDMXCSR of a valid control word only
+        // when it differs (LDMXCSR is slow).
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &mut cur, options(nostack));
+            // Exception flags stay set (sticky, folded into FPSR by
+            // mxcsr_fold); only the control bits are compared.
+            if cur & !0x3f != v {
+                let keep = v | (cur & 0x3f);
+                std::arch::asm!("ldmxcsr [{}]", in(reg) &keep, options(nostack, readonly));
+            }
+        }
+    }
+
+    /// Clear MXCSR exception flags (guest wrote FPSR, or a run starts).
+    pub(crate) fn mxcsr_clear_flags() {
+        let mut cur: u32 = 0;
+        // SAFETY: read-modify-write of MXCSR with only the sticky flags cleared.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &mut cur, options(nostack));
+            let v = cur & !0x3f;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &v, options(nostack, readonly));
+        }
     }
 
     /// Fold the MXCSR exception flags native FP code raised into FPSR
@@ -246,6 +267,21 @@ mod runtime {
             }
         }
         st.fpsr |= a;
+    }
+
+    /// Diagnostic (SABLE_XJIT_HELPER_STATS=1): helper calls per encoding.
+    pub(crate) static HELPER_STATS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    pub(crate) static HELPER_COUNTS: std::sync::Mutex<Option<HashMap<u32, u64>>> =
+        std::sync::Mutex::new(None);
+    pub fn helper_report() {
+        if let Some(m) = HELPER_COUNTS.lock().unwrap().as_ref() {
+            let mut v: Vec<_> = m.iter().collect();
+            v.sort_by_key(|(_, c)| std::cmp::Reverse(**c));
+            for (w, c) in v.iter().take(30) {
+                eprintln!("xjit helper {w:#010x} {c}");
+            }
+        }
     }
 
     /// Anonymous RW mapping; returns the address or u64::MAX on failure.
@@ -561,6 +597,7 @@ mod runtime {
         }
 
         fn run_inner(&self, state: &mut State) -> Result<Exit, String> {
+            mxcsr_clear_flags();
             let mut code = {
                 let mut inner = self.inner.lock().unwrap();
                 let at = self.block(&mut inner, state.pc, state.mem_base)?;

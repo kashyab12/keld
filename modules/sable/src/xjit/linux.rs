@@ -181,6 +181,10 @@ fn initial_stack(args: &[String], l: &Loaded) -> Result<u64, String> {
 pub fn run(path: &str, args: &[String]) -> Result<i32, String> {
     let elf = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let l = load(&elf)?;
+    super::HELPER_STATS.store(
+        std::env::var_os("SABLE_XJIT_HELPER_STATS").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let jit = Jit::new(Options {
         identity: true,
         ..Options::from_env()
@@ -344,6 +348,7 @@ fn syscall_dispatch(
                         s.blocks, s.guest_instructions, s.code_bytes, s.exits
                     );
                 }
+                super::helper_report();
                 std::process::exit(code & 0xff);
             }
             if let Some(addr) = clear_tid.take()

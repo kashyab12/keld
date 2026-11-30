@@ -153,6 +153,35 @@ impl Tr<'_> {
         if w & 0x9f20_0400 == 0x0e20_0400 {
             return self.three_same(w);
         }
+        if w & 0xdfc0_fc00 == 0x5f40_0400 || w & 0xdfc0_fc00 == 0x5f40_5400 {
+            // Scalar SSHR/USHR #imm and SHL #imm on D
+            let d = w & 31;
+            let n = (w >> 5) & 31;
+            let immhb = (w >> 16) & 0x7f;
+            let u = w & (1 << 29) != 0;
+            let left = (w >> 12) & 0xf == 5;
+            if left && u {
+                return false; // SLI
+            }
+            self.a.mov_rm(true, RAX, vreg(n));
+            if left {
+                self.a.shift_ri(Shift::Shl, true, RAX, (immhb - 64) as u8);
+            } else {
+                let sh = 128 - immhb;
+                if sh == 64 {
+                    if u {
+                        self.a.mov_ri(RAX, 0);
+                    } else {
+                        self.a.shift_ri(Shift::Sar, true, RAX, 63);
+                    }
+                } else {
+                    self.a
+                        .shift_ri(if u { Shift::Shr } else { Shift::Sar }, true, RAX, sh as u8);
+                }
+            }
+            self.store_low64(d, RAX);
+            return true;
+        }
         false
     }
 
@@ -347,6 +376,39 @@ impl Tr<'_> {
         }
         if size == 3 && !q {
             return false;
+        }
+        if matches!(opc, 1 | 5) && size < 2 {
+            // SQADD/UQADD/SQSUB/UQSUB .8b/.16b/.4h/.8h with FPSR.QC
+            let (sat, wrap): (u8, u8) = match (opc, u, size) {
+                (1, false, 0) => (0xec, 0xfc),
+                (1, false, _) => (0xed, 0xfd),
+                (1, true, 0) => (0xdc, 0xfc),
+                (1, true, _) => (0xdd, 0xfd),
+                (5, false, 0) => (0xe8, 0xf8),
+                (5, false, _) => (0xe9, 0xf9),
+                (5, true, 0) => (0xd8, 0xf8),
+                (_, _, _) => (0xd9, 0xf9),
+            };
+            if q {
+                self.vload(X0, n);
+                self.vload(X1, m);
+            } else {
+                self.a.movq_load(X0, vreg(n));
+                self.a.movq_load(X1, vreg(m));
+            }
+            self.a.sse(P66, &[0x6f], X2, Rm::Reg(X0)); // X2 = n
+            self.a.sse(P66, &[sat], X0, Rm::Reg(X1));
+            self.a.sse(P66, &[wrap], X2, Rm::Reg(X1));
+            self.a.sse(P66, &[0x74], X2, Rm::Reg(X0)); // PCMPEQB
+            self.a.sse(P66, &[0xd7], RAX, Rm::Reg(X2)); // PMOVMSKB
+            self.a.alu_ri(Alu::Cmp, false, RAX, 0xffff);
+            let same = self.a.jcc8(cc::E);
+            self.a.mov_ri(RAX, 1 << 27);
+            self.a.alu_mr(Alu::Or, true, Mem::base(RBP, OFF_FPSR), RAX);
+            let here = self.a.len();
+            self.a.patch8(same, here);
+            self.vstore(d, X0, q);
+            return true;
         }
         let opcode: &[u8] = match (opc, u, size) {
             (16, false, 0) => &[0xfc],

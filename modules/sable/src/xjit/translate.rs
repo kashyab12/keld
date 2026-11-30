@@ -1,7 +1,8 @@
 //! Block translation: A64 words -> x86-64 code for one basic block.
 use super::{
-    OFF_EXCL_ADDR, OFF_EXCL_SIZE, OFF_EXCL_VAL, OFF_EXIT_INFO, OFF_FLAGS, OFF_IBTC, OFF_MEM_BASE,
-    OFF_PC, OFF_REMAINING, OFF_SP, OFF_TPIDR, OFF_TPIDRRO, OFF_V, Options, State, interp, reason,
+    OFF_EXCL_ADDR, OFF_EXCL_SIZE, OFF_EXCL_VAL, OFF_EXIT_INFO, OFF_FLAGS, OFF_FPCR, OFF_FPSR,
+    OFF_IBTC, OFF_MEM_BASE, OFF_PC, OFF_REMAINING, OFF_SP, OFF_TPIDR, OFF_TPIDRRO, OFF_V, Options,
+    State, interp, reason,
     x86::{self, Alu, Asm, Mem, RAX, RBP, RCX, RDX, RSP, Rm, Shift, cc},
 };
 
@@ -1238,7 +1239,25 @@ impl Tr<'_> {
                 self.put(RAX, rd, false, false);
             }
             (1, true) => self.rev16_fix(rn, rd),
-            (0, _) => self.helper(), // RBIT
+            (0, _) => {
+                // RBIT: byte swap, then swap nibbles, bit pairs and bits.
+                self.get(RAX, rn, false, sf);
+                self.a.bswap(sf, RAX);
+                for (shift, mask) in [
+                    (4u8, 0x0f0f_0f0f_0f0f_0f0fu64),
+                    (2, 0x3333_3333_3333_3333),
+                    (1, 0x5555_5555_5555_5555),
+                ] {
+                    self.a.mov_ri(RDX, mask);
+                    self.a.mov_rr(sf, RCX, RAX);
+                    self.a.shift_ri(Shift::Shr, sf, RCX, shift);
+                    self.a.alu_rr(Alu::And, sf, RCX, RDX);
+                    self.a.alu_rr(Alu::And, sf, RAX, RDX);
+                    self.a.shift_ri(Shift::Shl, sf, RAX, shift);
+                    self.a.alu_rr(Alu::Or, sf, RAX, RCX);
+                }
+                self.put(RAX, rd, false, sf);
+            }
             (2, false) | (3, true) => {
                 // REV (32 or 64)
                 self.get(RAX, rn, false, sf);
@@ -1497,6 +1516,13 @@ impl Tr<'_> {
         }
         if w & 0xffff_f0ff == 0xd503_30df || w & 0xffff_f0ff == 0xd503_30ff {
             // ISB, SB
+            self.flags_live = live;
+            return false;
+        }
+        if w & 0xffff_ffe0 == 0xd53b_4400 {
+            // MRS Xt, FPCR
+            self.a.mov_rm(true, RAX, Mem::base(RBP, OFF_FPCR));
+            self.put(RAX, (w & 31) as u8, false, true);
             self.flags_live = live;
             return false;
         }
