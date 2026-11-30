@@ -63,7 +63,7 @@ def report(lab, target, st, res, extra=None):
     day = now.strftime('%Y-%m-%d')
     out = lab.ROOT / 'evidence' / 'lab'
     out.mkdir(parents=True, exist_ok=True)
-    base = out / f'{day}-{target}'
+    base = out / f'{day}-{target}-{st.get("type")}'
     meta = {'target': target, 'instance_type': st.get('type'), 'usd_per_hour': st.get('usd_per_hour'), 'region': lab.REGION,
             'commit': st.get('synced', {}).get('sha'), 'measured_at': now.isoformat(timespec='seconds')}
     base.with_suffix('.json').write_text(json.dumps({'meta': meta, **({'extra': extra} if extra else {}), 'result': res}, indent=1) + '\n')

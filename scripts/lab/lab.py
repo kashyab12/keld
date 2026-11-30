@@ -50,6 +50,8 @@ MACHO = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xfe\x
 TARGETS = {
     'graviton': {'arch': 'arm64', 'type': 'c8g.4xlarge', 'volume': 'data-arm64'},
     'x86': {'arch': 'x86_64', 'type': 'c7i.4xlarge', 'volume': 'data-x86_64'},
+    # a second arm64 box (bare metal: KVM for microVM experiments), its volume restored from data-arm64's snapshot
+    'metal': {'arch': 'arm64', 'type': 'c8g.metal-48xl', 'volume': 'data-arm64-b', 'snapshot_from': 'data-arm64'},
 }
 # Mac types in order of preference. The person accepted about $16-37/day;
 # mac-m4pro ($47/day), m4max and m3ultra are above that and are not tried.
@@ -59,7 +61,7 @@ DATA_GIB = 150
 
 # On-demand $/hour (us-east-2 Linux; Mac: dedicated host, 24 h minimum). `lab status`
 # prints these; refresh from the Pricing API with `lab prices`.
-PRICE = {'c8g.4xlarge': 0.638, 'c8g.8xlarge': 1.276, 'c8g.16xlarge': 2.552, 'c8g.24xlarge': 3.829, 'c8g.48xlarge': 7.657,
+PRICE = {'c8g.metal-24xl': 3.829, 'c8g.metal-48xl': 7.657, 'c8g.4xlarge': 0.638, 'c8g.8xlarge': 1.276, 'c8g.16xlarge': 2.552, 'c8g.24xlarge': 3.829, 'c8g.48xlarge': 7.657,
          'c7i.4xlarge': 0.714, 'c7i.8xlarge': 1.428, 'c7i.16xlarge': 2.856, 'c7i.24xlarge': 4.284,
          'mac2-m2pro.metal': 1.56, 'mac-m4.metal': 1.23, 'mac2-m2.metal': 0.878, 'mac2.metal': 0.65, 'mac-m4pro.metal': 1.97}
 
@@ -208,8 +210,10 @@ def data_volume(target):
     vols = [v for v in vols if v['State'] in ('available', 'in-use', 'creating')]
     if vols:
         return vols[0]
-    snaps = aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
-                'Name=tag:KeldLab,Values=' + role, 'Name=status,Values=completed')['Snapshots']
+    snaps = []
+    for r in [role] + ([TARGETS[target]['snapshot_from']] if TARGETS[target].get('snapshot_from') else []):
+        snaps = snaps or aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
+                             'Name=tag:KeldLab,Values=' + r, 'Name=status,Values=completed')['Snapshots']
     args = ['ec2', 'create-volume', '--availability-zone', AZ, '--volume-type', 'gp3', '--iops', '6000', '--throughput', '500',
             '--encrypted', '--tag-specifications', tagspec(['volume'], role)]
     if snaps:
@@ -271,7 +275,7 @@ def up_linux(target, o):
         cur = aws('ec2', 'describe-instances', '--instance-ids', inst['InstanceId'])['Reservations'][0]['Instances'][0]
         st['address'] = cur['PublicIpAddress']
         save(target, st)
-        wait_ssh(st, 10, 'test -f /run/lab-ready')
+        wait_ssh(st, 30 if 'metal' in itype else 10, 'test -f /run/lab-ready')
         serial = vol['VolumeId'].replace('-', '')
         remote(st, f"""set -e
 dev=/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial}
@@ -532,17 +536,17 @@ def main():
     p = argparse.ArgumentParser(prog='lab', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='op', required=True)
     u = sub.add_parser('up')
-    u.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    u.add_argument('target', choices=['graviton', 'x86', 'metal', 'mac'])
     u.add_argument('--type')
     u.add_argument('--hours', type=float, default=3)
     u.add_argument('--retries', type=int, default=6, help='Mac capacity rounds, 5 minutes apart')
     s = sub.add_parser('sync')
-    s.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    s.add_argument('target', choices=['graviton', 'x86', 'metal', 'mac'])
     s.add_argument('--ref', default='main')
     s.add_argument('--apple', action='store_true')
     s.add_argument('--force', action='store_true')
     b = sub.add_parser('bar')
-    b.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    b.add_argument('target', choices=['graviton', 'x86', 'metal', 'mac'])
     b.add_argument('--n', default='1,4,16,32,64')
     b.add_argument('--quick', action='store_true')
     b.add_argument('--ref', default='main', help='mac: the commit built in the VM')
@@ -552,14 +556,14 @@ def main():
     v.add_argument('--cells', type=int, default=12)
     v.add_argument('--seconds', type=int, default=20)
     x = sub.add_parser('ssh')
-    x.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    x.add_argument('target', choices=['graviton', 'x86', 'metal', 'mac'])
     x.add_argument('cmd', nargs=argparse.REMAINDER)
     d = sub.add_parser('down')
-    d.add_argument('target', choices=['graviton', 'x86', 'mac', 'all'])
+    d.add_argument('target', choices=['graviton', 'x86', 'metal', 'mac', 'all'])
     d.add_argument('--release-mac-host', action='store_true', help='only when the person or the Apex says so')
     sub.add_parser('status')
     sn = sub.add_parser('snapshot')
-    sn.add_argument('target', choices=['graviton', 'x86'])
+    sn.add_argument('target', choices=['graviton', 'x86', 'metal'])
     ap_ = sub.add_parser('apps')
     ap_.add_argument('--ref', default='main')
     o = p.parse_args()
@@ -577,7 +581,7 @@ def main():
     elif o.op == 'snapshot':
         print(snapshot(o.target)[0])
     elif o.op == 'down':
-        for t in (['graviton', 'x86'] if o.target == 'all' else [o.target]):
+        for t in (['graviton', 'x86', 'metal'] if o.target == 'all' else [o.target]):
             if t == 'mac':
                 down_mac(o)
             else:
