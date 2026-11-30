@@ -43,11 +43,14 @@ References: [docs/api.md](docs/api.md) (HTTP routes, MCP tools, errors),
 
 ## Working on Sable
 
+- Read [docs/cli.md](docs/cli.md) before adding a command, MCP tool, route or
+  Apple import. It covers the one `sable` binary, the extension crates and the
+  shared `$SABLE_HOME/apple` store.
 - Engine: `modules/sable` (loader, interpreter, jit/native backends, Darwin
   personality in `src/darwin`). Product layer: `modules/sabled` (daemon, API,
   MCP, CLI). It drives the engine only through its process interface:
   `sable run` with the frame ring and input FIFO, and `sable sim`.
-- Neither crate has external dependencies. Keep it that way. The product layer
+- The workspace has no external dependencies. Keep it that way. The product layer
   carries its own small HTTP, JSON, plist, zip, PNG, JPEG and WebSocket code.
 - Never commit Apple files: SDK-built binaries stay in ignored `artifacts/`,
   and runtimes stay on the user's machine.

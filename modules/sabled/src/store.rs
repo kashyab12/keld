@@ -4,7 +4,7 @@
 //!   sabled.json            address and pid of the running daemon
 //!   token                  bearer token when the daemon listens beyond loopback
 //!   sabled.log             daemon log when the CLI starts it in the background
-//!   runtimes/<id>/         imported Apple runtimes (never shipped by Sable)
+//!   apple/                 imported Apple runtimes and SDKs (never shipped by Sable; see apple.rs)
 //!   devices/<id>/          device.json, apps/<bundle-id>.app, data/, logs/, run/
 use crate::json::Json;
 use std::path::{Path, PathBuf};
@@ -29,8 +29,9 @@ impl Paths {
             });
         Paths { home }
     }
+    /// Imported iOS runtimes: see [`crate::apple`] for the shared store.
     pub fn runtimes(&self) -> PathBuf {
-        self.home.join("runtimes")
+        crate::apple::runtimes_dir(self)
     }
     pub fn devices(&self) -> PathBuf {
         self.home.join("devices")
@@ -48,7 +49,12 @@ impl Paths {
         self.home.join("sabled.log")
     }
     pub fn ensure(&self) -> Result<(), String> {
-        for d in [self.home.clone(), self.runtimes(), self.devices()] {
+        for d in [
+            self.home.clone(),
+            self.runtimes(),
+            crate::apple::sdks_dir(self),
+            self.devices(),
+        ] {
             std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         Ok(())

@@ -1304,11 +1304,14 @@ fn route(
                 )),
             }
         }
-        _ => Err(ApiError::new(
-            404,
-            "not_found",
-            format!("no route {m} {}", req.path),
-        )),
+        _ => match crate::ext::all().iter().find_map(|e| e.route(d, req)) {
+            Some(reply) => reply.map(Some),
+            None => Err(ApiError::new(
+                404,
+                "not_found",
+                format!("no route {m} {}", req.path),
+            )),
+        },
     }
 }
 

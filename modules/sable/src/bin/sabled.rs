@@ -1,5 +1,9 @@
 //! `sabled`: the Sable device daemon. Same as `sable daemon`.
+#[path = "../extensions.rs"]
+mod extensions;
+
 fn main() {
+    sabled::ext::register(extensions::all());
     let mut args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(

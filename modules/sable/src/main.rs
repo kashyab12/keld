@@ -5,11 +5,14 @@ use sable::{
 };
 use std::{io::Write, time::Instant};
 
+mod extensions;
+
 fn main() {
     // Device, app, daemon and agent commands live in the product layer
     // (modules/sabled); engine commands (inspect, run FILE ENGINE, bench, sim)
     // stay here unchanged.
     let all: Vec<String> = std::env::args().collect();
+    sabled::ext::register(extensions::all());
     if sabled::cli::is_product(&all) {
         std::process::exit(sabled::cli::dispatch(&all));
     }
