@@ -91,6 +91,7 @@ Environment:
 |---|---|
 | `SABLE_SIM_HOST_LIBS` | use the `libsystem_{kernel,platform,pthread}.dylib` in this directory instead of Sable's own, e.g. copies of a Mac's `/usr/lib/system` to compare ([libsystem.md](libsystem.md)) |
 | `SABLE_SIM_DYLD_CACHE` | the runtime's dyld shared cache directory, for runtimes that ship none (iOS 26 and earlier): the one CoreSimulator built on the Mac ("Runtime versions") |
+| `SABLE_SIM_CACHE_OVERRIDDEN` | `1`: leave dyld's `dyld_shared_cache_some_image_overridden` answer alone (by default Sable makes it 0, so Swift and ObjC use the cache's tables; darwin/cacheopt.rs) |
 | `SABLE_SIM_CACHE` | writable directory for the TPIDRRO rewrite index and the prefetch lists. `sable runtime import` fills the index (`sable sim --index-patches DIR CACHE_FILE...`); without it the first launch scans the 2 GB cache text once and later launches reuse the list |
 | `SABLE_SIM_HOME` | the simulated device's home (`HOME`, `CFFIXED_USER_HOME`, `TMPDIR`); default `/tmp/sable-sim-home` |
 | `SIMCTL_CHILD_X=v` | passes `X=v` to the guest, as `simctl spawn` does |
@@ -1045,6 +1046,21 @@ phones at 60 fps (48 with the direct entry) and a c8g.16xlarge 128 (both
 entries), every phone up, at 39–40 MB USS each. The bigger box holds fewer
 phones per vCPU and is not CPU-bound at its limit (about 30% of its time in
 the kernel); details in the evidence file.
+
+Later on the same day
+([evidence/lab/2026-11-30-zygote-launch-density-4xlarge.md](../evidence/lab/2026-11-30-zygote-launch-density-4xlarge.md)):
+
+- **Swift's conformance scan.** dyld_sim reported the shared cache as
+  overridden, because Sable's own libsystem images take paths the iOS 27
+  cache lists. libswiftCore then scanned all 118,699 cache conformance
+  records on every lookup it had not cached. Sable now makes
+  `dyld_shared_cache_some_image_overridden` answer 0 before the
+  initializers (darwin/cacheopt.rs): a warm SandboxDemo fork takes 0.222 s,
+  down from 0.260 s.
+- **Frame copies.** Writing frames into the /dev/shm ring with pwrite was
+  15.5% of a busy host's CPU. The ring is now mapped and copied into, with 2
+  slots instead of 4. A c8g.4xlarge holds 52 animating SandboxDemo phones
+  at 60 fps (48 before), with tap→frame p99 27 ms at N=48.
 
 Against the bar: warm launch is met (0.091 s and 0.261 s forked; 0.271 s for
 SandboxDemo through MCP with its screenshot, 0.250 s with the direct entry).
