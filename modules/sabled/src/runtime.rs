@@ -4,9 +4,11 @@
 //! libSystem providers (the FirstFrame UI profile). It runs on every host.
 //!
 //! An `ios-simulator` runtime is Apple's iOS Simulator runtime (dyld_sim and the
-//! simulator shared cache) plus three macOS host libraries. Sable never ships
-//! these: `sable runtime import` copies them from files the user already has
-//! into `$SABLE_HOME/runtimes/<id>` (or records where they are, `--reference`).
+//! simulator shared cache). Sable never ships it: `sable runtime import` copies
+//! it from files the user already has into `$SABLE_HOME/runtimes/<id>` (or
+//! records where it is, `--reference`). The three host libraries a simulator
+//! process loads from macOS are Sable's own (docs/libsystem.md); `--host-libs
+//! DIR` makes a runtime use other copies instead, for comparisons.
 use crate::error::ApiError;
 use crate::json::Json;
 use crate::store::{self, PROFILE_RUNTIME, Paths};
@@ -20,10 +22,60 @@ pub const HOST_LIBS: [&str; 3] = [
     "libsystem_pthread.dylib",
 ];
 
+const CACHE_FILE: &str = "dyld_sim_shared_cache_arm64";
+const SHIPPED_CACHE: &str = "System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64";
+const CORESIM_CACHES: &str = "/Library/Developer/CoreSimulator/Caches/dyld";
+
+/// iOS 26 and earlier runtimes ship no dyld shared cache: CoreSimulator builds
+/// one on the Mac when a device first boots, at
+/// `/Library/Developer/CoreSimulator/Caches/dyld/<macOS build>/<runtime id>.<build>/`.
+/// Returns the directory to use: the one given, or on a Mac the one
+/// CoreSimulator built for this build. None when the runtime ships its own.
+fn find_dyld_cache(
+    root: &Path,
+    given: Option<&Path>,
+    build: &str,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(d) = given {
+        if d.join(CACHE_FILE).is_file() {
+            return Ok(Some(d.to_path_buf()));
+        }
+        return Err(format!("{}: no {CACHE_FILE} there", d.display()));
+    }
+    if root.join(SHIPPED_CACHE).is_file() {
+        return Ok(None);
+    }
+    let suffix = format!(".{build}");
+    let mut found = None;
+    for host in std::fs::read_dir(CORESIM_CACHES)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for rt in std::fs::read_dir(host.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let p = rt.path();
+            if p.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(&suffix))
+                && p.join(CACHE_FILE).is_file()
+            {
+                found = Some(p);
+            }
+        }
+    }
+    Ok(found)
+}
+
 pub struct ImportOptions {
     pub path: PathBuf,
     pub reference: bool,
     pub host_libs: Option<PathBuf>,
+    /// The Mac-built dyld shared cache for runtimes that ship none (iOS 26
+    /// and earlier); found under CoreSimulator's cache directory on a Mac.
+    pub dyld_cache: Option<PathBuf>,
     pub accept_license: bool,
     pub with_apps: bool,
     /// Sable's agent dylib (modules/sable/agent, built for the simulator):
@@ -82,13 +134,27 @@ pub fn check(runtime: &Json) -> Result<(), String> {
     if !root.join("usr/lib/dyld_sim").is_file() {
         return Err(format!("{} has no usr/lib/dyld_sim", root.display()));
     }
-    let libs = Path::new(runtime.str("host_libs").unwrap_or(""));
-    for lib in HOST_LIBS {
-        if !libs.join(lib).is_file() {
-            return Err(format!(
-                "host library {lib} is missing (re-import with --host-libs DIR containing {})",
-                HOST_LIBS.join(", ")
-            ));
+    if !root.join(SHIPPED_CACHE).is_file()
+        && !runtime
+            .str("dyld_cache")
+            .is_some_and(|d| Path::new(d).join(CACHE_FILE).is_file())
+    {
+        return Err(format!(
+            "iOS {} ships no dyld shared cache; re-import with --dyld-cache DIR (on the Mac that built it: {}/*/*.{})",
+            runtime.str("version").unwrap_or("?"),
+            CORESIM_CACHES,
+            runtime.str("build").unwrap_or("?")
+        ));
+    }
+    // host libraries other than Sable's are an opt-in (--host-libs)
+    if let Some(libs) = runtime.str("host_libs").filter(|d| !d.is_empty()) {
+        for lib in HOST_LIBS {
+            if !Path::new(libs).join(lib).is_file() {
+                return Err(format!(
+                    "host library {lib} is missing from {libs} (re-import without --host-libs to use Sable's own, or with a DIR containing {})",
+                    HOST_LIBS.join(", ")
+                ));
+            }
         }
     }
     Ok(())
@@ -210,7 +276,7 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         if o.agent.is_some() || o.device_type.is_some() {
             // Re-importing with --agent/--device-type adds them to the runtime.
             let record = store::read_json(&dir.join("runtime.json")).map_err(ApiError::internal)?;
-            let record = attach_agent_and_device(&dir, record, o)?;
+            let record = attach_agent_and_device(paths, &dir, record, o)?;
             store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
             let ready = check(&record).is_ok();
             return Ok(record.set("updated", true).set("ready", ready));
@@ -222,25 +288,45 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         )
         .hint("to add the agent or a device type to it, re-run the import with --agent DYLIB or --device-type DIR"));
     }
-    let libs_src = match &o.host_libs {
-        Some(d) => Some(d.clone()),
-        None if cfg!(target_os = "macos") => Some(PathBuf::from("/usr/lib/system")),
-        None => None,
-    };
-    std::fs::create_dir_all(dir.join("hostlib")).map_err(ApiError::internal)?;
+    std::fs::create_dir_all(&dir).map_err(ApiError::internal)?;
     let mut missing = Vec::new();
-    for lib in HOST_LIBS {
-        match libs_src
-            .as_ref()
-            .map(|d| d.join(lib))
-            .filter(|p| p.is_file())
-        {
-            Some(p) => {
+    if let Some(src) = &o.host_libs {
+        std::fs::create_dir_all(dir.join("hostlib")).map_err(ApiError::internal)?;
+        for lib in HOST_LIBS {
+            let p = src.join(lib);
+            if p.is_file() {
                 std::fs::copy(&p, dir.join("hostlib").join(lib)).map_err(ApiError::internal)?;
+            } else {
+                missing.push(lib);
             }
-            None => missing.push(lib),
         }
     }
+    let dyld_cache = find_dyld_cache(&root, o.dyld_cache.as_deref(), &build).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&dir);
+        ApiError::invalid(e)
+    })?;
+    let needs_cache = !root.join(SHIPPED_CACHE).is_file();
+    let stored_cache = match &dyld_cache {
+        Some(src) if !o.reference => {
+            // the cache files only (a few GB); dyld_sim maps them by name
+            let dst = dir.join("dyldcache");
+            std::fs::create_dir_all(&dst).map_err(ApiError::internal)?;
+            for e in std::fs::read_dir(src)
+                .map_err(ApiError::internal)?
+                .flatten()
+            {
+                let name = e.file_name();
+                if name
+                    .to_string_lossy()
+                    .starts_with("dyld_sim_shared_cache_arm64")
+                {
+                    std::fs::copy(e.path(), dst.join(&name)).map_err(ApiError::internal)?;
+                }
+            }
+            Some(dst)
+        }
+        other => other.clone(),
+    };
     let mut unreadable: Vec<PathBuf> = Vec::new();
     let (stored_root, bytes) = if o.reference {
         (root.clone(), 0)
@@ -276,7 +362,26 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         .set("source_form", form)
         .set("mode", if o.reference { "reference" } else { "copy" })
         .set("root", stored_root.display().to_string())
-        .set("host_libs", dir.join("hostlib").display().to_string())
+        .set(
+            "host_libs",
+            if o.host_libs.is_some() {
+                dir.join("hostlib").display().to_string()
+            } else {
+                String::new()
+            },
+        )
+        .set("libsystem", if o.host_libs.is_some() { "host_libs" } else { "sable" })
+        .set(
+            "restricted_to_device_types",
+            Json::Arr(restricted_device_types(&root).into_iter().map(Json::Str).collect()),
+        )
+        .set(
+            "dyld_cache",
+            stored_cache
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        )
         .set("bytes_copied", bytes)
         .set("imported_at", store::now_unix())
         .set("license", "Apple software under the Xcode and Apple SDKs Agreement; local use only, never redistributed by Sable")
@@ -288,14 +393,23 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
                 .map(|p| p.strip_prefix(&root).unwrap_or(p).display().to_string())
                 .collect::<Vec<_>>(),
         );
-    let record = attach_agent_and_device(&dir, record, o)?;
+    let record = attach_agent_and_device(paths, &dir, record, o)?;
     store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
-    let mut out = record.set("ready", missing.is_empty());
+    let no_cache = needs_cache && stored_cache.is_none();
+    let mut out = record.set("ready", missing.is_empty() && !no_cache);
+    if no_cache {
+        out = out.set(
+            "problem",
+            format!(
+                "iOS {product} ships no dyld shared cache: boot a Simulator device on it once on a Mac, then re-import with --dyld-cache {CORESIM_CACHES}/<macOS build>/<runtime id>.{build}"
+            ),
+        );
+    }
     if !missing.is_empty() {
         out = out.set(
             "problem",
             format!(
-                "host libraries {} were not found; copy them from a Mac's /usr/lib/system and re-import with --host-libs DIR",
+                "host libraries {} were not found in --host-libs DIR; re-import without --host-libs to use Sable's own",
                 missing.join(", ")
             ),
         );
@@ -396,46 +510,9 @@ fn build_agent(out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The newest iPhone Pro device type CoreSimulator has on this Mac.
-fn default_device_type() -> Option<PathBuf> {
-    let dir = Path::new("/Library/Developer/CoreSimulator/Profiles/DeviceTypes");
-    let preferred = dir.join("iPhone 18 Pro.simdevicetype");
-    if preferred.is_dir() {
-        return Some(preferred);
-    }
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("iPhone") && n.ends_with(" Pro.simdevicetype"))
-        })
-        .collect();
-    v.sort();
-    v.pop()
-}
-
-/// The main screen (pixels, scale) a device type's capabilities describe.
-fn device_screen(caps: &Json) -> Option<(u32, u32, u32)> {
-    match caps {
-        Json::Obj(m) => {
-            if let (Some(w), Some(h), Some(s)) =
-                (caps.num("width"), caps.num("height"), caps.num("scale"))
-                && caps.num("screenID").unwrap_or(1.0) == 1.0
-            {
-                return Some((w as u32, h as u32, s as u32));
-            }
-            m.values().find_map(device_screen)
-        }
-        Json::Arr(a) => a.iter().find_map(device_screen),
-        _ => None,
-    }
-}
-
 /// Copy the agent and device type into the runtime's directory and record them.
 fn attach_agent_and_device(
+    paths: &Paths,
     dir: &Path,
     mut record: Json,
     o: &ImportOptions,
@@ -466,48 +543,161 @@ fn attach_agent_and_device(
             }),
         );
     }
+    // Device types go to the shared registry (devicetype.rs). On a Mac every
+    // iPhone/iPad type CoreSimulator has comes along; --device-type adds one
+    // type or a directory of them. The runtime remembers a default type.
     let src = o.device_type.clone().or_else(|| {
-        if cfg!(target_os = "macos") && record.str("device_type").is_none() {
-            default_device_type()
-        } else {
-            None
-        }
+        let mac = Path::new(crate::devicetype::MAC_DEVICE_TYPES);
+        (cfg!(target_os = "macos") && mac.is_dir()).then(|| mac.to_path_buf())
     });
     if let Some(src) = src {
-        let caps = src.join("Contents/Resources/capabilities.plist");
-        if !caps.is_file() {
-            return Err(ApiError::invalid(format!(
-                "{} is not a device type (no Contents/Resources/capabilities.plist)",
-                src.display()
-            )));
-        }
-        let name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "device.simdevicetype".into());
-        let dst = dir.join("devicetypes").join(&name);
-        let res = dst.join("Contents/Resources");
-        std::fs::create_dir_all(&res).map_err(ApiError::internal)?;
-        for f in ["capabilities.plist", "profile.plist"] {
-            let p = src.join("Contents/Resources").join(f);
-            if p.is_file() {
-                std::fs::copy(&p, res.join(f)).map_err(ApiError::internal)?;
-            }
-        }
-        record = record.set("device_type", dst.display().to_string());
-        if let Some((w, h, s)) = std::fs::read(&caps)
-            .ok()
-            .and_then(|b| crate::plist::parse(&b).ok())
-            .and_then(|c| device_screen(&c))
-        {
-            record = record.set(
-                "screen",
-                Json::obj()
-                    .set("width_px", w)
-                    .set("height_px", h)
-                    .set("scale", s),
-            );
-        }
+        let names = crate::devicetype::import(paths, &src)?;
+        let default = if names.len() == 1 {
+            names[0].clone()
+        } else if names.iter().any(|n| n == "iPhone 18 Pro") {
+            "iPhone 18 Pro".into()
+        } else {
+            names
+                .iter()
+                .filter(|n| n.starts_with("iPhone") && n.ends_with(" Pro"))
+                .max_by_key(|n| n.len())
+                .cloned()
+                .unwrap_or_else(|| names[0].clone())
+        };
+        record = record
+            .set("default_device_type", default)
+            .set("device_types_imported", names.len());
     }
     Ok(record)
+}
+
+/// Device types a device-specific runtime is limited to (its .simruntime's
+/// profile.plist `restrictedToDeviceTypes`, e.g. the iPhone Duo runtimes
+/// iOS 27.1 24A94425 and 27.2 24B91016s). Empty for a general runtime or a
+/// bare RuntimeRoot.
+fn restricted_device_types(root: &Path) -> Vec<String> {
+    // RuntimeRoot is Contents/Resources/RuntimeRoot; profile.plist sits beside it
+    let profile = root.with_file_name("profile.plist");
+    std::fs::read(&profile)
+        .ok()
+        .and_then(|b| crate::plist::parse(&b).ok())
+        .map(|p| {
+            p.get("restrictedToDeviceTypes")
+                .map(|a| {
+                    a.as_array()
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a runtime can run a device type ("iPhone Duo"; CoreSimulator ids
+/// end in the name with spaces as dashes).
+fn runtime_allows(r: &Json, device_type: Option<&str>) -> bool {
+    let restricted = r
+        .get("restricted_to_device_types")
+        .map(Json::as_array)
+        .unwrap_or(&[]);
+    if restricted.is_empty() {
+        return true;
+    }
+    let Some(t) = device_type else { return false };
+    let want = format!(".{}", t.replace(' ', "-"));
+    restricted
+        .iter()
+        .filter_map(Json::as_str)
+        .any(|id| id == t || id.ends_with(&want))
+}
+
+/// A runtime by id ("ios-27.2-24b8117"), name ("iOS 27.2") or version ("27.2").
+pub fn resolve(paths: &Paths, sel: &str) -> Option<Json> {
+    resolve_for(paths, sel, None)
+}
+
+/// As `resolve`, for a device type: among runtimes of the same version, one
+/// limited to other device types (a device-specific runtime) is chosen only
+/// for its own device types, and a general runtime is preferred otherwise.
+pub fn resolve_for(paths: &Paths, sel: &str, device_type: Option<&str>) -> Option<Json> {
+    let all = list(paths);
+    let version = sel
+        .trim()
+        .trim_start_matches("iOS")
+        .trim_start_matches("ios")
+        .trim();
+    all.iter()
+        .find(|r| r.str("id") == Some(sel))
+        .or_else(|| {
+            let same: Vec<&Json> = all
+                .iter()
+                .filter(|r| r.str("version") == Some(version))
+                .collect();
+            pick_version(&same, device_type)
+        })
+        .cloned()
+}
+
+/// Among runtimes of one version: for a device type, a runtime limited to it
+/// first, then a general one; without one, a general runtime (newest build).
+fn pick_version<'a>(same: &[&'a Json], device_type: Option<&str>) -> Option<&'a Json> {
+    let pick = |want: Option<&str>| {
+        same.iter()
+            .filter(|r| runtime_allows(r, want))
+            .max_by_key(|r| {
+                let specific = r
+                    .get("restricted_to_device_types")
+                    .is_some_and(|a| !a.as_array().is_empty());
+                (specific, r.str("build").map(str::to_string))
+            })
+            .copied()
+    };
+    pick(device_type)
+        .or_else(|| pick(None))
+        .or_else(|| same.first().copied())
+}
+
+/// A runtime's display name: "iOS 27.2", or the built-in profile's id.
+pub fn display_name(r: &Json) -> String {
+    match (r.str("kind"), r.str("version")) {
+        (Some("ios-simulator"), Some(v)) => format!("iOS {v}"),
+        _ => r.str("id").unwrap_or("").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rt(build: &str, restricted: &[&str]) -> Json {
+        Json::obj().set("version", "27.2").set("build", build).set(
+            "restricted_to_device_types",
+            Json::Arr(
+                restricted
+                    .iter()
+                    .map(|s| Json::Str(s.to_string()))
+                    .collect(),
+            ),
+        )
+    }
+
+    #[test]
+    fn device_specific_runtimes_are_chosen_only_for_their_device_types() {
+        let general = rt("24B8117", &[]);
+        let duo = rt(
+            "24B91016s",
+            &["com.apple.CoreSimulator.SimDeviceType.iPhone-Duo"],
+        );
+        let same = [&general, &duo];
+        let build = |t| pick_version(&same, t).and_then(|r| r.str("build"));
+        assert_eq!(build(None), Some("24B8117"));
+        assert_eq!(build(Some("iPhone 17 Pro")), Some("24B8117"));
+        assert_eq!(build(Some("iPhone Duo")), Some("24B91016s"));
+        // only the device-specific runtime imported: still found
+        assert_eq!(
+            pick_version(&[&duo], None).and_then(|r| r.str("build")),
+            Some("24B91016s")
+        );
+    }
 }

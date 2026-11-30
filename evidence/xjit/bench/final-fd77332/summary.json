@@ -1,0 +1,508 @@
+{
+  "generated_at": "2026-11-30T04:28:44.334940+00:00",
+  "protocol": "process wall time (start+load+translate+execute); median of correct timed samples; a group with any failed sample has no median",
+  "instances": {
+    "x86": {
+      "instance_type": "c7i.large",
+      "instance_id": "i-0bb1da3eef176af1d",
+      "availability_zone": "us-east-1b",
+      "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+      "nproc": "2",
+      "kernel": "7.0.0-1018-aws",
+      "os_release": "Ubuntu 24.04.5 LTS",
+      "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
+      "qemu_version": "qemu-aarch64 version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)\nCopyright (c) 2003-2023 Fabrice Bellard and the QEMU Project developers",
+      "qemu_package": "qemu-user 1:8.2.2+ds-0ubuntu1.18",
+      "sable_build": {
+        "returncode": 0,
+        "seconds": 15.5
+      },
+      "sable_sha256": "0dccbd598b17caa8edf183fd5363389a87529ab973783c28551e38f558ecc508",
+      "elf_sha256": {
+        "coremark": "cecbdefed6b713e36bfb0e14a7af0c5a7fed9b3b347c66c9a53421eaa308fd67",
+        "zlib": "ea84857ee355e94f89228691931fb86235d9f3d00ffb97ae30efb6225aa6400e",
+        "json": "a34dffda4ec1de9205b4a5d07c0c2775813e6381efd0c445ac98f3c84768c75b",
+        "atomics": "1e9c021b7360ba1341ce06714ad1f40e54de07921edf423c9e953703ddb8fb7a"
+      },
+      "macho_sha256": {
+        "compute": "688d787599f324ab66040ea5a5c5934bd6dc2aa014d25e9a14194d6f6d631a24",
+        "checksum": "295aa066e680e77490220c38ccfa564f943d7f470ea9f8cde0ca714fde4d8a19",
+        "workload": "b67e1318144f45e51e23154e22c14e789583a856151e3d521cb64b01224263f9"
+      },
+      "clocksource": "tsc",
+      "started_at": "2026-11-30T03:56:31.181432+00:00",
+      "finished_at": "2026-11-30T04:26:29.123236+00:00"
+    },
+    "arm": {
+      "instance_type": "c7g.large",
+      "instance_id": "i-0edc0aae08421d89f",
+      "availability_zone": "us-east-1b",
+      "cpu_model": "Neoverse-V1",
+      "nproc": "2",
+      "kernel": "7.0.0-1018-aws",
+      "os_release": "Ubuntu 24.04.5 LTS",
+      "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
+      "qemu_version": null,
+      "qemu_package": null,
+      "sable_build": {
+        "returncode": 0,
+        "seconds": 18.8
+      },
+      "sable_sha256": "c19e7744c088168bdad8b891a7205c8d13ea489abf6c07c663b01423dae0bca6",
+      "elf_sha256": {
+        "coremark": "cecbdefed6b713e36bfb0e14a7af0c5a7fed9b3b347c66c9a53421eaa308fd67",
+        "zlib": "ea84857ee355e94f89228691931fb86235d9f3d00ffb97ae30efb6225aa6400e",
+        "json": "a34dffda4ec1de9205b4a5d07c0c2775813e6381efd0c445ac98f3c84768c75b",
+        "atomics": "1e9c021b7360ba1341ce06714ad1f40e54de07921edf423c9e953703ddb8fb7a"
+      },
+      "macho_sha256": {
+        "compute": "688d787599f324ab66040ea5a5c5934bd6dc2aa014d25e9a14194d6f6d631a24",
+        "checksum": "295aa066e680e77490220c38ccfa564f943d7f470ea9f8cde0ca714fde4d8a19",
+        "workload": "b67e1318144f45e51e23154e22c14e789583a856151e3d521cb64b01224263f9"
+      },
+      "clocksource": "arch_sys_counter",
+      "started_at": "2026-11-30T03:56:29.124987+00:00",
+      "finished_at": "2026-11-30T03:59:09.412335+00:00"
+    }
+  },
+  "stats": {
+    "elf/atomics/arm/native": {
+      "suite": "elf",
+      "workload": "atomics",
+      "role": "arm",
+      "engine": "native",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 1.29553,
+      "min_seconds": 1.231564,
+      "max_seconds": 1.526723,
+      "output_sha256": [
+        "373f3e80ccc5d8a9c2dde191e4c8a2410b34a32d1ab43d8459009ae45fb7340b"
+      ],
+      "first_failure": null
+    },
+    "elf/atomics/x86/qemu": {
+      "suite": "elf",
+      "workload": "atomics",
+      "role": "x86",
+      "engine": "qemu",
+      "samples": 5,
+      "correct": 3,
+      "failures": 2,
+      "median_seconds": null,
+      "min_seconds": 1.888653,
+      "max_seconds": 2.12738,
+      "output_sha256": [
+        "373f3e80ccc5d8a9c2dde191e4c8a2410b34a32d1ab43d8459009ae45fb7340b"
+      ],
+      "first_failure": {
+        "returncode": 1,
+        "timed_out": false,
+        "error": null,
+        "stderr_tail": ""
+      }
+    },
+    "elf/atomics/x86/xjit-cache": {
+      "suite": "elf",
+      "workload": "atomics",
+      "role": "x86",
+      "engine": "xjit-cache",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 0.998003,
+      "min_seconds": 0.974619,
+      "max_seconds": 1.004142,
+      "output_sha256": [
+        "373f3e80ccc5d8a9c2dde191e4c8a2410b34a32d1ab43d8459009ae45fb7340b"
+      ],
+      "first_failure": null
+    },
+    "elf/atomics/x86/xjit-exit": {
+      "suite": "elf",
+      "workload": "atomics",
+      "role": "x86",
+      "engine": "xjit-exit",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 2.589231,
+      "min_seconds": 2.550395,
+      "max_seconds": 2.602463,
+      "output_sha256": [
+        "373f3e80ccc5d8a9c2dde191e4c8a2410b34a32d1ab43d8459009ae45fb7340b"
+      ],
+      "first_failure": null
+    },
+    "elf/coremark/arm/native": {
+      "suite": "elf",
+      "workload": "coremark",
+      "role": "arm",
+      "engine": "native",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 8.562645,
+      "min_seconds": 8.552608,
+      "max_seconds": 8.575558,
+      "output_sha256": [
+        "43740c4cc2daff4d0b27006b2af0a194d16c423e55b0732051f4cea283ab4011"
+      ],
+      "first_failure": null
+    },
+    "elf/coremark/x86/qemu": {
+      "suite": "elf",
+      "workload": "coremark",
+      "role": "x86",
+      "engine": "qemu",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 29.25179,
+      "min_seconds": 29.04892,
+      "max_seconds": 29.304554,
+      "output_sha256": [
+        "43740c4cc2daff4d0b27006b2af0a194d16c423e55b0732051f4cea283ab4011"
+      ],
+      "first_failure": null
+    },
+    "elf/coremark/x86/xjit-cache": {
+      "suite": "elf",
+      "workload": "coremark",
+      "role": "x86",
+      "engine": "xjit-cache",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 13.302457,
+      "min_seconds": 13.285483,
+      "max_seconds": 13.372087,
+      "output_sha256": [
+        "43740c4cc2daff4d0b27006b2af0a194d16c423e55b0732051f4cea283ab4011"
+      ],
+      "first_failure": null
+    },
+    "elf/coremark/x86/xjit-exit": {
+      "suite": "elf",
+      "workload": "coremark",
+      "role": "x86",
+      "engine": "xjit-exit",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 65.669602,
+      "min_seconds": 65.487655,
+      "max_seconds": 65.806591,
+      "output_sha256": [
+        "43740c4cc2daff4d0b27006b2af0a194d16c423e55b0732051f4cea283ab4011"
+      ],
+      "first_failure": null
+    },
+    "elf/json/arm/native": {
+      "suite": "elf",
+      "workload": "json",
+      "role": "arm",
+      "engine": "native",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 7.042523,
+      "min_seconds": 7.025503,
+      "max_seconds": 7.095981,
+      "output_sha256": [
+        "9799e6600611f9f9f5abb5d67fc92e2e0ad8a8c89cdf0155e89c673579368007"
+      ],
+      "first_failure": null
+    },
+    "elf/json/x86/qemu": {
+      "suite": "elf",
+      "workload": "json",
+      "role": "x86",
+      "engine": "qemu",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 40.055499,
+      "min_seconds": 39.853247,
+      "max_seconds": 40.267742,
+      "output_sha256": [
+        "9799e6600611f9f9f5abb5d67fc92e2e0ad8a8c89cdf0155e89c673579368007"
+      ],
+      "first_failure": null
+    },
+    "elf/json/x86/xjit-cache": {
+      "suite": "elf",
+      "workload": "json",
+      "role": "x86",
+      "engine": "xjit-cache",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 13.441826,
+      "min_seconds": 13.376808,
+      "max_seconds": 13.460208,
+      "output_sha256": [
+        "9799e6600611f9f9f5abb5d67fc92e2e0ad8a8c89cdf0155e89c673579368007"
+      ],
+      "first_failure": null
+    },
+    "elf/json/x86/xjit-exit": {
+      "suite": "elf",
+      "workload": "json",
+      "role": "x86",
+      "engine": "xjit-exit",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 69.500136,
+      "min_seconds": 69.08529,
+      "max_seconds": 73.498534,
+      "output_sha256": [
+        "9799e6600611f9f9f5abb5d67fc92e2e0ad8a8c89cdf0155e89c673579368007"
+      ],
+      "first_failure": null
+    },
+    "elf/zlib/arm/native": {
+      "suite": "elf",
+      "workload": "zlib",
+      "role": "arm",
+      "engine": "native",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 6.594368,
+      "min_seconds": 6.590675,
+      "max_seconds": 6.59564,
+      "output_sha256": [
+        "6ab6d132d2929cfedb7c646a67eef8246a9ba735e1284f5e3476e304afe4d8b8"
+      ],
+      "first_failure": null
+    },
+    "elf/zlib/x86/qemu": {
+      "suite": "elf",
+      "workload": "zlib",
+      "role": "x86",
+      "engine": "qemu",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 14.713091,
+      "min_seconds": 14.602423,
+      "max_seconds": 14.74542,
+      "output_sha256": [
+        "6ab6d132d2929cfedb7c646a67eef8246a9ba735e1284f5e3476e304afe4d8b8"
+      ],
+      "first_failure": null
+    },
+    "elf/zlib/x86/xjit-cache": {
+      "suite": "elf",
+      "workload": "zlib",
+      "role": "x86",
+      "engine": "xjit-cache",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 8.630547,
+      "min_seconds": 8.54463,
+      "max_seconds": 8.669864,
+      "output_sha256": [
+        "6ab6d132d2929cfedb7c646a67eef8246a9ba735e1284f5e3476e304afe4d8b8"
+      ],
+      "first_failure": null
+    },
+    "elf/zlib/x86/xjit-exit": {
+      "suite": "elf",
+      "workload": "zlib",
+      "role": "x86",
+      "engine": "xjit-exit",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 36.32941,
+      "min_seconds": 36.061671,
+      "max_seconds": 36.365677,
+      "output_sha256": [
+        "6ab6d132d2929cfedb7c646a67eef8246a9ba735e1284f5e3476e304afe4d8b8"
+      ],
+      "first_failure": null
+    },
+    "macho/checksum/arm/sable-native": {
+      "suite": "macho",
+      "workload": "checksum",
+      "role": "arm",
+      "engine": "sable-native",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 0.006973,
+      "min_seconds": 0.006881,
+      "max_seconds": 0.007537,
+      "output_sha256": [
+        "4983c8bda2fc421fbbcac573e572907403bdb91b044916025fc748e9f211f9fc"
+      ],
+      "first_failure": null
+    },
+    "macho/checksum/x86/sable-jit": {
+      "suite": "macho",
+      "workload": "checksum",
+      "role": "x86",
+      "engine": "sable-jit",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 0.00687,
+      "min_seconds": 0.006322,
+      "max_seconds": 0.007335,
+      "output_sha256": [
+        "4983c8bda2fc421fbbcac573e572907403bdb91b044916025fc748e9f211f9fc"
+      ],
+      "first_failure": null
+    },
+    "macho/checksum/x86/sable-xjit": {
+      "suite": "macho",
+      "workload": "checksum",
+      "role": "x86",
+      "engine": "sable-xjit",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 0.011428,
+      "min_seconds": 0.010802,
+      "max_seconds": 0.012222,
+      "output_sha256": [
+        "4983c8bda2fc421fbbcac573e572907403bdb91b044916025fc748e9f211f9fc"
+      ],
+      "first_failure": null
+    },
+    "macho/compute/arm/sable-native": {
+      "suite": "macho",
+      "workload": "compute",
+      "role": "arm",
+      "engine": "sable-native",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 0.00712,
+      "min_seconds": 0.007052,
+      "max_seconds": 0.007598,
+      "output_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ],
+      "first_failure": null
+    },
+    "macho/compute/x86/sable-jit": {
+      "suite": "macho",
+      "workload": "compute",
+      "role": "x86",
+      "engine": "sable-jit",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 0.006932,
+      "min_seconds": 0.006465,
+      "max_seconds": 0.007237,
+      "output_sha256": [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      ],
+      "first_failure": null
+    },
+    "macho/compute/x86/sable-xjit": {
+      "suite": "macho",
+      "workload": "compute",
+      "role": "x86",
+      "engine": "sable-xjit",
+      "samples": 5,
+      "correct": 0,
+      "failures": 5,
+      "median_seconds": null,
+      "min_seconds": null,
+      "max_seconds": null,
+      "output_sha256": [],
+      "first_failure": {
+        "returncode": 0,
+        "timed_out": false,
+        "error": null,
+        "stderr_tail": ""
+      }
+    },
+    "macho/workload/arm/sable-native": {
+      "suite": "macho",
+      "workload": "workload",
+      "role": "arm",
+      "engine": "sable-native",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 0.003134,
+      "min_seconds": 0.002987,
+      "max_seconds": 0.003642,
+      "output_sha256": [
+        "e7d5311192c1198f93545fd81b52aafa7d43bf0fd0a8bae2d1e3c17ec2f64d33"
+      ],
+      "first_failure": null
+    },
+    "macho/workload/x86/sable-jit": {
+      "suite": "macho",
+      "workload": "workload",
+      "role": "x86",
+      "engine": "sable-jit",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 0.001543,
+      "min_seconds": 0.001515,
+      "max_seconds": 0.00177,
+      "output_sha256": [
+        "e7d5311192c1198f93545fd81b52aafa7d43bf0fd0a8bae2d1e3c17ec2f64d33"
+      ],
+      "first_failure": null
+    },
+    "macho/workload/x86/sable-xjit": {
+      "suite": "macho",
+      "workload": "workload",
+      "role": "x86",
+      "engine": "sable-xjit",
+      "samples": 5,
+      "correct": 5,
+      "failures": 0,
+      "median_seconds": 0.001277,
+      "min_seconds": 0.001169,
+      "max_seconds": 0.001322,
+      "output_sha256": [
+        "e7d5311192c1198f93545fd81b52aafa7d43bf0fd0a8bae2d1e3c17ec2f64d33"
+      ],
+      "first_failure": null
+    }
+  },
+  "ratios": {
+    "coremark": {
+      "qemu_over_native": 3.416,
+      "xjit-cache_over_native": 1.554,
+      "qemu_over_xjit-cache": 2.199,
+      "xjit-exit_over_native": 7.669,
+      "qemu_over_xjit-exit": 0.445
+    },
+    "zlib": {
+      "qemu_over_native": 2.231,
+      "xjit-cache_over_native": 1.309,
+      "qemu_over_xjit-cache": 1.705,
+      "xjit-exit_over_native": 5.509,
+      "qemu_over_xjit-exit": 0.405
+    },
+    "json": {
+      "qemu_over_native": 5.688,
+      "xjit-cache_over_native": 1.909,
+      "qemu_over_xjit-cache": 2.98,
+      "xjit-exit_over_native": 9.869,
+      "qemu_over_xjit-exit": 0.576
+    },
+    "atomics": {
+      "qemu_over_native": null,
+      "xjit-cache_over_native": 0.77,
+      "qemu_over_xjit-cache": null,
+      "xjit-exit_over_native": 1.999,
+      "qemu_over_xjit-exit": null
+    }
+  }
+}

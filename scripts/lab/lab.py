@@ -3,12 +3,17 @@
 and correctness number. One command per action:
 
   lab up graviton|x86 [--type T] [--hours H]   Linux box with the cached data volume attached
+  lab up graviton --clean                      a box with its own data volume that never held a
+                                               macOS file (runtime, apps, agent, device-type
+                                               plists only); --clean works with every command
   lab up graviton --name N ...                 a separate box `graviton-N` (its own tags and state) on
                                                a clone of the newest data-volume snapshot, deleted with
                                                the box; --name works with sync, bar, ssh and down too
   lab up mac                                   the EC2 Mac dedicated host (allocated once, kept)
   lab sync TARGET [--ref REF] [--apple]        push a commit (default main) and build it there;
                                                --apple also pushes the runtime, SDK and apps
+                                               (--host-libs: also the Mac's libsystem dylibs,
+                                               for comparisons; never to a --clean box)
   lab bar TARGET [--n 1,4,16,...]              the docs/bar.md suite -> evidence/lab/DATE-TARGET.md
   lab video [--target graviton]                Simulator-style grid video of concurrent apps
   lab ssh TARGET [CMD]                         a shell (or one command) on the box
@@ -53,7 +58,13 @@ MACHO = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xfe\x
 TARGETS = {
     'graviton': {'arch': 'arm64', 'type': 'c8g.4xlarge', 'volume': 'data-arm64'},
     'x86': {'arch': 'x86_64', 'type': 'c7i.4xlarge', 'volume': 'data-x86_64'},
+    # Boxes that never hold a macOS file: their own data volume, never made from a
+    # snapshot, gets the runtime, the apps, the agent and device-type plists only
+    # (docs/libsystem.md: Sable needs nothing else from Apple).
+    'graviton-clean': {'arch': 'arm64', 'type': 'c8g.4xlarge', 'volume': 'data-arm64-clean', 'clean': True},
+    'x86-clean': {'arch': 'x86_64', 'type': 'c7i.4xlarge', 'volume': 'data-x86_64-clean', 'clean': True},
 }
+LINUX = list(TARGETS)
 # Mac types in order of preference. The person accepted about $16-37/day;
 # mac-m4pro ($47/day), m4max and m3ultra are above that and are not tried.
 MAC_TYPES = ['mac2-m2pro.metal', 'mac-m4.metal', 'mac2-m2.metal', 'mac2.metal']
@@ -68,12 +79,14 @@ PRICE = {'c8g.4xlarge': 0.638, 'c8g.8xlarge': 1.276, 'c8g.16xlarge': 2.552, 'c8g
 
 
 def kind(box):
-    """`graviton` or `graviton-NAME` -> `graviton` (the machine kind in TARGETS)."""
-    return box.split('-', 1)[0]
+    """The TARGETS entry a box is: `graviton`, `graviton-clean`, or a named box
+    `graviton-NAME` / `graviton-clean-NAME` -> the longest matching key."""
+    keys = [k for k in TARGETS if box == k or box.startswith(k + '-')]
+    return max(keys, key=len) if keys else box
 
 
 def named(box):
-    return box != kind(box)
+    return box not in TARGETS
 
 
 def log(*a):
@@ -224,7 +237,9 @@ def data_volume(target):
         return vols[0]
     snaps = aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
                 'Name=tag:KeldLab,Values=' + base, 'Name=status,Values=completed')['Snapshots']
-    if named(target) and not snaps:
+    if TARGETS[kind(target)].get('clean'):
+        snaps = []  # a clean volume starts empty, whatever was snapshotted
+    elif named(target) and not snaps:
         sys.exit(f'no completed {base} snapshot to clone for {target}: run `lab snapshot {kind(target)}` first')
     args = ['ec2', 'create-volume', '--availability-zone', AZ, '--volume-type', 'gp3', '--iops', '6000', '--throughput', '500',
             '--encrypted', '--tag-specifications', tagspec(['volume'], role)]
@@ -483,14 +498,19 @@ def apple_sources():
                                                           '/usr/lib/system/libsystem_pthread.dylib']}
 
 
-def rsync_to(st, src, dest, label, compress=True):
+# Sable reads a device type's plists (capabilities.plist); its executable is a macOS
+# CoreSimulator plug-in and stays on the Mac.
+DEVICETYPE_EXCLUDE = ('Contents/MacOS', 'Contents/_CodeSignature')
+
+
+def rsync_to(st, src, dest, label, compress=True, exclude=()):
     """rsync SRC (a directory or file) into DEST on the box: resumable, skips what is already there.
     Encrypted in transit (SSH) and at rest (EBS). Files this user cannot read (a few root-only
     directories in the runtime, none of which a simulator process opens) are reported and skipped."""
     t = time.monotonic()
     ssh = ' '.join(shlex.quote(a) for a in ssh_args(st)[:-1])
     remote(st, 'mkdir -p ' + shlex.quote(dest))
-    r = subprocess.run(['rsync', '-a', '--partial', *(['-z'] if compress else []), '-e', ssh, src,
+    r = subprocess.run(['rsync', '-a', '--partial', *(['-z'] if compress else []), *(f'--exclude=/*/{e}' for e in exclude), '-e', ssh, src,
                         st['user'] + '@' + st['address'] + ':' + dest], capture_output=True, text=True)
     errs = [l for l in r.stderr.splitlines() if l.strip()]
     denied = [l for l in errs if 'Permission denied' in l or 'Operation not permitted' in l]
@@ -502,8 +522,9 @@ def rsync_to(st, src, dest, label, compress=True):
 
 
 def push_apple(target, st, o):
-    """Copy Apple's runtime, device types, host libraries and SDK, then the agent and apps built on the
-    Mac host, onto the box's encrypted data volume (/lab/apple). Only to lab boxes."""
+    """Copy Apple's runtime, device-type plists and SDK, then the agent and apps built on the
+    Mac host, onto the box's encrypted data volume (/lab/apple). Only to lab boxes. The Mac's
+    libsystem dylibs only with --host-libs (Sable has its own)."""
     if target == 'mac':
         return
     s = apple_sources()
@@ -514,11 +535,15 @@ def push_apple(target, st, o):
         remote(st, f'echo {s["build"]} > /lab/apple/runtime/BUILD; echo {s["version"]} > /lab/apple/runtime/VERSION')
     else:
         log(f'runtime {have} already on the volume')
-    remote(st, 'mkdir -p /lab/apple/devicetypes /lab/apple/hostlib /lab/apple/sdk')
+    remote(st, 'mkdir -p /lab/apple/devicetypes /lab/apple/sdk')
     for p in s['devicetypes']:
-        rsync_to(st, p, '/lab/apple/devicetypes/', 'device type ' + Path(p).name)
-    for p in s['hostlib']:
-        rsync_to(st, p, '/lab/apple/hostlib/', 'macOS host library ' + Path(p).name)
+        rsync_to(st, p, '/lab/apple/devicetypes/', 'device type ' + Path(p).name, exclude=DEVICETYPE_EXCLUDE)
+    if getattr(o, 'host_libs', False):
+        if TARGETS[kind(target)].get('clean'):
+            sys.exit(f'{target} is a clean box: it never gets the macOS host libraries')
+        remote(st, 'mkdir -p /lab/apple/hostlib')
+        for p in s['hostlib']:
+            rsync_to(st, p, '/lab/apple/hostlib/', 'macOS host library ' + Path(p).name)
     rsync_to(st, s['sdk'], '/lab/apple/sdk/', 'iPhoneSimulator SDK')
     built = HOME / 'apple-built'
     if built.exists():
@@ -555,16 +580,20 @@ def main():
     p = argparse.ArgumentParser(prog='lab', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='op', required=True)
     u = sub.add_parser('up')
+    u.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
     u.add_argument('target', choices=['graviton', 'x86', 'mac'])
     u.add_argument('--type')
     u.add_argument('--hours', type=float, default=3)
     u.add_argument('--retries', type=int, default=6, help='Mac capacity rounds, 5 minutes apart')
     s = sub.add_parser('sync')
+    s.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
     s.add_argument('target', choices=['graviton', 'x86', 'mac'])
     s.add_argument('--ref', default='main')
     s.add_argument('--apple', action='store_true')
     s.add_argument('--force', action='store_true')
+    s.add_argument('--host-libs', action='store_true', help='with --apple: also the Mac\'s libsystem dylibs (comparisons only)')
     b = sub.add_parser('bar')
+    b.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
     b.add_argument('target', choices=['graviton', 'x86', 'mac'])
     b.add_argument('--n', default='1,4,16,32,64')
     b.add_argument('--quick', action='store_true')
@@ -575,22 +604,31 @@ def main():
     v.add_argument('--cells', type=int, default=12)
     v.add_argument('--seconds', type=int, default=20)
     x = sub.add_parser('ssh')
+    x.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
     x.add_argument('target', choices=['graviton', 'x86', 'mac'])
     x.add_argument('cmd', nargs=argparse.REMAINDER)
     d = sub.add_parser('down')
+    d.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
     d.add_argument('target', choices=['graviton', 'x86', 'mac', 'all'])
     d.add_argument('--release-mac-host', action='store_true', help='only when the person or the Apex says so')
     sub.add_parser('status')
     sn = sub.add_parser('snapshot')
+    sn.add_argument('--clean', action='store_true', help='the target\'s clean box (no macOS files)')
     sn.add_argument('target', choices=['graviton', 'x86'])
     ap_ = sub.add_parser('apps')
     ap_.add_argument('--ref', default='main')
+    ap_.add_argument('--target', choices=LINUX, help='copy to this box only (default: every Linux box that is up)')
+    ap_.add_argument('--no-build', action='store_true', help='copy what the Mac host built last')
     for sp in (u, s, b, x, d):
         sp.add_argument('--name', help='Linux targets: a separate box TARGET-NAME with its own tags, state and cloned data volume')
     o = p.parse_args()
     # `lab ssh graviton --name N cmd`: the command is argparse.REMAINDER, which swallows --name
     if o.op == 'ssh' and o.cmd[:1] == ['--name'] and len(o.cmd) > 1:
         o.name, o.cmd = o.cmd[1], o.cmd[2:]
+    if getattr(o, 'clean', False):
+        if o.target not in ('graviton', 'x86'):
+            sys.exit('--clean is for the Linux targets (graviton, x86)')
+        o.target += '-clean'
     if getattr(o, 'name', None):
         if o.target in ('mac', 'all') or not o.name.replace('_', '').isalnum():
             sys.exit('--name takes letters, digits and _ and works only with graviton or x86')
@@ -609,7 +647,7 @@ def main():
     elif o.op == 'snapshot':
         print(snapshot(o.target)[0])
     elif o.op == 'down':
-        for t in (['graviton', 'x86'] if o.target == 'all' else [o.target]):
+        for t in (LINUX if o.target == 'all' else [o.target]):
             if t == 'mac':
                 down_mac(o)
             else:

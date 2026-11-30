@@ -1,0 +1,43 @@
+{
+  "queried_at": "2026-11-29T23:43:52.733976+00:00",
+  "region": "us-east-1",
+  "runs": {
+    "x86": {
+      "name": "keld-xjit-x86-b9d8c20b",
+      "instance": "i-033e42a322c07ce49",
+      "instance_states": {
+        "i-033e42a322c07ce49": "terminated"
+      },
+      "active_instances": 0,
+      "volumes": 0,
+      "security_groups": 0,
+      "key_pairs": 0,
+      "cleanup_receipt": {
+        "active_instances": 0,
+        "volumes": 0,
+        "security_groups": 0,
+        "key_pairs": 0
+      }
+    },
+    "arm": {
+      "name": "keld-xjit-arm-de9e9ae6",
+      "instance": "i-040bf7a859e6aa9bc",
+      "instance_states": {
+        "i-040bf7a859e6aa9bc": "terminated"
+      },
+      "active_instances": 0,
+      "volumes": 0,
+      "security_groups": 0,
+      "key_pairs": 0,
+      "cleanup_receipt": {
+        "active_instances": 0,
+        "volumes": 0,
+        "security_groups": 0,
+        "key_pairs": 0
+      }
+    }
+  },
+  "any_active_xjit_bench_instances": 0,
+  "zero": true,
+  "elapsed_minutes": 16.9
+}

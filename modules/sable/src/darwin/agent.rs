@@ -9,6 +9,11 @@
 //!   BASE+2 log(cstring)
 //!   BASE+3 wait_input(record128*, capacity) -> kind (crate::input: touches with
 //!          phases and up to 5 fingers, HID keys, buttons, orientation; 3 quit)
+//!   BASE+4 mig_routine(name cstring, number): the number this runtime's client
+//!          stub uses for a MIG routine Sable serves (they move between iOS
+//!          versions; the agent reads them from the app's own frameworks)
+//!   BASE+5 display(width_px, height_px, scale * 1000): the screen the app
+//!          runs on (from its device type), for input bounds
 //!
 //! Frames go to the shared-memory frame ring (`--frame-ring`/`--frame-notify`,
 //! ui::FrameRing, sized to the app's real screen) or, without a ring, to
@@ -22,6 +27,9 @@ use std::io::BufRead;
 use std::sync::Mutex;
 
 pub const BASE: u64 = 0x0AB2_0000;
+
+/// The app's screen as the agent reported it: (width px, height px, scale * 1000).
+static DISPLAY: Mutex<Option<(f64, f64, f64)>> = Mutex::new(None);
 
 #[derive(Default)]
 pub struct Options {
@@ -139,19 +147,19 @@ fn wait_event(rec: u64, frame: &Frame) -> Ret {
         .as_ref()
         .and_then(|o| o.input.clone());
     let Some(path) = path else { return Ret::Raw(0) };
-    // screen bounds in points, for validation
-    let w = std::env::var("SABLE_SCREEN_WIDTH")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(1206.0);
-    let h = std::env::var("SABLE_SCREEN_HEIGHT")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(2622.0);
-    let s = std::env::var("SABLE_SCREEN_SCALE")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(3.0);
+    // screen bounds in points, for validation: the agent's display(), else
+    // SABLE_SCREEN_* (pixels and scale)
+    let env = |k: &str, d: f64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(d)
+    };
+    let (w, h, s) = DISPLAY.lock().unwrap().unwrap_or((
+        env("SABLE_SCREEN_WIDTH", 1206.0),
+        env("SABLE_SCREEN_HEIGHT", 2622.0),
+        env("SABLE_SCREEN_SCALE", 3.0),
+    ));
     let _ = frame;
     loop {
         let mut st = INPUT.lock().unwrap();
@@ -201,11 +209,13 @@ fn screen_points() -> (f64, f64) {
             .and_then(|v| v.parse::<f64>().ok())
             .unwrap_or(d)
     };
-    let s = env("SABLE_SCREEN_SCALE", 3.0);
-    let (w, h) = (
-        env("SABLE_SCREEN_WIDTH", 1206.0) / s,
-        env("SABLE_SCREEN_HEIGHT", 2622.0) / s,
-    );
+    // the agent's display() (from the device type), else SABLE_SCREEN_*
+    let (pw, ph, s) = DISPLAY.lock().unwrap().unwrap_or((
+        env("SABLE_SCREEN_WIDTH", 1206.0),
+        env("SABLE_SCREEN_HEIGHT", 2622.0),
+        env("SABLE_SCREEN_SCALE", 3.0),
+    ));
+    let (w, h) = (pw / s, ph / s);
     if LANDSCAPE.load(std::sync::atomic::Ordering::Relaxed) {
         (h, w)
     } else {
@@ -284,7 +294,23 @@ pub fn call(n: u64, frame: &mut Frame) -> Ret {
             }
             Ret::Raw(0)
         }
+        4 => {
+            let name = read_cstr(a[0]);
+            match super::services::set_routine(&name, a[1] as u32) {
+                true => Ret::Raw(0),
+                false => {
+                    log(&format!("agent: unknown MIG routine {name}"));
+                    Ret::Raw(u64::MAX)
+                }
+            }
+        }
         3 => wait_input(a[0], a[1]),
+        5 => {
+            if a[0] > 0 && a[1] > 0 && a[2] > 0 {
+                *DISPLAY.lock().unwrap() = Some((a[0] as f64, a[1] as f64, a[2] as f64 / 1000.0));
+            }
+            Ret::Raw(0)
+        }
         _ => Ret::Raw(u64::MAX),
     }
 }

@@ -21,6 +21,13 @@ unprivileged in a container on arm64 and x86_64.
 [Quick start](docs/quickstart.md) · [AGENTS.md](AGENTS.md) · [API](docs/api.md) ·
 [what works today](docs/support-matrix.md) · [deploying](docs/deploy.md).
 
+**Build on Linux:** `sable build` turns SwiftPM packages, `.xcodeproj` and
+`.xcworkspace` projects into signed iOS Simulator apps on Linux with the
+open-source Swift toolchain and an SDK imported from your own Xcode
+(`sable sdk import`). Storyboards and xibs compile with Sable's own NIB
+compiler; the results run unchanged on Apple's Simulator and match Xcode
+builds pixel for pixel on the corpus. See [docs/build.md](docs/build.md).
+
 **Current stage:** original freestanding iOS Simulator-targeted assembly and
 compiled C executables, including writable arrays, stack frames, nested calls and
 explicitly supplied original dynamic libraries. A restricted eager linker handles
@@ -62,6 +69,7 @@ Requires Rust 1.93.1 or newer. The checked-in Mach-O files contain only our orig
 assembly/C/Objective-C and linker metadata. Neither Apple SDKs nor runtime libraries are needed
 to build Sable or run these probes. See [fixture provenance](modules/sable/fixtures/README.md).
 
+- [Building iOS apps on Linux](docs/build.md)
 - [Technical premise and primary sources](docs/research.md)
 - [Loader, translation and Darwin design](docs/architecture.md)
 - [Milestones and benchmark gates](docs/roadmap.md)

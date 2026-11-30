@@ -1,0 +1,99 @@
+diff --git a/Sources/AssetKit/CAR/CSIWriter.swift b/Sources/AssetKit/CAR/CSIWriter.swift
+index 2bdeace..84bd16b 100644
+--- a/Sources/AssetKit/CAR/CSIWriter.swift
++++ b/Sources/AssetKit/CAR/CSIWriter.swift
+@@ -114,26 +114,34 @@ enum CSIWriter {
+ 
+     static func color(name: String, body: ColorBody) -> Data {
+         let payload = colorBody(body: body)
++        // As actool writes named colours (checked against Xcode 27.2 output):
++        // scale and colour space 0 in the header, a TVL with tag 1004 (8 zero
++        // bytes) and tag 1006 (UInt32 1), and a bitmap count of 1.
++        var tvl = ByteWriter()
++        tvl.writeLE(UInt32(1004)); tvl.writeLE(UInt32(8)); tvl.writeLE(UInt64(0))
++        tvl.writeLE(UInt32(1006)); tvl.writeLE(UInt32(4)); tvl.writeLE(UInt32(1))
+         let header = CSIHeader.encode(
+             renditionFlags: 0,
+             width: 0,
+             height: 0,
+-            scaleFactor: 100,
++            scaleFactor: 0,
+             pixelFormat: 0,
+-            colorSpace: UInt32(body.colorSpaceID),
++            colorSpace: 0,
+             layout: .namedColor,
+             name: name,
+-            tvlLength: 0,
+-            bitmapCount: 0,
++            tvlLength: UInt32(tvl.data.count),
++            bitmapCount: 1,
+             renditionLength: UInt32(payload.count)
+         )
+-        return header + payload
++        return header + tvl.data + payload
+     }
+ 
+     private static func colorBody(body: ColorBody) -> Data {
+         var w = ByteWriter()
+-        w.writeFourCC("COLR")
+-        w.writeLE(UInt32(0))                    // version
++        // CoreUI reads the tag as a little-endian FourCC ("RLOC" on disk) and
++        // expects version 1, as actool writes.
++        w.writeFourCC("RLOC")
++        w.writeLE(UInt32(1))                    // version
+         w.writeLE(UInt32(body.colorSpaceID))    // colorSpaceID with flag bits
+         w.writeLE(UInt32(4))                    // numberOfComponents
+         for component in [body.red, body.green, body.blue, body.alpha] {
+diff --git a/Sources/AssetKit/CAR/FacetKeys.swift b/Sources/AssetKit/CAR/FacetKeys.swift
+index 2a20b56..4839792 100644
+--- a/Sources/AssetKit/CAR/FacetKeys.swift
++++ b/Sources/AssetKit/CAR/FacetKeys.swift
+@@ -44,6 +44,8 @@ enum FacetKeys {
+                 ]
+             case .color:
+                 return [
++                    (UInt16(AttributeID.element.rawValue), RenditionKey.Element.bitmap.rawValue),
++                    (UInt16(AttributeID.part.rawValue), RenditionKey.Part.namedColor.rawValue),
+                     (UInt16(AttributeID.identifier.rawValue), identifier),
+                 ]
+             }
+diff --git a/Sources/AssetKit/CAR/RenditionKey.swift b/Sources/AssetKit/CAR/RenditionKey.swift
+index 01dfb76..ba5f168 100644
+--- a/Sources/AssetKit/CAR/RenditionKey.swift
++++ b/Sources/AssetKit/CAR/RenditionKey.swift
+@@ -36,6 +36,9 @@ struct RenditionKey: Hashable, Sendable {
+         /// rather than `image`; bitmap variants rasterised from the SVG
+         /// (which `UIImage(named:)` actually returns) live under `image`.
+         case vectorSource = 42
++        /// Named colours (`.colorset`), as actool writes them (Xcode 27.2):
++        /// element 85, part 217. Without these UIColor(named:) finds nothing.
++        case namedColor = 217
+     }
+ 
+     init(rendition: Rendition) {
+@@ -61,8 +64,8 @@ struct RenditionKey: Hashable, Sendable {
+                 self.dimension2 = 0
+             }
+         case .color:
+-            self.element = 0
+-            self.part = 0
++            self.element = Element.bitmap.rawValue
++            self.part = Part.namedColor.rawValue
+             self.dimension2 = 0
+         case .preservedSource(let body):
+             self.element = Element.bitmap.rawValue
+diff --git a/Sources/AssetKit/Rendition/ColorRenderer.swift b/Sources/AssetKit/Rendition/ColorRenderer.swift
+index 0bd50ba..ef8b4cd 100644
+--- a/Sources/AssetKit/Rendition/ColorRenderer.swift
++++ b/Sources/AssetKit/Rendition/ColorRenderer.swift
+@@ -16,7 +16,9 @@ enum ColorRenderer {
+             out.append(Rendition(
+                 name: set.name,
+                 idiom: entry.idiom,
+-                scale: nil,
++                // actool keys named colours at scale 1; UIColor(named:) and
++                // the global accent colour look them up there.
++                scale: .x1,
+                 appearance: appearance,
+                 gamut: gamut,
+                 body: .color(ColorBody(
