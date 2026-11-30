@@ -76,7 +76,7 @@ fn identity(url: &str) -> String {
     last.trim_end_matches(".git").to_string()
 }
 
-fn swift_string(s: &str) -> String {
+pub fn swift_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -512,6 +512,31 @@ pub fn clean(derived: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The path of a `.package(path: "...")` line.
+fn local_path(line: &str) -> Option<PathBuf> {
+    let rest = line.strip_prefix(".package(path: \"")?;
+    let end = rest.rfind('"')?;
+    Some(PathBuf::from(
+        rest[..end].replace("\\\"", "\"").replace("\\\\", "\\"),
+    ))
+}
+
+/// The folder a project's local packages are mirrored relative to: the
+/// repository's top, else the project's folder.
+fn project_root(input: &Input) -> PathBuf {
+    let p = input.path();
+    let start = if p.is_dir() && !matches!(fsutil::ext(p).as_str(), "xcodeproj" | "xcworkspace") {
+        p.to_path_buf()
+    } else {
+        p.parent().map(Path::to_path_buf).unwrap_or_default()
+    };
+    start
+        .ancestors()
+        .find(|a| a.join(".git").exists())
+        .map(Path::to_path_buf)
+        .unwrap_or(start)
+}
+
 /// The generated wrapper package that depends on the project's package
 /// products (and the project's Package.resolved, so versions match Xcode's).
 fn write_wrapper(
@@ -707,7 +732,6 @@ pub fn build_for_xcode(
     if products.is_empty() {
         return Ok(out);
     }
-    write_wrapper(env, &wrapper, input, &deps, &products)?;
     env.log.step(format!(
         "  Swift packages: {} package(s), products {}",
         deps.len(),
@@ -730,12 +754,7 @@ pub fn build_for_xcode(
         a
     };
     let key = crate::sha::hex(&crate::sha::sha256(
-        format!(
-            "{}\n{}",
-            fsutil::read_text(&wrapper.join("Package.swift"))?,
-            args.join(" ")
-        )
-        .as_bytes(),
+        format!("{deps:?}\n{products:?}\n{}", args.join(" ")).as_bytes(),
     ));
     let stamp = root.join(format!("sable-packages-{}.stamp", env.config));
     let stamp_time = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok();
@@ -748,6 +767,46 @@ pub fn build_for_xcode(
     if fresh {
         env.log.step("  Swift packages are up to date");
     } else {
+        write_wrapper(env, &wrapper, input, &deps, &products)?;
+        // Xcode's resource rules for packages (pkgres.rs): needs the packages resolved.
+        swift_resolve(env, &wrapper, &scratch)?;
+        let checkouts: Vec<PathBuf> = std::fs::read_dir(scratch.join("checkouts"))
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let local_paths: Vec<PathBuf> = deps.values().filter_map(|l| local_path(l)).collect();
+        let swift = if env.tc.swift.is_file() {
+            env.tc.swift.clone()
+        } else {
+            PathBuf::from("swift")
+        };
+        let mirrors = crate::pkgres::apply(
+            &swift,
+            env.derived,
+            &project_root(input),
+            &local_paths,
+            &checkouts,
+            &mut out.warnings,
+        )?;
+        if !mirrors.is_empty() {
+            let mirrored: BTreeMap<String, String> = deps
+                .iter()
+                .map(|(k, l)| {
+                    let line = local_path(l)
+                        .and_then(|p| mirrors.get(&std::fs::canonicalize(&p).unwrap_or(p)))
+                        .map(|m| {
+                            format!(".package(path: {})", swift_string(&m.display().to_string()))
+                        })
+                        .unwrap_or_else(|| l.clone());
+                    (k.clone(), line)
+                })
+                .collect();
+            write_wrapper(env, &wrapper, input, &mirrored, &products)?;
+        }
         swift_build(env, &wrapper, args)?;
         fsutil::write(&stamp, &key)?;
     }
@@ -782,7 +841,10 @@ fn compile_bundles(env: &Env, out: &mut Outputs) -> Result<(), ApiError> {
         {
             let p = entry.path();
             let e = fsutil::ext(&p);
-            if matches!(e.as_str(), "xcassets" | "storyboard" | "xib" | "xcstrings") {
+            if matches!(
+                e.as_str(),
+                "xcassets" | "storyboard" | "xib" | "xcstrings" | "xcdatamodeld" | "xcdatamodel"
+            ) {
                 items.push(crate::xcode::FileItem {
                     path: p.clone(),
                     region: None,
