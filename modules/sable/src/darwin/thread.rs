@@ -124,38 +124,41 @@ fn spawn_guest(regs: GuestRegs, port: u32, workq: bool, stack: (u64, u64), servi
     let r = std::thread::Builder::new()
         .name(if workq { "wq" } else { "pthread" }.into())
         .stack_size(256 * 1024)
-        .spawn(move || {
-            trap::install_altstack();
-            trap::unblock_all();
-            TIDS.lock().unwrap().push(unsafe { sys::gettid() });
-            super::cur(|t| {
-                t.port = port;
-                t.tsd = regs.tpidr;
-                t.linux_tid = unsafe { sys::gettid() };
-                t.workq = workq;
-                t.stack = stack;
-                t.pthread = regs.x[0];
-                t.servicing = servicing;
-                t.manager = regs.x[4] & 0x0010_0000 != 0;
-            });
-            if servicing != 0 {
-                super::kq::servicer_started(servicing, unsafe { sys::gettid() });
-            }
-            if let Some(Some(mach::Port {
-                kind: mach::Kind::Thread(tid),
-                ..
-            })) = mach::SPACE
-                .lock()
-                .unwrap()
-                .as_mut()
-                .map(|s| s.ports.get_mut(&port))
-            {
-                *tid = unsafe { sys::gettid() };
-            }
-            trap::enter(&regs)
-        });
+        .spawn(move || guest_main(regs, port, workq, stack, servicing));
     if let Err(e) = r {
         super::log(&format!("cannot spawn thread: {e}"));
+    }
+}
+
+fn guest_main(regs: GuestRegs, port: u32, workq: bool, stack: (u64, u64), servicing: i64) -> ! {
+    trap::install_altstack();
+    trap::unblock_all();
+    TIDS.lock().unwrap().push(unsafe { sys::gettid() });
+    super::cur(|t| {
+        t.port = port;
+        t.tsd = regs.tpidr;
+        t.linux_tid = unsafe { sys::gettid() };
+        t.workq = workq;
+        t.stack = stack;
+        t.pthread = regs.x[0];
+        t.servicing = servicing;
+        t.manager = regs.x[4] & 0x0010_0000 != 0;
+    });
+    set_thread_port_tid(port);
+    trap::enter(&regs)
+}
+
+fn set_thread_port_tid(port: u32) {
+    if let Some(Some(mach::Port {
+        kind: mach::Kind::Thread(tid),
+        ..
+    })) = mach::SPACE
+        .lock()
+        .unwrap()
+        .as_mut()
+        .map(|s| s.ports.get_mut(&port))
+    {
+        *tid = unsafe { sys::gettid() };
     }
 }
 
@@ -221,13 +224,69 @@ fn wq_new_thread(item: Item) {
     };
     let _ = mem::protect(stackaddr, guard, 0);
     let port = mach::new_port(mach::Kind::Thread(0));
-    let regs = wq_regs(stackaddr, port, &item);
-    // the kernel stores the thread port in the TSD
-    wr64(
-        regs.tpidr + MACH_SELF_OFFSET.load(Ordering::Relaxed),
-        port as u64,
-    );
-    spawn_guest(regs, port, true, (stackaddr, stackaddr + alloc), item.kqid);
+    let r = std::thread::Builder::new()
+        .name("wq".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            // a workloop item is processed by the thread that runs it; if it
+            // finds nothing, the new thread waits for other work first
+            let item = match take(item, port) {
+                Some(it) => it,
+                None => wait_item(port),
+            };
+            let regs = wq_regs(stackaddr, port, &item);
+            // the kernel stores the thread port in the TSD
+            wr64(
+                regs.tpidr + MACH_SELF_OFFSET.load(Ordering::Relaxed),
+                port as u64,
+            );
+            guest_main(regs, port, true, (stackaddr, stackaddr + alloc), item.kqid)
+        });
+    if let Err(e) = r {
+        super::log(&format!("cannot spawn thread: {e}"));
+    }
+}
+
+/// A workqueue thread takes an item. Workloop items get their events now,
+/// from the workloop itself (see kq::workloop_process); `None` if there is
+/// nothing left to service.
+fn take(item: Item, port: u32) -> Option<Item> {
+    if item.kqid == 0 {
+        return Some(item);
+    }
+    let events = super::kq::workloop_process(item.kqid, port);
+    if events.is_empty() {
+        return None;
+    }
+    let pp = events
+        .iter()
+        .map(|e| e.qos as u32 as u64)
+        .max()
+        .unwrap_or(0);
+    Some(Item {
+        flags: wq_flags(pp) | 0x0008_0000 | 0x0040_0000, // KEVENT | WORKLOOP
+        events,
+        kqid: item.kqid,
+    })
+}
+
+/// Park as an idle workqueue thread until an item with work arrives.
+fn wait_item(port: u32) -> Item {
+    loop {
+        let it = {
+            let mut wq = WQ.lock().unwrap();
+            wq.idle += 1;
+            loop {
+                if let Some(f) = wq.pending.pop_front() {
+                    break f;
+                }
+                wq = WQ_CV.wait(wq).unwrap();
+            }
+        };
+        if let Some(it) = take(it, port) {
+            return it;
+        }
+    }
 }
 
 fn wq_submit(items: Vec<Item>) {
@@ -284,17 +343,11 @@ pub fn wq_deliver(events: Vec<super::kq::Kev>, manager: bool) {
     }]);
 }
 
-/// Bring up a servicer for a workloop with its thread request and events.
-pub fn wq_deliver_workloop(id: i64, events: Vec<super::kq::Kev>) {
-    let pp = events
-        .iter()
-        .map(|e| e.qos as u32 as u64)
-        .max()
-        .unwrap_or(0);
-    let flags = wq_flags(pp) | 0x0008_0000 | 0x0040_0000; // KEVENT | WORKLOOP
+/// Bring up a servicer for a workloop; it takes the events when it runs.
+pub fn wq_request_workloop(id: i64) {
     wq_submit(vec![Item {
-        flags,
-        events,
+        flags: 0,
+        events: vec![],
         kqid: id,
     }]);
 }
@@ -305,25 +358,19 @@ fn wq_park(frame: &mut Frame) -> Ret {
     if super::cur(|t| std::mem::take(&mut t.manager)) {
         super::kq::manager_done();
     }
-    let mut item = {
-        let mut wq = WQ.lock().unwrap();
-        wq.idle += 1;
-        loop {
-            if let Some(f) = wq.pending.pop_front() {
-                break f;
-            }
-            wq = WQ_CV.wait(wq).unwrap();
-        }
-    };
+    let port = super::cur(|t| t.port);
+    let item = wait_item(port);
+    wq_run(frame, item)
+}
+
+/// Re-enter _pthread_wqthread on this workqueue thread with `item`.
+fn wq_run(frame: &mut Frame, mut item: Item) -> Ret {
     item.flags |= 0x0002_0000; // REUSE
+    let (port, stack_lo) = super::cur(|t| (t.port, t.stack.0));
     super::cur(|t| {
         t.servicing = item.kqid;
         t.manager = item.flags & 0x0010_0000 != 0;
     });
-    if item.kqid != 0 {
-        super::kq::servicer_started(item.kqid, unsafe { sys::gettid() });
-    }
-    let (port, stack_lo) = super::cur(|t| (t.port, t.stack.0));
     let r = wq_regs(stack_lo, port, &item);
     for i in 0..6 {
         frame.set_x(i, r.x[i]);
@@ -383,6 +430,7 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         361 => {
             // bsdthread_terminate(freeaddr, freesize, kport, joinsem)
+            super::kq::thread_exit(super::cur(|t| t.port));
             if a[3] != 0 {
                 mach::sema_signal(a[3] as u32, false);
             }
@@ -410,10 +458,25 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                     wq_park(frame)
                 }
                 0x100 => {
-                    // WQOPS_THREAD_WORKLOOP_RETURN
+                    // WQOPS_THREAD_WORKLOOP_RETURN: apply the servicer's
+                    // changes; it runs again if the workloop gave it events
                     let id = super::cur(|t| std::mem::take(&mut t.servicing));
-                    super::kq::workloop_return(id, a[1], a[2] as usize);
-                    wq_park(frame)
+                    let events = super::kq::workloop_return(id, a[1], a[2] as usize);
+                    if events.is_empty() {
+                        wq_park(frame)
+                    } else {
+                        let pp = events
+                            .iter()
+                            .map(|e| e.qos as u32 as u64)
+                            .max()
+                            .unwrap_or(0);
+                        let item = Item {
+                            flags: wq_flags(pp) | 0x0008_0000 | 0x0040_0000,
+                            events,
+                            kqid: id,
+                        };
+                        wq_run(frame, item)
+                    }
                 }
                 op => {
                     super::log(&format!("workq_kernreturn: unsupported op {op:#x}"));
