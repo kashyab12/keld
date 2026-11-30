@@ -90,11 +90,6 @@ xcrun simctl spawn "$DEVICE" "$OUT/tools/agent_selectors" < "$OUT/tools/selector
 
 # 3. the row
 SABLE_ALLOW_UNTESTED_RUNTIME=1 scripts/version-matrix.sh --device "$DEVICE" "$OUT" > "$OUT/matrix.log" 2>&1 || true
-# a milestone-1 failure is retried once, so an intermittent one is told apart
-if grep -q "^milestone1: FAIL" "$OUT/summary.txt" 2>/dev/null; then
-  SABLE_ALLOW_UNTESTED_RUNTIME=1 SABLE_SIM_WORK=${SABLE_SIM_WORK:-$OUT/work} \
-    scripts/real-runtime.sh --device "$DEVICE" > "$OUT/m1-retry.log" 2>&1 || true
-fi
 
 # 4. the verdict
 ROOT=$(sed -n 's/^runtime root //p' "$OUT/matrix.log" | head -1)
