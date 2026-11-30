@@ -40,6 +40,8 @@ def main():
     p.add_argument('--modes', default='process,fc-blk,fc-pmem,ch-pmem')
     p.add_argument('--hours', type=float, default=1.5)
     p.add_argument('--target', default='metal')
+    p.add_argument('--ref', default='main')
+    p.add_argument('--extra', default='', help='more sizes_remote.py arguments')
     o = p.parse_args()
     global TARGET
     TARGET = o.target
@@ -52,14 +54,14 @@ def main():
         if lab.TARGETS[TARGET].get('clean'):
             import mac
             mac.main(type('O', (), {'ref': 'main', 'target': TARGET, 'no_build': True})(), lab)
-        lab.sync(TARGET, type('O', (), {'ref': 'main', 'apple': False})())
+        lab.sync(TARGET, type('O', (), {'ref': o.ref, 'apple': False})())
         st = lab.load(TARGET)
         push(st, [HERE / 'bar_remote.py', HERE / 'sizes_remote.py'] + sorted(f for f in (HERE / 'microvm').glob('*') if f.is_file()))
         lab.remote(st, 'sudo apt-get install -y -qq numactl >/dev/null 2>&1; true')
         meta = {'instance_type': o.type, 'usd_per_hour': lab.PRICE.get(o.type), 'commit': st['synced']['sha'], 'region': lab.REGION}
         if o.kind == 'sizes':
             for numa in o.numa.split(','):
-                r = lab.remote(st, f'cd /lab/bin && python3 sizes_remote.py --apps-per-vcpu {o.apps_per_vcpu} --numa {numa} 2>/lab/out/sizes.log', check=False).decode()
+                r = lab.remote(st, f'cd /lab/bin && python3 sizes_remote.py --apps-per-vcpu {o.apps_per_vcpu} --numa {numa} {o.extra} 2>/lab/out/sizes.log', check=False).decode()
                 try:
                     r = json.loads(r)
                 except json.JSONDecodeError:

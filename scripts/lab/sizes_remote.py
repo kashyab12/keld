@@ -9,6 +9,7 @@ batches. Prints one JSON object: host CPU utilisation, apps, tap-to-frame p50/p9
 import argparse
 import json
 import os
+import resource
 import statistics
 import subprocess
 import sys
@@ -48,9 +49,12 @@ def main():
     ap.add_argument('--seconds', type=float, default=30)
     ap.add_argument('--sable', default='/lab/target/release/sable')
     ap.add_argument('--apple', default='/lab/apple')
+    ap.add_argument('--host-libs', action='store_true', help='the macOS host libraries in /lab/apple/hostlib (as the first size runs did)')
     a = ap.parse_args()
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))  # hundreds of apps x (log, FIFOs, ring)
     a.root = f'{a.apple}/runtime/RuntimeRoot'
-    a.hostlib = None  # Sable's own libsystem (docs/libsystem.md)
+    a.hostlib = f'{a.apple}/hostlib' if a.host_libs else None  # default: Sable's own libsystem (docs/libsystem.md)
     a.agent, a.device_type = f'{a.apple}/agent/libSableAgent.dylib', f'{a.apple}/devicetypes/iPhone 18 Pro.simdevicetype'
     a.cache, a.exit_after, a.launch_timeout = '/lab/cache', 3600, 120
     vcpus = os.cpu_count()
