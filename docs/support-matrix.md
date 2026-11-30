@@ -57,7 +57,7 @@ with Show Touches circles. See [api.md](api.md#device-frames-and-touches).
 | volume buttons | not yet | not yet: no system volume service |
 | rotate | not yet | not yet: the real runtime renders portrait frames only |
 | open URL | not yet | not yet: needs LaunchServices and SpringBoard |
-| the software keyboard in frames | n/a | not drawn: the keyboard UI belongs to InputUI |
+| the software keyboard in frames | n/a | visible by default when a field requests it. Its keys accept taps. Hardware mode hides it on the next app launch. |
 | network: URLSession, Network.framework, getaddrinfo | n/a | yes, HTTP and HTTPS. sabled phones get the internet without the host's private, link-local and metadata addresses (`SABLE_PHONE_NETWORK=on`, the default; `open` allows them, `loopback` and `off` close it). Certificates are checked by the runtime's own trustd, run as a separate Sable process ([daemons.md](daemons.md)) |
 | stream: H.264 | not yet (planned) | not yet (planned) |
 
@@ -133,13 +133,10 @@ Two keyboard behaviours the agent now handles, both found in these runs:
   main queue never drained after a text field was focused. This hit 26.5,
   27.0 and 27.2 and was found with perf on the lab Graviton. The agent says
   dictation is not functional and ignores the availability-changed callbacks.
-- The software keyboard: iOS 26.5 builds it inside the app, as a
-  `UIRemoteKeyboardWindow` over the bottom of the screen that Sable does not
-  draw but that takes the touches there. The real 26.5 Simulator shows the
-  same keyboard when no hardware keyboard is connected. Sable's keys are
-  hardware-keyboard events, so the agent reports a hardware keyboard
-  attached (`-[UIDevice _isHardwareKeyboardAvailable]`), as the Simulator
-  does with the Mac's keyboard connected.
+- Focusing FlowLab's field moves it from y=806 to y=505 on iOS 26.5 and
+  y=512 on iOS 27.2, matching the Simulator on each device. Tapping Return
+  submits the field and moves it back to y=806. Sentence capitalization
+  differs on the first character.
 
 Open, found in these runs:
 

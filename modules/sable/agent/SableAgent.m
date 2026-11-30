@@ -1172,6 +1172,22 @@ static size_t sable_stride; // bytes per row of sable_pixels
 static CGContextRef sable_ctx;
 static unsigned long sable_frames;
 
+static BOOL sable_hardware_keyboard_mode(void) {
+    const char *mode = getenv("SABLE_KEYBOARD");
+    return mode && !strcmp(mode, "hardware");
+}
+
+static __weak UIWindow *sable_keyboard_window;
+static void sable_watch_keyboard_window(void) {
+    [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeVisibleNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        UIWindow *w = note.object;
+        if ([w isKindOfClass:objc_getClass("UIRemoteKeyboardWindow")]) sable_keyboard_window = w;
+    }];
+}
+static UIWindow *sable_visible_keyboard(void) {
+    UIWindow *w = sable_keyboard_window;
+    return w && !w.hidden && w.alpha > 0 ? w : nil;
+}
 static UIWindow *sable_key_window(void) {
     for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
         if (![sc isKindOfClass:UIWindowScene.class]) continue;
@@ -1378,6 +1394,29 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     sable_ogl = ogl;
     sable_log([NSString stringWithFormat:@"ca renderer: software CARenderer on context %@", ctx]);
     return YES;
+}
+static void sable_composite_keyboard(void) {
+    static CALayer *host;
+    static uint32_t attached;
+    UIWindow *w = sable_visible_keyboard();
+    uint32_t context = w ? MSG(uint32_t)(w, sel_registerName("_contextId")) : 0;
+    if (attached == context) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [host removeFromSuperlayer];
+    host = nil;
+    if (context) {
+        CALayer *root = MSG(id)(sable_display_context, sel_registerName("layer"));
+        host = [objc_getClass("CALayerHost") layer];
+        host.anchorPoint = CGPointZero;
+        host.position = CGPointZero;
+        host.bounds = w.bounds;
+        MSG(void, unsigned)(host, sel_registerName("setContextId:"), context);
+        [root addSublayer:host];
+    }
+    [CATransaction commit];
+    [CATransaction flush];
+    attached = context;
 }
 // returns the changed rectangle in points (empty: nothing changed)
 static CGRect sable_car_render(void) {
@@ -1635,6 +1674,7 @@ static void sable_render(void) {
             }
             double t0 = CACurrentMediaTime();
             sable_last_frame = t0;
+            sable_composite_keyboard();
             CGRect dirty = sable_car_render();
             double ms = 1000 * (CACurrentMediaTime() - t0);
             if (getenv("SABLE_AGENT_STATS") && !CGRectIsEmpty(dirty)) {
@@ -1727,6 +1767,7 @@ static void sable_render(void) {
     // BeforeWaiting would render again, forever).
     [CATransaction begin];
     [win.layer renderInContext:sable_ctx];
+    [sable_visible_keyboard().layer renderInContext:sable_ctx];
     [CATransaction commit];
     last_seed = sable_commit_seed(); // after our own (empty) commit
     CGContextRestoreGState(sable_ctx);
@@ -1825,6 +1866,12 @@ static void sable_enqueue(HIDEvent e) {
 
 enum { PHASE_BEGAN = 1, PHASE_MOVED = 2, PHASE_ENDED = 3, PHASE_CANCELLED = 4 };
 
+static double sable_ticks_ms(uint64_t t) {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (double)t * tb.numer / tb.denom / 1e6;
+}
+
 // One digitizer report: n fingers (identities 2..n+1) all in the same phase.
 static void sable_inject_touches(uint64_t now, int phase, int n, const double *xs, const double *ys) {
     if (!sable_hid_load() || n < 1 || n > 5) return;
@@ -1844,13 +1891,19 @@ static void sable_inject_touches(uint64_t now, int phase, int n, const double *x
     hid.set_int(hand, (11 << 16) | 25, 1); // kIOHIDEventFieldDigitizerIsDisplayIntegrated
     if (hid.set_sender) hid.set_sender(hand, sable_sender);
     UIWindow *win = sable_key_window();
+    static __weak UIWindow *touchWindow;
+    if (phase == PHASE_BEGAN) {
+        UIWindow *keyboard = sable_visible_keyboard();
+        if (keyboard && [keyboard hitTest:CGPointMake(xs[0], ys[0]) withEvent:nil]) win = keyboard;
+        touchWindow = win;
+    } else if (touchWindow) win = touchWindow;
     uint32_t ctx = win && [win respondsToSelector:sel_registerName("_contextId")] ? MSG(uint32_t)(win, sel_registerName("_contextId")) : 0;
     if (hid.digitizer_info && ctx) hid.digitizer_info(hand, ctx, 0, 0, NULL, 0, 0);
     sable_enqueue(hand);
     CFRelease(hand);
     if (getenv("SABLE_AGENT_LOG_INPUT"))
-        sable_log([NSString stringWithFormat:@"touch phase %d x%d at (%g, %g) context %u window %@ key %@", phase, n, xs[0], ys[0], ctx,
-                   win.class, win.windowScene.keyWindow.class]);
+        sable_log([NSString stringWithFormat:@"touch phase %d x%d at (%g, %g) t=%.2f ms now=%.2f ms context %u window %@ key %@", phase, n, xs[0], ys[0],
+                   sable_ticks_ms(now), sable_ticks_ms(mach_absolute_time()), ctx, win.class, win.windowScene.keyWindow.class]);
 }
 
 // A hardware keyboard key (HID usage page 7). The IOHIDEvent is turned into
@@ -2195,6 +2248,67 @@ static void sable_start_input(void) {
     pthread_detach(t);
 }
 
+// iOS 27 asks FrontBoard's keyboard workspace for a scene paired with the
+// app's. Fulfil that request locally and return the client FBSScene to UIKit.
+// The keyboard scene's delegate owns its window, input views and dismissal.
+typedef void (^SableSceneReply)(id, NSError *);
+static void (*sable_workspace_request)(id, SEL, id, SableSceneReply);
+static NSString *const sable_keyboard_scene_id = @"KeyboardInputScene-sable-main-scene";
+
+static id sable_keyboard_client_scene(void) {
+    for (UIScene *scene in MSG(id, BOOL)(UIScene.class, sel_registerName("_scenesIncludingInternal:"), YES)) {
+        if ([scene.session.persistentIdentifier isEqualToString:sable_keyboard_scene_id])
+            return MSG(id)(scene, sel_registerName("_FBSScene"));
+    }
+    return nil;
+}
+
+static void sable_pair_keyboard(UIWindowScene *app) {
+    id manager = MSG(id)(cls("FBSceneManager"), sel_registerName("sharedInstance"));
+    if (MSG(id, id)(manager, sel_registerName("sceneWithIdentifier:"), sable_keyboard_scene_id)) return;
+    id fbs = MSG(id)(app, sel_registerName("_FBSScene"));
+    id token = MSG(id)(fbs, sel_registerName("identityToken"));
+    id display = MSG(id)(MSG(id)(fbs, sel_registerName("settings")), sel_registerName("displayConfiguration"));
+    id spec = MSG(id)(cls("_UIKeyboardInputSceneSpecification"), sel_registerName("specification"));
+    id def = MSG(id)(cls("FBSMutableSceneDefinition"), sel_registerName("definition"));
+    MSG(void, id)(def, sel_registerName("setIdentity:"),
+                  MSG(id, id)(cls("FBSSceneIdentity"), sel_registerName("identityForIdentifier:"), sable_keyboard_scene_id));
+    MSG(void, id)(def, sel_registerName("setClientIdentity:"), MSG(id)(cls("FBSSceneClientIdentity"), sel_registerName("localIdentity")));
+    MSG(void, id)(def, sel_registerName("setSpecification:"), spec);
+    id params = MSG(id, id)(cls("FBSMutableSceneParameters"), sel_registerName("parametersForSpecification:"), spec);
+    MSG(void, id)(params, sel_registerName("updateSettingsWithBlock:"), ^(id settings) {
+        MSG(void, id)(settings, sel_registerName("setPairedSceneIdentityToken:"), token);
+        MSG(void, CGRect)(settings, sel_registerName("setFrame:"), app.coordinateSpace.bounds);
+        MSG(void, BOOL)(settings, sel_registerName("setForeground:"), YES);
+        MSG(void, long)(settings, sel_registerName("setInterfaceOrientation:"), app.interfaceOrientation);
+        MSG(void, id)(settings, sel_registerName("setDisplayConfiguration:"), display);
+    });
+    MSG(void, id)(params, sel_registerName("updateClientSettingsWithBlock:"), ^(id settings) {
+        MSG(void, long)(settings, sel_registerName("setPairedSceneInterfaceOrientation:"), app.interfaceOrientation);
+        MSG(void, id)(settings, sel_registerName("setPairedSceneDisplayConfiguration:"), display);
+        MSG(void, BOOL)(settings, sel_registerName("setPairedSceneIsForeground:"), YES);
+    });
+    MSG(void, id)(params, sel_registerName("setDisplay:"), display);
+    MSG(id, id, id)(manager, sel_registerName("createSceneWithDefinition:initialParameters:"), def, params);
+}
+
+static void sable_local_scene_request(id service, SEL cmd, id options, SableSceneReply reply) {
+    if (![options isKindOfClass:objc_getClass("_UIKeyboardInputWorkspaceSceneRequestOptions")]) {
+        sable_workspace_request(service, cmd, options, reply);
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindowScene *app = sable_key_window().windowScene;
+        if (app) sable_pair_keyboard(app);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id scene = sable_keyboard_client_scene();
+            NSError *error = scene ? nil : [NSError errorWithDomain:@"SableKeyboard" code:1
+                userInfo:@{NSLocalizedDescriptionKey: @"The keyboard scene did not connect"}];
+            if (error) sable_log(error.localizedDescription);
+            reply(scene, error);
+        });
+    });
+}
 static void sable_host_scene(void) {
     sable_log([NSString stringWithFormat:@"run loop reached at %.0f ms", sable_ms()]);
     if (!dlopen("/System/Library/PrivateFrameworks/FrontBoard.framework/FrontBoard", RTLD_NOW)) {
@@ -2278,6 +2392,12 @@ static void sable_host_scene(void) {
     sable_log([NSString stringWithFormat:@"created scene at %.0f ms", sable_ms()]);
     // createSceneWithDefinition:initialParameters: activates the scene itself
     sable_log(@"scene activated");
+    if (!sable_hardware_keyboard_mode()) dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindowScene *app = sable_key_window().windowScene;
+        id remote = MSG(id)(objc_getClass("_UIRemoteKeyboards"), sel_registerName("sharedRemoteKeyboards"));
+        if (app && [remote respondsToSelector:sel_registerName("setRequiredScene:")])
+            MSG(void, id)(remote, sel_registerName("setRequiredScene:"), MSG(id)(app, sel_registerName("_FBSScene")));
+    });
     sable_start_frames();
     sable_render();
     sable_start_input();
@@ -2529,19 +2649,24 @@ static void sable_probe_mig_routines(void) {
 
 static BOOL sable_bool_no(id self, SEL _cmd) { return NO; }
 
-// Sable's keyboard is a hardware keyboard: keys arrive as HID usage-page 7
-// events (sable_inject_key). Report one as attached, as the Simulator does
-// with the Mac's keyboard connected: UIKit asks -[UIDevice
-// _isHardwareKeyboardAvailable] (backboardd's state; there is no backboardd).
-// Without it a focused text field brings up the software keyboard, which
-// iOS 26 builds inside the app as a window over the bottom of the screen:
-// Sable does not draw it, but it takes the touches there.
-static BOOL sable_bool_yes(id self, SEL _cmd) { return YES; }
+// iOS normally gets hardware attachment and event deferral from backboardd.
+static BOOL sable_hw_keyboard_imp(id self, SEL cmd) { return sable_hardware_keyboard_mode(); }
+static BOOL sable_keyboard_focus(id self, SEL cmd) { return sable_foreground; }
 
 static void sable_hardware_keyboard(void) {
-    Method m = class_getInstanceMethod(objc_getClass("UIDevice"), sel_registerName("_isHardwareKeyboardAvailable"));
-    if (m) method_setImplementation(m, (IMP)sable_bool_yes);
-    else sable_log(@"probe: no -[UIDevice _isHardwareKeyboardAvailable]; the software keyboard may appear");
+    Method attachment = class_getInstanceMethod(UIDevice.class, sel_registerName("_isHardwareKeyboardAvailable"));
+    if (attachment) method_setImplementation(attachment, (IMP)sable_hw_keyboard_imp);
+    if (sable_hardware_keyboard_mode()) return;
+    Method focus = class_getInstanceMethod(objc_getClass("_UIKeyboardFocusAssistant"), sel_registerName("isFinalSceneInDeferringTargetChain"));
+    if (focus) method_setImplementation(focus, (IMP)sable_keyboard_focus);
+    // InputUI is a separate system process. Use UIKit's in-process keyboard.
+    Method oop = class_getClassMethod(objc_getClass("UIKeyboard"), sel_registerName("inputUIOOP"));
+    if (oop) method_setImplementation(oop, (IMP)sable_bool_no);
+    if (objc_getClass("_UIKeyboardInputSceneSpecification")) {
+        Method request = class_getInstanceMethod(objc_getClass("FBSWorkspaceService"), sel_registerName("requestSceneWithOptions:completion:"));
+        if (request) sable_workspace_request = (void (*)(id, SEL, id, SableSceneReply))method_setImplementation(request, (IMP)sable_local_scene_request);
+    }
+    sable_watch_keyboard_window();
 }
 
 // No dictation runs under Sable (no assistant daemon), so its availability
@@ -2569,6 +2694,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     if (!getenv("SABLE_AGENT_HOST")) {
         // On the real Simulator (for comparisons) the agent only observes
         // (SABLE_AGENT_PROBE) or replays touches (SABLE_AGENT_INPUT).
+        if (getenv("SABLE_AGENT_INPUT")) sable_watch_keyboard_window();
         sable_trace_links();
         if (getenv("SABLE_AGENT_PROBE")) sable_probe();
         sable_start_input();

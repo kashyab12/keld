@@ -73,6 +73,10 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             .set("tap", yes())
             .set("long_press", yes())
             .set("stream", yes())
+            .set(
+                "set_keyboard_mode",
+                no("the sable-profile runtime has no keyboard"),
+            )
             .set("logs", yes())
             .set("swipe", no(touch_only))
             .set("pinch", no(touch_only))
@@ -102,6 +106,7 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             .set("stream", yes())
             .set("tap", yes())
             .set("long_press", yes())
+            .set("set_keyboard_mode", yes())
             .set("swipe", note(SWIPE_NOTE))
             .set("pinch", yes())
             .set("type_text", note("keys go through UIKit's hardware-keyboard path; the text reaches the first responder through UIKeyInput (no autocorrect or predictive text: the keyboard's input manager runs in an InputUI process Sable does not have)"))
@@ -122,6 +127,7 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             "long_press",
             "swipe",
             "pinch",
+            "set_keyboard_mode",
             "type_text",
             "press_key",
             "press_button",
@@ -144,6 +150,7 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             "long_press",
             "swipe",
             "pinch",
+            "set_keyboard_mode",
             "type_text",
             "press_key",
             "press_button",
@@ -522,6 +529,12 @@ impl Daemon {
                     .map(|r| runtime::display_name(&r)),
             )
             .set("capabilities", self.caps_for(&d.record));
+        if kind != "profile" {
+            j = j.set(
+                "keyboard_mode",
+                d.record.str("keyboard_mode").unwrap_or("software"),
+            );
+        }
         if let Some(app) = &d.app {
             let exited = app.exited();
             j = j.set(
@@ -727,6 +740,25 @@ impl Daemon {
         d.record = d.record.clone().set("scale", scale);
         store::write_json(&self.paths.device(id).join("device.json"), &d.record)
             .map_err(ApiError::internal)?;
+        Ok(self.device_json(d))
+    }
+
+    /// Select the keyboard for subsequent launches on this phone.
+    pub fn set_keyboard_mode(&self, id: &str, mode: &str) -> Result<Json, ApiError> {
+        if !matches!(mode, "software" | "hardware") {
+            return Err(ApiError::invalid(
+                "keyboard mode must be software or hardware",
+            ));
+        }
+        let mut devices = self.devices.lock().unwrap();
+        let d = devices
+            .get_mut(id)
+            .ok_or_else(|| ApiError::not_found(format!("no device {id}")))?;
+        require(&self.caps_for(&d.record), "set_keyboard_mode")?;
+        let record = d.record.clone().set("keyboard_mode", mode);
+        store::write_json(&self.paths.device(id).join("device.json"), &record)
+            .map_err(ApiError::internal)?;
+        d.record = record;
         Ok(self.device_json(d))
     }
 
@@ -1033,7 +1065,7 @@ impl Daemon {
             .as_ref()
             .map(|t| t.dir.clone())
             .or_else(|| rt.str("device_type").map(PathBuf::from));
-        let type_env: Vec<(String, String)> = dtype
+        let mut type_env: Vec<(String, String)> = dtype
             .as_ref()
             .map(|t| {
                 crate::devicetype::agent_env(t)
@@ -1044,6 +1076,10 @@ impl Daemon {
                     .collect()
             })
             .unwrap_or_default();
+        type_env.push((
+            "SIMCTL_CHILD_SABLE_KEYBOARD".into(),
+            record.str("keyboard_mode").unwrap_or("software").into(),
+        ));
         let ring_path = ring_path(id, seq, run_dir);
         let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
             agent: a,
@@ -2577,6 +2613,13 @@ fn route(
             match (m, rest) {
                 ("GET", []) => ok(d.get_device(id)?),
                 ("DELETE", []) => ok(d.delete_device(id)?),
+                ("POST", ["keyboard"]) => {
+                    let body = body_json(req)?;
+                    let mode = body
+                        .str("mode")
+                        .ok_or_else(|| ApiError::invalid("mode is required"))?;
+                    ok(d.set_keyboard_mode(id, mode)?)
+                }
                 ("POST", ["boot"]) => ok(d.boot(id)?),
                 ("POST", ["shutdown"]) => ok(d.shutdown(id)?),
                 ("GET", ["apps"]) => ok(d.list_apps(id)?),
