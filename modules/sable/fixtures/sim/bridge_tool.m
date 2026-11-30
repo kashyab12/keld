@@ -26,7 +26,7 @@ kern_return_t bootstrap_check_in(mach_port_t bp, const char *name, mach_port_t *
 
 #define SERVICE "com.sable.test.bridge"
 
-enum { OP_HOLD = 1, OP_DEALLOC, OP_MAKE, OP_DESTROY, OP_GIVE_BACK, OP_NSREQ, OP_WAIT, OP_RECV, OP_TYPE, OP_EXIT, OP_MAKE_BACK };
+enum { OP_HOLD = 1, OP_DEALLOC, OP_MAKE, OP_DESTROY, OP_GIVE_BACK, OP_NSREQ, OP_WAIT, OP_RECV, OP_TYPE, OP_EXIT, OP_MAKE_BACK, OP_ENTRY };
 
 typedef struct {
     mach_msg_header_t h;
@@ -213,6 +213,22 @@ static int peer_loop(mach_port_t control) {
             peer_view(held[s], &kr, &type, &send);
             peer_reply(reply, kr, type, send, 0, 0, 0);
             break;
+        case OP_ENTRY: {
+            // The size and protection mask used by lsd for its database.
+            memory_object_size_t length = 25 * vm_page_size;
+            vm_address_t source = 0;
+            mach_port_t entry = MACH_PORT_NULL;
+            kr = vm_allocate(task, &source, length, VM_FLAGS_ANYWHERE);
+            if (!kr) {
+                *(uint32_t *)(source + vm_page_size) = 41;
+                kr = mach_make_memory_entry_64(task, &length, source,
+                                               MAP_MEM_VM_COPY | VM_PROT_IS_MASK | q->arg, &entry, 0);
+                *(uint32_t *)(source + vm_page_size) = 99;
+                vm_deallocate(task, source, length);
+            }
+            peer_reply(reply, kr, (int)(length / vm_page_size), 0, 0, entry, MACH_MSG_TYPE_MOVE_SEND);
+            break;
+        }
         case OP_EXIT:
             peer_reply(reply, 0, 0, 0, 0, 0, 0);
             return 0;
@@ -497,7 +513,44 @@ int main(int argc, char **argv) {
     show("9 deallocated twice", r9);
     peer_wait("9 after", 5000);
 
-    call(OP_EXIT, 0, 0, 0, 0);
+    // A right outlives its creator's source mapping. A private writable
+    // reader can edit its view without changing the next reader's bytes.
+    for (int permission = VM_PROT_READ; permission <= VM_PROT_DEFAULT; permission += VM_PROT_WRITE) {
+        reply_t entry = call(OP_ENTRY, 0, permission, 0, 0);
+        printf("entry %d create kr=%d pages=%d\n", permission, entry.kr, entry.a);
+        if (entry.kr) return 1;
+        if (permission == VM_PROT_READ) {
+            call(OP_HOLD, 9, 0, entry.port.name, MACH_MSG_TYPE_COPY_SEND);
+            reply_t back = call(OP_GIVE_BACK, 9, 0, 0, 0);
+            printf("entry %d returned same name=%d\n", permission, back.port.name == entry.port.name);
+            mach_port_deallocate(task, back.port.name);
+        } else {
+            call(OP_EXIT, 0, 0, 0, 0);
+        }
+        vm_address_t first = 0, second = 0;
+        vm_prot_t mask = VM_PROT_IS_MASK | VM_PROT_DEFAULT;
+        kr = vm_map(task, &first, vm_page_size, 0, VM_FLAGS_ANYWHERE, entry.port.name,
+                    vm_page_size, TRUE, mask, mask, VM_INHERIT_NONE);
+        printf("entry %d map kr=%d\n", permission, kr);
+        if (kr) return 1;
+        printf("entry %d value=%u upgrade=%d\n", permission, *(uint32_t *)first,
+               vm_protect(task, first, vm_page_size, FALSE, VM_PROT_DEFAULT));
+        if (permission & VM_PROT_WRITE) {
+            *(uint32_t *)first = 61;
+            kr = vm_protect(task, first, vm_page_size, TRUE, VM_PROT_READ);
+            printf("entry %d lower max=%d upgrade=%d\n", permission, kr,
+                   vm_protect(task, first, vm_page_size, FALSE, VM_PROT_DEFAULT));
+        }
+        kr = vm_map(task, &second, vm_page_size, 0, VM_FLAGS_ANYWHERE, entry.port.name,
+                    vm_page_size, FALSE, VM_PROT_READ, VM_PROT_READ, VM_INHERIT_NONE);
+        if (kr) return 1;
+        mach_port_deallocate(task, entry.port.name);
+        printf("entry %d after release first=%u second=%u\n", permission, *(uint32_t *)first,
+               *(uint32_t *)second);
+        vm_deallocate(task, first, vm_page_size);
+        vm_deallocate(task, second, vm_page_size);
+    }
+
     printf("done\n");
     return 0;
 }

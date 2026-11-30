@@ -59,6 +59,7 @@ pub fn map() -> Result<(), String> {
             super::mem::Region {
                 len: 0x4000,
                 prot: 1,
+                max_prot: 7,
                 path: Some("[commpage]".into()),
                 file_off: 0,
                 tag: 0,
