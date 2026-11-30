@@ -2917,13 +2917,19 @@ const REAL_APP_FAILED_HINT: &str = "a Swift \"Fatal error\", an uncaught excepti
 
 const VIEWER: &str = include_str!("viewer.html");
 
-/// Where a launch's frame ring lives: shared memory when there is some, in a
-/// directory per device, so an engine's sandbox (Landlock) can allow its
-/// device's rings without allowing every other app's in /dev/shm.
+/// Where a launch's frame ring lives: shared memory when there is some, in
+/// this daemon's own directory there (`ring_root`), one directory per device,
+/// so an engine's sandbox (Landlock) can allow this daemon's rings without
+/// allowing every other app's in /dev/shm.
+pub fn ring_root() -> PathBuf {
+    PathBuf::from(format!("/dev/shm/sable-{}", std::process::id()))
+}
+
 fn ring_path(id: &str, seq: impl std::fmt::Display, run_dir: &Path) -> PathBuf {
     if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
-        let dir = PathBuf::from(format!("/dev/shm/sable-{id}-{}", std::process::id()));
+        let dir = ring_root().join(id);
         use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(ring_root());
         if std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)

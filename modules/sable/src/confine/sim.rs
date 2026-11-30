@@ -122,8 +122,12 @@ pub fn confine(root: &str, exe: &str) -> Result<(), String> {
         if let Some(sock) = crate::darwin::zygote::SERVE.lock().unwrap().clone() {
             s.rw_parent(sock);
         }
+        // one or more roots, ':'-separated (sabled: the devices directory
+        // and its /dev/shm ring directory)
         if let Ok(r) = std::env::var("SABLE_SANDBOX_LAUNCH_ROOT") {
-            s.rw(r);
+            for p in r.split(':').filter(|p| !p.is_empty()) {
+                s.rw(p);
+            }
         }
     }
     // Sable's own host libraries are sealed memfds made on first use; make
