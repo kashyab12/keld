@@ -667,6 +667,63 @@
    "pid": "20558"
   }
  },
+ "SymbolShowcase@linux/arm64": {
+  "diff": {
+   "fraction": 4.1e-05
+  },
+  "kind": "SwiftUI, custom SF Symbols (.symbolset) at several sizes and weights (original)",
+  "license": "MIT (this repository)",
+  "linux": {
+   "bundle_id": "dev.sable.corpus.SymbolShowcase",
+   "incremental": 1.04,
+   "ok": true,
+   "seconds": 5.3,
+   "touched": "SymbolShowcase/SymbolShowcaseApp.swift",
+   "wall": 7.051614999771118,
+   "warnings": []
+  },
+  "linux_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "10826"
+  },
+  "name": "SymbolShowcase",
+  "noise": 0,
+  "pass": true,
+  "platform": "linux/arm64",
+  "rev": null,
+  "screens": {
+   "launch": {
+    "diff": {
+     "differing_pixels": 130,
+     "fraction": 4.1e-05
+    },
+    "linux_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "10826"
+    },
+    "noise": 0.0,
+    "xcode_launch": {
+     "error": null,
+     "ok": true,
+     "pid": "10167"
+    }
+   }
+  },
+  "source": "corpus/SymbolShowcase",
+  "xcode": {
+   "incremental": 5.3,
+   "ok": true,
+   "seconds": 20.038949966430664,
+   "touched": "SymbolShowcase/SymbolShowcaseApp.swift"
+  },
+  "xcode_launch": {
+   "error": null,
+   "ok": true,
+   "pid": "10167"
+  }
+ },
  "UIKitTemplate@linux/amd64": {
   "diff": {
    "fraction": 0.0
