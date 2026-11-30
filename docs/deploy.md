@@ -36,6 +36,28 @@ docker exec sable cat /data/token     # for clients outside the container
   `/data/token`; set `SABLE_TOKEN` (16+ characters) to choose your own.
   Clients on another host must upload apps, because path installs are
   loopback-only. See [security.md](security.md).
+- **The apps' network.** sabled gives every phone `SABLE_PHONE_NETWORK`
+  (default `on`): the internet, with Sable's Darwin socket layer refusing
+  link-local and cloud metadata addresses (169.254.0.0/16, fe80::/10),
+  private ranges (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7),
+  loopback, 0/8 and multicast. The host's name servers stay reachable on
+  port 53. `open` allows everything, `loopback` gives each app only its own
+  loopback (where user namespaces are allowed), `off` no IP sockets. The
+  `on` filter is Sable's own check in the emulated socket calls: it stops
+  honest apps and request-forgery bugs in them, not native code that makes
+  the Linux call itself (neither seccomp nor Landlock sees addresses). On a
+  shared host, back it with a firewall rule for the user sabled runs as,
+  which is a real boundary:
+
+  ```
+  iptables  -A OUTPUT -m owner --uid-owner sable -d 169.254.169.254 -j REJECT
+  ip6tables -A OUTPUT -m owner --uid-owner sable -d fd00:ec2::254 -j REJECT
+  ```
+
+  (and the private ranges your network needs closed), or use
+  `SABLE_PHONE_NETWORK=loopback`. HTTPS certificate checks run in the
+  runtime's own trustd, which sabled starts once per runtime
+  ([daemons.md](daemons.md)).
 
 ## Apple's runtime: mount or import at first start, never bake
 
