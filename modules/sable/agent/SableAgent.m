@@ -3016,15 +3016,25 @@ static void sable_track_event(uint64_t when, uint32_t receipt) {
         static void (*send)(UIApplication *, SEL, UIEvent *);
         send = (void (*)(UIApplication *, SEL, UIEvent *))method_getImplementation(m);
         method_setImplementation(m, imp_implementationWithBlock(^(UIApplication *app, UIEvent *event) {
-            BOOL input = event.type == UIEventTypeTouches || event.type == UIEventTypePresses;
-            NSNumber *stamp = input && sable_event_receipts.count ? @(llround(event.timestamp * 1e6)) : nil;
+            // UIKit exposes seconds as a double, which can round a tick on
+            // opposite sides of a microsecond boundary. The underlying HID
+            // report retains the injected integer timestamp.
+            static uint64_t (*timestamp)(CFTypeRef);
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ timestamp = dlsym(RTLD_DEFAULT, "IOHIDEventGetTimeStamp"); });
+            NSNumber *stamp = nil;
+            if (sable_event_receipts.count && timestamp) {
+                SEL selector = sel_registerName("_hidEvent");
+                CFTypeRef report = [event respondsToSelector:selector] ? MSG(CFTypeRef)(event, selector) : NULL;
+                if (report) stamp = @(timestamp(report));
+            }
             NSNumber *done = stamp ? sable_event_receipts[stamp] : nil;
             if (done) [sable_event_receipts removeObjectForKey:stamp];
             send(app, @selector(sendEvent:), event);
             if (done) sable_after_input(done.unsignedIntValue);
         }));
     }
-    NSNumber *stamp = @(llround(sable_ticks_ms(when) * 1000));
+    NSNumber *stamp = @(when);
     sable_event_receipts[stamp] = @(receipt);
     // A backgrounded view may never receive its event.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
