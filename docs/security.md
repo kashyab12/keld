@@ -133,7 +133,20 @@ all, which is stricter than arm64's W^X. On x86 the guest's ARM code is
 interpreted or translated, never run directly, so branching into glibc
 executes nothing; the confinement bounds what a translator bug could reach.
 `sable xjit FILE.elf` (the qemu-user-style runner for aarch64 Linux test
-programs) is not confined yet.
+programs) may read its ELF and use the working directory and TMPDIR; its
+mmap forwarding drops PROT_EXEC.
+
+`sable sim` on x86_64 runs the guest under xjit, so guest calls come back
+from translated code and never reach the kernel: the filter has no
+instruction-pointer test, and every syscall the process makes meets the
+same allowlist in x86_64 numbers. A refused call fails with EPERM (through
+`rax`) and a log line, as on arm64. Guest images are still mapped
+executable (identity addresses) but never W+X. xjit's code cache is created
+before the sandbox. A zygote template may also `memfd_create`, for the
+private copy of the code cache a forked launch makes (`Jit::after_fork`:
+one memfd mapped RW and RX); the launch's own filter drops it again. Host
+code is sealed from a snapshot taken before any guest image was mapped,
+leaving out memfds (Sable's libsystem images, the code cache).
 
 ### Exploit tests
 
