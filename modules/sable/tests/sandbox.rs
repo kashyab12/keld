@@ -275,3 +275,96 @@ fn real_runtime_guest_cannot_leave_the_sandbox() {
 fn zygote_launches_cannot_leave_the_sandbox() {
     sim_suite(true);
 }
+
+/// Sable's own work must fit the allowlist: a refused host call becomes
+/// EPERM, which a fallback can hide (a kqueue without its eventfd still
+/// worked, 60% slower). The Simulator fixtures and both apps must run with
+/// no refusal at all.
+#[test]
+fn real_workloads_make_no_refused_calls() {
+    let Some((root, tool)) = sim_inputs() else {
+        return;
+    };
+    let bins = tool.parent().unwrap();
+    for name in [
+        "foundation_tool",
+        "runloop_tool",
+        "identity_tool",
+        "trapbench",
+    ] {
+        let exe = bins.join(name);
+        if !exe.exists() {
+            continue;
+        }
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sable"));
+        c.arg("sim").arg("--root").arg(&root).arg(&exe);
+        if name == "trapbench" {
+            c.arg("20000");
+        }
+        let out = c.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        // identity_tool exits with a chosen status (tests/zygote.rs)
+        assert!(
+            out.status.success() || name == "identity_tool",
+            "{name}: {err}"
+        );
+        assert!(!err.contains("sandbox refused"), "{name}:\n{err}");
+        assert!(err.contains("sandbox: "), "{name}: no sandbox line\n{err}");
+    }
+    let get = |k: &str| {
+        std::env::var_os(k)
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+    };
+    let (Some(apps), Some(agent), Some(dt)) = (
+        get("SABLE_SIM_APPS"),
+        get("SABLE_SIM_AGENT"),
+        get("SABLE_SIM_DEVICE_TYPE"),
+    ) else {
+        return;
+    };
+    for app in ["UIKitTemplate", "SandboxDemo"] {
+        let work = outside(app);
+        let input = work.join("input");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&input)
+                .status()
+                .unwrap()
+                .success(),
+            "mkfifo"
+        );
+        let mut child = Command::new(env!("CARGO_BIN_EXE_sable"))
+            .arg("sim")
+            .arg("--root")
+            .arg(&root)
+            .arg("--device-type")
+            .arg(&dt)
+            .arg("--agent")
+            .arg(&agent)
+            .arg("--frames")
+            .arg(work.join("frames"))
+            .arg("--input")
+            .arg(&input)
+            .arg(apps.join(format!("{app}.app/{app}")))
+            .env("SABLE_SIM_HOME", work.join("home"))
+            .env("SABLE_EXIT_AFTER", "8")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _hold = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&input)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            work.join("frames/0001.txt").exists(),
+            "{app}: no first frame\n{err}"
+        );
+        assert!(!err.contains("sandbox refused"), "{app}:\n{err}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+}

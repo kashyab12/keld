@@ -91,6 +91,8 @@ done
 # the sandbox exploit fixture as a real Simulator binary (tests/sandbox.rs)
 xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 \
   modules/sable/fixtures/escape.c -o "$WORK/zbin/escape_tool"
+xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O2 \
+  modules/sable/fixtures/sim/bench/trapbench.c -o "$WORK/zbin/trapbench"
 
 # tools whose output is not deterministic (checked by property, not against
 # the Simulator): fixtures/sim/zygote

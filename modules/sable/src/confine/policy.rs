@@ -133,6 +133,7 @@ pub fn policy(role: Role, network: Network) -> Policy {
     allow(&mut v, 23, "dup");
     allow(&mut v, 24, "dup3");
     allow(&mut v, 59, "pipe2"); // Darwin pipe
+    allow(&mut v, 19, "eventfd2"); // a kqueue's descriptor number (darwin/kq.rs)
     allow(&mut v, 32, "flock"); // zygote template lock
     allow(&mut v, 73, "ppoll"); // Darwin poll/select, kqueue
     allow(&mut v, 72, "pselect6");

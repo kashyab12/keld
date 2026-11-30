@@ -130,22 +130,13 @@ pub fn program(p: &Policy, deny: u32) -> Result<Vec<bpf::Insn>, String> {
         a.bind(host);
     }
     a.ld(bpf::NR);
+    // a binary search on the number (the cost of a host call is log2 of the
+    // list, not its length), then each entry's action
+    let mut sorted: Vec<&Entry> = p.entries.iter().collect();
+    sorted.sort_by_key(|e| e.nr);
+    sorted.dedup_by_key(|e| e.nr);
     let mut blocks: Vec<(Label, &Vec<Vec<Check>>)> = Vec::new();
-    for e in &p.entries {
-        let skip = a.label();
-        a.jeq(e.nr, None, Some(skip));
-        match &e.rule {
-            Rule::Allow => a.ret(bpf::RET_ALLOW),
-            Rule::Errno(n) => a.ret(bpf::RET_ERRNO | u32::from(*n)),
-            Rule::Any(alts) => {
-                let l = a.label();
-                a.ja(l);
-                blocks.push((l, alts));
-            }
-        }
-        a.bind(skip);
-    }
-    a.ret(deny);
+    tree(&mut a, &sorted, deny, &mut blocks);
     for (l, alts) in blocks {
         a.bind(l);
         for alt in alts {
@@ -167,6 +158,46 @@ pub fn program(p: &Policy, deny: u32) -> Result<Vec<bpf::Insn>, String> {
         a.ret(deny);
     }
     a.finish()
+}
+
+/// Dispatch on the number in A over `es` (sorted): split while more than
+/// four remain, then compare in a short chain.
+fn tree<'a>(
+    a: &mut Asm,
+    es: &[&'a Entry],
+    deny: u32,
+    blocks: &mut Vec<(Label, &'a Vec<Vec<Check>>)>,
+) {
+    if es.len() > 4 {
+        let mid = es.len() / 2;
+        let left = a.label();
+        let right = a.label();
+        let to_left = a.label();
+        a.jge(es[mid].nr, None, Some(to_left));
+        a.ja(right);
+        a.bind(to_left);
+        a.ja(left);
+        a.bind(left);
+        tree(a, &es[..mid], deny, blocks);
+        a.bind(right);
+        tree(a, &es[mid..], deny, blocks);
+        return;
+    }
+    for e in es {
+        let skip = a.label();
+        a.jeq(e.nr, None, Some(skip));
+        match &e.rule {
+            Rule::Allow => a.ret(bpf::RET_ALLOW),
+            Rule::Errno(n) => a.ret(bpf::RET_ERRNO | u32::from(*n)),
+            Rule::Any(alts) => {
+                let l = a.label();
+                a.ja(l);
+                blocks.push((l, alts));
+            }
+        }
+        a.bind(skip);
+    }
+    a.ret(deny);
 }
 
 #[repr(C)]
