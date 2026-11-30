@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rendering against docs/bar.md, on a lab box: frame time, frame rate and tap latency.
 
-  python3 render_bench.py [--apple /lab/apple] [--app SandboxDemo] [--ns 1,16] [--env K=V ...]
+  python3 render_bench.py [--apple /lab/apple] [--app SandboxDemo] [--ns 1,16] [--env K=V ...] [--cpus N]
 
 Measures, with the agent's own timings (SABLE_AGENT_STATS=1 logs "ca frame: dirty R in X ms"):
   full    SABLE_AGENT_TEST_ANIMATION=full (every frame is a full 3x frame): render ms p50/p99,
@@ -53,8 +53,12 @@ def env_for(a, extra):
     return e
 
 
+def prefix(a):
+    return ['taskset', '-c', f'0-{a.cpus - 1}'] if a.cpus else None
+
+
 def animation(a, work, kind):
-    x = B.App(a, a.app_path, work, 'anim-' + kind, env_for(a, {'SIMCTL_CHILD_SABLE_AGENT_TEST_ANIMATION': kind}))
+    x = B.App(a, a.app_path, work, 'anim-' + kind, env_for(a, {'SIMCTL_CHILD_SABLE_AGENT_TEST_ANIMATION': kind}), prefix(a))
     if not B.wait_first([x], a.launch_timeout):
         tail = open(x.log.name).read()[-800:]
         x.stop()
@@ -82,7 +86,7 @@ def animation(a, work, kind):
 
 
 def taps(a, work, n):
-    apps = [B.App(a, a.app_path, work, f'tap{n}-{i}', env_for(a, {})) for i in range(n)]
+    apps = [B.App(a, a.app_path, work, f'tap{n}-{i}', env_for(a, {}), prefix(a)) for i in range(n)]
     up = B.wait_first(apps, a.launch_timeout * max(1, n / 8))
     time.sleep(a.settle)
     # the first tap after launch runs UIKit's cold paths: reported apart, not in p50/p99
@@ -144,7 +148,10 @@ def main():
     ap.add_argument('--launch-timeout', type=float, default=60)
     ap.add_argument('--only', default='full,small,taps')
     ap.add_argument('--env', action='append', default=[], help='K=V for sable and the guest (both)')
+    ap.add_argument('--cpus', type=int, default=0, help='a CPU budget per phone: SABLE_CPUS=N and taskset to N cores')
     a = ap.parse_args()
+    if a.cpus:
+        a.env.append(f'SABLE_CPUS={a.cpus}')
     a.root = os.path.join(a.apple, 'runtime', 'RuntimeRoot')
     a.hostlib = ''
     a.agent = a.agent or os.path.join(a.apple, 'agent', 'libSableAgent.dylib')
