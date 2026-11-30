@@ -590,6 +590,9 @@ fn vector(st: &mut State, w: u32, fl: &mut u32, qc: &mut bool) -> R<()> {
     if w & 0x9f20_0c00 == 0x0e20_0000 {
         return three_diff(st, w, qc);
     }
+    if w & 0x9f7e_0c00 == 0x0e78_0800 {
+        return two_misc_h(st, w, false, true, fl, qc);
+    }
     if w & 0x9f3e_0c00 == 0x0e20_0800 {
         return two_misc(st, w, false, fl, qc);
     }
@@ -1413,6 +1416,11 @@ fn three_diff(st: &mut State, w: u32, qc: &mut bool) -> R<()> {
 }
 
 fn two_misc(st: &mut State, w: u32, scalar: bool, fl: &mut u32, qc: &mut bool) -> R<()> {
+    two_misc_h(st, w, scalar, false, fl, qc)
+}
+
+/// `half`: the FP16 two-register-miscellaneous encoding (size field a:1).
+fn two_misc_h(st: &mut State, w: u32, scalar: bool, half: bool, fl: &mut u32, qc: &mut bool) -> R<()> {
     let q = w & (1 << 30) != 0;
     let u = w & (1 << 29) != 0;
     let size = (w >> 22) & 3;
@@ -1422,12 +1430,21 @@ fn two_misc(st: &mut State, w: u32, scalar: bool, fl: &mut u32, qc: &mut bool) -
     let a = st.v[n as usize];
     let old = st.v[d as usize];
     // FP group: opcodes 0x0c-0x0f with size<1>=1, and 0x16-0x1f
-    let fp = matches!(opc, 0x0c..=0x0f) && size >> 1 == 1 || matches!(opc, 0x16..=0x1f);
+    let fp = matches!(opc, 0x0c..=0x0f) && size >> 1 == 1 || matches!(opc, 0x16..=0x1f) || half;
+    if half && matches!(opc, 0x16 | 0x17) {
+        return Err(Undefined);
+    }
     if fp && !(opc == 0x16 || opc == 0x17) {
         let sz = size & 1;
         let hi = size >> 1;
-        let es = if sz == 1 { 64 } else { 32 };
-        if sz == 1 && !q && !scalar {
+        let es = if half {
+            16
+        } else if sz == 1 {
+            64
+        } else {
+            32
+        };
+        if !half && sz == 1 && !q && !scalar {
             return Err(Undefined);
         }
         let f = fmt(es);
@@ -2245,6 +2262,9 @@ fn scalar_simd(st: &mut State, w: u32, fl: &mut u32, qc: &mut bool) -> R<()> {
     }
     if w & 0xdf20_0400 == 0x5e20_0400 {
         return three_same(st, w | (1 << 30), true, fl, qc);
+    }
+    if w & 0xdf7e_0c00 == 0x5e78_0800 {
+        return two_misc_h(st, w, true, true, fl, qc);
     }
     if w & 0xdf3e_0c00 == 0x5e20_0800 {
         return two_misc(st, w, true, fl, qc);

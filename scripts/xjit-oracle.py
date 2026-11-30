@@ -84,6 +84,8 @@ GROUPS = [
     ('simd_three_same_fp16', 0x0e400400, 0x9f60c400, None),
     ('simd_three_diff', 0x0e200000, 0x9f200c00, None),
     ('simd_two_misc', 0x0e200800, 0x9f3e0c00, None),
+    ('simd_two_misc_fp16', 0x0e780800, 0x9f7e0c00, None),
+    ('simd_scalar_two_misc_fp16', 0x5e780800, 0xdf7e0c00, None),
     ('simd_across', 0x0e300800, 0x9f3e0c00, None),
     ('simd_scalar_three_same', 0x5e200400, 0xdf200400, None),
     ('simd_scalar_two_misc', 0x5e200800, 0xdf3e0c00, None),
@@ -237,6 +239,14 @@ def special_cases(rng, out):
                 words.append(0x8b000000 | t2 << 16 | t << 5 | rng.choice([3, 4, 5]))
         add(words, 'tbi_tagged_base')
         out[-1]['x'][20] = (DATA + 128) | rng.choice([0x5a, 0x01, 0x80, 0xff]) << 56
+
+    # The SwiftUI sequence that exposed a bug: three tagged LDPs and a tagged
+    # LDR off x4 (tag in bits 63:62), stores to the stack, register moves.
+    swift = [0xa9416497, 0xa942709a, 0xa9432089, 0xa90027e8, 0xf940209b, 0xaa1703e0, 0xaa1303e1,
+             0x8b1c0349, 0x8b1b0328]
+    for _ in range(100):
+        add(list(swift), 'tbi_swiftui_ldp')
+        out[-1]['x'][4] = (DATA + 64) | rng.choice([1, 2, 3]) << 62
 
     # Integer pairs in sequences: random data registers (incl. the base and
     # XZR), offset/pre/post, 32/64-bit and LDPSW, mixed with ALU uses so the

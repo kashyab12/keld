@@ -720,8 +720,26 @@ mod runtime {
             }
             // SAFETY: the guest instruction at `pc` was translated from mapped code.
             let word = unsafe { (st.mem_base.wrapping_add(pc) as *const u32).read_unaligned() };
+            let before = gs.x;
             if interp::exec(&mut gs, word, pc) != Ok(interp::Flow::Next) {
                 return false;
+            }
+            if std::env::var_os("SABLE_XJIT_TRACE_TBI").is_some() {
+                let locals: Vec<String> = (0..31)
+                    .filter(|&g| b.local[g] != 0xff)
+                    .map(|g| format!("x{g}=h{}{}", b.local[g], if valid & (1 << g) != 0 { "" } else { "*" }))
+                    .collect();
+                let changed: Vec<String> = (0..31)
+                    .filter(|&g| before[g] != gs.x[g])
+                    .map(|g| format!("x{g}:{:#x}->{:#x}", before[g], gs.x[g]))
+                    .collect();
+                eprintln!(
+                    "xjit tbi: pc={pc:#x} word={word:#010x} block={:#x}+{} next={next} locals[{}] changed[{}]",
+                    b.pc_map[0].1,
+                    off - b.at,
+                    locals.join(" "),
+                    changed.join(" ")
+                );
             }
             for &(gr, hr) in fixed {
                 let v = if gr == 31 { gs.sp } else { gs.x[gr as usize] };
