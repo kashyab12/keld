@@ -27,6 +27,7 @@ RUN cd /tools && swift package resolve && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-color-rendition.patch && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-data-sets.patch && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-parallel.patch && \
+    patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-symbol-sets.patch && \
     swift build -c release --product sable-actool --static-swift-stdlib && \
     cp "$(swift build -c release --show-bin-path)/sable-actool" /sable-actool
 

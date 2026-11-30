@@ -16,6 +16,14 @@
   "license": "Xcode template output"
  },
  {
+  "name": "SymbolShowcase",
+  "kind": "SwiftUI, custom SF Symbols (.symbolset) at several sizes and weights (original)",
+  "path": "SymbolShowcase",
+  "project": "SymbolShowcase.xcodeproj",
+  "scheme": "SymbolShowcase",
+  "license": "MIT (this repository)"
+ },
+ {
   "name": "UIKitTemplate",
   "kind": "Xcode UIKit storyboard template",
   "path": "UIKitTemplate",
