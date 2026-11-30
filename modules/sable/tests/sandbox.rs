@@ -29,10 +29,7 @@
 ))]
 
 use std::path::{Path, PathBuf};
-#[cfg(target_arch = "aarch64")]
-use std::process::Stdio;
-use std::process::{Child, Command};
-#[cfg(target_arch = "aarch64")]
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const ATTACKS: &[&str] = &[
