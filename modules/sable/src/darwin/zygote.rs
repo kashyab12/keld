@@ -370,6 +370,7 @@ fn child(stream: UnixStream, r: Request, fds: &[i32]) {
     }
     step("threads");
     super::thread::after_fork();
+    super::prefetch::after_fork();
     step("pid");
     reset_pid_cache();
     step("environment");

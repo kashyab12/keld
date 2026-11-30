@@ -52,6 +52,7 @@ pub fn wait() {
 }
 
 unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
     fn fork() -> i32;
     fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
 }
@@ -180,6 +181,30 @@ pub fn start(root: &str, build: &str, exe: &str) {
             }
         }
     }
+    // A warm page cache (the first recorded mapping ranges resident) means
+    // warm dentries too: skip listing directories and opening files, which
+    // would only cost CPU and memory; the ranges skip themselves (mincore).
+    let warm = jobs
+        .iter()
+        .filter(|(_, off, _)| *off != u64::MAX)
+        .filter(|(p, _, _)| !text.contains(&format!("open {p}\n")))
+        .take(8)
+        .all(|(p, off, len)| {
+            std::fs::File::open(&**p)
+                .ok()
+                .and_then(|f| resident_pages(&f, *off, (*len).min(1 << 20)))
+                .is_some_and(|r| r.iter().all(|b| b & 1 != 0))
+        });
+    if warm {
+        let opens: std::collections::HashSet<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("open "))
+            .collect();
+        let before = jobs.len();
+        jobs.retain(|(p, off, _)| *off != u64::MAX && !opens.contains(&**p));
+        let dropped = before - jobs.len();
+        phase0 = phase0.map(|n| n.saturating_sub(dropped));
+    }
     let phase0 = phase0.unwrap_or(jobs.len());
     let jobs = std::sync::Arc::new(jobs);
     let p0_done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -287,6 +312,7 @@ pub fn start(root: &str, build: &str, exe: &str) {
                 DONE_CV.notify_all();
             }
             if last {
+                unsafe { malloc_trim(0) };
                 super::prof::mark(&format!(
                     "prefetch: read {} MB in {:.1} ms",
                     bytes.load(std::sync::atomic::Ordering::Relaxed) >> 20,
@@ -315,6 +341,20 @@ pub fn start(root: &str, build: &str, exe: &str) {
 }
 
 /// At the first frame of a launch with no list yet: record what is resident.
+/// In a zygote child: a template made while the list did not exist yet was
+/// recording; once the list exists (the first child wrote it), later children
+/// must not record (snapshots and lookup notes cost time and memory).
+pub fn after_fork() {
+    if let Some(Some(path)) = LIST.get()
+        && std::path::Path::new(path).exists()
+    {
+        RECORDING.store(false, std::sync::atomic::Ordering::Relaxed);
+        PHASES.lock().unwrap().clear();
+        DIRS.lock().unwrap().take();
+        OPENED.lock().unwrap().clear();
+    }
+}
+
 /// File pages present in this process now: file -> page indices (4 KiB).
 fn scan() -> std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> {
     let regions: Vec<(u64, u64, String, u64)> = {
@@ -445,6 +485,8 @@ pub fn record() {
         if std::fs::write(&tmp, out).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
+        drop(seen);
+        unsafe { malloc_trim(0) };
         super::prof::mark(&format!(
             "prefetch: recorded {} MB of mappings, {} opened files and {} directories",
             total >> 20,
