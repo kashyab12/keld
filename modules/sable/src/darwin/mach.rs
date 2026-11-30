@@ -813,7 +813,10 @@ fn timer_arm(name: u32, deadline: u64) -> u32 {
     let seq = TIMER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     t.insert((deadline, seq), (name, tgen));
     drop(t);
-    super::kq::timers_changed();
+    let now = super::commpage::abs_time();
+    super::kq::timers_changed_due(std::time::Duration::from_nanos(abs_to_ns(
+        deadline.saturating_sub(now),
+    )));
     KERN_SUCCESS
 }
 
@@ -1002,14 +1005,16 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
             m[12..16].copy_from_slice(&remote.to_le_bytes());
             let carried = super::ports::send_rights_sent(&m, lbits);
             fix_descriptors(&mut m);
-            with(|s| {
+            let sets = with(|s| {
                 for (name, disp) in carried {
                     super::ports::send_right_out(s, name, disp);
                 }
-                s.ports.get_mut(&remote).unwrap().queue.push_back(m)
+                let p = s.ports.get_mut(&remote).unwrap();
+                p.queue.push_back(m);
+                p.sets.clone()
             });
             MSG_CV.notify_all();
-            super::kq::poke();
+            super::kq::message_for(remote, &sets);
             0
         }
         Kind::PortSet(_) | Kind::DeadName => MACH_SEND_INVALID_DEST,
@@ -1043,13 +1048,14 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
                 r.extend(super::launchd::encode(&super::launchd::Val::Dict(vec![])));
                 let len = r.len() as u32;
                 r[4..8].copy_from_slice(&len.to_le_bytes());
-                with(|s| {
-                    if let Some(p) = s.ports.get_mut(&local) {
+                let sets = with(|s| {
+                    s.ports.get_mut(&local).map_or(vec![], |p| {
                         p.queue.push_back(r);
-                    }
+                        p.sets.clone()
+                    })
                 });
                 MSG_CV.notify_all();
-                super::kq::poke();
+                super::kq::message_for(local, &sets);
             }
             0
         }
@@ -1063,13 +1069,14 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
                     r[4..8].copy_from_slice(&len.to_le_bytes());
                     r[8..12].copy_from_slice(&0u32.to_le_bytes());
                     r[12..16].copy_from_slice(&local.to_le_bytes());
-                    with(|s| {
-                        if let Some(p) = s.ports.get_mut(&local) {
+                    let sets = with(|s| {
+                        s.ports.get_mut(&local).map_or(vec![], |p| {
                             p.queue.push_back(r);
-                        }
+                            p.sets.clone()
+                        })
                     });
                     MSG_CV.notify_all();
-                    super::kq::poke();
+                    super::kq::message_for(local, &sets);
                 }
             }
             0
@@ -1088,18 +1095,18 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
                     r[12..16].copy_from_slice(&local.to_le_bytes());
                     r[16..20].copy_from_slice(&0u32.to_le_bytes());
                     r[20..24].copy_from_slice(&(id + 100).to_le_bytes());
-                    let ok = with(|s| match s.ports.get_mut(&local) {
+                    let sets = with(|s| match s.ports.get_mut(&local) {
                         Some(p) => {
                             p.queue.push_back(r);
-                            true
+                            Some(p.sets.clone())
                         }
-                        None => false,
+                        None => None,
                     });
-                    if !ok {
-                        crate::trace!("mig reply port {local:#x} gone");
+                    match &sets {
+                        Some(sets) => super::kq::message_for(local, sets),
+                        None => crate::trace!("mig reply port {local:#x} gone"),
                     }
                     MSG_CV.notify_all();
-                    super::kq::poke();
                 }
             }
             0
