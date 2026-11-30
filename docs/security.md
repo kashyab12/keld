@@ -103,7 +103,7 @@ those workloads has a call refused: a refusal can hide behind a fallback
 | Calls | Why |
 |---|---|
 | futex, rt_sigreturn, clock_gettime, read, write, pread64, pwrite64, readv, writev, lseek, close, getpid, gettid, sched_yield | the hot path: locks, every Darwin trap's return, mach_absolute_time, file I/O, the frame ring |
-| mmap, mprotect (not W+X), munmap, mremap, madvise, brk | guest and host memory; mremap keeps a mapping's protection |
+| mmap, mprotect (not W+X), munmap, mremap, madvise, mincore, brk | guest and host memory; mremap keeps a mapping's protection; mincore lets the prefetch see which of its own file pages are resident |
 | openat, newfstatat, fstat, statx, statfs, fstatfs, getdents64, readlinkat, faccessat, faccessat2, mkdirat, unlinkat, renameat, renameat2, symlinkat, ftruncate, fsync, fdatasync, fchmod, fchmodat, utimensat, getcwd, chdir, fchdir, dup, dup3, flock | Darwin file calls and Sable's own files; Landlock decides the paths |
 | pipe2, eventfd2, ppoll, pselect6 | Darwin pipe and poll/select, kqueue |
 | fcntl: dup, CLOEXEC, status flags | Darwin fcntl, std |
