@@ -630,7 +630,10 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
                 looping: bool,
                 vl: ([u8; 32], u32, u32)| {
         let mut t = Tr {
-            a: Asm::default(),
+            a: Asm {
+                code: Vec::with_capacity(4096),
+                ..Asm::default()
+            },
             opts,
             identity: opts.identity,
             abs_jumps: Vec::new(),
@@ -885,7 +888,7 @@ impl Tr<'_> {
     fn get(&mut self, dst: u8, r: u8, sp: bool, w: bool) {
         if let Some((end, src, reg)) = self.last_put
             && end == self.a.len()
-            && !self.a.labels.contains(&end)
+            && !self.a.label_set.contains(&end)
             && reg == r
             && (r != 31 || sp)
             && self.host(r, sp).is_none()

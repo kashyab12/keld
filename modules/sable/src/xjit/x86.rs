@@ -100,6 +100,8 @@ pub struct Asm {
     /// Every offset some jump was patched to (labels), for peepholes that
     /// must not cross a join point.
     pub labels: Vec<usize>,
+    /// The same offsets, for O(1) membership.
+    pub label_set: std::collections::HashSet<usize>,
 }
 
 impl Asm {
@@ -442,11 +444,13 @@ impl Asm {
     /// Point the rel32 at `at` to `target` (both offsets in this buffer).
     pub fn patch32(&mut self, at: usize, target: usize) {
         self.labels.push(target);
+        self.label_set.insert(target);
         let rel = (target as i64 - (at as i64 + 4)) as i32;
         self.code[at..at + 4].copy_from_slice(&rel.to_le_bytes());
     }
     pub fn patch8(&mut self, at: usize, target: usize) {
         self.labels.push(target);
+        self.label_set.insert(target);
         let rel = target as i64 - (at as i64 + 1);
         let rel = i8::try_from(rel).expect("rel8 out of range");
         self.code[at] = rel as u8;
@@ -465,9 +469,9 @@ impl Asm {
             Some(ref b) => std::slice::from_ref(b),
             None => &[],
         };
-        let mut op = vec![0x0f];
-        op.extend_from_slice(opcode);
-        self.encode(p, false, &op, reg, rm, false);
+        let mut op = [0x0f, 0, 0, 0];
+        op[1..=opcode.len()].copy_from_slice(opcode);
+        self.encode(p, false, &op[..=opcode.len()], reg, rm, false);
     }
     /// SSE op with REX.W (MOVQ, CVTSI2SD r64, PEXTRQ, ...).
     pub fn sse_w(&mut self, prefix: Option<u8>, opcode: &[u8], reg: u8, rm: Rm) {
@@ -475,9 +479,9 @@ impl Asm {
             Some(ref b) => std::slice::from_ref(b),
             None => &[],
         };
-        let mut op = vec![0x0f];
-        op.extend_from_slice(opcode);
-        self.encode(p, true, &op, reg, rm, false);
+        let mut op = [0x0f, 0, 0, 0];
+        op[1..=opcode.len()].copy_from_slice(opcode);
+        self.encode(p, true, &op[..=opcode.len()], reg, rm, false);
     }
     pub fn movdqu_load(&mut self, x: u8, m: Mem) {
         self.sse(Some(0xf3), &[0x6f], x, Rm::Mem(m));

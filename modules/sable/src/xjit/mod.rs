@@ -892,12 +892,15 @@ mod runtime {
                 code[*field..field + 8].copy_from_slice(&(base + site).to_le_bytes());
             }
             inner.cache.write(at, &code);
-            if let Some(dir) = std::env::var_os("SABLE_XJIT_DUMP") {
+            static DUMP: std::sync::OnceLock<Option<std::ffi::OsString>> =
+                std::sync::OnceLock::new();
+            static PERFMAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if let Some(dir) = DUMP.get_or_init(|| std::env::var_os("SABLE_XJIT_DUMP")) {
                 // Debug: raw x86 of each block, named by guest PC and host address.
                 let path = std::path::Path::new(&dir).join(format!("{at:08x}-{pc:x}.bin"));
                 let _ = std::fs::write(path, &code);
             }
-            if std::env::var_os("SABLE_XJIT_PERFMAP").is_some() {
+            if *PERFMAP.get_or_init(|| std::env::var_os("SABLE_XJIT_PERFMAP").is_some()) {
                 // Debug: perf's /tmp/perf-PID.map, one line per block, named by guest PC.
                 use std::io::Write;
                 if let Ok(mut f) = std::fs::OpenOptions::new()
