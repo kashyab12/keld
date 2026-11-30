@@ -1,0 +1,83 @@
+name: Runtime versions (nightly)
+# The runtime-version gate (scripts/lab/nightly.py): the real Simulator on the
+# lab's EC2 Mac host, Sable on a clean Graviton brought up and torn down for
+# the run, every installed iOS runtime plus any newer one Apple publishes.
+# Evidence (numbers only) goes to the versions-nightly branch; a regression
+# opens an issue. Needs two secrets, and does nothing without them:
+#   LAB_AWS_ROLE  an IAM role this repository's workflows may assume (OIDC),
+#                 limited to the lab's tagged resources (docs/lab.md)
+#   LAB_STATE     base64 of a tar.gz of the lab state directory (~/.keld-lab:
+#                 the Mac host's state and the lab's SSH keys)
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: commit, branch or tag to test
+        default: main
+permissions:
+  contents: write
+  issues: write
+  id-token: write
+concurrency:
+  group: versions-nightly
+  cancel-in-progress: false
+jobs:
+  nightly:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Lab state
+        id: state
+        env:
+          LAB_STATE: ${{ secrets.LAB_STATE }}
+          LAB_AWS_ROLE: ${{ secrets.LAB_AWS_ROLE }}
+        run: |
+          if [ -z "$LAB_STATE" ] || [ -z "$LAB_AWS_ROLE" ]; then
+            echo "::notice::LAB_STATE or LAB_AWS_ROLE is not set: the nightly gate is not configured"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          mkdir -p ~/.keld-lab
+          echo "$LAB_STATE" | base64 -d | tar -xz -C ~/.keld-lab
+      - name: AWS
+        if: steps.state.outputs.skip != '1'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.LAB_AWS_ROLE }}
+          aws-region: us-east-2
+          role-duration-seconds: 18000
+      - name: Nightly gate
+        id: gate
+        if: steps.state.outputs.skip != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          python3 scripts/lab/nightly.py --ci --issue --ref "${{ inputs.ref || 'main' }}" --work "$RUNNER_TEMP"
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+      - name: Evidence
+        if: steps.state.outputs.skip != '1' && always()
+        run: |
+          git config user.name "sable-nightly"
+          git config user.email "sable-nightly@users.noreply.github.com"
+          git fetch origin versions-nightly || true
+          git stash push -u -m nightly-evidence -- evidence/versions/nightly || exit 0
+          git checkout -B versions-nightly origin/versions-nightly 2>/dev/null || git checkout -B versions-nightly
+          git stash pop || git checkout stash@{0} -- evidence/versions/nightly
+          git add evidence/versions/nightly
+          git commit -m "Runtime versions nightly $(date -u +%F)" || exit 0
+          git push origin versions-nightly
+      - uses: actions/upload-artifact@v4
+        if: steps.state.outputs.skip != '1' && always()
+        with:
+          name: versions-nightly
+          path: evidence/versions/nightly
+      - name: Verdict
+        if: steps.state.outputs.skip != '1'
+        run: exit "${{ steps.gate.outputs.status }}"
