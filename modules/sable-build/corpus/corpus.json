@@ -8,6 +8,14 @@
   "license": "Xcode template output"
  },
  {
+  "name": "SwiftDataTemplate",
+  "kind": "Xcode SwiftUI template with SwiftData storage (@Model, @Query)",
+  "path": "SwiftDataTemplate",
+  "project": "SwiftDataTemplate.xcodeproj",
+  "scheme": "SwiftDataTemplate",
+  "license": "Xcode template output"
+ },
+ {
   "name": "UIKitTemplate",
   "kind": "Xcode UIKit storyboard template",
   "path": "UIKitTemplate",
