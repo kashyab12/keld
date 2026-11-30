@@ -11,6 +11,20 @@ pub const OFC: u32 = 1 << 2;
 pub const UFC: u32 = 1 << 3;
 pub const IXC: u32 = 1 << 4;
 
+thread_local! {
+    /// FPCR.RMode for rounded results on this thread: 0 nearest even, 1 toward
+    /// +inf, 2 toward -inf, 3 toward zero.
+    static RMODE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Set the rounding mode (FPCR.RMode) arithmetic on this thread rounds with.
+pub fn set_rmode(mode: u32) {
+    RMODE.with(|r| r.set((mode & 3) as u8));
+}
+fn rmode() -> u8 {
+    RMODE.with(|r| r.get())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
     exp_bits: u32,
@@ -160,7 +174,13 @@ fn round(f: Format, sign: bool, exp: i32, sig: u128, flags: &mut u32) -> u64 {
     }
     let low = sig & 3;
     let mut mant = sig >> 2;
-    if low & 2 != 0 && (low & 1 != 0 || mant & 1 != 0) {
+    let up = match rmode() {
+        0 => low & 2 != 0 && (low & 1 != 0 || mant & 1 != 0),
+        1 => low != 0 && !sign,
+        2 => low != 0 && sign,
+        _ => false,
+    };
+    if up {
         mant += 1;
     }
     let inexact = low != 0;
@@ -177,7 +197,12 @@ fn round(f: Format, sign: bool, exp: i32, sig: u128, flags: &mut u32) -> u64 {
     }
     if biased as u64 >= f.max_field() {
         *flags |= OFC | IXC;
-        return f.infinity(sign);
+        // overflow: infinity, or the largest finite value when rounding
+        // toward zero or away from this sign
+        return match (rmode(), sign) {
+            (0, _) | (1, false) | (2, true) => f.infinity(sign),
+            _ => sign_bits | ((f.max_field() - 1) << f.frac_bits) | f.frac_mask(),
+        };
     }
     if inexact {
         *flags |= IXC;
@@ -226,6 +251,7 @@ pub fn add(f: Format, a: u64, b: u64, subtract: bool, flags: &mut u32) -> u64 {
         }
         (Kind::Infinity, _) => f.infinity(x.sign),
         (_, Kind::Infinity) => f.infinity(y.sign),
+        (Kind::Zero, Kind::Zero) if rmode() == 2 => f.zero(x.sign || y.sign),
         (Kind::Zero, Kind::Zero) => f.zero(x.sign && y.sign),
         _ => {
             let (mut sx, mut sy) = ((x.sig as u128) << 64, (y.sig as u128) << 64);
@@ -248,7 +274,7 @@ pub fn add(f: Format, a: u64, b: u64, subtract: bool, flags: &mut u32) -> u64 {
                 (y.sign, sy - sx)
             };
             if sum == 0 {
-                return f.zero(false);
+                return f.zero(rmode() == 2);
             }
             round(f, sign, exp - 64, sum, flags)
         }
@@ -305,7 +331,11 @@ pub fn mul_add(f: Format, addend: u64, a: u64, b: u64, flags: &mut u32) -> u64 {
     }
     let addend_zero = c.kind == Kind::Zero;
     if addend_zero && product_zero {
-        return f.zero(c.sign && product_sign);
+        return f.zero(if rmode() == 2 {
+            c.sign || product_sign
+        } else {
+            c.sign && product_sign
+        });
     }
     if product_zero {
         return addend & f.mask();
@@ -335,7 +365,7 @@ pub fn mul_add(f: Format, addend: u64, a: u64, b: u64, flags: &mut u32) -> u64 {
         (c.sign, sa - sp)
     };
     if sum == 0 {
-        return f.zero(false);
+        return f.zero(rmode() == 2);
     }
     round(f, sign, exp, sum, flags)
 }

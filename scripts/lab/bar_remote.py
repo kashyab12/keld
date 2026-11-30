@@ -81,7 +81,11 @@ class App:
         env.pop('SABLE_SIM_HOST_LIBS', None)
         if a.hostlib:
             env['SABLE_SIM_HOST_LIBS'] = a.hostlib
-        cmd = [a.sable, 'sim', '--root', a.root, '--device-type', a.device_type, '--agent', a.agent,
+        self.pidfile = None
+        if getattr(a, 'zygote', None):  # through the fork server, as sabled launches by default
+            self.pidfile = os.path.join(self.dir, 'app.pid')
+            env['SABLE_ZYGOTE_PIDFILE'] = self.pidfile
+        cmd = [a.sable, 'sim', *(['--zygote', a.zygote] if getattr(a, 'zygote', None) else []), '--root', a.root, '--device-type', a.device_type, '--agent', a.agent,
                '--frame-ring', self.ring, '--frame-notify', self.notify, '--frame-slots', '2', '--input', self.input, exe]
         self.log = open(os.path.join(self.dir, 'log.txt'), 'w')
         self.lock = threading.Lock()
@@ -105,6 +109,16 @@ class App:
                     self.frame_times.append(now)
                     if self.first is None:
                         self.first = now - self.t0
+
+    @property
+    def apid(self):
+        """The process running the app: the forked child with --zygote, else sable sim itself."""
+        if self.pidfile:
+            try:
+                return int(open(self.pidfile).read().split()[0])
+            except (OSError, ValueError, IndexError):
+                pass
+        return self.proc.pid
 
     def send(self, **ev):
         if self.fd is not None:
@@ -252,10 +266,10 @@ def measure_app(a, name, spec, work, out):
         r['pixels_vs_simulator'] = png_diff(os.path.join(out, name + '.png'), ref, spec.get('rows'))
     else:
         r['pixels_vs_simulator'] = {'error': 'no Simulator reference on this box (lab apps takes them on the Mac host)'}
-    c0 = cpu_s(x.proc.pid)
+    c0 = cpu_s(x.apid)
     time.sleep(5)
-    r['idle_cpu_pct'] = round(100 * (cpu_s(x.proc.pid) - c0) / 5, 2)
-    r['memory'] = smaps(x.proc.pid)
+    r['idle_cpu_pct'] = round(100 * (cpu_s(x.apid) - c0) / 5, 2)
+    r['memory'] = smaps(x.apid)
     if spec.get('tap'):
         t0 = time.monotonic()
         for _ in range(a.taps):
@@ -265,21 +279,21 @@ def measure_app(a, name, spec, work, out):
         lat = x.latencies(t0)
         r['tap_to_frame_ms'] = {'n': len(lat), 'p50': pct(lat, 0.5), 'p99': pct(lat, 0.99), 'max': pct(lat, 1.0)}
         t0 = time.monotonic()
-        c0 = cpu_s(x.proc.pid)
+        c0 = cpu_s(x.apid)
         drive([x], a.fps_seconds, a.drive_rate, spec['tap'])
         t1 = time.monotonic()
         f = x.frames_between(t0, t1)
-        r['fps_continuous'] = {'fps': round(f / (t1 - t0), 1), 'input_rate_hz': a.drive_rate, 'cpu_pct': round(100 * (cpu_s(x.proc.pid) - c0) / (t1 - t0), 1)}
+        r['fps_continuous'] = {'fps': round(f / (t1 - t0), 1), 'input_rate_hz': a.drive_rate, 'cpu_pct': round(100 * (cpu_s(x.apid) - c0) / (t1 - t0), 1)}
     x.stop()
     for kind in ('small', 'full'):
         y = App(a, app, work, 'anim-' + kind, {'SIMCTL_CHILD_SABLE_AGENT_TEST_ANIMATION': kind})
         if wait_first([y], a.launch_timeout):
             time.sleep(a.settle)
-            t0, c0 = time.monotonic(), cpu_s(y.proc.pid)
+            t0, c0 = time.monotonic(), cpu_s(y.apid)
             time.sleep(a.fps_seconds)
             t1 = time.monotonic()
             r[f'fps_animation_{kind}'] = {'fps': round(y.frames_between(t0, t1) / (t1 - t0), 1),
-                                          'cpu_pct': round(100 * (cpu_s(y.proc.pid) - c0) / (t1 - t0), 1)}
+                                          'cpu_pct': round(100 * (cpu_s(y.apid) - c0) / (t1 - t0), 1)}
         y.stop()
     return r
 
@@ -301,15 +315,15 @@ def density(a, name, spec, work, ns):
                'launch_s_median': round(statistics.median(x.first for x in up), 3) if up else None}
         if up:
             t1 = time.monotonic()
-            c0 = {x: cpu_s(x.proc.pid) for x in up}
+            c0 = {x: cpu_s(x.apid) for x in up}
             drive(up, a.fps_seconds, 2, spec['tap'])  # sparse taps on top of the animation, for latency
             t2 = time.monotonic()
             fps = [x.frames_between(t1, t2) / (t2 - t1) for x in up]
             lat = [v for x in up for v in x.latencies(t1)]
-            mem = [smaps(x.proc.pid) for x in up]
+            mem = [smaps(x.apid) for x in up]
             row.update({'fps_median': round(statistics.median(fps), 1), 'fps_min': round(min(fps), 1),
                         'tap_ms_p50': pct(lat, 0.5), 'tap_ms_p99': pct(lat, 0.99),
-                        'cpu_pct_per_app': round(statistics.median(100 * (cpu_s(x.proc.pid) - c0[x]) / (t2 - t1) for x in up), 1),
+                        'cpu_pct_per_app': round(statistics.median(100 * (cpu_s(x.apid) - c0[x]) / (t2 - t1) for x in up), 1),
                         'pss_mb_median': statistics.median(m.get('pss_mb', 0) for m in mem),
                         'uss_mb_median': statistics.median(m.get('uss_mb', 0) for m in mem),
                         'pss_mb_total': round(sum(m.get('pss_mb', 0) for m in mem), 1),
@@ -355,6 +369,8 @@ def main():
     ap.add_argument('--settle', type=float, default=3)
     ap.add_argument('--launch-timeout', type=float, default=60)
     ap.add_argument('--host-libs', default='', help='a directory of libsystem dylibs to use instead of Sable\'s own (comparisons)')
+    ap.add_argument('--zygote', help='launch through the fork server kept in this directory (sabled\'s default)')
+    ap.add_argument('--density-only', action='store_true', help='skip the per-app measurements')
     ap.add_argument('--density-animation', default='small', help='SABLE_AGENT_TEST_ANIMATION for every copy: small|full')
     a = ap.parse_args()
     a.root = os.path.join(a.apple, 'runtime', 'RuntimeRoot')
@@ -376,7 +392,7 @@ def main():
     # the first launch builds the shared TPIDRRO index; not a measurement
     launch_once(a, os.path.join(a.apple, 'apps', a.apps.split(',')[0] + '.app'), work, False)
     res = {'host': host, 'device': a.device, 'density_animation': a.density_animation, 'apps': []}
-    for name in [n for n in (a.apps + ',' + a.corpus).split(',') if n]:
+    for name in ([] if a.density_only else [n for n in (a.apps + ',' + a.corpus).split(',') if n]):
         spec = APPS.get(name, {})
         r = measure_app(a, name, spec, work, a.out)
         print(json.dumps(r), file=sys.stderr, flush=True)

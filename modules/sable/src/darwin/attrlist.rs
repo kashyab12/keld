@@ -363,7 +363,9 @@ fn volume(o: &Obj, bit: u32) -> Option<Vec<u8>> {
             v
         }
         0x40000 => vec![0; 16],
-        0x800000 => 0u32.to_le_bytes().to_vec(),
+        // ATTR_VOL_SPACEUSED: an off_t (a 4-byte zero here shifted every
+        // later attribute and made df report nothing used)
+        0x800000 => ((blocks - bfree) * bsize).to_le_bytes().to_vec(),
         0x10000000 | 0x20000000 => 0u64.to_le_bytes().to_vec(),
         0x40000000 => {
             // vol_attributes_attr_t: the attribute sets Sable fills, natively and valid

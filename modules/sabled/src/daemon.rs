@@ -1124,7 +1124,7 @@ impl Daemon {
             .get_mut(id)
             .and_then(|d| d.app.take())
         {
-            old.terminate(Duration::from_secs(2));
+            old.replace();
         }
         let dir = self.paths.device(id);
         let seq = {
@@ -1185,7 +1185,8 @@ impl Daemon {
         let frames = if kind == "profile" {
             inst.wait_frames(1, LAUNCH_TIMEOUT)
         } else if inst.has_frames() {
-            // The real runtime: the first launch also indexes the shared cache.
+            // The real runtime. A runtime imported before the patch index
+            // existed has its first launch scan the shared cache instead.
             inst.wait_frames(1, Duration::from_secs(180))
         } else {
             std::thread::sleep(Duration::from_millis(500));
@@ -1340,6 +1341,15 @@ impl Daemon {
     /// presents when pixels change, so there the call waits until the screen
     /// has been still for 0.4 s (at most 5 s).
     fn input(&self, app: &Instance, lines: Vec<(String, Duration)>) -> Result<Json, ApiError> {
+        self.input_with(app, lines, true)
+    }
+
+    fn input_with(
+        &self,
+        app: &Instance,
+        lines: Vec<(String, Duration)>,
+        settle: bool,
+    ) -> Result<Json, ApiError> {
         let before = app.frames();
         let (cpu0, t0) = (app.cpu_seconds(), std::time::Instant::now());
         for (line, pause) in &lines {
@@ -1349,7 +1359,10 @@ impl Daemon {
                 std::thread::sleep(*pause);
             }
         }
-        let (after, settled) = if app.backend == "profile" {
+        let (after, settled) = if !settle {
+            // only the first frame after touch-down
+            (app.wait_frames(before + 1, Duration::from_secs(2)), false)
+        } else if app.backend == "profile" {
             let expected = before + lines.len() as u64;
             let after = app.wait_frames(expected, INPUT_TIMEOUT);
             (after, after >= expected)
@@ -1392,7 +1405,12 @@ impl Daemon {
         };
         let mut busy = busy_since(cpu0, t0);
         let mut after = after;
-        if app.backend != "profile" && after == before && busy > 0.8 && app.exited().is_none() {
+        if settle
+            && app.backend != "profile"
+            && after == before
+            && busy > 0.8
+            && app.exited().is_none()
+        {
             let (c1, t1) = (app.cpu_seconds(), std::time::Instant::now());
             let n = app.wait_frames(before + 1, Duration::from_secs(3));
             if n > before {
@@ -1446,15 +1464,28 @@ impl Daemon {
         } else if busy > 0.8 || quiet >= 3 {
             *app.warning.lock().unwrap() = warning.clone();
         }
+        // touch-down (the first event) to the next presented frame
+        let latency = app
+            .arrived_after(before)
+            .filter(|t| *t >= t0)
+            .map(|t| ((t - t0).as_secs_f64() * 1e4).round() / 10.0);
         Ok(Json::obj()
             .set("events", lines.len())
             .set("frame", after)
             .set("frames_presented", after - before)
             .set("settled", settled)
+            .set("latency_ms", latency)
             .set("warning", warning))
     }
 
     pub fn tap(&self, id: &str, x: f64, y: f64) -> Result<Json, ApiError> {
+        self.tap_with(id, x, y, true)
+    }
+
+    /// A tap. `settle: false` returns at the first frame after touch-down
+    /// (with `latency_ms`) instead of waiting for the screen to be still,
+    /// which an animating app never is.
+    pub fn tap_with(&self, id: &str, x: f64, y: f64, settle: bool) -> Result<Json, ApiError> {
         let app = self.live(id, "tap")?;
         self.check_point(id, x, y)?;
         // A finger stays down briefly, as a real tap does (UIKit highlights on touch-down).
@@ -1463,12 +1494,13 @@ impl Daemon {
         } else {
             Duration::from_millis(60)
         };
-        self.input(
+        self.input_with(
             &app,
             vec![
                 (Self::touch("began", x, y), hold),
                 (Self::touch("ended", x, y), Duration::ZERO),
             ],
+            settle,
         )
     }
 
@@ -2607,7 +2639,8 @@ fn route(
                 ("POST", ["terminate"]) => ok(d.terminate(id, None)?),
                 ("POST", ["tap"]) => {
                     let b = body_json(req)?;
-                    let out = d.tap(id, need_num(&b, "x")?, need_num(&b, "y")?)?;
+                    let settle = b.bool("settle").unwrap_or(true);
+                    let out = d.tap_with(id, need_num(&b, "x")?, need_num(&b, "y")?, settle)?;
                     ok(with_screenshot(d, id, req, &b, out)?)
                 }
                 ("POST", ["long_press"]) => {

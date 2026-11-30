@@ -845,6 +845,94 @@ static void sable_trace_update_time(void) {
     keep = t;
 }
 
+// SABLE_AGENT_COUNT=sym,sym,... (debugging): count calls of C functions in the
+// guest (local symbols too), by patching each entry with a branch to a
+// trampoline that counts, runs the four displaced instructions and returns.
+// A thread logs the counts every second. Only for functions whose first four
+// instructions do not depend on their address.
+#include <sys/mman.h>
+static long sable_counts[16][4]; // count, last x0, last x1
+static const char *sable_count_names[16];
+static int sable_ncounts;
+static BOOL sable_position_independent(uint32_t w) {
+    if ((w & 0x1f000000) == 0x10000000) return NO;  // adr, adrp
+    if ((w & 0x7c000000) == 0x14000000) return NO;  // b, bl
+    if ((w & 0x7e000000) == 0x34000000) return NO;  // cbz, cbnz
+    if ((w & 0x7e000000) == 0x36000000) return NO;  // tbz, tbnz
+    if ((w & 0xff000010) == 0x54000000) return NO;  // b.cond
+    if ((w & 0x3b000000) == 0x18000000) return NO;  // ldr (literal)
+    if ((w & 0xfffffc1f) == 0xd65f0000) return NO;  // ret
+    return YES;
+}
+static void sable_count_install(void) {
+    const char *list = getenv("SABLE_AGENT_COUNT");
+    if (!list) return;
+    NSArray *names = [@(list) componentsSeparatedByString:@","];
+    uint32_t *tramps = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    int t = 0;
+    for (NSString *name0 in names) {
+        NSString *name = name0;
+        if (sable_ncounts >= 16) break;
+        // "label=0xADDR" for local symbols (the simulator's shared cache sits at its unslid address)
+        NSArray *kv = [name componentsSeparatedByString:@"="];
+        uint32_t *f = kv.count == 2 ? (uint32_t *)strtoull([kv[1] UTF8String], NULL, 16) : dlsym(RTLD_DEFAULT, name.UTF8String);
+        if (kv.count == 2) name = kv[0];
+        if (!f) { sable_log([NSString stringWithFormat:@"count: no symbol %@", name]); continue; }
+        BOOL ok = YES;
+        for (int i = 0; i < 4; i++) ok = ok && sable_position_independent(f[i]);
+        if (!ok) { sable_log([NSString stringWithFormat:@"count: %@ starts with address-dependent code, skipped", name]); continue; }
+        int k = sable_ncounts++;
+        sable_count_names[k] = strdup(name.UTF8String);
+        uint32_t *tr = tramps + t * 32;
+        t++;
+        int i = 0;
+        tr[i++] = 0xa9bf07e0;            // stp x0, x1, [sp, #-16]!
+        tr[i++] = 0x58000000 | (10 << 5) | 0; // ldr x0, lit_counter (patched below)
+        tr[i++] = 0xf9400001;            // ldr x1, [x0]
+        tr[i++] = 0x91000421;            // add x1, x1, #1
+        tr[i++] = 0xf9000001;            // str x1, [x0]
+        tr[i++] = 0xf94003e1;            // ldr x1, [sp]       (the call's x0)
+        tr[i++] = 0xf9000401;            // str x1, [x0, #8]
+        tr[i++] = 0xf94007e1;            // ldr x1, [sp, #8]   (the call's x1)
+        tr[i++] = 0xf9000801;            // str x1, [x0, #16]
+        tr[i++] = 0xa8c107e0;            // ldp x0, x1, [sp], #16
+        for (int j = 0; j < 4; j++) tr[i++] = f[j];
+        int ldr_back = i;
+        tr[i++] = 0x58000000 | (0 << 5) | 16; // ldr x16, lit_back (patched below)
+        tr[i++] = 0xd61f0200;            // br x16
+        int lit_counter = i; *(uint64_t *)&tr[i] = (uint64_t)&sable_counts[k][0]; i += 2;
+        int lit_back = i; *(uint64_t *)&tr[i] = (uint64_t)(f + 4); i += 2;
+        tr[1] = 0x58000000 | (uint32_t)(((lit_counter - 1)) << 5) | 0;
+        tr[ldr_back] = 0x58000000 | (uint32_t)(((lit_back - ldr_back)) << 5) | 16;
+        // the patch at the entry: ldr x16, #8; br x16; .quad trampoline
+        uintptr_t page = (uintptr_t)f & ~0x3fffUL;
+        size_t len = ((uintptr_t)(f + 4) - page + 0x3fff) & ~0x3fffUL;
+        if (mprotect((void *)page, len, PROT_READ | PROT_WRITE) != 0) { sable_log([NSString stringWithFormat:@"count: mprotect failed for %@", name]); continue; }
+        f[0] = 0x58000050;  // ldr x16, #8
+        f[1] = 0xd61f0200;  // br x16
+        *(uint64_t *)&f[2] = (uint64_t)tr;
+        mprotect((void *)page, len, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache((char *)f, (char *)(f + 4));
+        sable_log([NSString stringWithFormat:@"count: hooked %@ at %p", name, f]);
+    }
+    mprotect(tramps, 0x4000, PROT_READ | PROT_EXEC);
+    __builtin___clear_cache((char *)tramps, (char *)tramps + 0x4000);
+    if (!sable_ncounts) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        long last[16] = {0};
+        for (;;) {
+            sleep(1);
+            NSMutableString *m = [NSMutableString stringWithFormat:@"count: now=%#llx", mach_absolute_time()];
+            for (int k = 0; k < sable_ncounts; k++) {
+                long c = sable_counts[k][0];
+                [m appendFormat:@" %s=%ld(+%ld)[%#lx,%#lx]", sable_count_names[k], c, c - last[k], sable_counts[k][1], sable_counts[k][2]];
+                last[k] = c;
+            }
+            sable_log(m);
+        }
+    });
+}
+
 static void sable_display_links(void) {
     Class base = objc_getClass("CADisplayLink");
     if (!base || getenv("SABLE_VDISPLAY")) return; // with a display server, CADisplayLink is real
@@ -978,7 +1066,15 @@ static id sable_main_display_for_uikit(id self, SEL _cmd) {
 static id sable_frame_source_init(__attribute__((ns_consumed)) id self, SEL _cmd, id display) __attribute__((ns_returns_retained));
 static id sable_frame_source_init(__attribute__((ns_consumed)) id self, SEL _cmd, id display) { return self; }
 static double sable_fs_deadline(__unsafe_unretained id self, SEL _cmd) { return sable_frame_grid_after(CACurrentMediaTime()); }
-static double sable_fs_deadline_after(__unsafe_unretained id self, SEL _cmd, double t) { return sable_frame_grid_after(fmax(t, CACurrentMediaTime())); }
+static double sable_fs_deadline_after(__unsafe_unretained id self, SEL _cmd, double t) {
+    double now = CACurrentMediaTime(), r = sable_frame_grid_after(fmax(t, now));
+    static long n;
+    static int trace = -1;
+    if (trace < 0) trace = getenv("SABLE_AGENT_TRACE_FRAME_SOURCE") != NULL;
+    if (trace && (++n < 40 || n % 500 == 0))
+        sable_log([NSString stringWithFormat:@"frame source #%ld: after %.4f (now %+.4f) -> %+.4f", n, t, now - t, r - now]);
+    return r;
+}
 static void sable_fs_ignore(__unsafe_unretained id self, SEL _cmd, ...) {}
 static BOOL sable_fs_no(__unsafe_unretained id self, SEL _cmd) { return NO; }
 static void sable_update_frame_source(void) {
@@ -1037,16 +1133,22 @@ static id sable_config_cadisplay(id self, SEL _cmd) {
     for (int i = 0; i < 4 && fp; i++) {
         void *ret = fp[1];
         Dl_info info;
-        if (ret && dladdr(ret, &info) && info.dli_fname && strstr(info.dli_fname, "AnimationKit"))
+        if (getenv("SABLE_AK_DISPLAY") && ret && dladdr(ret, &info) && info.dli_fname && strstr(info.dli_fname, "AnimationKit"))
+            return sable_display_placeholder();
+        // UIKit's update scheduler takes the scene's display from here once a
+        // scene exists (before that, +[CADisplay mainDisplay]); nil left it
+        // without a frame source, so frames ran back to back (thousands a
+        // second) and never returned to the run loop
+        if (i == 0 && ret && dladdr(ret, &info) && info.dli_fname && strstr(info.dli_fname, "/UIKitCore") && !getenv("SABLE_NO_UPDATE_FRAME_SOURCE"))
             return sable_display_placeholder();
         fp = (void **)fp[0];
     }
     return nil;
 }
 static void sable_config_display(void) {
-    // off by default: with it AnimationKit animates on timer links and multi-touch
-    // gestures (pinch) stop completing; tab switches still need more than this
-    if (getenv("SABLE_VDISPLAY") || !getenv("SABLE_AK_DISPLAY")) return;
+    // AnimationKit's answer is opt-in (SABLE_AK_DISPLAY): with it AnimationKit
+    // animates on timer links and multi-touch gestures (pinch) stop completing
+    if (getenv("SABLE_VDISPLAY")) return;
     Method m = class_getInstanceMethod(objc_getClass("FBSDisplayConfiguration"), sel_registerName("CADisplay"));
     if (m) sable_config_cadisplay_orig = (id (*)(id, SEL))method_setImplementation(m, (IMP)sable_config_cadisplay);
 }
@@ -2850,6 +2952,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     sable_no_dictation_churn();
     sable_glass_fallback();
     sable_trace_update_time();
+    sable_count_install();
     sable_display_corners();
     sable_launch_context();
     __block BOOL done = NO;

@@ -225,16 +225,86 @@ full-screen SandboxDemo kernel is far off (section 6). Where the hot code is
 translated natively (UIKitTemplate full-screen), xjit reaches 36 fps against
 native's 60, about 1.65x.
 
+### Second round on a clean c7i (2026-11-30)
+
+`lab bar --clean --name xjit x86`: the same instance type, a clean volume, and
+commit a96ce15 (rewritten in history as d5952f3 with an identical tree).
+Full numbers: [evidence/lab/2026-11-30-x86-clean-xjit-c7i.4xlarge.md](../evidence/lab/2026-11-30-x86-clean-xjit-c7i.4xlarge.md).
+
+- **More native forms.** First the FP vector shading forms
+  (`translate/fpv_native.rs`): FMLA/FMLS vector and by element (FMA3), FMUL by
+  element, FCMxx register and #0, FRINT*, FCVTZS/FCVTZU vector, DC ZVA. Then,
+  from the next helper histogram: scalar UCVTF/FCVTZU/FCVTN/P/M and
+  fixed-point FCVTZS, FMIN/FMAX(NM), SSHL/USHL (AVX2), SQRDMULH, EXT, MIN/MAX,
+  REV64, and single-lane LD1/ST1. Float-to-int forms check the input's range
+  on its bits before converting, so x86 never raises a flag Arm would not.
+- **Soft-float rounding.** The helper's soft-float always rounded to
+  nearest-even and ignored FPCR.RMode. The new FP cases vary FPCR and caught
+  it. Rounding, overflow and exact-zero signs now follow the mode.
+- **Traces** follow backward conditional branches, so a loop spread over two
+  blocks becomes one self-looping block.
+- **A write-through V register cache** (xmm8–15) removes the reloads of
+  just-stored vector registers.
+- `sable xjit FILE.elf` had stopped working after the product CLI merge; it is
+  routed to the engine again.
+
+| metric (N=1) | target | x86 c7i, xjit (a96ce15) | x86 c7i, first round (3af634e) | arm64 c8g native (c7f9b60) |
+|---|---|---:|---:|---:|
+| SandboxDemo cold / warm launch | < 1 s / < 300 ms | 3.82 / 3.16 s | 9.24 / 3.89 s | 4.29 / 0.73 s |
+| UIKitTemplate cold / warm launch | < 1 s / < 300 ms | 1.96 / 1.36 s | 5.41 / 1.43 s | 3.15 / 0.43 s |
+| SandboxDemo animation small / full | >= 60 fps | 58.8 / 13.2 fps | 57.0 / 2.4 fps | 59.6 / 55.4 fps |
+| UIKitTemplate animation small / full | >= 60 fps | 58.8 / 43.4 fps | 58.6 / 36.1 fps | 59.6 / 59.7 fps |
+| SandboxDemo under 30 taps/s | >= 60 fps | 24.1 fps | 7.7 fps | 30.1 fps |
+| SandboxDemo tap → frame p50 / p99 | p99 < 16 ms | 12.4 / 122 ms | 16.5 / 147 ms | 27.6 / 52.6 ms |
+| Density, max N at 30 / 60 fps | - | 16 / 0 | 4 / 0 | 16 / 16 |
+| SandboxDemo private memory (USS at max N) | < 100 MB | 152 MB | 140 MB | 81.6 MB |
+
+The two rounds ran on different boxes with different data volumes, so cold
+launch (page cache dropped, runtime read from EBS) is not comparable between
+them; warm launch is. Translated code takes about 12 MB more per SandboxDemo
+instance than in the first round.
+
+Open-source workloads on the same box (qemu-aarch64 8.2.2, `taskset -c 3`,
+medians, every output checked):
+
+| workload | qemu-user | xjit | qemu / xjit (target >= 2) |
+|---|---:|---:|---:|
+| zlib 1.3.1 | 13.77 s | 8.03 s | 1.71 |
+| CoreMark 200k | 27.27 s | 11.85 s | 2.30 |
+| JSON (cJSON) | 36.87 s | 13.19 s | 2.80 |
+| atomics + litmus (4 threads, unpinned) | wrong result 3/3 | 6.23 s, correct | - |
+
+zlib did not move with the return-address predictor or traces: 99% of its
+time is translated code in `longest_match`, a chain of dependent loads over
+about 12 guest registers. x86 has 6 block-allocatable registers after the
+pinned and scratch ones, so the rest stay in State and each access adds
+store-forwarding latency to the chain.
+
 ## 6. Not done yet
 
-- **SandboxDemo's full-screen kernel** is FP vector shading: `FMLA`/`FMUL` by
-  element, `FCMGT`, `FCVTZU`, scalar `DUP`, `USHL`, plus `DC ZVA`. All of these
-  still run in the helper (about 95M `FMLA` by-element calls in 30 s).
-  Native forms with the NaN slow path are next. `SABLE_XJIT_HELPER_STATS=1`
-  lists the hot encodings, and `SABLE_XJIT_PERFMAP=1` writes
-  `/tmp/perf-PID.map` for guest-PC profiles.
-- **Launch** is dominated by translation (about 58k blocks for SandboxDemo).
-  A persistent translation cache per runtime build, or a cheaper first tier,
-  would address that.
-- **Throughput.** Cross-block register passing; AVX2 paths; FCMLA/FMLAL and
-  native CRC32C still go through the helper or are missing.
+- **SandboxDemo full-screen (12 fps vs 55 native).** Helpers are under 3% of
+  the time now; 96% is translated code. One compositing loop of about 55
+  vector ops per 8 pixels dominates. The write-through cache removes reloads,
+  but every result is still stored. The next step is real block-local V
+  register allocation (stores only at exits and helper calls), with the
+  tagged-pointer retry taught to resume with registers in xmm.
+- **Launch** (3.2 s warm vs 0.73 s native): translation of about 58k blocks.
+  The persistent translation cache asked for is designed but not built:
+  - Key: the dyld shared cache UUID, the translator build and options, and
+    per block the guest PC plus a hash of its words.
+  - Sharing: code pages mapped read-only from a file, shared by every
+    instance.
+  - Position independence: the code region at a fixed host address; helpers
+    and the exit/entry trampolines reached through a per-process table at a
+    fixed offset (`call [rip+slot]`); chains between cached blocks resolved
+    when the file is written. Patching a cached page (invalidation) would make
+    it private, which is rare.
+  - Writing: instances append new blocks to a per-runtime journal, merged
+    into the file offline or at exit under a lock.
+- **zlib below 2x qemu** (1.71x): register pressure, above. Options: allocate
+  the pinned registers per block too (load/store them at block boundaries),
+  or spill less with a liveness-based allocator over the trace.
+- FCMLA/FMLAL, native CRC32C, 64-bit SQRDMULH and FP16 arithmetic forms still
+  go through the helper or are missing. `SABLE_XJIT_HELPER_STATS=1` lists the
+  hot encodings, and `SABLE_XJIT_PERFMAP=1` writes `/tmp/perf-PID.map` for
+  guest-PC profiles.

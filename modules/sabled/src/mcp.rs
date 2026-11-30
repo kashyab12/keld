@@ -29,7 +29,7 @@ fn tools() -> Json {
  {{"name": "terminate_app", "description": "Quit the running app.", "inputSchema": {{"type": "object", "properties": {{"bundle_id": {{"type": "string"}}, {PHONE}}}}}}},
  {{"name": "uninstall_app", "description": "Remove an installed app.", "inputSchema": {{"type": "object", "properties": {{"bundle_id": {{"type": "string"}}, {PHONE}}}, "required": ["bundle_id"]}}}},
  {{"name": "screenshot", "description": "The screen as an image, in iOS points: the coordinates the touch tools take. Origin top-left. frame: true draws the device around it; touches: true marks the last gesture.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "format": {{"type": "string", "enum": ["png", "jpeg"]}}, "frame": {{"type": "boolean"}}, "touches": {{"type": "boolean"}}, "scale": {{"type": "number", "description": "Image pixels per point (default 1)."}}}}}}}},
- {{"name": "tap", "description": "Tap at (x, y) in points. Returns a fresh screenshot unless screenshot is false.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y"]}}}},
+ {{"name": "tap", "description": "Tap at (x, y) in points. Returns a fresh screenshot unless screenshot is false. Waits until the screen is still (at most 5 s); settle: false returns at the first frame after touch-down instead (for animating apps). latency_ms is touch-down to that frame.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, "settle": {{"type": "boolean"}}, {PHONE}, {SHOT}}}, "required": ["x", "y"]}}}},
  {{"name": "long_press", "description": "Touch down at (x, y) in points, hold for duration_ms (default 800), release.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y"]}}}},
  {{"name": "swipe", "description": "Drag one finger from (start_x, start_y) to (end_x, end_y) in points over duration_ms (default 300), then lift after a short hold (no fling momentum).", "inputSchema": {{"type": "object", "properties": {{"start_x": {{"type": "number"}}, "start_y": {{"type": "number"}}, "end_x": {{"type": "number"}}, "end_y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["start_x", "start_y", "end_x", "end_y"]}}}},
  {{"name": "pinch", "description": "Two-finger pinch centred on (x, y) in points: fingers move from 100 points apart to 100*scale apart over duration_ms (default 500). scale > 1 zooms in.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, "scale": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y", "scale"]}}}},
@@ -359,7 +359,8 @@ fn call(d: &Arc<Daemon>, name: &str, args: &Json) -> Result<Vec<Json>, ApiError>
         "screenshot" => shot(d, &d.resolve(phone)?, args),
         "tap" => {
             let id = d.resolve(phone)?;
-            let out = d.tap(&id, num(args, "x")?, num(args, "y")?)?;
+            let settle = args.bool("settle").unwrap_or(true);
+            let out = d.tap_with(&id, num(args, "x")?, num(args, "y")?, settle)?;
             with_shot(d, &id, args, out)
         }
         "long_press" => {

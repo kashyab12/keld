@@ -228,7 +228,7 @@ fn rlimit_resource(r: u64) -> Option<u64> {
 
 pub fn syscall(n: u64, frame: &mut Frame) -> Ret {
     let a: [u64; 8] = std::array::from_fn(|i| frame.x(i));
-    let r = call(n, &a, frame);
+    let r = absent_not_denied(n, &a, call(n, &a, frame));
     if super::TRACE.load(std::sync::atomic::Ordering::Relaxed) {
         let shown = match &r {
             Ret::Ok(v) | Ret::Raw(v) => format!("{v:#x}"),
@@ -267,6 +267,33 @@ fn host_lib_path(p: u64) -> Option<u64> {
         *b = full.into_bytes();
         b.as_ptr() as u64
     }))
+}
+
+/// The sandbox (Landlock) refuses a path outside what the guest may open
+/// with EACCES, even when nothing is there; Darwin says ENOENT (or ENOTDIR)
+/// for a path that does not exist (libxml2 probes /etc/xml/catalog and
+/// printed "Permission denied"). A path that exists keeps EACCES.
+fn absent_not_denied(n: u64, a: &[u64; 8], r: Ret) -> Ret {
+    if !matches!(r, Ret::Err(13)) {
+        return r;
+    }
+    let (dir, path) = match n {
+        5 | 398 | 33 | 338 | 340 | 58 | 136 | 220 => (AT_FDCWD_LINUX, a[0]),
+        463 | 464 | 466 | 469 | 470 | 473 | 475 => (dirfd(a[0]), a[1]),
+        _ => return r,
+    };
+    if path == 0 {
+        return r;
+    }
+    let mut st = [0u8; 256];
+    match sys::call(
+        nr::NEWFSTATAT,
+        [dir, path, st.as_mut_ptr() as u64, 0x100, 0, 0], // AT_SYMLINK_NOFOLLOW
+    ) {
+        Err(2) => Ret::Err(2),
+        Err(20) => Ret::Err(20),
+        _ => r,
+    }
 }
 
 pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
@@ -354,27 +381,14 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             lx(nr::FACCESSAT, [AT_FDCWD_LINUX, a[0], a[1], 0, 0, 0])
         }
         466 => lx(nr::FACCESSAT, [dirfd(a[0]), a[1], a[2], 0, 0, 0]),
-        46 => {
-            // __sigaction(sig, act, oact): accepted, never delivered
-            if a[2] != 0 {
-                wr_bytes(a[2], &[0u8; 16]);
-            }
-            ok(0)
-        }
-        48 | 329 => {
-            if a[2] != 0 {
-                wr32(a[2], 0);
-            }
-            ok(0)
-        }
-        53 => {
-            if a[1] != 0 {
-                wr64(a[1], 0);
-                wr64(a[1] + 8, 0);
-                wr32(a[1] + 16, 4); // SS_DISABLE
-            }
-            ok(0)
-        }
+        46 => super::signal::sigaction(a),
+        48 | 329 => super::signal::sigmask(a),
+        52 => super::signal::sigpending(a),
+        53 => super::signal::sigaltstack(a),
+        111 => super::signal::sigsuspend(a),
+        184 => super::signal::sigreturn(a, frame),
+        83 => super::signal::itimer(true, a),
+        86 => super::signal::itimer(false, a),
         54 => ioctl(a),
         58 => lx(nr::READLINKAT, [AT_FDCWD_LINUX, a[0], a[1], a[2], 0, 0]),
         473 => lx(nr::READLINKAT, [dirfd(a[0]), a[1], a[2], a[3], 0, 0]),
@@ -445,17 +459,7 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         274 => sysctl_by_name(&read_cstr(a[0]), a[2], a[3], a[4], a[5]),
         294 => Ret::Err(22),
         327 => ok(0),
-        328 => {
-            if a[1] == 0 {
-                ok(0)
-            } else {
-                super::log(&format!("__pthread_kill(port {:#x}, sig {})", a[0], a[1]));
-                if a[1] == 6 {
-                    super::exit(134);
-                }
-                ok(0)
-            }
-        }
+        328 => super::signal::pthread_kill(a[0] as u32, a[1] as u32),
         331..=333 => ok(0),
         334 | 423 => thread::semwait_signal(a),
         336 => proc_info(a),
@@ -520,14 +524,30 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             )
         }
         37 => {
-            if a[1] == 0 {
-                ok(0)
+            // kill(pid, sig): this process (or its group) takes Darwin
+            // signals; another gets the Linux number
+            let me = unsafe { sys::getpid() } as i64;
+            let pid = a[0] as i32 as i64;
+            if pid == me || pid == 0 {
+                super::signal::kill_self(a[1] as u32)
+            } else if a[1] == 0 {
+                lx(nr::KILL, [a[0], 0, 0, 0, 0, 0])
             } else {
-                lx(nr::KILL, [a[0], a[1], 0, 0, 0, 0])
+                lx(
+                    nr::KILL,
+                    [
+                        a[0],
+                        super::signal::to_linux(a[1] as u32) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                )
             }
         }
         81 | 151 | 310 => ok(unsafe { sys::getpid() } as u64),
-        83 | 86 | 147 | 82 | 183 | 181 | 182 | 23 | 126 | 127 | 96 => ok(0),
+        147 | 82 | 183 | 181 | 182 | 23 | 126 | 127 | 96 => ok(0),
         100 => ok(0),
         500 => {
             if a[1] > 256 {
@@ -550,7 +570,19 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         529 => ok(0),
         169 | 170 => csops(a),
         177 => Ret::Err(2),
-        178..=180 => ok(0),
+        179 | 180 => {
+            // SABLE_KDEBUG=1: log kdebug tracepoints (UIKit's and UpdateCycle's
+            // signposts when their tracing defaults are on)
+            static KDEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *KDEBUG.get_or_init(|| std::env::var("SABLE_KDEBUG").is_ok_and(|v| v == "1")) {
+                super::log(&format!(
+                    "kdebug {:#010x} {:#x} {:#x} {:#x} {:#x}",
+                    a[0] as u32, a[1], a[2], a[3], a[4]
+                ));
+            }
+            ok(0)
+        }
+        178 => ok(0),
         322 | 323 | 446 | 482 | 489 | 533 | 547 | 548 | 440 => ok(0),
         453 => {
             if a[0] != 0 {
@@ -1295,7 +1327,12 @@ fn mac_syscall(a: &[u64; 8]) -> Ret {
     let op = super::read_cstr(super::rd64(args + 16));
     let filter = super::rd64(args + 24);
     if op != "mach-lookup" || filter != 6 || result == 0 {
-        return Ret::Err(78);
+        // A Simulator process runs without a sandbox profile: every other
+        // check is allowed (ENOSYS read as "sandboxed": `log` refused to run)
+        if result != 0 {
+            super::wr64(result, 0);
+        }
+        return Ret::Ok(0);
     }
     let name = super::read_cstr(super::rd64(args + 32));
     let denied = !super::services::provided(&name);

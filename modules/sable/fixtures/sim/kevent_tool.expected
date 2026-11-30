@@ -1,0 +1,23 @@
+user before trigger: n=0
+user triggered: n=1 [ident=1 filter=-10 flags=0x20 fflags=0x5 data=0 udata=0x1234]
+user cleared: n=0
+dispatch fires: n=1 [ident=2 filter=-10 flags=0x80 fflags=0 data=0 udata=0x1234]
+dispatch disabled after delivery: n=0
+dispatch re-enabled: n=1 [ident=2 filter=-10 flags=0x80 fflags=0 data=0 udata=0x1234]
+disabled with trigger: n=0
+enabled after trigger: n=1 [ident=3 filter=-10 flags=0x28 fflags=0 data=0 udata=0x1234]
+receipt add: n=1 [ident=9 filter=-10 flags=0x4040 fflags=0 data=0 udata=0x1234]
+delete missing: n=1 [ident=77 filter=-10 flags=0x4042 fflags=0 data=2 udata=0x1234]
+enable missing: n=1 [ident=78 filter=-10 flags=0x4004 fflags=0 data=2 udata=0x1234]
+oneshot timer: n=1 [ident=10 filter=-7 flags=0x30 fflags=0 data=1 udata=0x1234]
+oneshot gone: n=1 [ident=10 filter=-7 flags=0x4042 fflags=0 data=2 udata=0x1234]
+periodic timer after 55 ms: n=1 expirations>=4:1
+pipe empty: n=0
+pipe 5 bytes: n=1 [ident=50 filter=-1 flags=0 fflags=0 data=5 udata=0x1234]
+pipe 3 left: n=1 [ident=50 filter=-1 flags=0 fflags=0 data=3 udata=0x1234]
+pipe writer closed: n=1 eof=1 data=0
+signal twice: n=0
+port empty: n=0
+port message: n=1 same_port=1
+port dispatch disabled: n=0
+port re-enabled, still queued: n=1

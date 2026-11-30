@@ -1,0 +1,844 @@
+{
+ "runner": "simulator",
+ "cases": {
+  "xmllint-version": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--version"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "/usr/bin/xmllint: using libxml version 20913\n   compiled with: Threads Tree Output Push Reader Patterns Writer SAXv1 FTP HTTP DTDValid HTML Legacy C14N Catalog XPath XPointer XInclude ICU ISO8859X Unicode Regexps Automata Schemas Schematron Modules Debug Zlib \n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmllint-format": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--format",
+    "{W}/in.xml"
+   ],
+   "status": 0,
+   "stdout": "<?xml version=\"1.0\"?>\n<root>\n  <item id=\"1\">one</item>\n  <item id=\"2\">two &amp; three</item>\n  <empty/>\n</root>\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmllint-xpath": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--xpath",
+    "//item[@id=\"2\"]/text()",
+    "{W}/in.xml"
+   ],
+   "status": 0,
+   "stdout": "two &amp; three\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmllint-bad": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--noout",
+    "{W}/bad.xml"
+   ],
+   "status": 1,
+   "stdout": "",
+   "stderr": "{W}/bad.xml:1: parser error : Opening and ending tag mismatch: unclosed line 1 and root\n<root><unclosed></root>\n                       ^\n{W}/bad.xml:2: parser error : Premature end of data in tag root line 1\n\n^\n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmllint-valid": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--noout",
+    "--valid",
+    "{W}/dtd.xml"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmllint-stream": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--stream",
+    "--noout",
+    "{W}/big.txt"
+   ],
+   "status": 1,
+   "stdout": "",
+   "stderr": "{W}/big.txt:1: parser error : Document is empty\nline 00000 \n^\n{W}/big.txt : failed to parse\n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmllint-c14n": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--c14n",
+    "{W}/in.xml"
+   ],
+   "status": 0,
+   "stdout": "<root><item id=\"1\">one</item><item id=\"2\">two &amp; three</item><empty></empty></root>",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmllint-missing": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--noout",
+    "{W}/nope.xml"
+   ],
+   "status": 1,
+   "stdout": "",
+   "stderr": "warning: failed to load external entity \"{W}/nope.xml\"\n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmllint-out": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--format",
+    "--output",
+    "{W}/out.xml",
+    "{W}/in.xml"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "out.xml": 112,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmlcatalog-help": {
+   "argv": [
+    "/usr/bin/xmlcatalog"
+   ],
+   "status": 1,
+   "stdout": "Usage : /usr/bin/xmlcatalog [options] catalogfile entities...\n\tParse the catalog file (void specification possibly expressed as \"\"\n\tappoints the default system one) and query it for the entities\n\t--sgml : handle SGML Super catalogs for --add and --del\n\t--shell : run a shell allowing interactive queries\n\t--create : create a new catalog\n\t--add 'type' 'orig' 'replace' : add an XML entry\n\t--add 'entry' : add an SGML entry\n\t--del 'values' : remove values\n\t--noout: avoid dumping the result on stdout\n\t         used with --add or --del, it saves the catalog changes\n\t         and with --sgml it automatically updates the super catalog\n\t--no-super-update: do not update the SGML super catalog\n\t-v --verbose : provide debug information\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "tab2space": {
+   "argv": [
+    "/usr/bin/tab2space",
+    "-t4",
+    "{W}/tabs.txt"
+   ],
+   "status": 0,
+   "stdout": "a    b   c\r\n    indented\r\n  spaces        mixed\r\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "tab2space-tabs": {
+   "argv": [
+    "/usr/bin/tab2space",
+    "-tabs",
+    "-t8",
+    "{W}/tabs.txt"
+   ],
+   "status": 0,
+   "stdout": "a\tb\tc\r\n\tindented\r\n  spaces\t\tmixed\r\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "truncate-grow": {
+   "argv": [
+    "/usr/bin/truncate",
+    "-s",
+    "12345",
+    "{W}/t1"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "t1": 12345,
+    "tabs.txt": 32
+   }
+  },
+  "truncate-shrink": {
+   "argv": [
+    "/usr/bin/truncate",
+    "-s",
+    "100",
+    "{W}/big.txt"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 100,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "truncate-missing-dir": {
+   "argv": [
+    "/usr/bin/truncate",
+    "-s",
+    "1",
+    "{W}/no/such/file"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "tidy-version": {
+   "argv": [
+    "/usr/bin/tidy",
+    "-v"
+   ],
+   "status": 0,
+   "stdout": "HTML Tidy for Mac OS X released on 31 October 2006 - Apple Inc. build 9310\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "tidy-html": {
+   "argv": [
+    "/usr/bin/tidy",
+    "-q",
+    "--tidy-mark",
+    "no",
+    "{W}/page.html"
+   ],
+   "status": 1,
+   "stdout": "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 3.2//EN\">\n<html>\n<head>\n<title>t</title>\n</head>\n<body>\n<p>unclosed<b>bold</b></p>\n</body>\n</html>\n",
+   "stderr": "line 1 column 1 - Warning: missing <!DOCTYPE> declaration\nline 1 column 70 - Warning: missing </b> before </body>\n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "swift-inspect-help": {
+   "argv": [
+    "/usr/bin/swift-inspect",
+    "--help"
+   ],
+   "status": 0,
+   "stdout": "OVERVIEW: Swift runtime debug tool\n\nUSAGE: swift-inspect <subcommand>\n\nOPTIONS:\n  -h, --help              Show help information.\n\nSUBCOMMANDS:\n  dump-conformance-cache  Print the contents of the target's protocol\n                          conformance cache.\n  dump-raw-metadata       Print the target's metadata allocations.\n  dump-generic-metadata   Print the target's generic metadata allocations.\n  dump-cache-nodes        Print the target's metadata cache nodes.\n  dump-arrays             Print information about array objects in the target.\n  dump-concurrency        Print information about the target's concurrency\n                          runtime.\n\n  See 'swift-inspect help <subcommand>' for detailed help.\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "log-help": {
+   "argv": [
+    "/usr/bin/log",
+    "help"
+   ],
+   "status": 64,
+   "stdout": "",
+   "stderr": "usage:\n    log <command>\n\nglobal options:\n    -?, --help\n    -q, --quiet\n    -v, --verbose\n\ncommands:\n    collect         gather system logs into a log archive\n    config          view/change logging system settings\n    diagnose        diagnose an archive for a variety of issues\n    erase           delete system logging data\n    repack          repack a log archive using a predicate\n    show            view/search system logs\n    stream          watch live system logs\n    stats           show system logging statistics\n    emit            emit a log message into the log store\n\nfurther help:\n    log help <command>\n    log help predicates\n    log help shorthand\n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "symbols-help": {
+   "argv": [
+    "/usr/bin/symbols",
+    "-h"
+   ],
+   "status": 0,
+   "stdout": "Unable to find file, pid, task or signature matching: -h\nWARNING: You currently do not have task_read_for_pid() privileges.\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "atos-help": {
+   "argv": [
+    "/usr/bin/atos",
+    "-h"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "Usage: atos [-p pid] [-o executable/dSYM] [-f file-of-input-addresses] [-s slide | -l loadAddress | -textExecAddress addr | -offset] [-arch architecture] [-printHeader] [-fullPath] [-inlineFrames] [-dedup] [-d delimiter] [address ...]\n\n        -d/--delimiter     delimiter when outputting inline frames. Defaults to newline.\n        --fullPath         show full path to source file\n        -i/--inlineFrames  display inlined functions\n        --offset           treat all following addresses as offsets into the binary\n        --dedup            show all variants for <deduplicated_symbol> at address\n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "defaults-help": {
+   "argv": [
+    "/usr/bin/defaults",
+    "help"
+   ],
+   "status": 0,
+   "stdout": "Command line interface to a user's defaults.\nSyntax:\n\n'defaults' [-verbose] [-currentHost | -host <hostname>] [-container <container identifier>] followed by one of the following:\n\n  read                                 shows all defaults\n  read <domain>                        shows defaults for given domain\n  read <domain> <key>                  shows defaults for given domain, key\n\n  read-type <domain> <key>             shows the type for the given domain, key\n\n  write <domain> <domain_rep>          writes domain (overwrites existing)\n  write <domain> <key> <value>         writes key for domain\n\n  rename <domain> <old_key> <new_key>  renames old_key to new_key\n\n  delete <domain>                      deletes domain\n  delete <domain> <key>                deletes key in domain\n\n  import <domain> <path to plist>      writes the plist at path to domain\n  import <domain> -                    writes a plist from stdin to domain\n  export <domain> <path to plist>      saves domain as a binary plist to path\n  export <domain> -                    writes domain as an xml plist to stdout\n  domains                              lists all domains\n  find <word>                          lists all entries containing word\n  help                                 print this help\n\n<domain> is ( <domain_name> | -app <application_name> | -globalDomain )\n         or a path to a file omitting the '.plist' extension\n\n<value> is one of:\n  <value_rep>\n  -string <string_value>\n  -data <hex_digits>\n  -int[eger] <integer_value>\n  -float  <floating-point_value>\n  -bool[ean] (true | false | yes | no)\n  -date <date_rep>\n  -array <value1> <value2> ...\n  -array-add <value1> <value2> ...\n  -dict <key1> <value1> <key2> <value2> ...\n  -dict-add <key1> <value1> ...\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "notifyutil-help": {
+   "argv": [
+    "/usr/bin/notifyutil"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "df-header": {
+   "argv": [
+    "/bin/df",
+    "-k",
+    "{W}"
+   ],
+   "status": 0,
+   "stdout": "Filesystem   1024-blocks      Used Available Capacity  iused     ifree %iused  Mounted on\n/dev/disk3s5   971350180 828193160  93598204    90% 11111700 935982040    1%   /System/Volumes/Data\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "stringdups-help": {
+   "argv": [
+    "/usr/bin/stringdups",
+    "-h"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "Usage: stringdups [-minimumCount <count>] [-stringsOnly] [-nostacks] [-callTrees] [-invertCallTrees] <pid | partial-process-name | memory-graph-file>\n\n        -minimumCount=<count>  only show information for object descriptions with at least <count> occurrences.  Default count is 2.\n        -stringsOnly           only show descriptions for C or Pascal strings or __NSCFString objects, not for collection classes etc\n        -nostacks              don't print call trees even if target process ran with MallocStackLogging env var set\n        -fullStacks            print backtraces with one line per frame\n        -callTrees             if stacks are available, consolidation is normally done by stack.  Use -callTrees to consolidate by string instead\n        -invertCallTrees       same as -callTrees but print call trees from hottest to coldest frame (e.g., malloc first)\n        -forkCorpse            generate a corpse fork from process and run stringdups on it\n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "defaults-write-file": {
+   "argv": [
+    "/usr/bin/defaults",
+    "write",
+    "{W}/prefs",
+    "answer",
+    "-int",
+    "42"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "prefs.plist": 55,
+    "tabs.txt": 32
+   }
+  },
+  "defaults-read-file": {
+   "argv": [
+    "/usr/bin/defaults",
+    "read",
+    "{W}/plist"
+   ],
+   "status": 0,
+   "stdout": "{\n    count = 3;\n    list =     (\n        1,\n        \"1.5\"\n    );\n    name = sable;\n}\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "defaults-read-key": {
+   "argv": [
+    "/usr/bin/defaults",
+    "read",
+    "{W}/plist",
+    "name"
+   ],
+   "status": 0,
+   "stdout": "sable\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "defaults-read-missing": {
+   "argv": [
+    "/usr/bin/defaults",
+    "read",
+    "{W}/plist",
+    "nope"
+   ],
+   "status": 1,
+   "stdout": "",
+   "stderr": "Error: Could not find key 'nope' in domain '{W}/plist'.\n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "defaults-type": {
+   "argv": [
+    "/usr/bin/defaults",
+    "read-type",
+    "{W}/plist",
+    "count"
+   ],
+   "status": 0,
+   "stdout": "Type is integer\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "defaults-export": {
+   "argv": [
+    "/usr/bin/defaults",
+    "export",
+    "{W}/plist",
+    "-"
+   ],
+   "status": 0,
+   "stdout": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>count</key>\n\t<integer>3</integer>\n\t<key>list</key>\n\t<array>\n\t\t<true/>\n\t\t<real>1.5</real>\n\t</array>\n\t<key>name</key>\n\t<string>sable</string>\n</dict>\n</plist>\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "notifyutil-get": {
+   "argv": [
+    "/usr/bin/notifyutil",
+    "-g",
+    "com.sable.kernel.test"
+   ],
+   "status": 0,
+   "stdout": "com.sable.kernel.test 0\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "notifyutil-post": {
+   "argv": [
+    "/usr/bin/notifyutil",
+    "-p",
+    "com.sable.kernel.test"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "truncate-ref": {
+   "argv": [
+    "/usr/bin/truncate",
+    "-r",
+    "{W}/tabs.txt",
+    "{W}/in.xml"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 32,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "truncate-nocreate": {
+   "argv": [
+    "/usr/bin/truncate",
+    "-c",
+    "-s",
+    "10",
+    "{W}/absent"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "truncate-relative": {
+   "argv": [
+    "/usr/bin/truncate",
+    "-s",
+    "+1k",
+    "{W}/tabs.txt"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 1056
+   }
+  },
+  "xmllint-memory": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--memory",
+    "--format",
+    "{W}/in.xml"
+   ],
+   "status": 0,
+   "stdout": "<?xml version=\"1.0\"?>\n<root>\n  <item id=\"1\">one</item>\n  <item id=\"2\">two &amp; three</item>\n  <empty/>\n</root>\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmllint-noent": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--noent",
+    "--dropdtd",
+    "{W}/dtd.xml"
+   ],
+   "status": 0,
+   "stdout": "<?xml version=\"1.0\"?>\n<note><to>you</to></note>\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmllint-html": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--html",
+    "--format",
+    "{W}/page.html"
+   ],
+   "status": 0,
+   "stdout": "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\" \"http://www.w3.org/TR/REC-html40/loose.dtd\">\n<html>\n<head>\n<meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\">\n<title>t</title>\n</head>\n<body><p>unclosed<b>bold</b></p></body>\n</html>\n",
+   "stderr": "{W}/page.html:1: HTML parser error : Opening and ending tag mismatch: body and b\n<html><head><title>t</title></head><body><p>unclosed<b>bold</body></html>\n                                                                  ^\n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmllint-dir": {
+   "argv": [
+    "/usr/bin/xmllint",
+    "--noout",
+    "{W}"
+   ],
+   "status": 1,
+   "stdout": "",
+   "stderr": "I/O error : Is a directory\n{W}:1: parser error : Document is empty\n\n^\n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "xmlcatalog-create": {
+   "argv": [
+    "/usr/bin/xmlcatalog",
+    "--create",
+    "--noout",
+    "{W}/catalog.xml"
+   ],
+   "status": 0,
+   "stdout": "",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "catalog.xml": 236,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "tidy-xml": {
+   "argv": [
+    "/usr/bin/tidy",
+    "-xml",
+    "-q",
+    "{W}/in.xml"
+   ],
+   "status": 0,
+   "stdout": "<?xml version=\"1.0\"?>\n<root>\n<item id=\"1\">one</item>\n<item id=\"2\">two &amp; three</item>\n<empty />\n</root>\n",
+   "stderr": "",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 74,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  },
+  "tidy-write": {
+   "argv": [
+    "/usr/bin/tidy",
+    "-q",
+    "-m",
+    "--tidy-mark",
+    "no",
+    "{W}/page.html"
+   ],
+   "status": 1,
+   "stdout": "",
+   "stderr": "line 1 column 1 - Warning: missing <!DOCTYPE> declaration\nline 1 column 70 - Warning: missing </b> before </body>\n",
+   "files": {
+    "bad.xml": 24,
+    "big.txt": 126000,
+    "dtd.xml": 110,
+    "in.xml": 102,
+    "page.html": 139,
+    "plist.plist": 311,
+    "tabs.txt": 32
+   }
+  }
+ }
+}

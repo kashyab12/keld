@@ -333,6 +333,33 @@ pub fn unmap(addr: u64, len: u64) -> Result<(), i32> {
     Ok(())
 }
 
+/// Overwrite guest code at `addr` (in one mapped region) with `words`, keeping
+/// its protection. Returns whether it was written.
+pub fn rewrite_code(addr: u64, words: &[u32]) -> bool {
+    let len = words.len() as u64 * 4;
+    let space = SPACE.lock().unwrap();
+    let Some((start, r)) = space.find(addr) else {
+        return false;
+    };
+    if addr + len > start + r.len {
+        return false;
+    }
+    let page = addr & !(PAGE - 1);
+    let span = round_up(addr + len, PAGE) - page;
+    let rw = sys::PROT_READ | sys::PROT_WRITE;
+    if unsafe { sys::mprotect(page as *mut c_void, span as usize, rw) } != 0 {
+        return false;
+    }
+    for (i, w) in words.iter().enumerate() {
+        unsafe { std::ptr::write_volatile((addr as *mut u32).add(i), *w) };
+    }
+    sys::flush_icache(addr, len);
+    unsafe { sys::mprotect(page as *mut c_void, span as usize, host_prot(r.prot)) };
+    drop(space);
+    super::trap::code_changed(addr, len);
+    true
+}
+
 pub static PATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Whether this launch scanned an executable mapping for the rewrite (no
 /// cached index yet): it then touched every page of it.
@@ -352,21 +379,171 @@ pub fn patch_exec(addr: u64, len: u64, _path: Option<&str>, _off: u64) {
     super::trap::code_changed(addr, len);
 }
 
+/// Whether a word is `mrs Xt, TPIDRRO_EL0` or `mrs Xt, TPIDR_EL0`.
+fn is_tp_read(w: u32) -> bool {
+    (w & 0xFFFF_FFC0) == 0xD53B_D040
+}
+
+/// A file's identity for the patch caches: path hash, size and mtime.
+fn file_key(path: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(path).ok()?;
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in path.bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    Some(format!("{h:016x}-{}-{}", md.size(), md.mtime()))
+}
+
+/// Offsets of every `mrs` of a thread register in a whole file, built ahead
+/// of launches (`sable sim --index-patches`, run by `sable runtime import`):
+/// `patch-KEY.idx` in the cache directory, little-endian u64 file offsets in
+/// order. A launch that maps part of the file executable takes the offsets in
+/// its range instead of reading every page of it.
+#[cfg(target_arch = "aarch64")]
+fn file_index(dir: &str, key: &str, off: u64, len: u64) -> Option<Vec<u32>> {
+    let b = std::fs::read(format!("{dir}/patch-{key}.idx")).ok()?;
+    Some(
+        b.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .filter(|&o| o >= off && o < off + len && (o - off).is_multiple_of(4))
+            .map(|o| ((o - off) / 4) as u32)
+            .collect(),
+    )
+}
+
+/// Build `patch-KEY.idx` for each file (see `file_index`), reading its
+/// executable mappings (a whole file that is not a dyld cache) in 64 MB
+/// pieces on all CPUs. Prints one line per file. Exit status 1 if any
+/// file could not be indexed.
+pub fn index_main(args: &[String]) -> i32 {
+    let Some((dir, files)) = args.split_first() else {
+        eprintln!("usage: sable sim --index-patches CACHE_DIR FILE...");
+        return 2;
+    };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!("sable: {dir}: {e}");
+        return 1;
+    }
+    let mut status = 0;
+    for f in files {
+        let t = std::time::Instant::now();
+        match index_file(dir, f) {
+            Ok((n, bytes, fresh)) => println!(
+                "{f}: {n} sites in {} MB of text{} ({:.2} s)",
+                bytes >> 20,
+                if fresh { "" } else { ", already indexed" },
+                t.elapsed().as_secs_f64()
+            ),
+            Err(e) => {
+                eprintln!("sable: indexing {f}: {e}");
+                status = 1;
+            }
+        }
+    }
+    status
+}
+
+fn index_file(dir: &str, file: &str) -> Result<(usize, u64, bool), String> {
+    use std::os::unix::fs::FileExt;
+    let path = std::fs::canonicalize(file).map_err(|e| e.to_string())?;
+    let path = path.to_string_lossy().into_owned();
+    let key = file_key(&path).ok_or("cannot stat it")?;
+    let out = format!("{dir}/patch-{key}.idx");
+    if let Ok(b) = std::fs::metadata(&out) {
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        return Ok(((b.len() / 8) as usize, size, false));
+    }
+    let f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let size = f.metadata().map_err(|e| e.to_string())?.len();
+    const PIECE: u64 = 64 << 20;
+    // a dyld shared cache maps only its text executable: read that
+    let ranges = exec_ranges(&f, size).unwrap_or_else(|| vec![(0, size)]);
+    let pieces: Vec<(u64, u64)> = ranges
+        .iter()
+        .flat_map(|&(start, len)| {
+            (0..len.div_ceil(PIECE)).map(move |i| (start + i * PIECE, PIECE.min(len - i * PIECE)))
+        })
+        .collect();
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(pieces.len().max(1));
+    let mut hits: Vec<u64> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| -> Result<Vec<u64>, String> {
+                    let mut buf = vec![0u8; PIECE as usize];
+                    let mut found = vec![];
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(start, n)) = pieces.get(i as usize) else {
+                            return Ok(found);
+                        };
+                        let n = n as usize;
+                        f.read_exact_at(&mut buf[..n], start)
+                            .map_err(|e| e.to_string())?;
+                        for (k, c) in buf[..n].as_chunks::<4>().0.iter().enumerate() {
+                            if is_tp_read(u32::from_le_bytes(*c)) {
+                                found.push(start + k as u64 * 4);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut all = vec![];
+        for w in workers {
+            all.extend(w.join().map_err(|_| "a reader panicked".to_string())??);
+        }
+        Ok::<_, String>(all)
+    })?;
+    hits.sort_unstable();
+    let size = ranges.iter().map(|r| r.1).sum();
+    let bytes: Vec<u8> = hits.iter().flat_map(|h| h.to_le_bytes()).collect();
+    let tmp = format!("{out}.{}", std::process::id());
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
+    Ok((hits.len(), size, true))
+}
+
+/// The file ranges a dyld shared cache maps executable, from its header
+/// (`dyld_cache_header.mappingOffset/Count`, `dyld_cache_mapping_info`
+/// with `initProt & VM_PROT_EXECUTE`); None for any other file.
+fn exec_ranges(f: &std::fs::File, size: u64) -> Option<Vec<(u64, u64)>> {
+    use std::os::unix::fs::FileExt;
+    let mut h = [0u8; 0x18];
+    f.read_exact_at(&mut h, 0).ok()?;
+    if !h.starts_with(b"dyld_v1") {
+        return None;
+    }
+    let at = u32::from_le_bytes(h[0x10..0x14].try_into().ok()?) as u64;
+    let count = u32::from_le_bytes(h[0x14..0x18].try_into().ok()?) as usize;
+    if count == 0 || count > 64 {
+        return None;
+    }
+    let mut m = vec![0u8; count * 32];
+    f.read_exact_at(&mut m, at).ok()?;
+    let out: Vec<(u64, u64)> = m
+        .chunks(32)
+        .filter(|c| u32::from_le_bytes(c[28..32].try_into().unwrap()) & 4 != 0)
+        .map(|c| {
+            let len = u64::from_le_bytes(c[8..16].try_into().unwrap());
+            let off = u64::from_le_bytes(c[16..24].try_into().unwrap());
+            (off, len)
+        })
+        .filter(|&(off, len)| off.checked_add(len).is_some_and(|e| e <= size) && off % 4 == 0)
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
 #[cfg(target_arch = "aarch64")]
 pub fn patch_exec(addr: u64, len: u64, path: Option<&str>, off: u64) {
-    let key = path.and_then(|p| {
-        let md = std::fs::metadata(p).ok()?;
-        use std::os::unix::fs::MetadataExt;
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in p.bytes() {
-            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
-        }
-        Some(format!(
-            "{h:016x}-{}-{}-{off:x}-{len:x}",
-            md.size(),
-            md.mtime()
-        ))
-    });
+    let file = path.and_then(file_key);
+    let key = file.as_ref().map(|f| format!("{f}-{off:x}-{len:x}"));
     let cache_dir = std::env::var("SABLE_SIM_CACHE").ok();
     let cache_file = match (&key, &cache_dir) {
         (Some(k), Some(d)) => Some(format!("{d}/patch-{k}.bin")),
@@ -383,13 +560,20 @@ pub fn patch_exec(addr: u64, len: u64, path: Option<&str>, off: u64) {
             .map(|c| u32::from_le_bytes(*c))
             .collect();
     } else {
-        if len > 64 << 20 {
-            SCANNED.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        for i in 0..words {
-            let w = unsafe { *base.add(i as usize) };
-            if (w & 0xFFFF_FFC0) == 0xD53B_D040 {
-                hits.push(i as u32);
+        if let Some(h) = file
+            .as_ref()
+            .zip(cache_dir.as_ref())
+            .and_then(|(f, d)| file_index(d, f, off, len))
+        {
+            hits = h;
+        } else {
+            if len > 64 << 20 {
+                SCANNED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            for i in 0..words {
+                if is_tp_read(unsafe { *base.add(i as usize) }) {
+                    hits.push(i as u32);
+                }
             }
         }
         if let Some(cf) = &cache_file {

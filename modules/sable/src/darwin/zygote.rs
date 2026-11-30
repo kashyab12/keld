@@ -474,6 +474,15 @@ pub fn find_symbol(suffix: &str, name: &str) -> Option<u64> {
     let header = *starts
         .iter()
         .find(|&&a| safe_read32(a) == Some(0xfeed_facf))?;
+    symbol_in_image(header, name)
+}
+
+/// Address of a defined symbol of the mapped Mach-O image whose header is at
+/// `header`, from its LC_SYMTAB in memory.
+pub fn symbol_in_image(header: u64, name: &str) -> Option<u64> {
+    if safe_read32(header) != Some(0xfeed_facf) {
+        return None;
+    }
     let ncmds = super::rd32(header + 16);
     let mut o = header + 32;
     let (mut text_vm, mut le) = (None, None);
@@ -533,7 +542,7 @@ fn image_path_matches(path: &str, suffix: &str) -> bool {
 /// Read a u32 that may be unmapped: `write` from it into a pipe fails with
 /// EFAULT instead of faulting. (Not process_vm_readv: the sandbox's seccomp
 /// filter refuses it, since it could name another process.)
-fn safe_read32(addr: u64) -> Option<u32> {
+pub fn safe_read32(addr: u64) -> Option<u32> {
     let mut p = [0i32; 2];
     if unsafe {
         sys::raw(
@@ -743,6 +752,7 @@ fn key(args: &[String]) -> String {
                         | "SABLE_SECCOMP"
                         | "SABLE_SANDBOX"
                         | "SABLE_TRAP"
+                        | "SABLE_CPUS"
                         | "SABLE_SANDBOX_LAUNCH_ROOT"
                         | "SABLE_NETWORK"
                         | "SABLE_USERNS"

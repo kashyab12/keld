@@ -24,6 +24,7 @@ pub mod agent;
 pub mod attrlist;
 pub mod bplist;
 pub mod bsd;
+pub mod cacheopt;
 pub mod commpage;
 #[cfg(target_arch = "aarch64")]
 pub mod direct;
@@ -37,9 +38,11 @@ pub mod loader;
 pub mod mach;
 pub mod mem;
 pub mod names;
+pub mod ports;
 pub mod prefetch;
 pub mod prof;
 pub mod services;
+pub mod signal;
 pub mod socket;
 pub mod sys;
 pub mod thread;
@@ -93,6 +96,12 @@ pub struct Thread {
     pub special_reply: u32,
     pub servicing: i64,
     pub in_call: bool,
+    /// a workqueue thread running constrained work: its THREAD_QOS (0: not)
+    pub wq_qos: u8,
+    /// ... and it is blocked in a call (not counted as active)
+    pub wq_blocked: bool,
+    /// told to exit (WORKQ_EXIT_THREAD_NKEVENT); parking again means it did not
+    pub wq_retiring: bool,
     pub manager: bool,
     pub call: u64,
     pub call_fp: u64,
@@ -100,11 +109,56 @@ pub struct Thread {
 }
 
 thread_local! {
-    pub static CUR: RefCell<Thread> = const { RefCell::new(Thread { port: 0, tsd: 0, pthread: 0, linux_tid: 0, workq: false, stack: (0, 0), special_reply: 0, servicing: 0, in_call: false, manager: false, call: 0, call_fp: 0, call_pc: 0 }) };
+    pub static CUR: RefCell<Thread> = const { RefCell::new(Thread { port: 0, tsd: 0, pthread: 0, linux_tid: 0, workq: false, stack: (0, 0), special_reply: 0, servicing: 0, in_call: false, wq_qos: 0, wq_blocked: false, wq_retiring: false, manager: false, call: 0, call_fp: 0, call_pc: 0 }) };
 }
 
+thread_local! {
+    /// The guest thread record this host thread is serving, when it is not
+    /// its own: a doorbell server thread serves its guest thread's calls
+    /// (direct.rs, SABLE_TRAP=doorbell). Null: this thread's own `CUR`.
+    pub static SERVING: std::cell::Cell<*const RefCell<Thread>> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// The record of the guest thread whose call this host thread is running.
 pub fn cur<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
-    CUR.with(|t| f(&mut t.borrow_mut()))
+    let p = SERVING.with(|s| s.get());
+    if p.is_null() {
+        CUR.with(|t| f(&mut t.borrow_mut()))
+    } else {
+        // SAFETY: a server serves one guest thread, which is blocked on the
+        // doorbell (and never reads its record meanwhile) while it does
+        f(&mut unsafe { &*p }.borrow_mut())
+    }
+}
+
+/// As `cur`, but None when the record is already borrowed.
+pub fn cur_try<R>(f: impl FnOnce(&Thread) -> R) -> Option<R> {
+    let p = SERVING.with(|s| s.get());
+    if p.is_null() {
+        CUR.with(|t| t.try_borrow().ok().map(|t| f(&t)))
+    } else {
+        unsafe { &*p }.try_borrow().ok().map(|t| f(&t))
+    }
+}
+
+/// This host thread's own record, for a server to serve.
+pub fn own_record() -> *const RefCell<Thread> {
+    CUR.with(|t| t as *const RefCell<Thread>)
+}
+
+/// In a signal handler on a guest thread: its record, unless a doorbell
+/// server owns it right now (then the call being served, from direct.rs).
+fn own_or_served<R>(
+    f: impl FnOnce(&Thread) -> R,
+    served: impl FnOnce((u64, u64, u64)) -> R,
+) -> Option<R> {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(s) = direct::being_served() {
+        return Some(served(s));
+    }
+    let _ = &served;
+    CUR.with(|t| t.try_borrow().ok().map(|t| f(&t)))
 }
 
 /// Inventory: (kind, number) -> (calls, implemented).
@@ -284,29 +338,42 @@ fn refused(info: *mut u8, frame: &mut trap::Frame) -> bool {
 /// thread pointer to restore for the guest.
 pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64) -> u64 {
     if sig == sys::SIGPROF {
-        let st = CUR.with(|t| {
-            t.try_borrow()
-                .map(|t| {
-                    (
-                        t.port != 0,
-                        t.in_call.then_some((t.call, t.call_pc)),
-                        if t.in_call { t.call_fp } else { frame.x(29) },
-                        t.stack,
-                    )
-                })
-                .unwrap_or((true, Some((0, 0)), 0, (0, 0)))
-        });
+        let st = own_or_served(
+            |t| {
+                (
+                    t.port != 0,
+                    t.in_call.then_some((t.call, t.call_pc)),
+                    if t.in_call { t.call_fp } else { frame.x(29) },
+                    t.stack,
+                )
+            },
+            |(call, pc, fp)| (true, Some((call, pc)), fp, (0, 0)),
+        )
+        .unwrap_or((true, Some((0, 0)), 0, (0, 0)));
         prof::sample(frame.pc(), st.1, st.0, st.2, st.3);
+        return guest_tp;
+    }
+    if sig == signal::SIG_INTERRUPT {
+        // A guest signal for this thread. Interrupting guest code, it runs
+        // now (the thread holds none of Sable's locks there). Interrupting
+        // Sable (a call, or the way in or out of one), nothing here: a
+        // blocking host call returns EINTR, waits poll for it, and the
+        // call's exit delivers it. Either way the thread pointer stays.
+        let in_call = CUR.with(|t| t.try_borrow().map(|t| t.in_call).unwrap_or(true));
+        if !in_call && !host_code(frame.pc()) && !in_island(frame.pc()) {
+            cur(|t| t.tsd = guest_tp);
+            signal::deliver(frame, signal::Ctx::Linux, None, false);
+        }
         return guest_tp;
     }
     if sig == sys::SIGUSR2 {
         // thread_get_state sample: guest registers, or the call this thread is blocked in
         let tid = unsafe { sys::gettid() };
-        let blocked = CUR.with(|t| {
-            t.try_borrow()
-                .map(|t| t.in_call.then_some((t.call_pc, t.call_fp)))
-                .unwrap_or(None)
-        });
+        let blocked = own_or_served(
+            |t| t.in_call.then_some((t.call_pc, t.call_fp)),
+            |(_, pc, fp)| Some((pc, fp)),
+        )
+        .unwrap_or(None);
         let regs = match blocked {
             Some((pc, fp)) => (pc, 0, fp, 0),
             None => (frame.pc(), frame.sp(), frame.x(29), frame.x(30)),
@@ -316,11 +383,11 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
     }
     if sig == sys::SIGUSR1 {
         // watchdog dump: guest state if interrupted in guest code, else the call it is blocked in
-        let (in_call, call, cfp, cpc) = CUR.with(|t| {
-            t.try_borrow()
-                .map(|t| (t.in_call, t.call, t.call_fp, t.call_pc))
-                .unwrap_or((true, 0, 0, 0))
-        });
+        let (in_call, call, cfp, cpc) = own_or_served(
+            |t| (t.in_call, t.call, t.call_fp, t.call_pc),
+            |(call, pc, fp)| (true, call, fp, pc),
+        )
+        .unwrap_or((true, 0, 0, 0));
         let s = if in_call {
             format!(
                 "blocked in call x16={:#x} at {}{}",
@@ -363,6 +430,11 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
         t.call_pc = frame.pc();
     });
     let x16 = frame.x(16);
+    let entry = signal::Entry::of(frame);
+    let blocking = thread::call_blocks(x16, frame.x(0));
+    if blocking {
+        thread::set_blocked(true);
+    }
     let ret = if (agent::BASE..agent::BASE + 0x100).contains(&x16) {
         agent::call(x16 - agent::BASE, frame)
     } else if (helpers::BASE..helpers::BASE + 0x100).contains(&x16) {
@@ -395,6 +467,7 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
     } else {
         bsd::syscall(x16, frame)
     };
+    let eintr = matches!(ret, Ret::Err(4));
     match ret {
         Ret::Ok(v) => {
             frame.set_x(0, v);
@@ -412,10 +485,58 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
         Ret::Raw(v) => frame.set_x(0, v),
         Ret::Frame => {}
     }
+    if blocking {
+        thread::set_blocked(false);
+    }
+    // a signal for this thread runs before the guest continues
+    if x16 != 361 && signal::interrupted() {
+        let ctx = call_ctx(frame);
+        signal::deliver(frame, ctx, Some(entry), eintr);
+    }
     cur(|t| {
         t.in_call = false;
         t.tsd
     })
+}
+
+/// Whether `pc` is in a direct-call island (aarch64 direct mode).
+fn in_island(pc: u64) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return direct::in_window(pc);
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = pc;
+        false
+    }
+}
+
+/// Where this call's guest registers are: the direct-call context, or a
+/// signal frame.
+fn call_ctx(frame: &trap::Frame) -> signal::Ctx {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let base = trap::alt_base();
+        if base != 0 && frame.0 as u64 == base + 0x100 {
+            return signal::Ctx::Direct(base);
+        }
+    }
+    let _ = frame;
+    signal::Ctx::Linux
+}
+
+/// Whether `pc` is in Sable's own executable text.
+fn host_code(pc: u64) -> bool {
+    unsafe extern "C" {
+        static __executable_start: u8;
+        static etext: u8;
+    }
+    let (lo, hi) = unsafe {
+        (
+            &__executable_start as *const u8 as u64,
+            &etext as *const u8 as u64,
+        )
+    };
+    (lo..hi).contains(&pc)
 }
 
 /// Guest memory helpers. The guest shares our address space.
@@ -452,6 +573,9 @@ pub fn rd_bytes(addr: u64, len: usize) -> &'static [u8] {
 
 /// `sable sim [--root DIR] [--trace] EXE [ARGS...]`
 pub fn main(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("--index-patches") {
+        return mem::index_main(&args[1..]);
+    }
     prof::start();
     // Large host buffers (a frame is 12.6 MB at 3x) come from mmap and go back
     // to the kernel when freed. With glibc's sliding threshold they land in
@@ -632,6 +756,7 @@ pub fn main(args: &[String]) -> i32 {
     }
     // namespaces and cgroup need a single-threaded process (confine/mod.rs)
     prof::mark("sandbox: early layers");
+    let _ = commpage::ncpus(); // reads the cgroup quota while /sys is still open
     if let Err(e) = crate::confine::early(crate::confine::network()) {
         eprintln!("sable sim: {e}");
         return 125;

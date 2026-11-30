@@ -147,6 +147,8 @@ pub fn policy(role: Role, network: Network) -> Policy {
     allow(&mut v, "eventfd2"); // a kqueue's descriptor number (darwin/kq.rs)
     allow(&mut v, "flock"); // zygote template lock
     allow(&mut v, "ppoll"); // Darwin poll/select, kqueue
+    allow(&mut v, "timerfd_create"); // the kqueue service thread's deadline (darwin/kq.rs)
+    allow(&mut v, "timerfd_settime");
     allow(&mut v, "pselect6");
     any(
         &mut v,
