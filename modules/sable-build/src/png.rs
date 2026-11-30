@@ -44,7 +44,10 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         p += 12 + len;
     }
     if depth != 8 || interlace != 0 {
-        return Err(format!("PNG with bit depth {depth}{} is not supported", if interlace != 0 { ", interlaced" } else { "" }));
+        return Err(format!(
+            "PNG with bit depth {depth}{} is not supported",
+            if interlace != 0 { ", interlaced" } else { "" }
+        ));
     }
     let channels = match ctype {
         0 => 1,
@@ -69,9 +72,17 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         let line = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
         let mut cur = vec![0u8; stride];
         for x in 0..stride {
-            let a = if x >= channels { cur[x - channels] as i32 } else { 0 };
+            let a = if x >= channels {
+                cur[x - channels] as i32
+            } else {
+                0
+            };
             let b = prev[x] as i32;
-            let c = if x >= channels { prev[x - channels] as i32 } else { 0 };
+            let c = if x >= channels {
+                prev[x - channels] as i32
+            } else {
+                0
+            };
             let pred = match filter {
                 0 => 0,
                 1 => a,
@@ -80,7 +91,13 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                 4 => {
                     let pp = a + b - c;
                     let (pa, pb, pc) = ((pp - a).abs(), (pp - b).abs(), (pp - c).abs());
-                    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+                    if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    }
                 }
                 _ => return Err(format!("bad PNG filter {filter}")),
             };
@@ -104,7 +121,11 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
         };
         rgba[i * 4..i * 4 + 4].copy_from_slice(&out);
     }
-    Ok(Image { width, height, rgba })
+    Ok(Image {
+        width,
+        height,
+        rgba,
+    })
 }
 
 /// Area-averaging resample to `w`×`h` (premultiplied, for downscaling).
@@ -147,7 +168,11 @@ pub fn resize(img: &Image, w: usize, h: usize) -> Image {
             out[o + 3] = (acc[3] / total.max(1e-9) * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
-    Image { width: w, height: h, rgba: out }
+    Image {
+        width: w,
+        height: h,
+        rgba: out,
+    }
 }
 
 pub fn encode(img: &Image) -> Vec<u8> {
@@ -162,7 +187,13 @@ pub fn encode(img: &Image) -> Vec<u8> {
 mod tests {
     #[test]
     fn round_trip_and_resize() {
-        let img = super::Image { width: 4, height: 4, rgba: (0..64).map(|i| if i % 4 == 3 { 255 } else { (i * 4) as u8 }).collect() };
+        let img = super::Image {
+            width: 4,
+            height: 4,
+            rgba: (0..64)
+                .map(|i| if i % 4 == 3 { 255 } else { (i * 4) as u8 })
+                .collect(),
+        };
         let png = super::encode(&img);
         let back = super::decode(&png).unwrap();
         assert_eq!(back.rgba, img.rgba);

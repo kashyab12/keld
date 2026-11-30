@@ -42,5 +42,65 @@
     ]
    }
   ]
+ },
+ {
+  "name": "SandboxDemo",
+  "kind": "Plain Swift sources (iphone-sandbox demo-app), SwiftUI",
+  "fetch": {
+   "repo": "Verbiflow/iphone-sandbox",
+   "files": [
+    "demo-app/App.swift",
+    "demo-app/build.sh"
+   ]
+  },
+  "setup": "sed -n '/<?xml/,/<\\/plist>/p' build.sh > Info.plist && mkdir -p ../SandboxDemo-ref && cp App.swift build.sh ../SandboxDemo-ref/ && mkdir -p app && mv App.swift Info.plist app/",
+  "reference_cmd": "cd ../SandboxDemo-ref && ARCH=arm64 bash build.sh",
+  "reference_app": "../SandboxDemo-ref/build/SandboxDemo.app",
+  "project": "app",
+  "license": "Verbiflow/iphone-sandbox (private; fetched at test time, not vendored)"
+ },
+ {
+  "name": "PackageShowcase",
+  "kind": "SwiftPM app package: executable target, Bundle.module resources, asset catalog, remote dependency (original)",
+  "path": "PackageShowcase",
+  "project": ".",
+  "reference": "none",
+  "license": "MIT (this repository)"
+ },
+ {
+  "name": "iOSSampleApp",
+  "kind": "UIKit, SPM (FeedKit), launch storyboard, asset catalog",
+  "git": "https://github.com/igorkulman/iOSSampleApp",
+  "rev": "75e0d38706e5ec8eedaecc4c701cbd5c7e7f9c3f",
+  "project": "Sources/iOSSampleApp.xcodeproj",
+  "scheme": "iOSSampleApp",
+  "license": "MIT"
+ },
+ {
+  "name": "SimpleLogin",
+  "kind": "SwiftUI, 9 SPM packages, extensions, iOS 15",
+  "git": "https://github.com/simple-login/Simple-Login-iOS",
+  "rev": "0066577eb47f16c4f6ad503129abb1978358753e",
+  "project": "SimpleLogin/SimpleLogin.xcodeproj",
+  "scheme": "SimpleLogin",
+  "license": "MIT"
+ },
+ {
+  "name": "Zeitgeist",
+  "kind": "SwiftUI, 4 SPM packages, widgets",
+  "git": "https://github.com/daneden/Zeitgeist",
+  "rev": "89011a960825f6d1561fb43c9149a50166fe7e1f",
+  "project": "Zeitgeist.xcodeproj",
+  "scheme": "Zeitgeist",
+  "license": "Apache-2.0"
+ },
+ {
+  "name": "Hackers",
+  "kind": "SwiftUI, 6 local SPM packages, iOS 26",
+  "git": "https://github.com/weiran/Hackers",
+  "rev": "bac24ea7bd86307c3fef26626dd348d71f38aae6",
+  "project": "Hackers.xcodeproj",
+  "scheme": "Hackers",
+  "license": "MIT"
  }
 ]

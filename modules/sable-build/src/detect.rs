@@ -38,7 +38,10 @@ fn real_workspace(p: &Path) -> bool {
 pub fn detect(path: &Path) -> Result<Input, ApiError> {
     let path = fsutil::absolute(path);
     if !path.exists() {
-        return Err(ApiError::not_found(format!("{} does not exist", path.display())));
+        return Err(ApiError::not_found(format!(
+            "{} does not exist",
+            path.display()
+        )));
     }
     match fsutil::ext(&path).as_str() {
         "xcworkspace" => return Ok(Input::Workspace(path)),
@@ -69,7 +72,12 @@ pub fn detect(path: &Path) -> Result<Input, ApiError> {
     }
     workspaces.sort();
     projects.sort();
-    let names = |v: &[PathBuf]| v.iter().map(|p| fsutil::file_name(p)).collect::<Vec<_>>().join(", ");
+    let names = |v: &[PathBuf]| {
+        v.iter()
+            .map(|p| fsutil::file_name(p))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if workspaces.len() == 1 {
         return Ok(Input::Workspace(workspaces.remove(0)));
     }
@@ -95,8 +103,15 @@ pub fn detect(path: &Path) -> Result<Input, ApiError> {
     if path.join("Package.swift").is_file() {
         return Ok(Input::Package(path));
     }
+    // A plain folder of Swift sources (an @main App, optional Info.plist and assets).
+    if crate::fsutil::walk_files(&path)
+        .iter()
+        .any(|f| crate::fsutil::ext(f) == "swift")
+    {
+        return Ok(Input::Package(path));
+    }
     Err(ApiError::not_found(format!(
-        "no .xcworkspace, .xcodeproj or Package.swift in {}",
+        "no .xcworkspace, .xcodeproj, Package.swift or Swift sources in {}",
         path.display()
     )))
 }

@@ -104,11 +104,9 @@ impl Settings {
     }
 
     fn matches(&self, d: &Def) -> bool {
-        d.conditions.iter().all(|(k, pat)| {
-            self.condition_values
-                .get(k)
-                .is_some_and(|v| glob(pat, v))
-        })
+        d.conditions
+            .iter()
+            .all(|(k, pat)| self.condition_values.get(k).is_some_and(|v| glob(pat, v)))
     }
 
     /// The raw definition of `name` at or below `level` (index), most specific
@@ -150,7 +148,10 @@ impl Settings {
     }
 
     pub fn bool(&self, name: &str) -> bool {
-        matches!(self.get(name).trim().to_ascii_uppercase().as_str(), "YES" | "TRUE" | "1")
+        matches!(
+            self.get(name).trim().to_ascii_uppercase().as_str(),
+            "YES" | "TRUE" | "1"
+        )
     }
 
     /// Whitespace-separated list with shell-like quoting.
@@ -164,7 +165,10 @@ impl Settings {
         }
         match self.raw(name, below) {
             Some((level, value)) => self.expand_at(&value, Some((name, level)), depth + 1),
-            None => std::env::var(name).ok().filter(|_| ENV_PASSTHROUGH.contains(&name)).unwrap_or_default(),
+            None => std::env::var(name)
+                .ok()
+                .filter(|_| ENV_PASSTHROUGH.contains(&name))
+                .unwrap_or_default(),
         }
     }
 
@@ -246,7 +250,11 @@ const ENV_PASSTHROUGH: &[&str] = &["HOME", "USER", "PATH"];
 
 fn modifier(m: &str, v: &str) -> String {
     if let Some(d) = m.strip_prefix("default=") {
-        return if v.is_empty() { d.to_string() } else { v.to_string() };
+        return if v.is_empty() {
+            d.to_string()
+        } else {
+            v.to_string()
+        };
     }
     match m {
         "lower" => v.to_lowercase(),
@@ -254,12 +262,24 @@ fn modifier(m: &str, v: &str) -> String {
         "identifier" => v
             .chars()
             .enumerate()
-            .map(|(i, c)| if c.is_ascii_alphanumeric() && !(i == 0 && c.is_ascii_digit()) || c == '_' { c } else { '_' })
+            .map(|(i, c)| {
+                if c.is_ascii_alphanumeric() && !(i == 0 && c.is_ascii_digit()) || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect(),
         "c99extidentifier" => c99ext(v),
         "rfc1034identifier" => v
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect(),
         "quote" => {
             if v.contains(|c: char| c.is_whitespace() || c == '"' || c == '\\') {
@@ -287,7 +307,13 @@ fn modifier(m: &str, v: &str) -> String {
 pub fn c99ext(v: &str) -> String {
     let mut s: String = v
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         s.insert(0, '_');
@@ -340,7 +366,10 @@ pub fn split_words(s: &str) -> Vec<String> {
 /// Parse an .xcconfig file (with #include / #include?) into a Level.
 pub fn read_xcconfig(path: &Path, level: &mut Level, depth: usize) -> Result<(), ApiError> {
     if depth > 16 {
-        return Err(ApiError::invalid(format!("{}: #include nesting too deep", path.display())));
+        return Err(ApiError::invalid(format!(
+            "{}: #include nesting too deep",
+            path.display()
+        )));
     }
     let text = fsutil::read_text(path)?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();

@@ -3,10 +3,10 @@
 //! derives from INFOPLIST_KEY_* settings, add the bundle keys and the platform
 //! keys every simulator build carries, then the partial plists from compiling
 //! resources (asset catalog icons, accent colour).
+use crate::fsutil;
 use crate::plistw::Plist;
 use crate::sdk::Sdk;
 use crate::settings::Settings;
-use crate::fsutil;
 use sabled::error::ApiError;
 use std::path::Path;
 
@@ -99,7 +99,10 @@ pub fn process(c: &Context, source: Option<&Path>) -> Result<Plist, ApiError> {
         }
     };
     if s.bool("GENERATE_INFOPLIST_FILE") || source.is_none() {
-        put("CFBundleDevelopmentRegion", s.get("DEVELOPMENT_LANGUAGE").into());
+        put(
+            "CFBundleDevelopmentRegion",
+            s.get("DEVELOPMENT_LANGUAGE").into(),
+        );
         put("CFBundleExecutable", c.executable.into());
         put("CFBundleIdentifier", c.bundle_id.into());
         put("CFBundleInfoDictionaryVersion", "6.0".into());
@@ -108,7 +111,10 @@ pub fn process(c: &Context, source: Option<&Path>) -> Result<Plist, ApiError> {
         if let Some(v) = s.get_opt("MARKETING_VERSION").filter(|v| !v.is_empty()) {
             put("CFBundleShortVersionString", v.into());
         }
-        if let Some(v) = s.get_opt("CURRENT_PROJECT_VERSION").filter(|v| !v.is_empty()) {
+        if let Some(v) = s
+            .get_opt("CURRENT_PROJECT_VERSION")
+            .filter(|v| !v.is_empty())
+        {
             put("CFBundleVersion", v.into());
         }
         if c.is_app {
@@ -117,7 +123,10 @@ pub fn process(c: &Context, source: Option<&Path>) -> Result<Plist, ApiError> {
     }
     // Keys Xcode always writes for an iphonesimulator product.
     let version = c.sdk.version.as_str();
-    p.insert("CFBundleSupportedPlatforms", Plist::Arr(vec!["iPhoneSimulator".into()]));
+    p.insert(
+        "CFBundleSupportedPlatforms",
+        Plist::Arr(vec!["iPhoneSimulator".into()]),
+    );
     p.insert("DTCompiler", "com.apple.compilers.llvm.clang.1_0".into());
     p.insert("DTPlatformBuild", c.sdk.build.as_str().into());
     p.insert("DTPlatformName", "iphonesimulator".into());
@@ -127,9 +136,17 @@ pub fn process(c: &Context, source: Option<&Path>) -> Result<Plist, ApiError> {
     let xv = c.sdk.record.str("xcode_version").unwrap_or("");
     if !xv.is_empty() {
         let parts: Vec<u32> = xv.split('.').map(|x| x.parse().unwrap_or(0)).collect();
-        let dt = format!("{}{}{}", parts.first().unwrap_or(&0), parts.get(1).unwrap_or(&0), parts.get(2).unwrap_or(&0));
+        let dt = format!(
+            "{}{}{}",
+            parts.first().unwrap_or(&0),
+            parts.get(1).unwrap_or(&0),
+            parts.get(2).unwrap_or(&0)
+        );
         p.insert("DTXcode", format!("{dt:0>4}").into());
-        p.insert("DTXcodeBuild", c.sdk.record.str("xcode_build").unwrap_or("").into());
+        p.insert(
+            "DTXcodeBuild",
+            c.sdk.record.str("xcode_build").unwrap_or("").into(),
+        );
     }
     p.insert("MinimumOSVersion", c.deployment_target.into());
     let family: Vec<Plist> = s
@@ -141,13 +158,17 @@ pub fn process(c: &Context, source: Option<&Path>) -> Result<Plist, ApiError> {
         .collect();
     p.insert(
         "UIDeviceFamily",
-        Plist::Arr(if family.is_empty() { vec![Plist::Int(1)] } else { family }),
+        Plist::Arr(if family.is_empty() {
+            vec![Plist::Int(1)]
+        } else {
+            family
+        }),
     );
     // Bundle keys always reflect the build, even when the file hardcodes them.
-    if let Some(Plist::Str(e)) = p.get("CFBundleExecutable") {
-        if e.is_empty() {
-            p.insert("CFBundleExecutable", c.executable.into());
-        }
+    if let Some(Plist::Str(e)) = p.get("CFBundleExecutable")
+        && e.is_empty()
+    {
+        p.insert("CFBundleExecutable", c.executable.into());
     }
     Ok(p)
 }
@@ -167,7 +188,9 @@ fn generated_keys(c: &Context, p: &mut Plist) {
         }
         match k.as_str() {
             "UIApplicationSceneManifest_Generation" => {
-                if s.bool("INFOPLIST_KEY_UIApplicationSceneManifest_Generation") && !p.contains("UIApplicationSceneManifest") {
+                if s.bool("INFOPLIST_KEY_UIApplicationSceneManifest_Generation")
+                    && !p.contains("UIApplicationSceneManifest")
+                {
                     p.insert(
                         "UIApplicationSceneManifest",
                         Plist::dict().set("UIApplicationSupportsMultipleScenes", true),
@@ -175,13 +198,17 @@ fn generated_keys(c: &Context, p: &mut Plist) {
                 }
             }
             "UILaunchScreen_Generation" => {
-                if s.bool("INFOPLIST_KEY_UILaunchScreen_Generation") && !p.contains("UILaunchScreen") && !p.contains("UILaunchStoryboardName") {
+                if s.bool("INFOPLIST_KEY_UILaunchScreen_Generation")
+                    && !p.contains("UILaunchScreen")
+                    && !p.contains("UILaunchStoryboardName")
+                {
                     p.insert("UILaunchScreen", Plist::dict());
                 }
             }
-            "UIStatusBarStyle" | "UIUserInterfaceStyle" | "UILaunchStoryboardName" | "UIMainStoryboardFile" => {
-                put_if_absent(p, &k, value.into())
-            }
+            "UIStatusBarStyle"
+            | "UIUserInterfaceStyle"
+            | "UILaunchStoryboardName"
+            | "UIMainStoryboardFile" => put_if_absent(p, &k, value.into()),
             _ => {
                 let (base, suffix) = match k.split_once('_') {
                     Some((b, "iPhone")) => (b.to_string(), "~iphone"),
@@ -192,7 +219,10 @@ fn generated_keys(c: &Context, p: &mut Plist) {
                 let v = if ARRAY_KEYS.contains(&base.as_str()) {
                     Plist::Arr(value.split_whitespace().map(Plist::from).collect())
                 } else if BOOL_KEYS.contains(&base.as_str()) {
-                    Plist::Bool(matches!(value.to_ascii_uppercase().as_str(), "YES" | "TRUE" | "1"))
+                    Plist::Bool(matches!(
+                        value.to_ascii_uppercase().as_str(),
+                        "YES" | "TRUE" | "1"
+                    ))
                 } else {
                     Plist::Str(value)
                 };

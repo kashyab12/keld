@@ -76,7 +76,12 @@ impl Product {
             .set("derived_data", self.derived_data.display().to_string())
             .set(
                 "warnings",
-                Json::Arr(self.warnings.iter().map(|w| Json::from(w.as_str())).collect()),
+                Json::Arr(
+                    self.warnings
+                        .iter()
+                        .map(|w| Json::from(w.as_str()))
+                        .collect(),
+                ),
             )
     }
     pub fn summary(&self) -> String {
@@ -171,14 +176,20 @@ pub fn list(req: &Request) -> Result<Json, ApiError> {
 }
 
 pub fn list_text(j: &Json) -> String {
-    let mut s = format!("{} {}\n", j.str("input").unwrap_or(""), j.str("path").unwrap_or(""));
+    let mut s = format!(
+        "{} {}\n",
+        j.str("input").unwrap_or(""),
+        j.str("path").unwrap_or("")
+    );
     if let Some(Json::Arr(schemes)) = j.get("schemes") {
         s.push_str("Schemes:\n");
         for sc in schemes {
             s.push_str(&format!(
                 "  {}{}\n",
                 sc.str("name").unwrap_or(""),
-                sc.str("launches").map(|l| format!(" (runs {l})")).unwrap_or_default()
+                sc.str("launches")
+                    .map(|l| format!(" (runs {l})"))
+                    .unwrap_or_default()
             ));
         }
     }
@@ -188,7 +199,9 @@ pub fn list_text(j: &Json) -> String {
             s.push_str(&format!(
                 "  {} [{}] in {}\n",
                 t.str("name").unwrap_or(""),
-                t.str("product_type").unwrap_or("").trim_start_matches("com.apple.product-type."),
+                t.str("product_type")
+                    .unwrap_or("")
+                    .trim_start_matches("com.apple.product-type."),
                 t.str("project").unwrap_or("")
             ));
         }
@@ -196,7 +209,10 @@ pub fn list_text(j: &Json) -> String {
     if let Some(Json::Arr(c)) = j.get("configurations") {
         s.push_str(&format!(
             "Configurations: {}\n",
-            c.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")
+            c.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     s.trim_end().to_string()
@@ -239,7 +255,10 @@ fn load_xcode(input: &Input) -> Result<(Vec<Project>, Vec<Scheme>), ApiError> {
         Input::Package(_) => {}
     }
     if projects.is_empty() && !matches!(input, Input::Package(_)) {
-        return Err(ApiError::invalid(format!("{} references no projects", input.path().display())));
+        return Err(ApiError::invalid(format!(
+            "{} references no projects",
+            input.path().display()
+        )));
     }
     Ok((projects, schemes))
 }
@@ -292,11 +311,32 @@ pub fn build(paths: &Paths, req: &Request) -> Result<Product, ApiError> {
     Ok(product)
 }
 
+/// Build a project sable build generated itself (SwiftPM apps, source folders).
+pub fn build_generated(
+    paths: &Paths,
+    req: &Request,
+    log: &Log,
+    sdk: &Sdk,
+    tc: &Toolchain,
+    project: &Path,
+) -> Result<Product, ApiError> {
+    build_xcode(
+        paths,
+        req,
+        log,
+        sdk,
+        tc,
+        &Input::Project(project.to_path_buf()),
+    )
+}
+
 pub fn derived_dir(paths: &Paths, req: &Request, project: &Path) -> PathBuf {
     if let Some(d) = &req.derived_data {
         return fsutil::absolute(d);
     }
-    let key = crate::sha::hex(&crate::sha::sha256(project.display().to_string().as_bytes()));
+    let key = crate::sha::hex(&crate::sha::sha256(
+        project.display().to_string().as_bytes(),
+    ));
     paths
         .home
         .join("build")
@@ -304,11 +344,19 @@ pub fn derived_dir(paths: &Paths, req: &Request, project: &Path) -> PathBuf {
 }
 
 pub fn module_cache(paths: &Paths, sdk: &Sdk, tc: &Toolchain) -> PathBuf {
-    let key = crate::sha::hex(&crate::sha::sha256(format!("{}{}", sdk.id, tc.swift_version).as_bytes()));
-    paths.home.join("build").join(format!("ModuleCache-{}-{}", sdk.id, &key[..8]))
+    let key = crate::sha::hex(&crate::sha::sha256(
+        format!("{}{}", sdk.id, tc.swift_version).as_bytes(),
+    ));
+    paths
+        .home
+        .join("build")
+        .join(format!("ModuleCache-{}-{}", sdk.id, &key[..8]))
 }
 
 // ------------------------------------------------------------------ xcode
+
+/// The chosen scheme name, the targets it builds, the one it launches, and its configuration.
+type Choice = (Option<String>, Vec<NodeRef>, NodeRef, Option<String>);
 
 struct Graph<'a> {
     projects: &'a [Project],
@@ -331,10 +379,10 @@ impl Graph<'_> {
     }
     fn find_container(&self, container: &Path, id: &str, name: &str) -> Option<NodeRef> {
         for (i, p) in self.projects.iter().enumerate() {
-            if fsutil::normalize(&p.path) == fsutil::normalize(container) {
-                if let Some(t) = p.target(id).or_else(|| p.target_named(name)) {
-                    return Some(NodeRef { proj: i, target: t });
-                }
+            if fsutil::normalize(&p.path) == fsutil::normalize(container)
+                && let Some(t) = p.target(id).or_else(|| p.target_named(name))
+            {
+                return Some(NodeRef { proj: i, target: t });
             }
         }
         self.find_id(id)
@@ -367,7 +415,10 @@ impl Graph<'_> {
                 let id = rest.rsplit(':').next().unwrap_or("");
                 self.find_id(id)
             } else {
-                p.target(d).map(|t| NodeRef { proj: n.proj, target: t })
+                p.target(d).map(|t| NodeRef {
+                    proj: n.proj,
+                    target: t,
+                })
             };
             if let Some(f) = found {
                 out.push(f);
@@ -393,11 +444,7 @@ impl Graph<'_> {
 
 /// Pick the scheme/target to build: --target, --scheme, the only runnable
 /// scheme, or the only application target.
-fn choose(
-    req: &Request,
-    projects: &[Project],
-    schemes: &[Scheme],
-) -> Result<(Option<String>, Vec<NodeRef>, NodeRef, Option<String>), ApiError> {
+fn choose(req: &Request, projects: &[Project], schemes: &[Scheme]) -> Result<Choice, ApiError> {
     let g = Graph { projects };
     if let Some(t) = &req.target {
         for (i, p) in projects.iter().enumerate() {
@@ -406,7 +453,9 @@ fn choose(
                 return Ok((None, vec![n.clone()], n, None));
             }
         }
-        return Err(ApiError::not_found(format!("no target named {t} (see `sable build --list`)")));
+        return Err(ApiError::not_found(format!(
+            "no target named {t} (see `sable build --list`)"
+        )));
     }
     let resolve_scheme = |s: &Scheme| -> Option<(Vec<NodeRef>, NodeRef)> {
         let mut roots: Vec<NodeRef> = s
@@ -418,38 +467,59 @@ fn choose(
             .launch
             .as_ref()
             .and_then(|(c, id, name)| g.find_container(c, id, name))
-            .or_else(|| roots.iter().find(|r| xcode::is_app(&r.target.product_type)).cloned())?;
+            .or_else(|| {
+                roots
+                    .iter()
+                    .find(|r| xcode::is_app(&r.target.product_type))
+                    .cloned()
+            })?;
         if !xcode::is_app(&launch.target.product_type) {
             return None;
         }
-        roots.retain(|r| !r.target.product_type.contains("bundle.unit-test") && !r.target.product_type.contains("bundle.ui-testing"));
+        roots.retain(|r| {
+            !r.target.product_type.contains("bundle.unit-test")
+                && !r.target.product_type.contains("bundle.ui-testing")
+        });
         Some((roots, launch))
     };
     if let Some(name) = &req.scheme {
         if !schemes.iter().any(|s| &s.name == name) {
             // Xcode autocreates a scheme per target when a project has none shared.
             for (i, p) in projects.iter().enumerate() {
-                if let Some(target) = p.target_named(name) {
-                    if xcode::is_app(&target.product_type) {
-                        let n = NodeRef { proj: i, target };
-                        return Ok((Some(name.clone()), vec![n.clone()], n, None));
-                    }
+                if let Some(target) = p.target_named(name)
+                    && xcode::is_app(&target.product_type)
+                {
+                    let n = NodeRef { proj: i, target };
+                    return Ok((Some(name.clone()), vec![n.clone()], n, None));
                 }
             }
         }
         let s = schemes.iter().find(|s| &s.name == name).ok_or_else(|| {
             ApiError::not_found(format!(
                 "no scheme named {name}; schemes: {}",
-                schemes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+                schemes
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))
         })?;
         let (roots, launch) = resolve_scheme(s).ok_or_else(|| {
-            ApiError::invalid(format!("scheme {name} does not run an iOS application target"))
+            ApiError::invalid(format!(
+                "scheme {name} does not run an iOS application target"
+            ))
         })?;
-        return Ok((Some(s.name.clone()), roots, launch, s.launch_configuration.clone()));
+        return Ok((
+            Some(s.name.clone()),
+            roots,
+            launch,
+            s.launch_configuration.clone(),
+        ));
     }
-    let runnable: Vec<(&Scheme, (Vec<NodeRef>, NodeRef))> =
-        schemes.iter().filter_map(|s| resolve_scheme(s).map(|r| (s, r))).collect();
+    let runnable: Vec<(&Scheme, (Vec<NodeRef>, NodeRef))> = schemes
+        .iter()
+        .filter_map(|s| resolve_scheme(s).map(|r| (s, r)))
+        .collect();
     let apps: Vec<NodeRef> = projects
         .iter()
         .enumerate()
@@ -462,18 +532,33 @@ fn choose(
         .collect();
     if runnable.len() == 1 {
         let (s, (roots, launch)) = runnable.into_iter().next().unwrap();
-        return Ok((Some(s.name.clone()), roots, launch, s.launch_configuration.clone()));
+        return Ok((
+            Some(s.name.clone()),
+            roots,
+            launch,
+            s.launch_configuration.clone(),
+        ));
     }
     if runnable.len() > 1 {
         // Prefer the scheme named after the project's only app target.
-        if apps.len() == 1 {
-            if let Some((s, (roots, launch))) = runnable.iter().find(|(s, _)| s.name == apps[0].target.name) {
-                return Ok((Some(s.name.clone()), roots.clone(), launch.clone(), s.launch_configuration.clone()));
-            }
+        if apps.len() == 1
+            && let Some((s, (roots, launch))) =
+                runnable.iter().find(|(s, _)| s.name == apps[0].target.name)
+        {
+            return Ok((
+                Some(s.name.clone()),
+                roots.clone(),
+                launch.clone(),
+                s.launch_configuration.clone(),
+            ));
         }
         return Err(ApiError::invalid(format!(
             "several schemes run apps ({}); pass --scheme NAME",
-            runnable.iter().map(|(s, _)| s.name.as_str()).collect::<Vec<_>>().join(", ")
+            runnable
+                .iter()
+                .map(|(s, _)| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )));
     }
     match apps.len() {
@@ -481,10 +566,15 @@ fn choose(
             let n = apps.into_iter().next().unwrap();
             Ok((None, vec![n.clone()], n, None))
         }
-        0 => Err(ApiError::invalid("the project has no iOS application target")),
+        0 => Err(ApiError::invalid(
+            "the project has no iOS application target",
+        )),
         _ => Err(ApiError::invalid(format!(
             "several application targets ({}); pass --scheme or --target",
-            apps.iter().map(|a| a.target.name.as_str()).collect::<Vec<_>>().join(", ")
+            apps.iter()
+                .map(|a| a.target.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ))),
     }
 }
@@ -493,11 +583,21 @@ fn choose(
 fn order(g: &Graph, roots: &[NodeRef]) -> Result<Vec<NodeRef>, ApiError> {
     let mut out: Vec<NodeRef> = Vec::new();
     let mut state: BTreeMap<(usize, String), u8> = BTreeMap::new();
-    fn visit(g: &Graph, n: &NodeRef, state: &mut BTreeMap<(usize, String), u8>, out: &mut Vec<NodeRef>) -> Result<(), ApiError> {
+    fn visit(
+        g: &Graph,
+        n: &NodeRef,
+        state: &mut BTreeMap<(usize, String), u8>,
+        out: &mut Vec<NodeRef>,
+    ) -> Result<(), ApiError> {
         let key = (n.proj, n.target.id.clone());
         match state.get(&key) {
             Some(2) => return Ok(()),
-            Some(1) => return Err(ApiError::invalid(format!("dependency cycle through target {}", n.target.name))),
+            Some(1) => {
+                return Err(ApiError::invalid(format!(
+                    "dependency cycle through target {}",
+                    n.target.name
+                )));
+            }
             _ => {}
         }
         state.insert(key.clone(), 1);
@@ -528,7 +628,8 @@ pub enum Kind {
 pub fn kind_of(product_type: &str) -> Kind {
     match product_type {
         t if xcode::is_app(t) => Kind::App,
-        "com.apple.product-type.app-extension" | "com.apple.product-type.extensionkit-extension" => Kind::AppExtension,
+        "com.apple.product-type.app-extension"
+        | "com.apple.product-type.extensionkit-extension" => Kind::AppExtension,
         "com.apple.product-type.framework" => Kind::Framework,
         "com.apple.product-type.library.static" => Kind::StaticLib,
         "com.apple.product-type.library.dynamic" => Kind::DynamicLib,
@@ -549,7 +650,10 @@ pub fn defaults(
     let mut l = Level::new();
     let products = derived.join(format!("Build/Products/{config}-iphonesimulator"));
     let objroot = derived.join("Build/Intermediates.noindex");
-    let temp = objroot.join(format!("{}.build/{config}-iphonesimulator/{}.build", project.name, target.name));
+    let temp = objroot.join(format!(
+        "{}.build/{config}-iphonesimulator/{}.build",
+        project.name, target.name
+    ));
     let kind = kind_of(&target.product_type);
     let (wrapper_ext, package_type) = match kind {
         Kind::App => ("app", "APPL"),
@@ -558,7 +662,12 @@ pub fn defaults(
         Kind::Bundle => ("bundle", "BNDL"),
         _ => ("", ""),
     };
-    let toolchain_dir = tc.swiftc.parent().and_then(Path::parent).map(|p| p.display().to_string()).unwrap_or_default();
+    let toolchain_dir = tc
+        .swiftc
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     let pairs: Vec<(&str, String)> = vec![
         ("TARGET_NAME", target.name.clone()),
         ("TARGETNAME", target.name.clone()),
@@ -585,35 +694,111 @@ pub fn defaults(
         ("CURRENT_VARIANT", "normal".into()),
         ("DEVELOPER_DIR", "/sable/no-xcode".into()),
         ("TOOLCHAIN_DIR", toolchain_dir),
-        ("BUILD_DIR", derived.join("Build/Products").display().to_string()),
-        ("BUILD_ROOT", derived.join("Build/Products").display().to_string()),
-        ("SYMROOT", derived.join("Build/Products").display().to_string()),
+        (
+            "BUILD_DIR",
+            derived.join("Build/Products").display().to_string(),
+        ),
+        (
+            "BUILD_ROOT",
+            derived.join("Build/Products").display().to_string(),
+        ),
+        (
+            "SYMROOT",
+            derived.join("Build/Products").display().to_string(),
+        ),
         ("OBJROOT", objroot.display().to_string()),
-        ("PROJECT_TEMP_ROOT", objroot.join(format!("{}.build", project.name)).display().to_string()),
+        (
+            "PROJECT_TEMP_ROOT",
+            objroot
+                .join(format!("{}.build", project.name))
+                .display()
+                .to_string(),
+        ),
         ("CONFIGURATION_BUILD_DIR", products.display().to_string()),
         ("BUILT_PRODUCTS_DIR", products.display().to_string()),
         ("TARGET_BUILD_DIR", products.display().to_string()),
-        ("CONFIGURATION_TEMP_DIR", objroot.join(format!("{}.build/{config}-iphonesimulator", project.name)).display().to_string()),
+        (
+            "CONFIGURATION_TEMP_DIR",
+            objroot
+                .join(format!("{}.build/{config}-iphonesimulator", project.name))
+                .display()
+                .to_string(),
+        ),
         ("TARGET_TEMP_DIR", temp.display().to_string()),
         ("TEMP_DIR", temp.display().to_string()),
-        ("DERIVED_FILE_DIR", temp.join("DerivedSources").display().to_string()),
-        ("DERIVED_FILES_DIR", temp.join("DerivedSources").display().to_string()),
-        ("DERIVED_SOURCES_DIR", temp.join("DerivedSources").display().to_string()),
-        ("OBJECT_FILE_DIR_normal", temp.join("Objects-normal").display().to_string()),
+        (
+            "DERIVED_FILE_DIR",
+            temp.join("DerivedSources").display().to_string(),
+        ),
+        (
+            "DERIVED_FILES_DIR",
+            temp.join("DerivedSources").display().to_string(),
+        ),
+        (
+            "DERIVED_SOURCES_DIR",
+            temp.join("DerivedSources").display().to_string(),
+        ),
+        (
+            "OBJECT_FILE_DIR_normal",
+            temp.join("Objects-normal").display().to_string(),
+        ),
         ("PRODUCT_NAME", "$(TARGET_NAME)".into()),
-        ("PRODUCT_MODULE_NAME", "$(PRODUCT_NAME:c99extidentifier)".into()),
-        ("EXECUTABLE_NAME", "$(EXECUTABLE_PREFIX)$(PRODUCT_NAME)$(EXECUTABLE_SUFFIX)".into()),
-        ("EXECUTABLE_PREFIX", if kind == Kind::StaticLib { "lib".into() } else { String::new() }),
-        ("EXECUTABLE_SUFFIX", if kind == Kind::StaticLib { ".a".into() } else { String::new() }),
+        (
+            "PRODUCT_MODULE_NAME",
+            "$(PRODUCT_NAME:c99extidentifier)".into(),
+        ),
+        (
+            "EXECUTABLE_NAME",
+            "$(EXECUTABLE_PREFIX)$(PRODUCT_NAME)$(EXECUTABLE_SUFFIX)".into(),
+        ),
+        (
+            "EXECUTABLE_PREFIX",
+            if kind == Kind::StaticLib {
+                "lib".into()
+            } else {
+                String::new()
+            },
+        ),
+        (
+            "EXECUTABLE_SUFFIX",
+            if kind == Kind::StaticLib {
+                ".a".into()
+            } else {
+                String::new()
+            },
+        ),
         ("WRAPPER_EXTENSION", wrapper_ext.into()),
-        ("WRAPPER_SUFFIX", if wrapper_ext.is_empty() { String::new() } else { format!(".{wrapper_ext}") }),
+        (
+            "WRAPPER_SUFFIX",
+            if wrapper_ext.is_empty() {
+                String::new()
+            } else {
+                format!(".{wrapper_ext}")
+            },
+        ),
         ("WRAPPER_NAME", "$(PRODUCT_NAME)$(WRAPPER_SUFFIX)".into()),
-        ("FULL_PRODUCT_NAME", if wrapper_ext.is_empty() { "$(EXECUTABLE_NAME)".into() } else { "$(WRAPPER_NAME)".into() }),
+        (
+            "FULL_PRODUCT_NAME",
+            if wrapper_ext.is_empty() {
+                "$(EXECUTABLE_NAME)".into()
+            } else {
+                "$(WRAPPER_NAME)".into()
+            },
+        ),
         ("CONTENTS_FOLDER_PATH", "$(WRAPPER_NAME)".into()),
         ("EXECUTABLE_FOLDER_PATH", "$(WRAPPER_NAME)".into()),
-        ("EXECUTABLE_PATH", "$(EXECUTABLE_FOLDER_PATH)/$(EXECUTABLE_NAME)".into()),
-        ("UNLOCALIZED_RESOURCES_FOLDER_PATH", "$(WRAPPER_NAME)".into()),
-        ("FRAMEWORKS_FOLDER_PATH", "$(WRAPPER_NAME)/Frameworks".into()),
+        (
+            "EXECUTABLE_PATH",
+            "$(EXECUTABLE_FOLDER_PATH)/$(EXECUTABLE_NAME)".into(),
+        ),
+        (
+            "UNLOCALIZED_RESOURCES_FOLDER_PATH",
+            "$(WRAPPER_NAME)".into(),
+        ),
+        (
+            "FRAMEWORKS_FOLDER_PATH",
+            "$(WRAPPER_NAME)/Frameworks".into(),
+        ),
         ("PLUGINS_FOLDER_PATH", "$(WRAPPER_NAME)/PlugIns".into()),
         ("INFOPLIST_PATH", "$(WRAPPER_NAME)/Info.plist".into()),
         ("PRODUCT_TYPE", target.product_type.clone()),
@@ -628,17 +813,30 @@ pub fn defaults(
         ("DEAD_CODE_STRIPPING", "YES".into()),
         ("DEFINES_MODULE", "NO".into()),
         ("ENABLE_BITCODE", "NO".into()),
-        ("MACH_O_TYPE", match kind {
-            Kind::App | Kind::AppExtension => "mh_execute",
-            Kind::Framework | Kind::DynamicLib => "mh_dylib",
-            Kind::StaticLib => "staticlib",
-            Kind::Bundle => "mh_bundle",
-            _ => "mh_execute",
-        }.into()),
+        (
+            "MACH_O_TYPE",
+            match kind {
+                Kind::App | Kind::AppExtension => "mh_execute",
+                Kind::Framework | Kind::DynamicLib => "mh_dylib",
+                Kind::StaticLib => "staticlib",
+                Kind::Bundle => "mh_bundle",
+                _ => "mh_execute",
+            }
+            .into(),
+        ),
         ("DYLIB_INSTALL_NAME_BASE", "@rpath".into()),
-        ("LD_DYLIB_INSTALL_NAME", "$(DYLIB_INSTALL_NAME_BASE:standardizepath)/$(EXECUTABLE_PATH)".into()),
-        ("USER", std::env::var("USER").unwrap_or_else(|_| "sable".into())),
-        ("HOME", std::env::var("HOME").unwrap_or_else(|_| "/root".into())),
+        (
+            "LD_DYLIB_INSTALL_NAME",
+            "$(DYLIB_INSTALL_NAME_BASE:standardizepath)/$(EXECUTABLE_PATH)".into(),
+        ),
+        (
+            "USER",
+            std::env::var("USER").unwrap_or_else(|_| "sable".into()),
+        ),
+        (
+            "HOME",
+            std::env::var("HOME").unwrap_or_else(|_| "/root".into()),
+        ),
         ("SWIFT_PLATFORM_TARGET_PREFIX", "ios".into()),
         ("LLVM_TARGET_TRIPLE_SUFFIX", "-simulator".into()),
         ("ACTION", "build".into()),
@@ -686,7 +884,9 @@ fn build_xcode(
 ) -> Result<Product, ApiError> {
     let (projects, schemes) = load_xcode(input)?;
     let (scheme, roots, launch, scheme_config) = choose(req, &projects, &schemes)?;
-    let g = Graph { projects: &projects };
+    let g = Graph {
+        projects: &projects,
+    };
     let config = req
         .configuration
         .clone()
@@ -699,7 +899,10 @@ fn build_xcode(
                 projects[launch.proj].default_configuration()
             }
         });
-    if !projects[launch.proj].configuration_names().contains(&config) {
+    if !projects[launch.proj]
+        .configuration_names()
+        .contains(&config)
+    {
         return Err(ApiError::invalid(format!(
             "no configuration {config}; the project has {}",
             projects[launch.proj].configuration_names().join(", ")
@@ -727,14 +930,19 @@ fn build_xcode(
             wanted.push((n.proj, pp.clone()));
         }
     }
-    let jobs = req
-        .jobs
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+    let jobs = req.jobs.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    });
     let module_cache = module_cache(paths, sdk, tc);
     let packages = if wanted.is_empty() {
         spm::Outputs::default()
     } else {
-        log.step(format!("resolving and building {} Swift package product(s)", wanted.len()));
+        log.step(format!(
+            "resolving and building {} Swift package product(s)",
+            wanted.len()
+        ));
         spm::build_for_xcode(
             &spm::Env {
                 sdk,
@@ -744,7 +952,14 @@ fn build_xcode(
                 config: &config,
                 jobs,
                 module_cache: &module_cache,
-                deployment_target: &deployment_target_of(&projects[launch.proj], &launch.target, &config, &derived, sdk, tc)?,
+                deployment_target: &deployment_target_of(
+                    &projects[launch.proj],
+                    &launch.target,
+                    &config,
+                    &derived,
+                    sdk,
+                    tc,
+                )?,
             },
             &projects,
             input,
@@ -772,15 +987,20 @@ fn build_xcode(
             .filter_map(|d| built.get(&(d.proj, d.target.id.clone())).cloned())
             .collect();
         let b = build_target(&mut ctx, &projects[n.proj], &n.target, &deps)?;
-        if n.target.id == launch.target.id && n.proj == launch.proj {
-            if let Some(p) = &b.product {
-                let info = Plist::parse(&fsutil::read(&p.join("Info.plist"))?).map_err(fail)?;
-                app_out = Some((p.clone(), info.str("CFBundleIdentifier").unwrap_or("").to_string()));
-            }
+        if n.target.id == launch.target.id
+            && n.proj == launch.proj
+            && let Some(p) = &b.product
+        {
+            let info = Plist::parse(&fsutil::read(&p.join("Info.plist"))?).map_err(fail)?;
+            app_out = Some((
+                p.clone(),
+                info.str("CFBundleIdentifier").unwrap_or("").to_string(),
+            ));
         }
         built.insert((n.proj, n.target.id.clone()), b);
     }
-    let (app, bundle_id) = app_out.ok_or_else(|| fail("the application target produced no bundle"))?;
+    let (app, bundle_id) =
+        app_out.ok_or_else(|| fail("the application target produced no bundle"))?;
     let mut warnings = std::mem::take(&mut ctx.packages.warnings);
     warnings.extend(ctx.warnings);
     Ok(Product {
@@ -799,15 +1019,34 @@ fn build_xcode(
     })
 }
 
-fn deployment_target_of(p: &Project, t: &Target, config: &str, derived: &Path, sdk: &Sdk, tc: &Toolchain) -> Result<String, ApiError> {
+fn deployment_target_of(
+    p: &Project,
+    t: &Target,
+    config: &str,
+    derived: &Path,
+    sdk: &Sdk,
+    tc: &Toolchain,
+) -> Result<String, ApiError> {
     let s = target_settings(p, t, config, derived, sdk, tc)?;
     Ok(s.get("IPHONEOS_DEPLOYMENT_TARGET"))
 }
 
-fn target_settings(p: &Project, t: &Target, config: &str, derived: &Path, sdk: &Sdk, tc: &Toolchain) -> Result<Settings, ApiError> {
+fn target_settings(
+    p: &Project,
+    t: &Target,
+    config: &str,
+    derived: &Path,
+    sdk: &Sdk,
+    tc: &Toolchain,
+) -> Result<Settings, ApiError> {
     let mut levels = vec![defaults(t, p, config, derived, sdk, tc)];
     levels.extend(p.levels(t, config)?);
-    let mut s = Settings::new(levels, &format!("iphonesimulator{}", sdk.version), ARCH, config);
+    let mut s = Settings::new(
+        levels,
+        &format!("iphonesimulator{}", sdk.version),
+        ARCH,
+        config,
+    );
     // SDKROOT in projects says "iphoneos"; this build is for the simulator SDK.
     let mut over = Level::new();
     over.set("SDKROOT", sdk.sdk.display().to_string());
@@ -823,25 +1062,79 @@ fn target_settings(p: &Project, t: &Target, config: &str, derived: &Path, sdk: &
 fn swift_feature_flags(s: &Settings) -> Vec<String> {
     let mut f = Vec::new();
     let upcoming: &[(&str, &str)] = &[
-        ("SWIFT_UPCOMING_FEATURE_CONCISE_MAGIC_FILE", "ConciseMagicFile"),
-        ("SWIFT_UPCOMING_FEATURE_FORWARD_TRAILING_CLOSURES", "ForwardTrailingClosures"),
-        ("SWIFT_UPCOMING_FEATURE_BARE_SLASH_REGEX_LITERALS", "BareSlashRegexLiterals"),
+        (
+            "SWIFT_UPCOMING_FEATURE_CONCISE_MAGIC_FILE",
+            "ConciseMagicFile",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_FORWARD_TRAILING_CLOSURES",
+            "ForwardTrailingClosures",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_BARE_SLASH_REGEX_LITERALS",
+            "BareSlashRegexLiterals",
+        ),
         ("SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY", "ExistentialAny"),
-        ("SWIFT_UPCOMING_FEATURE_IMPLICIT_OPEN_EXISTENTIALS", "ImplicitOpenExistentials"),
-        ("SWIFT_UPCOMING_FEATURE_IMPORT_OBJC_FORWARD_DECLS", "ImportObjcForwardDeclarations"),
-        ("SWIFT_UPCOMING_FEATURE_DISABLE_OUTWARD_ACTOR_ISOLATION", "DisableOutwardActorInference"),
-        ("SWIFT_UPCOMING_FEATURE_DEPRECATE_APPLICATION_MAIN", "DeprecateApplicationMain"),
-        ("SWIFT_UPCOMING_FEATURE_ISOLATED_DEFAULT_VALUES", "IsolatedDefaultValues"),
-        ("SWIFT_UPCOMING_FEATURE_GLOBAL_CONCURRENCY", "GlobalConcurrency"),
-        ("SWIFT_UPCOMING_FEATURE_INFER_SENDABLE_FROM_CAPTURES", "InferSendableFromCaptures"),
-        ("SWIFT_UPCOMING_FEATURE_GLOBAL_ACTOR_ISOLATED_TYPES_USABILITY", "GlobalActorIsolatedTypesUsability"),
-        ("SWIFT_UPCOMING_FEATURE_REGION_BASED_ISOLATION", "RegionBasedIsolation"),
-        ("SWIFT_UPCOMING_FEATURE_DYNAMIC_ACTOR_ISOLATION", "DynamicActorIsolation"),
-        ("SWIFT_UPCOMING_FEATURE_NONFROZEN_ENUM_EXHAUSTIVITY", "NonfrozenEnumExhaustivity"),
-        ("SWIFT_UPCOMING_FEATURE_INTERNAL_IMPORTS_BY_DEFAULT", "InternalImportsByDefault"),
-        ("SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY", "MemberImportVisibility"),
-        ("SWIFT_UPCOMING_FEATURE_INFER_ISOLATED_CONFORMANCES", "InferIsolatedConformances"),
-        ("SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT", "NonisolatedNonsendingByDefault"),
+        (
+            "SWIFT_UPCOMING_FEATURE_IMPLICIT_OPEN_EXISTENTIALS",
+            "ImplicitOpenExistentials",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_IMPORT_OBJC_FORWARD_DECLS",
+            "ImportObjcForwardDeclarations",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_DISABLE_OUTWARD_ACTOR_ISOLATION",
+            "DisableOutwardActorInference",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_DEPRECATE_APPLICATION_MAIN",
+            "DeprecateApplicationMain",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_ISOLATED_DEFAULT_VALUES",
+            "IsolatedDefaultValues",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_GLOBAL_CONCURRENCY",
+            "GlobalConcurrency",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_INFER_SENDABLE_FROM_CAPTURES",
+            "InferSendableFromCaptures",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_GLOBAL_ACTOR_ISOLATED_TYPES_USABILITY",
+            "GlobalActorIsolatedTypesUsability",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_REGION_BASED_ISOLATION",
+            "RegionBasedIsolation",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_DYNAMIC_ACTOR_ISOLATION",
+            "DynamicActorIsolation",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_NONFROZEN_ENUM_EXHAUSTIVITY",
+            "NonfrozenEnumExhaustivity",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_INTERNAL_IMPORTS_BY_DEFAULT",
+            "InternalImportsByDefault",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY",
+            "MemberImportVisibility",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_INFER_ISOLATED_CONFORMANCES",
+            "InferIsolatedConformances",
+        ),
+        (
+            "SWIFT_UPCOMING_FEATURE_NONISOLATED_NONSENDING_BY_DEFAULT",
+            "NonisolatedNonsendingByDefault",
+        ),
     ];
     let swift6 = s.get("SWIFT_VERSION").starts_with('6');
     let mut enabled: Vec<&str> = Vec::new();
@@ -858,7 +1151,10 @@ fn swift_feature_flags(s: &Settings) -> Vec<String> {
         }
     }
     if s.bool("SWIFT_APPROACHABLE_CONCURRENCY") {
-        for feat in ["InferIsolatedConformances", "NonisolatedNonsendingByDefault"] {
+        for feat in [
+            "InferIsolatedConformances",
+            "NonisolatedNonsendingByDefault",
+        ] {
             if !enabled.contains(&feat) {
                 enabled.push(feat);
             }
@@ -867,10 +1163,11 @@ fn swift_feature_flags(s: &Settings) -> Vec<String> {
     if s.get("SWIFT_DEFAULT_ACTOR_ISOLATION") == "MainActor" {
         f.push("-default-isolation=MainActor".into());
     }
-    if !s.get("SWIFT_VERSION").starts_with('6') || s.bool("SWIFT_ENABLE_BARE_SLASH_REGEX") {
-        if s.bool("SWIFT_ENABLE_BARE_SLASH_REGEX") || s.get_opt("SWIFT_ENABLE_BARE_SLASH_REGEX").is_none() {
-            f.push("-enable-bare-slash-regex".into());
-        }
+    if (!s.get("SWIFT_VERSION").starts_with('6') || s.bool("SWIFT_ENABLE_BARE_SLASH_REGEX"))
+        && (s.bool("SWIFT_ENABLE_BARE_SLASH_REGEX")
+            || s.get_opt("SWIFT_ENABLE_BARE_SLASH_REGEX").is_none())
+    {
+        f.push("-enable-bare-slash-regex".into());
     }
     for feat in enabled {
         f.push("-enable-upcoming-feature".into());
@@ -912,7 +1209,11 @@ fn search_paths(s: &Settings, key: &str, base: &Path) -> Vec<PathBuf> {
             Some(x) => (x.to_string(), true),
             None => (p, false),
         };
-        let path = if Path::new(&p).is_absolute() { PathBuf::from(&p) } else { base.join(&p) };
+        let path = if Path::new(&p).is_absolute() {
+            PathBuf::from(&p)
+        } else {
+            base.join(&p)
+        };
         if recursive {
             let mut stack = vec![path.clone()];
             while let Some(d) = stack.pop() {
@@ -920,7 +1221,9 @@ fn search_paths(s: &Settings, key: &str, base: &Path) -> Vec<PathBuf> {
                     out.push(d.clone());
                     if let Ok(e) = std::fs::read_dir(&d) {
                         for x in e.flatten() {
-                            if x.file_type().is_ok_and(|t| t.is_dir()) && !xcode::BUNDLE_DIRS.contains(&fsutil::ext(&x.path()).as_str()) {
+                            if x.file_type().is_ok_and(|t| t.is_dir())
+                                && !xcode::BUNDLE_DIRS.contains(&fsutil::ext(&x.path()).as_str())
+                            {
                                 stack.push(x.path());
                             }
                         }
@@ -934,17 +1237,28 @@ fn search_paths(s: &Settings, key: &str, base: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built]) -> Result<Built, ApiError> {
+fn build_target(
+    ctx: &mut Ctx,
+    project: &Project,
+    target: &Target,
+    deps: &[Built],
+) -> Result<Built, ApiError> {
     let kind = kind_of(&target.product_type);
     if let Kind::Unsupported(t) = &kind {
         if t.contains("test") {
             return Ok(Built::default());
         }
-        ctx.warnings.push(format!("target {} has product type {t}, which sable build does not build; skipped", target.name));
+        ctx.warnings.push(format!(
+            "target {} has product type {t}, which sable build does not build; skipped",
+            target.name
+        ));
         return Ok(Built::default());
     }
     if target.legacy {
-        ctx.warnings.push(format!("target {} is an aggregate/legacy target; only its scripts run", target.name));
+        ctx.warnings.push(format!(
+            "target {} is an aggregate/legacy target; only its scripts run",
+            target.name
+        ));
     }
     let s = target_settings(project, target, &ctx.config, &ctx.derived, ctx.sdk, ctx.tc)?;
     let products = PathBuf::from(s.get("BUILT_PRODUCTS_DIR"));
@@ -957,12 +1271,25 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
     let module = s.get("PRODUCT_MODULE_NAME");
     let dt = s.get("IPHONEOS_DEPLOYMENT_TARGET");
     let triple = format!("{ARCH}-apple-ios{dt}-simulator");
-    ctx.log.step(format!("▸ {} ({})", target.name, target.product_type.trim_start_matches("com.apple.product-type.")));
+    ctx.log.step(format!(
+        "▸ {} ({})",
+        target.name,
+        target
+            .product_type
+            .trim_start_matches("com.apple.product-type.")
+    ));
 
-    let info_plist_file = s.get_opt("INFOPLIST_FILE").filter(|v| !v.is_empty()).map(|v| {
-        let p = PathBuf::from(&v);
-        if p.is_absolute() { p } else { project.dir.join(p) }
-    });
+    let info_plist_file = s
+        .get_opt("INFOPLIST_FILE")
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            let p = PathBuf::from(&v);
+            if p.is_absolute() {
+                p
+            } else {
+                project.dir.join(p)
+            }
+        });
 
     // Gather phases (explicit + synchronized folders).
     let phases = project.phases(target);
@@ -982,7 +1309,12 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
             }
             Phase::Resources(f) => resources.extend(f.iter().cloned()),
             Phase::Frameworks(f) => frameworks.extend(f.iter().cloned()),
-            Phase::CopyFiles { dst_subfolder, dst_path, files, .. } => copies.push((*dst_subfolder, dst_path.clone(), files.clone())),
+            Phase::CopyFiles {
+                dst_subfolder,
+                dst_path,
+                files,
+                ..
+            } => copies.push((*dst_subfolder, dst_path.clone(), files.clone())),
             Phase::Script { .. } => {
                 if seen_sources {
                     scripts_after.push(ph.clone());
@@ -1017,16 +1349,30 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
     }
 
     // Swift asset symbols from this target's catalogs.
-    let catalogs: Vec<PathBuf> = resources.iter().filter(|r| fsutil::ext(&r.path) == "xcassets").map(|r| r.path.clone()).collect();
+    let catalogs: Vec<PathBuf> = resources
+        .iter()
+        .filter(|r| fsutil::ext(&r.path) == "xcassets")
+        .map(|r| r.path.clone())
+        .collect();
     let has_swift = sources.iter().any(|(p, _)| fsutil::ext(p) == "swift");
-    if has_swift && !catalogs.is_empty() && (s.bool("ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS") || s.get_opt("ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS").is_none() && s.bool("ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS")) {
+    if has_swift
+        && !catalogs.is_empty()
+        && (s.bool("ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS")
+            || s.get_opt("ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS")
+                .is_none()
+                && s.bool("ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS"))
+    {
         let path = derived_src.join("GeneratedAssetSymbols.swift");
         fsutil::write_if_changed(&path, resources::asset_symbols(&catalogs, false))?;
         sources.push((path, None));
     }
 
     // Packages this target (and its static-library dependencies) pull in.
-    let mut pkg_products: Vec<String> = target.package_products.iter().map(|p| p.product.clone()).collect();
+    let mut pkg_products: Vec<String> = target
+        .package_products
+        .iter()
+        .map(|p| p.product.clone())
+        .collect();
     for d in deps {
         if d.kind == Some(Kind::StaticLib) {
             pkg_products.extend(d.package_products.iter().cloned());
@@ -1038,10 +1384,19 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
 
     // ---------------------------------------------------------------- compile
     let mut objects: Vec<PathBuf> = Vec::new();
-    let swift_sources: Vec<PathBuf> = sources.iter().filter(|(p, _)| fsutil::ext(p) == "swift").map(|(p, _)| p.clone()).collect();
+    let swift_sources: Vec<PathBuf> = sources
+        .iter()
+        .filter(|(p, _)| fsutil::ext(p) == "swift")
+        .map(|(p, _)| p.clone())
+        .collect();
     let c_sources: Vec<(PathBuf, Option<String>)> = sources
         .iter()
-        .filter(|(p, _)| matches!(fsutil::ext(p).as_str(), "m" | "mm" | "c" | "cc" | "cpp" | "cxx" | "s"))
+        .filter(|(p, _)| {
+            matches!(
+                fsutil::ext(p).as_str(),
+                "m" | "mm" | "c" | "cc" | "cpp" | "cxx" | "s"
+            )
+        })
         .cloned()
         .collect();
     let base = project.dir.clone();
@@ -1099,9 +1454,18 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
             ctx.jobs.to_string(),
             "-no-color-diagnostics".into(),
         ];
+        // The macOS-hosted driver enables cross-import overlays (e.g.
+        // _MapKit_SwiftUI) for Apple targets by default; the Linux one does not.
+        args.push("-Xfrontend".into());
+        args.push("-enable-cross-import-overlays".into());
         let opt = s.get("SWIFT_OPTIMIZATION_LEVEL");
-        args.push(if opt.is_empty() { "-O".into() } else { opt.clone() });
-        let wmo = s.get("SWIFT_COMPILATION_MODE") == "wholemodule" || s.bool("SWIFT_WHOLE_MODULE_OPTIMIZATION");
+        args.push(if opt.is_empty() {
+            "-O".into()
+        } else {
+            opt.clone()
+        });
+        let wmo = s.get("SWIFT_COMPILATION_MODE") == "wholemodule"
+            || s.bool("SWIFT_WHOLE_MODULE_OPTIMIZATION");
         if wmo {
             args.push("-whole-module-optimization".into());
         } else {
@@ -1139,8 +1503,15 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
         args.push(format!("-I{}", derived_src.display()));
         args.push("-Xcc".into());
         args.push(format!("-I{}", products.join("include").display()));
-        if let Some(bh) = s.get_opt("SWIFT_OBJC_BRIDGING_HEADER").filter(|v| !v.is_empty()) {
-            let p = if Path::new(&bh).is_absolute() { PathBuf::from(&bh) } else { base.join(&bh) };
+        if let Some(bh) = s
+            .get_opt("SWIFT_OBJC_BRIDGING_HEADER")
+            .filter(|v| !v.is_empty())
+        {
+            let p = if Path::new(&bh).is_absolute() {
+                PathBuf::from(&bh)
+            } else {
+                base.join(&bh)
+            };
             args.push("-import-objc-header".into());
             args.push(p.display().to_string());
         }
@@ -1155,11 +1526,18 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
         if kind == Kind::AppExtension || s.bool("APPLICATION_EXTENSION_API_ONLY") {
             args.push("-application-extension".into());
         }
-        if !swift_sources.iter().any(|p| fsutil::file_name(p) == "main.swift") && matches!(kind, Kind::App | Kind::AppExtension) {
+        if !swift_sources
+            .iter()
+            .any(|p| fsutil::file_name(p) == "main.swift")
+            && matches!(kind, Kind::App | Kind::AppExtension)
+        {
             args.push("-parse-as-library".into());
         }
         let module_dir = if kind == Kind::Framework {
-            products.join(format!("{}.framework/Modules/{module}.swiftmodule", s.get("PRODUCT_NAME")))
+            products.join(format!(
+                "{}.framework/Modules/{module}.swiftmodule",
+                s.get("PRODUCT_NAME")
+            ))
         } else {
             products.join(format!("{module}.swiftmodule"))
         };
@@ -1167,18 +1545,36 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
             fsutil::mkdirs(&module_dir)?;
             args.push("-emit-module".into());
             args.push("-emit-module-path".into());
-            args.push(module_dir.join(format!("{ARCH}-apple-ios-simulator.swiftmodule")).display().to_string());
+            args.push(
+                module_dir
+                    .join(format!("{ARCH}-apple-ios-simulator.swiftmodule"))
+                    .display()
+                    .to_string(),
+            );
         }
         args.extend(ctx.tc.plugin_flags());
         args.extend(pkg.swift_flags.iter().cloned());
         args.extend(expand_list(&s, "OTHER_SWIFT_FLAGS"));
         // Output file map: one object per source.
-        let mut ofm = Json::obj().set("", Json::obj().set("swift-dependencies", objdir.join(format!("{module}-master.swiftdeps")).display().to_string()));
+        let mut ofm = Json::obj().set(
+            "",
+            Json::obj().set(
+                "swift-dependencies",
+                objdir
+                    .join(format!("{module}-master.swiftdeps"))
+                    .display()
+                    .to_string(),
+            ),
+        );
         let mut names: BTreeSet<String> = BTreeSet::new();
         for src in &swift_sources {
             let mut stem = fsutil::stem(src);
             if !names.insert(stem.clone()) {
-                stem = format!("{stem}-{}", &crate::sha::hex(&crate::sha::sha256(src.display().to_string().as_bytes()))[..8]);
+                stem = format!(
+                    "{stem}-{}",
+                    &crate::sha::hex(&crate::sha::sha256(src.display().to_string().as_bytes()))
+                        [..8]
+                );
                 names.insert(stem.clone());
             }
             let obj = objdir.join(format!("{stem}.o"));
@@ -1186,8 +1582,17 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
                 &src.display().to_string(),
                 Json::obj()
                     .set("object", obj.display().to_string())
-                    .set("swift-dependencies", objdir.join(format!("{stem}.swiftdeps")).display().to_string())
-                    .set("dependencies", objdir.join(format!("{stem}.d")).display().to_string()),
+                    .set(
+                        "swift-dependencies",
+                        objdir
+                            .join(format!("{stem}.swiftdeps"))
+                            .display()
+                            .to_string(),
+                    )
+                    .set(
+                        "dependencies",
+                        objdir.join(format!("{stem}.d")).display().to_string(),
+                    ),
             );
             objects.push(obj);
         }
@@ -1196,13 +1601,30 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
         let list_path = objdir.join(format!("{module}.SwiftFileList"));
         fsutil::write_if_changed(
             &list_path,
-            swift_sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n") + "\n",
+            swift_sources
+                .iter()
+                .map(|p| {
+                    format!(
+                        "\"{}\"",
+                        p.display()
+                            .to_string()
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
         )?;
         args.push("-output-file-map".into());
         args.push(ofm_path.display().to_string());
         args.push("-c".into());
         args.push(format!("@{}", list_path.display()));
-        ctx.log.step(format!("  swiftc: {} file(s){}", swift_sources.len(), if wmo { ", whole module" } else { "" }));
+        ctx.log.step(format!(
+            "  swiftc: {} file(s){}",
+            swift_sources.len(),
+            if wmo { ", whole module" } else { "" }
+        ));
         Tool::new(&ctx.tc.swiftc, format!("Swift compile of {}", target.name))
             .args(&args)
             .cwd(&project.dir)
@@ -1220,9 +1642,19 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
         let objc = matches!(ext.as_str(), "m" | "mm");
         if cxx {
             let std = s.get("CLANG_CXX_LANGUAGE_STANDARD");
-            args.push(format!("-std={}", if std.is_empty() { "gnu++20".into() } else { std }));
+            args.push(format!(
+                "-std={}",
+                if std.is_empty() {
+                    "gnu++20".into()
+                } else {
+                    std
+                }
+            ));
             let lib = s.get("CLANG_CXX_LIBRARY");
-            args.push(format!("-stdlib={}", if lib.is_empty() { "libc++".into() } else { lib }));
+            args.push(format!(
+                "-stdlib={}",
+                if lib.is_empty() { "libc++".into() } else { lib }
+            ));
         } else if ext == "c" || ext == "m" {
             let std = s.get("GCC_C_LANGUAGE_STANDARD");
             if !std.is_empty() && std != "compiler-default" {
@@ -1239,13 +1671,20 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
         }
         if s.bool("CLANG_ENABLE_MODULES") {
             args.push("-fmodules".into());
-            args.push(format!("-fmodules-cache-path={}", ctx.module_cache.join("clang").display()));
+            args.push(format!(
+                "-fmodules-cache-path={}",
+                ctx.module_cache.join("clang").display()
+            ));
         }
         let o = s.get("GCC_OPTIMIZATION_LEVEL");
         args.push(format!("-O{}", if o.is_empty() { "s".into() } else { o }));
         args.push(format!("-I{}", objdir.display()));
         if let Some(pch) = s.get_opt("GCC_PREFIX_HEADER").filter(|v| !v.is_empty()) {
-            let p = if Path::new(&pch).is_absolute() { PathBuf::from(&pch) } else { base.join(&pch) };
+            let p = if Path::new(&pch).is_absolute() {
+                PathBuf::from(&pch)
+            } else {
+                base.join(&pch)
+            };
             args.push("-include".into());
             args.push(p.display().to_string());
         }
@@ -1272,11 +1711,25 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
     if kind == Kind::StaticLib {
         // Linked directly into dependents (Xcode links static library objects too).
         if !swift_sources.is_empty() && swift_header.is_file() {
-            fsutil::copy_tree(&swift_header, &products.join("include").join(&module).join(fsutil::file_name(&swift_header)), &|_| false)?;
+            fsutil::copy_tree(
+                &swift_header,
+                &products
+                    .join("include")
+                    .join(&module)
+                    .join(fsutil::file_name(&swift_header)),
+                &|_| false,
+            )?;
         }
         return Ok(Built {
             kind: Some(kind),
-            objects: objects.into_iter().chain(deps.iter().filter(|d| d.kind == Some(Kind::StaticLib)).flat_map(|d| d.objects.clone())).collect(),
+            objects: objects
+                .into_iter()
+                .chain(
+                    deps.iter()
+                        .filter(|d| d.kind == Some(Kind::StaticLib))
+                        .flat_map(|d| d.objects.clone()),
+                )
+                .collect(),
             product: None,
             package_products: pkg_products,
         });
@@ -1292,12 +1745,23 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
     let exe_path = bundle.join(&exe_name);
 
     // Link.
-    let link_needed = !objects.is_empty() || matches!(kind, Kind::App | Kind::AppExtension | Kind::Framework | Kind::DynamicLib);
+    let link_needed = !objects.is_empty()
+        || matches!(
+            kind,
+            Kind::App | Kind::AppExtension | Kind::Framework | Kind::DynamicLib
+        );
     let mut entitlements: Option<Plist> = None;
     if matches!(kind, Kind::App | Kind::AppExtension) {
         let mut ents = Plist::dict();
-        if let Some(e) = s.get_opt("CODE_SIGN_ENTITLEMENTS").filter(|v| !v.is_empty()) {
-            let p = if Path::new(&e).is_absolute() { PathBuf::from(&e) } else { base.join(&e) };
+        if let Some(e) = s
+            .get_opt("CODE_SIGN_ENTITLEMENTS")
+            .filter(|v| !v.is_empty())
+        {
+            let p = if Path::new(&e).is_absolute() {
+                PathBuf::from(&e)
+            } else {
+                base.join(&e)
+            };
             match std::fs::read(&p).ok().and_then(|d| Plist::parse(&d).ok()) {
                 Some(mut user) => {
                     if let Plist::Dict(_) = user {
@@ -1305,11 +1769,17 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
                         ents = user;
                     }
                 }
-                None => ctx.warnings.push(format!("entitlements file {} could not be read", p.display())),
+                None => ctx.warnings.push(format!(
+                    "entitlements file {} could not be read",
+                    p.display()
+                )),
             }
         }
         let bundle_id = s.get("PRODUCT_BUNDLE_IDENTIFIER");
-        ents.insert("application-identifier", format!("FAKETEAMID.{bundle_id}").into());
+        ents.insert(
+            "application-identifier",
+            format!("FAKETEAMID.{bundle_id}").into(),
+        );
         entitlements = Some(ents);
     }
     if link_needed {
@@ -1325,7 +1795,11 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
             "-o".into(),
             exe_path.display().to_string(),
             "-L".into(),
-            ctx.sdk.swift_resource.join("iphonesimulator").display().to_string(),
+            ctx.sdk
+                .swift_resource
+                .join("iphonesimulator")
+                .display()
+                .to_string(),
             "-L".into(),
             ctx.sdk.sdk.join("usr/lib/swift").display().to_string(),
             "-L".into(),
@@ -1340,11 +1814,14 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
                 largs.push("-dylib".into());
                 largs.push("-install_name".into());
                 let install = s.get("LD_DYLIB_INSTALL_NAME");
-                largs.push(if install.is_empty() || install.starts_with("/") && !install.starts_with("/@") {
-                    format!("@rpath/{}", s.get("EXECUTABLE_PATH"))
-                } else {
-                    install.trim_start_matches('/').to_string()
-                });
+                largs.push(
+                    if install.is_empty() || install.starts_with("/") && !install.starts_with("/@")
+                    {
+                        format!("@rpath/{}", s.get("EXECUTABLE_PATH"))
+                    } else {
+                        install.trim_start_matches('/').to_string()
+                    },
+                );
             }
             Kind::Bundle => largs.push("-bundle".into()),
             Kind::AppExtension => {
@@ -1374,8 +1851,18 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
             let der = temp.join(format!("{}-Simulated.xcent.der", s.get("WRAPPER_NAME")));
             fsutil::write_if_changed(&xml, ents.to_xml())?;
             fsutil::write_if_changed(&der, sign::der_entitlements(ents))?;
-            largs.extend(["-sectcreate".into(), "__TEXT".into(), "__entitlements".into(), xml.display().to_string()]);
-            largs.extend(["-sectcreate".into(), "__TEXT".into(), "__ents_der".into(), der.display().to_string()]);
+            largs.extend([
+                "-sectcreate".into(),
+                "__TEXT".into(),
+                "__entitlements".into(),
+                xml.display().to_string(),
+            ]);
+            largs.extend([
+                "-sectcreate".into(),
+                "__TEXT".into(),
+                "__ents_der".into(),
+                der.display().to_string(),
+            ]);
         }
         let filelist = objdir.join(format!("{module}.LinkFileList"));
         let mut all_objects = objects.clone();
@@ -1387,7 +1874,15 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
         all_objects.extend(pkg.objects.iter().cloned());
         let mut uniq = BTreeSet::new();
         all_objects.retain(|o| uniq.insert(o.clone()));
-        fsutil::write_if_changed(&filelist, all_objects.iter().map(|o| o.display().to_string()).collect::<Vec<_>>().join("\n") + "\n")?;
+        fsutil::write_if_changed(
+            &filelist,
+            all_objects
+                .iter()
+                .map(|o| o.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )?;
         largs.push("-filelist".into());
         largs.push(filelist.display().to_string());
         // Frameworks phase.
@@ -1399,13 +1894,18 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
             let weak = f.attributes.iter().any(|a| a == "Weak");
             match fsutil::ext(&f.path).as_str() {
                 "framework" => {
-                    if !f.sdk_relative && !f.built_product {
-                        if let Some(dir) = f.path.parent() {
-                            largs.push("-F".into());
-                            largs.push(dir.display().to_string());
-                        }
+                    if !f.sdk_relative
+                        && !f.built_product
+                        && let Some(dir) = f.path.parent()
+                    {
+                        largs.push("-F".into());
+                        largs.push(dir.display().to_string());
                     }
-                    largs.push(if weak { "-weak_framework".into() } else { "-framework".into() });
+                    largs.push(if weak {
+                        "-weak_framework".into()
+                    } else {
+                        "-framework".into()
+                    });
                     largs.push(fsutil::stem(&f.path));
                 }
                 "xcframework" => {
@@ -1419,7 +1919,10 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
                             largs.push(lib.display().to_string());
                         }
                     } else {
-                        ctx.warnings.push(format!("{} has no ios-simulator arm64 slice", f.path.display()));
+                        ctx.warnings.push(format!(
+                            "{} has no ios-simulator arm64 slice",
+                            f.path.display()
+                        ));
                     }
                 }
                 "tbd" | "dylib" if f.sdk_relative => {
@@ -1440,7 +1943,14 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
         if rt.is_file() {
             largs.push(rt.display().to_string());
         }
-        ctx.log.step(format!("  ld64.lld: {} object(s) → {}", all_objects.len(), exe_path.strip_prefix(&products).unwrap_or(&exe_path).display()));
+        ctx.log.step(format!(
+            "  ld64.lld: {} object(s) → {}",
+            all_objects.len(),
+            exe_path
+                .strip_prefix(&products)
+                .unwrap_or(&exe_path)
+                .display()
+        ));
         Tool::new(&ctx.tc.ld64, format!("link {}", target.name))
             .args(&largs)
             .run(ctx.req.verbose)?;
@@ -1448,7 +1958,12 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
 
     if kind == Kind::DynamicLib {
         sign::sign_bundle(&exe_path, None)?;
-        return Ok(Built { kind: Some(kind), objects: Vec::new(), product: Some(exe_path), package_products: pkg_products });
+        return Ok(Built {
+            kind: Some(kind),
+            objects: Vec::new(),
+            product: Some(exe_path),
+            package_products: pkg_products,
+        });
     }
 
     // ---------------------------------------------------------------- bundle
@@ -1459,8 +1974,12 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
             work: &temp,
             deployment_target: &dt,
             module: &module,
-            app_icon: s.get_opt("ASSETCATALOG_COMPILER_APPICON_NAME").filter(|v| !v.is_empty()),
-            accent_color: s.get_opt("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME").filter(|v| !v.is_empty()),
+            app_icon: s
+                .get_opt("ASSETCATALOG_COMPILER_APPICON_NAME")
+                .filter(|v| !v.is_empty()),
+            accent_color: s
+                .get_opt("ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME")
+                .filter(|v| !v.is_empty()),
             actool: ctx.tc.actool.as_deref(),
             development_region: &s.get("DEVELOPMENT_LANGUAGE"),
             verbose: ctx.req.verbose,
@@ -1481,13 +2000,19 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
         },
         info_plist_file.as_deref().filter(|p| p.is_file()),
     )?;
-    if let Some(p) = &info_plist_file {
-        if !p.is_file() {
-            if s.bool("GENERATE_INFOPLIST_FILE") {
-                ctx.warnings.push(format!("INFOPLIST_FILE {} does not exist; generated one", p.display()));
-            } else {
-                return Err(fail(format!("INFOPLIST_FILE {} does not exist", p.display())));
-            }
+    if let Some(p) = &info_plist_file
+        && !p.is_file()
+    {
+        if s.bool("GENERATE_INFOPLIST_FILE") {
+            ctx.warnings.push(format!(
+                "INFOPLIST_FILE {} does not exist; generated one",
+                p.display()
+            ));
+        } else {
+            return Err(fail(format!(
+                "INFOPLIST_FILE {} does not exist",
+                p.display()
+            )));
         }
     }
     infoplist::merge(&mut info, &res.partial_info_plist);
@@ -1534,7 +2059,8 @@ fn build_target(ctx: &mut Ctx, project: &Project, target: &Target, deps: &[Built
                 f.path.clone()
             };
             if !src.exists() {
-                ctx.warnings.push(format!("{} to embed does not exist", src.display()));
+                ctx.warnings
+                    .push(format!("{} to embed does not exist", src.display()));
                 continue;
             }
             let dest = dest_root.join(fsutil::file_name(&src));
@@ -1591,19 +2117,40 @@ fn translate_ldflags(flags: &[String], base: &Path) -> Vec<String> {
                 out.push(n.clone());
                 i += 1;
             }
-        } else if f == "-framework" || f == "-weak_framework" || f == "-force_load" || f == "-l" || f == "-L" || f == "-F" {
+        } else if f == "-alias" {
+            if let (Some(a), Some(b)) = (flags.get(i + 1), flags.get(i + 2)) {
+                out.extend([f.clone(), a.clone(), b.clone()]);
+                i += 2;
+            }
+        } else if f == "-framework"
+            || f == "-weak_framework"
+            || f == "-force_load"
+            || f == "-l"
+            || f == "-L"
+            || f == "-F"
+            || f == "-filelist"
+        {
             out.push(f.clone());
             if let Some(n) = flags.get(i + 1) {
                 out.push(n.clone());
                 i += 1;
             }
-        } else if f == "-ObjC" || f == "-all_load" || f.starts_with("-l") || f.starts_with("-L") || f.starts_with("-F") {
+        } else if f == "-ObjC"
+            || f == "-all_load"
+            || f.starts_with("-l")
+            || f.starts_with("-L")
+            || f.starts_with("-F")
+        {
             if f.starts_with("-L") && f.len() > 2 && !Path::new(&f[2..]).is_absolute() {
                 out.push(format!("-L{}", base.join(&f[2..]).display()));
             } else {
                 out.push(f.clone());
             }
-        } else if f.ends_with(".a") || f.ends_with(".o") || f.ends_with(".dylib") || f.ends_with(".tbd") {
+        } else if f.ends_with(".a")
+            || f.ends_with(".o")
+            || f.ends_with(".dylib")
+            || f.ends_with(".tbd")
+        {
             out.push(f.clone());
         }
         // Other clang-driver flags (-fprofile-*, -fsanitize, ...) do not reach the linker.
@@ -1614,7 +2161,10 @@ fn translate_ldflags(flags: &[String], base: &Path) -> Vec<String> {
 
 /// The ios-arm64 simulator slice of an .xcframework: (slice dir, library path).
 pub fn xcframework_slice(xcf: &Path) -> Result<Option<(PathBuf, PathBuf)>, ApiError> {
-    let info = match std::fs::read(xcf.join("Info.plist")).ok().and_then(|d| Plist::parse(&d).ok()) {
+    let info = match std::fs::read(xcf.join("Info.plist"))
+        .ok()
+        .and_then(|d| Plist::parse(&d).ok())
+    {
         Some(i) => i,
         None => return Ok(None),
     };
@@ -1625,7 +2175,16 @@ pub fn xcframework_slice(xcf: &Path) -> Result<Option<(PathBuf, PathBuf)>, ApiEr
         let platform = l.str("SupportedPlatform").unwrap_or("");
         let variant = l.str("SupportedPlatformVariant").unwrap_or("");
         let archs: Vec<&str> = match l.get("SupportedArchitectures") {
-            Some(Plist::Arr(a)) => a.iter().filter_map(|x| if let Plist::Str(s) = x { Some(s.as_str()) } else { None }).collect(),
+            Some(Plist::Arr(a)) => a
+                .iter()
+                .filter_map(|x| {
+                    if let Plist::Str(s) = x {
+                        Some(s.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
             _ => Vec::new(),
         };
         if platform == "ios" && variant == "simulator" && archs.contains(&ARCH) {
@@ -1639,18 +2198,35 @@ pub fn xcframework_slice(xcf: &Path) -> Result<Option<(PathBuf, PathBuf)>, ApiEr
 }
 
 fn run_script(ctx: &mut Ctx, s: &Settings, phase: &Phase) -> Result<(), ApiError> {
-    let Phase::Script { name, shell, script, .. } = phase else {
+    let Phase::Script {
+        name,
+        shell,
+        script,
+        ..
+    } = phase
+    else {
         return Ok(());
     };
     ctx.log.step(format!("  script: {name}"));
-    let shell = if shell.is_empty() { "/bin/sh".to_string() } else { shell.clone() };
-    let (program, mut pre): (String, Vec<String>) = match shell.split_whitespace().collect::<Vec<_>>().as_slice() {
-        ["/usr/bin/env", rest @ ..] if !rest.is_empty() => (rest[0].to_string(), rest[1..].iter().map(|x| x.to_string()).collect()),
-        [one] if Path::new(one).is_file() => (one.to_string(), Vec::new()),
-        [one] => (fsutil::file_name(Path::new(one)), Vec::new()),
-        _ => ("/bin/sh".into(), Vec::new()),
+    let shell = if shell.is_empty() {
+        "/bin/sh".to_string()
+    } else {
+        shell.clone()
     };
-    let file = PathBuf::from(s.get("TARGET_TEMP_DIR")).join(format!("Script-{}.sh", crate::sha::hex(&crate::sha::sha256(script.as_bytes()))[..8].to_string()));
+    let (program, mut pre): (String, Vec<String>) =
+        match shell.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["/usr/bin/env", rest @ ..] if !rest.is_empty() => (
+                rest[0].to_string(),
+                rest[1..].iter().map(|x| x.to_string()).collect(),
+            ),
+            [one] if Path::new(one).is_file() => (one.to_string(), Vec::new()),
+            [one] => (fsutil::file_name(Path::new(one)), Vec::new()),
+            _ => ("/bin/sh".into(), Vec::new()),
+        };
+    let file = PathBuf::from(s.get("TARGET_TEMP_DIR")).join(format!(
+        "Script-{}.sh",
+        &crate::sha::hex(&crate::sha::sha256(script.as_bytes()))[..8]
+    ));
     fsutil::write(&file, script)?;
     pre.push(file.display().to_string());
     let mut cmd = std::process::Command::new(&program);
@@ -1669,7 +2245,8 @@ fn run_script(ctx: &mut Ctx, s: &Settings, phase: &Phase) -> Result<(), ApiError
             Ok(())
         }
         Ok(o) => {
-            let text = String::from_utf8_lossy(&o.stderr).to_string() + &String::from_utf8_lossy(&o.stdout);
+            let text = String::from_utf8_lossy(&o.stderr).to_string()
+                + &String::from_utf8_lossy(&o.stdout);
             ctx.warnings.push(format!(
                 "run-script phase \"{name}\" failed on Linux ({}); continuing (it usually calls a macOS-only tool). Output: {}",
                 o.status,
@@ -1678,7 +2255,9 @@ fn run_script(ctx: &mut Ctx, s: &Settings, phase: &Phase) -> Result<(), ApiError
             Ok(())
         }
         Err(e) => {
-            ctx.warnings.push(format!("run-script phase \"{name}\" could not start ({program}: {e}); skipped"));
+            ctx.warnings.push(format!(
+                "run-script phase \"{name}\" could not start ({program}: {e}); skipped"
+            ));
             Ok(())
         }
     }

@@ -8,6 +8,7 @@ Today the built-in `sable-profile` runtime runs apps written against Sable's own
 
 - [Quick start](docs/quickstart.md): `sable run FirstFrame.app`, `sable screenshot`, `sable tap X Y`, connecting an MCP client
 - [AGENTS.md](AGENTS.md): the agent loop, conventions and error meanings
+- [Building apps](docs/build.md): `sable sdk import` once, then `sable build PATH` (SwiftPM, .xcodeproj, .xcworkspace) on Linux into a simulator .app; MCP `build` and `build_and_run`
 - [API](docs/api.md): HTTP routes, MCP tools, errors, how the daemon drives the engine
 - [Support matrix](docs/support-matrix.md): what works per runtime and host
 - [CLI and crate layout](docs/cli.md): one `sable` binary, extension crates, the shared Apple asset store

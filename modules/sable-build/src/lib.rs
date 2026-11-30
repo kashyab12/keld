@@ -198,7 +198,15 @@ fn build_cli(raw: &[String]) -> Result<i32, Fail> {
             "--device",
             "--engine",
         ],
-        &["--run", "--clean", "--skip-scripts", "-v", "--verbose", "--json", "--list"],
+        &[
+            "--run",
+            "--clean",
+            "--skip-scripts",
+            "-v",
+            "--verbose",
+            "--json",
+            "--list",
+        ],
         &["--simulator"],
     )?;
     if a.positional.len() > 1 {
@@ -219,7 +227,10 @@ fn build_cli(raw: &[String]) -> Result<i32, Fail> {
         clean: a.flag(&["--clean"]),
         jobs: a
             .value(&["-j", "--jobs"])
-            .map(|j| j.parse().map_err(|_| Fail::Usage(format!("-j {j}: not a number"))))
+            .map(|j| {
+                j.parse()
+                    .map_err(|_| Fail::Usage(format!("-j {j}: not a number")))
+            })
             .transpose()?,
         skip_scripts: a.flag(&["--skip-scripts"]),
         verbose: a.flag(&["-v", "--verbose"]),
@@ -273,14 +284,23 @@ fn build_cli(raw: &[String]) -> Result<i32, Fail> {
 
 fn ibtool_cli(raw: &[String]) -> Result<i32, Fail> {
     let a = Args::parse(raw, &["--compile", "--module"], &["--json"], &[])?;
-    let out = a.value(&["--compile"]).ok_or_else(|| Fail::Usage("sable ibtool --compile OUT [--module M] IN".into()))?;
-    let input = a.positional.first().ok_or_else(|| Fail::Usage("sable ibtool: missing input".into()))?;
+    let out = a
+        .value(&["--compile"])
+        .ok_or_else(|| Fail::Usage("sable ibtool --compile OUT [--module M] IN".into()))?;
+    let input = a
+        .positional
+        .first()
+        .ok_or_else(|| Fail::Usage("sable ibtool: missing input".into()))?;
     let module = a.value(&["--module"]).unwrap_or("");
     let src = std::path::Path::new(input);
     let result = match fsutil::ext(src).as_str() {
         "storyboard" => nib::compile_storyboard(src, std::path::Path::new(out), module),
         "xib" => nib::compile_xib(src, std::path::Path::new(out), module),
-        _ => return Err(Fail::Usage(format!("{input}: expected a .storyboard or .xib"))),
+        _ => {
+            return Err(Fail::Usage(format!(
+                "{input}: expected a .storyboard or .xib"
+            )));
+        }
     };
     result.map_err(|e| Fail::Api(ApiError::new(422, "build_failed", format!("{input}: {e}"))))?;
     Ok(0)

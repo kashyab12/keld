@@ -101,8 +101,8 @@ pub fn process(c: &Context, items: &[FileItem]) -> Result<Outcome, ApiError> {
             "plist" if name == "Info.plist" => {}
             _ => {
                 let target = dir.join(&name);
-                if let Some(prev) = seen.get(&target) {
-                    if prev != src {
+                if let Some(prev) = seen.get(&target)
+                    && prev != src {
                         out.warnings.push(format!(
                             "{} and {} both copy to {}; the later one wins",
                             prev.display(),
@@ -110,7 +110,6 @@ pub fn process(c: &Context, items: &[FileItem]) -> Result<Outcome, ApiError> {
                             target.display()
                         ));
                     }
-                }
                 seen.insert(target.clone(), src.clone());
                 fsutil::copy_tree(src, &target, &|rel| fsutil::file_name(rel) == ".DS_Store")?;
             }
@@ -150,7 +149,10 @@ fn compile_catalogs(c: &Context, catalogs: &[PathBuf], out: &mut Outcome) -> Res
             }
             let target = merged.join(&n);
             if target.exists() {
-                out.warnings.push(format!("asset {n} is defined in more than one catalog; using {}", cat.display()));
+                out.warnings.push(format!(
+                    "asset {n} is defined in more than one catalog; using {}",
+                    cat.display()
+                ));
                 fsutil::remove(&target)?;
             }
             // Copied, not symlinked: AssetKit does not follow symlinked set directories.
@@ -164,10 +166,11 @@ fn compile_catalogs(c: &Context, catalogs: &[PathBuf], out: &mut Outcome) -> Res
             has_content |= catalog_has_content(&p);
         }
     }
-    if let Some(accent) = &c.accent_color {
-        if catalog_has_named(catalogs, accent, "colorset") {
-            out.partial_info_plist.insert("NSAccentColorName", accent.as_str().into());
-        }
+    if let Some(accent) = &c.accent_color
+        && catalog_has_named(catalogs, accent, "colorset")
+    {
+        out.partial_info_plist
+            .insert("NSAccentColorName", accent.as_str().into());
     }
     if !has_content {
         // actool writes no Assets.car for catalogs whose sets have no images or colours.
@@ -192,23 +195,27 @@ fn compile_catalogs(c: &Context, catalogs: &[PathBuf], out: &mut Outcome) -> Res
         .arg("--plist-json")
         .arg(&plist_json)
         .run(c.verbose)?;
-    for e in std::fs::read_dir(&carout).map_err(fsutil::io(&carout))?.flatten() {
+    for e in std::fs::read_dir(&carout)
+        .map_err(fsutil::io(&carout))?
+        .flatten()
+    {
         let p = e.path();
         std::fs::copy(&p, c.bundle.join(fsutil::file_name(&p))).map_err(fsutil::io(&p))?;
     }
-    if let Ok(text) = std::fs::read_to_string(&plist_json) {
-        if let Ok(j) = sabled::json::Json::parse(&text) {
-            crate::infoplist::merge(&mut out.partial_info_plist, &Plist::from_json(&j));
-        }
+    if let Ok(text) = std::fs::read_to_string(&plist_json)
+        && let Ok(j) = sabled::json::Json::parse(&text)
+    {
+        crate::infoplist::merge(&mut out.partial_info_plist, &Plist::from_json(&j));
     }
     Ok(())
 }
 
 fn catalog_has_named(catalogs: &[PathBuf], name: &str, kind: &str) -> bool {
     catalogs.iter().any(|c| {
-        fsutil::walk_files(c)
-            .iter()
-            .any(|f| f.parent().is_some_and(|d| fsutil::file_name(d) == format!("{name}.{kind}")))
+        fsutil::walk_files(c).iter().any(|f| {
+            f.parent()
+                .is_some_and(|d| fsutil::file_name(d) == format!("{name}.{kind}"))
+        })
     })
 }
 
@@ -219,10 +226,10 @@ fn catalog_has_content(p: &Path) -> bool {
         if matches!(e.as_str(), "png" | "jpg" | "jpeg" | "pdf" | "svg" | "heic") {
             return true;
         }
-        if fsutil::file_name(f) == "Contents.json" {
-            if let Ok(t) = std::fs::read_to_string(f) {
-                return t.contains("\"color\"") || t.contains("\"filename\"");
-            }
+        if fsutil::file_name(f) == "Contents.json"
+            && let Ok(t) = std::fs::read_to_string(f)
+        {
+            return t.contains("\"color\"") || t.contains("\"filename\"");
         }
         false
     })
@@ -234,14 +241,20 @@ pub fn asset_symbols(catalogs: &[PathBuf], swift_package: bool) -> String {
     let mut colors: Vec<String> = Vec::new();
     let mut images: Vec<String> = Vec::new();
     for c in catalogs {
-        collect_sets(c, c, "", &mut colors, &mut images);
+        collect_sets(c, "", &mut colors, &mut images);
     }
     colors.sort();
     colors.dedup();
     images.sort();
     images.dedup();
-    let color_syms: Vec<(String, String)> = colors.iter().map(|n| (symbol_name(n, "Color"), n.clone())).collect();
-    let image_syms: Vec<(String, String)> = images.iter().map(|n| (symbol_name(n, "Image"), n.clone())).collect();
+    let color_syms: Vec<(String, String)> = colors
+        .iter()
+        .map(|n| (symbol_name(n, "Color"), n.clone()))
+        .collect();
+    let image_syms: Vec<(String, String)> = images
+        .iter()
+        .map(|n| (symbol_name(n, "Image"), n.clone()))
+        .collect();
     let mut s = String::from(
         "import Foundation\n#if canImport(UIKit)\nimport UIKit\n#endif\n#if canImport(SwiftUI)\nimport SwiftUI\n#endif\n#if canImport(DeveloperToolsSupport)\nimport DeveloperToolsSupport\n#endif\n\n",
     );
@@ -290,8 +303,10 @@ pub fn asset_symbols(catalogs: &[PathBuf], swift_package: bool) -> String {
     s
 }
 
-fn collect_sets(root: &Path, dir: &Path, ns: &str, colors: &mut Vec<String>, images: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+fn collect_sets(dir: &Path, ns: &str, colors: &mut Vec<String>, images: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let p = e.path();
         if !p.is_dir() {
@@ -306,8 +321,12 @@ fn collect_sets(root: &Path, dir: &Path, ns: &str, colors: &mut Vec<String>, ima
                 let provides = std::fs::read_to_string(p.join("Contents.json"))
                     .map(|t| t.contains("\"provides-namespace\"") && t.contains("true"))
                     .unwrap_or(false);
-                let sub = if provides { format!("{ns}{stem}/") } else { ns.to_string() };
-                collect_sets(root, &p, &sub, colors, images);
+                let sub = if provides {
+                    format!("{ns}{stem}/")
+                } else {
+                    ns.to_string()
+                };
+                collect_sets(&p, &sub, colors, images);
             }
             _ => {}
         }
@@ -331,7 +350,10 @@ pub fn symbol_name(name: &str, suffix: &str) -> String {
         }
         let boundary = ch.is_uppercase()
             && !cur.is_empty()
-            && (cur.chars().last().is_some_and(|c| c.is_lowercase() || c.is_ascii_digit())
+            && (cur
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_lowercase() || c.is_ascii_digit())
                 || chars.get(i + 1).is_some_and(|n| n.is_lowercase()));
         if boundary {
             words.push(std::mem::take(&mut cur));
@@ -365,32 +387,30 @@ pub fn symbol_name(name: &str, suffix: &str) -> String {
     s
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn symbol_names() {
-        use super::symbol_name;
-        assert_eq!(symbol_name("AccentColor", "Color"), "accent");
-        assert_eq!(symbol_name("brand-primary", "Color"), "brandPrimary");
-        assert_eq!(symbol_name("HeroImage", "Image"), "hero");
-        assert_eq!(symbol_name("3dLogo", "Image"), "_3dLogo");
-    }
-}
-
 /// Stage an app icon set for AssetKit. Sets without image files are dropped
 /// (actool emits nothing for them). A single-size universal 1024 pt icon
 /// (Xcode 14+) is expanded into the sizes actool derives from it: iPhone
 /// 60 pt @2x/@3x, iPad 76 pt @2x and 83.5 pt @2x, and the 1024 marketing icon.
 fn stage_app_icon(src: &Path, dst: &Path, warnings: &mut Vec<String>) -> Result<bool, ApiError> {
     let text = fsutil::read_text(&src.join("Contents.json"))?;
-    let j = sabled::json::Json::parse(&text).map_err(|e| ApiError::invalid(format!("{}: {e}", src.display())))?;
-    let images = j.get("images").map(|i| i.as_array().to_vec()).unwrap_or_default();
-    let with_files: Vec<&sabled::json::Json> = images.iter().filter(|i| i.str("filename").is_some()).collect();
+    let j = sabled::json::Json::parse(&text)
+        .map_err(|e| ApiError::invalid(format!("{}: {e}", src.display())))?;
+    let images = j
+        .get("images")
+        .map(|i| i.as_array().to_vec())
+        .unwrap_or_default();
+    let with_files: Vec<&sabled::json::Json> = images
+        .iter()
+        .filter(|i| i.str("filename").is_some())
+        .collect();
     if with_files.is_empty() {
         return Ok(false);
     }
     let single = with_files.iter().find(|i| {
-        i.str("idiom") == Some("universal") && i.str("size") == Some("1024x1024") && i.get("appearances").is_none() && i.str("scale").is_none()
+        i.str("idiom") == Some("universal")
+            && i.str("size") == Some("1024x1024")
+            && i.get("appearances").is_none()
+            && i.str("scale").is_none()
     });
     let Some(single) = single else {
         fsutil::copy_tree(src, dst, &|_| false)?;
@@ -406,7 +426,13 @@ fn stage_app_icon(src: &Path, dst: &Path, warnings: &mut Vec<String>) -> Result<
     };
     fsutil::mkdirs(dst)?;
     let mut entries = Vec::new();
-    for (idiom, points, scale) in [("iphone", 60.0, 2), ("iphone", 60.0, 3), ("ipad", 76.0, 2), ("ipad", 83.5, 2), ("ios-marketing", 1024.0, 1)] {
+    for (idiom, points, scale) in [
+        ("iphone", 60.0, 2),
+        ("iphone", 60.0, 3),
+        ("ipad", 76.0, 2),
+        ("ipad", 83.5, 2),
+        ("ios-marketing", 1024.0, 1),
+    ] {
         let px = (points * scale as f64).round() as usize;
         let name = format!("icon-{idiom}-{points}@{scale}x.png");
         let bytes = if px == img.width && px == img.height {
@@ -415,14 +441,33 @@ fn stage_app_icon(src: &Path, dst: &Path, warnings: &mut Vec<String>) -> Result<
             crate::png::encode(&crate::png::resize(&img, px, px))
         };
         fsutil::write(&dst.join(&name), bytes)?;
-        let size = if points.fract() == 0.0 { format!("{0}x{0}", points as i64) } else { format!("{0}x{0}", points) };
+        let size = if points.fract() == 0.0 {
+            format!("{0}x{0}", points as i64)
+        } else {
+            format!("{0}x{0}", points)
+        };
         entries.push(format!(
             "{{\"filename\":\"{name}\",\"idiom\":\"{idiom}\",\"scale\":\"{scale}x\",\"size\":\"{size}\"}}"
         ));
     }
     fsutil::write(
         &dst.join("Contents.json"),
-        format!("{{\"images\":[{}],\"info\":{{\"author\":\"xcode\",\"version\":1}}}}", entries.join(",")),
+        format!(
+            "{{\"images\":[{}],\"info\":{{\"author\":\"xcode\",\"version\":1}}}}",
+            entries.join(",")
+        ),
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn symbol_names() {
+        use super::symbol_name;
+        assert_eq!(symbol_name("AccentColor", "Color"), "accent");
+        assert_eq!(symbol_name("brand-primary", "Color"), "brandPrimary");
+        assert_eq!(symbol_name("HeroImage", "Image"), "hero");
+        assert_eq!(symbol_name("3dLogo", "Image"), "_3dLogo");
+    }
 }

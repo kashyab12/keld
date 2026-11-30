@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 fn unit_value(j: &Json) -> Option<String> {
-    j.get("stringUnit").and_then(|u| u.str("value")).map(str::to_string)
+    j.get("stringUnit")
+        .and_then(|u| u.str("value"))
+        .map(str::to_string)
 }
 
 fn escape_strings(s: &str) -> String {
@@ -68,7 +70,14 @@ fn variation_dict(v: &Json, kind: &str) -> Option<Plist> {
     }
     d.insert(
         "NSStringFormatSpecTypeKey",
-        Plist::Str(if kind == "plural" { "NSStringPluralRuleType" } else { "NSStringDeviceSpecificRuleType" }.into()),
+        Plist::Str(
+            if kind == "plural" {
+                "NSStringPluralRuleType"
+            } else {
+                "NSStringDeviceSpecificRuleType"
+            }
+            .into(),
+        ),
     );
     if kind == "plural" {
         d.insert("NSStringFormatValueTypeKey", Plist::Str(spec));
@@ -77,11 +86,19 @@ fn variation_dict(v: &Json, kind: &str) -> Option<Plist> {
 }
 
 /// Compile one catalog into `bundle`; returns how many files were written.
-pub fn compile_catalog(src: &Path, bundle: &Path, development_region: &str) -> Result<usize, ApiError> {
+pub fn compile_catalog(
+    src: &Path,
+    bundle: &Path,
+    development_region: &str,
+) -> Result<usize, ApiError> {
     let text = fsutil::read_text(src)?;
-    let cat = Json::parse(&text).map_err(|e| ApiError::invalid(format!("{}: {e}", src.display())))?;
+    let cat =
+        Json::parse(&text).map_err(|e| ApiError::invalid(format!("{}: {e}", src.display())))?;
     let table = fsutil::stem(src);
-    let source = cat.str("sourceLanguage").unwrap_or(development_region).to_string();
+    let source = cat
+        .str("sourceLanguage")
+        .unwrap_or(development_region)
+        .to_string();
     let mut strings: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut dicts: BTreeMap<String, BTreeMap<String, Plist>> = BTreeMap::new();
     let Some(Json::Obj(entries)) = cat.get("strings") else {
@@ -89,7 +106,10 @@ pub fn compile_catalog(src: &Path, bundle: &Path, development_region: &str) -> R
     };
     for (key, entry) in entries {
         if entry.bool("shouldTranslate") == Some(false) && entry.get("localizations").is_none() {
-            strings.entry(source.clone()).or_default().insert(key.clone(), key.clone());
+            strings
+                .entry(source.clone())
+                .or_default()
+                .insert(key.clone(), key.clone());
             continue;
         }
         let locs = match entry.get("localizations") {
@@ -97,19 +117,29 @@ pub fn compile_catalog(src: &Path, bundle: &Path, development_region: &str) -> R
             _ => BTreeMap::new(),
         };
         if !locs.contains_key(&source) {
-            strings.entry(source.clone()).or_default().insert(key.clone(), key.clone());
+            strings
+                .entry(source.clone())
+                .or_default()
+                .insert(key.clone(), key.clone());
         }
         for (lang, loc) in &locs {
-            if let Some(v) = unit_value(loc) {
-                if loc.get("substitutions").is_none() {
-                    strings.entry(lang.clone()).or_default().insert(key.clone(), v);
-                    continue;
-                }
+            if let Some(v) = unit_value(loc)
+                && loc.get("substitutions").is_none()
+            {
+                strings
+                    .entry(lang.clone())
+                    .or_default()
+                    .insert(key.clone(), v);
+                continue;
             }
             // Variations or substitutions: a .stringsdict entry.
             let mut d = Plist::dict();
             if let Some(vars) = loc.get("variations") {
-                let kind = if vars.get("plural").is_some() { "plural" } else { "device" };
+                let kind = if vars.get("plural").is_some() {
+                    "plural"
+                } else {
+                    "device"
+                };
                 if let Some(vd) = variation_dict(vars, kind) {
                     d.insert("NSStringLocalizedFormatKey", Plist::Str("%#@value@".into()));
                     d.insert("value", vd);
@@ -119,18 +149,21 @@ pub fn compile_catalog(src: &Path, bundle: &Path, development_region: &str) -> R
             }
             if let Some(Json::Obj(subs)) = loc.get("substitutions") {
                 for (name, sub) in subs {
-                    if let Some(vars) = sub.get("variations") {
-                        if let Some(mut vd) = variation_dict(vars, "plural") {
-                            if let Some(spec) = sub.str("formatSpecifier") {
-                                vd.insert("NSStringFormatValueTypeKey", Plist::Str(spec.into()));
-                            }
-                            d.insert(name, vd);
+                    if let Some(vars) = sub.get("variations")
+                        && let Some(mut vd) = variation_dict(vars, "plural")
+                    {
+                        if let Some(spec) = sub.str("formatSpecifier") {
+                            vd.insert("NSStringFormatValueTypeKey", Plist::Str(spec.into()));
                         }
+                        d.insert(name, vd);
                     }
                 }
             }
             if d.contains("NSStringLocalizedFormatKey") {
-                dicts.entry(lang.clone()).or_default().insert(key.clone(), d);
+                dicts
+                    .entry(lang.clone())
+                    .or_default()
+                    .insert(key.clone(), d);
             }
         }
     }
@@ -138,14 +171,21 @@ pub fn compile_catalog(src: &Path, bundle: &Path, development_region: &str) -> R
     for (lang, map) in &strings {
         let mut s = String::new();
         for (k, v) in map {
-            s.push_str(&format!("\"{}\" = \"{}\";\n", escape_strings(k), escape_strings(v)));
+            s.push_str(&format!(
+                "\"{}\" = \"{}\";\n",
+                escape_strings(k),
+                escape_strings(v)
+            ));
         }
         fsutil::write_if_changed(&bundle.join(format!("{lang}.lproj/{table}.strings")), s)?;
         written += 1;
     }
     for (lang, map) in &dicts {
         let p = Plist::Dict(map.clone());
-        fsutil::write_if_changed(&bundle.join(format!("{lang}.lproj/{table}.stringsdict")), p.to_xml())?;
+        fsutil::write_if_changed(
+            &bundle.join(format!("{lang}.lproj/{table}.stringsdict")),
+            p.to_xml(),
+        )?;
         written += 1;
     }
     Ok(written)

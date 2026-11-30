@@ -38,6 +38,8 @@ pub struct Target {
 #[derive(Clone, Debug)]
 pub struct PackageProduct {
     pub product: String,
+    /// A build tool plugin (`plugin:` products), not linked.
+    pub plugin: bool,
     /// The XCRemoteSwiftPackageReference / XCLocalSwiftPackageReference id, if any.
     pub package: Option<String>,
 }
@@ -98,8 +100,13 @@ pub enum Phase {
 }
 
 fn strs(v: Option<&Json>) -> Vec<String> {
-    v.map(|a| a.as_array().iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-        .unwrap_or_default()
+    v.map(|a| {
+        a.as_array()
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 impl Project {
@@ -111,10 +118,16 @@ impl Project {
                 path.display()
             ))
         })?;
-        let v = pbx::parse(&text).map_err(|e| ApiError::invalid(format!("{}: {e}", pbxproj.display())))?;
+        let v = pbx::parse(&text)
+            .map_err(|e| ApiError::invalid(format!("{}: {e}", pbxproj.display())))?;
         let objects = match v.get("objects") {
             Some(Json::Obj(m)) => m.clone(),
-            _ => return Err(ApiError::invalid(format!("{}: no objects", pbxproj.display()))),
+            _ => {
+                return Err(ApiError::invalid(format!(
+                    "{}: no objects",
+                    pbxproj.display()
+                )));
+            }
         };
         let root = v.str("rootObject").unwrap_or("").to_string();
         let mut parents = BTreeMap::new();
@@ -168,15 +181,21 @@ impl Project {
                     return Some(t.to_string());
                 }
                 let proxy = self.obj(dep.str("targetProxy")?)?;
-                Some(format!("proxy:{}:{}", proxy.str("containerPortal").unwrap_or(""), proxy.str("remoteGlobalIDString")?))
+                Some(format!(
+                    "proxy:{}:{}",
+                    proxy.str("containerPortal").unwrap_or(""),
+                    proxy.str("remoteGlobalIDString")?
+                ))
             })
             .collect();
         let package_products = strs(o.get("packageProductDependencies"))
             .iter()
             .filter_map(|p| {
                 let pd = self.obj(p)?;
+                let raw = pd.str("productName")?;
                 Some(PackageProduct {
-                    product: pd.str("productName")?.trim_start_matches("plugin:").to_string(),
+                    plugin: raw.starts_with("plugin:"),
+                    product: raw.trim_start_matches("plugin:").to_string(),
                     package: pd.str("package").map(str::to_string),
                 })
             })
@@ -230,7 +249,8 @@ impl Project {
             .find(|c| self.obj(c).and_then(|o| o.str("name")) == Some(config))
             .or_else(|| {
                 let def = l.str("defaultConfigurationName").unwrap_or("");
-                cfgs.iter().find(|c| self.obj(c).and_then(|o| o.str("name")) == Some(def))
+                cfgs.iter()
+                    .find(|c| self.obj(c).and_then(|o| o.str("name")) == Some(def))
             });
         let Some(chosen) = chosen else {
             return Ok((None, Level::new()));
@@ -262,19 +282,22 @@ impl Project {
         } else if let (Some(anchor), Some(rel)) = (
             c.str("baseConfigurationReferenceAnchor"),
             c.str("baseConfigurationReferenceRelativePath"),
-        ) {
-            if let Some(dir) = self.file_path(anchor) {
-                let mut l = Level::new();
-                settings::read_xcconfig(&dir.join(rel), &mut l, 0)?;
-                xc = Some(l);
-            }
+        ) && let Some(dir) = self.file_path(anchor)
+        {
+            let mut l = Level::new();
+            settings::read_xcconfig(&dir.join(rel), &mut l, 0)?;
+            xc = Some(l);
         }
         Ok((xc, level))
     }
 
     /// Levels contributed by the project and the target, lowest first.
     pub fn levels(&self, target: &Target, config: &str) -> Result<Vec<Level>, ApiError> {
-        let list = self.root_obj().str("buildConfigurationList").unwrap_or("").to_string();
+        let list = self
+            .root_obj()
+            .str("buildConfigurationList")
+            .unwrap_or("")
+            .to_string();
         let (pxc, p) = self.config_levels(&list, config)?;
         let (txc, t) = self.config_levels(&target.config_list, config)?;
         let mut out = Vec::new();
@@ -316,7 +339,9 @@ impl Project {
     }
 
     pub fn source_tree(&self, id: &str) -> &str {
-        self.obj(id).and_then(|o| o.str("sourceTree")).unwrap_or("<group>")
+        self.obj(id)
+            .and_then(|o| o.str("sourceTree"))
+            .unwrap_or("<group>")
     }
 
     pub fn packages(&self) -> Vec<PackageRef> {
@@ -347,7 +372,10 @@ impl Project {
     pub fn group_packages(&self) -> Vec<PathBuf> {
         self.objects
             .iter()
-            .filter(|(_, o)| o.str("lastKnownFileType") == Some("wrapper") || o.str("lastKnownFileType") == Some("folder"))
+            .filter(|(_, o)| {
+                o.str("lastKnownFileType") == Some("wrapper")
+                    || o.str("lastKnownFileType") == Some("folder")
+            })
             .filter_map(|(id, _)| self.file_path(id))
             .filter(|p| p.join("Package.swift").is_file())
             .collect()
@@ -408,7 +436,7 @@ impl Project {
                     let path = self.file_path(c)?;
                     let region = path
                         .parent()
-                        .map(|p| fsutil::file_name(p))
+                        .map(fsutil::file_name)
                         .and_then(|n| n.strip_suffix(".lproj").map(str::to_string))
                         .or_else(|| child.str("name").map(str::to_string));
                     Some(item(
@@ -432,11 +460,13 @@ impl Project {
                     .unwrap_or("")
                     .to_string();
                 let tree = self.source_tree(fr).to_string();
-                let path = if tree == "SDKROOT" || tree == "DEVELOPER_DIR" || tree == "BUILT_PRODUCTS_DIR" {
-                    PathBuf::from(o.str("path").unwrap_or(""))
-                } else {
-                    path
-                };
+                let path =
+                    if tree == "SDKROOT" || tree == "DEVELOPER_DIR" || tree == "BUILT_PRODUCTS_DIR"
+                    {
+                        PathBuf::from(o.str("path").unwrap_or(""))
+                    } else {
+                        path
+                    };
                 vec![item(path, None, &ty, &tree)]
             }
         }
@@ -457,7 +487,10 @@ impl Project {
                 "PBXHeadersBuildPhase" => Phase::Headers(files),
                 "PBXCopyFilesBuildPhase" => Phase::CopyFiles {
                     name: o.str("name").unwrap_or("Copy Files").to_string(),
-                    dst_subfolder: o.str("dstSubfolderSpec").and_then(|s| s.parse().ok()).unwrap_or(0),
+                    dst_subfolder: o
+                        .str("dstSubfolderSpec")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0),
                     dst_path: o.str("dstPath").unwrap_or("").to_string(),
                     files,
                 },
@@ -483,7 +516,9 @@ impl Project {
         let all_targets: Vec<Target> = self.targets();
         for gid in &target.sync_groups {
             let Some(g) = self.obj(gid) else { continue };
-            let Some(root) = self.file_path(gid) else { continue };
+            let Some(root) = self.file_path(gid) else {
+                continue;
+            };
             // Exceptions: membership inverted for the named target.
             let mut excluded: BTreeSet<String> = BTreeSet::new();
             for ex in strs(g.get("exceptions")) {
@@ -502,17 +537,23 @@ impl Project {
                 }
             }
             let _ = &all_targets;
-            if g.str("isa") == Some("PBXFileSystemSynchronizedRootGroup") || g.str("isa") == Some("PBXFileSystemSynchronizedGroup") {
+            if g.str("isa") == Some("PBXFileSystemSynchronizedRootGroup")
+                || g.str("isa") == Some("PBXFileSystemSynchronizedGroup")
+            {
                 collect_sync(&root, &root, &excluded, info_plist, &mut out);
             }
         }
         // Files from other groups that list this target in an exception set
         // (membership added from a group owned by a different target).
         for (gid, g) in &self.objects {
-            if !matches!(g.str("isa"), Some("PBXFileSystemSynchronizedRootGroup")) || target.sync_groups.contains(gid) {
+            if !matches!(g.str("isa"), Some("PBXFileSystemSynchronizedRootGroup"))
+                || target.sync_groups.contains(gid)
+            {
                 continue;
             }
-            let Some(root) = self.file_path(gid) else { continue };
+            let Some(root) = self.file_path(gid) else {
+                continue;
+            };
             for ex in strs(g.get("exceptions")) {
                 let Some(e) = self.obj(&ex) else { continue };
                 if e.str("isa") == Some("PBXFileSystemSynchronizedBuildFileExceptionSet")
@@ -546,13 +587,40 @@ pub struct SyncFiles {
 
 /// Directory types Xcode treats as one file, never descending into them.
 pub const BUNDLE_DIRS: &[&str] = &[
-    "xcassets", "xcdatamodeld", "xcdatamodel", "bundle", "framework", "xcframework", "app", "appex",
-    "scnassets", "rcproject", "realitycomposerpro", "mlpackage", "mlmodelc", "docc", "xcstickers",
-    "storyboardc", "nib", "playground", "spriteatlas", "xcmappingmodel", "icon", "swiftpm",
+    "xcassets",
+    "xcdatamodeld",
+    "xcdatamodel",
+    "bundle",
+    "framework",
+    "xcframework",
+    "app",
+    "appex",
+    "scnassets",
+    "rcproject",
+    "realitycomposerpro",
+    "mlpackage",
+    "mlmodelc",
+    "docc",
+    "xcstickers",
+    "storyboardc",
+    "nib",
+    "playground",
+    "spriteatlas",
+    "xcmappingmodel",
+    "icon",
+    "swiftpm",
 ];
 
-fn collect_sync(root: &Path, dir: &Path, excluded: &BTreeSet<String>, info_plist: Option<&Path>, out: &mut SyncFiles) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+fn collect_sync(
+    root: &Path,
+    dir: &Path,
+    excluded: &BTreeSet<String>,
+    info_plist: Option<&Path>,
+    out: &mut SyncFiles,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
@@ -560,7 +628,11 @@ fn collect_sync(root: &Path, dir: &Path, excluded: &BTreeSet<String>, info_plist
         if name.starts_with('.') {
             continue;
         }
-        let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().into_owned();
+        let rel = p
+            .strip_prefix(root)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .into_owned();
         if excluded.contains(&rel) {
             continue;
         }
@@ -601,7 +673,8 @@ fn classify(p: &Path, rel: &str, info_plist: Option<&Path>, out: &mut SyncFiles)
         }
         "h" | "hpp" | "hh" | "pch" => out.headers.push(p.to_path_buf()),
         "framework" | "xcframework" | "a" | "dylib" | "tbd" => out.frameworks.push(p.to_path_buf()),
-        "entitlements" | "xcconfig" | "xctestplan" | "docc" | "modulemap" | "xcfilelist" | "swiftpm" => {}
+        "entitlements" | "xcconfig" | "xctestplan" | "docc" | "modulemap" | "xcfilelist"
+        | "swiftpm" => {}
         _ if fsutil::file_name(p) == "Package.swift" => {}
         _ => {
             let _ = rel;
@@ -642,14 +715,20 @@ pub fn schemes_in(container: &Path, base_for_refs: &Path) -> Vec<Scheme> {
         }
     }
     for (dir, shared) in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| fsutil::ext(p) == "xcscheme").collect();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| fsutil::ext(p) == "xcscheme")
+            .collect();
         files.sort();
         for f in files {
-            if let Some(s) = parse_scheme(&f, base_for_refs, shared) {
-                if !out.iter().any(|o: &Scheme| o.name == s.name) {
-                    out.push(s);
-                }
+            if let Some(s) = parse_scheme(&f, base_for_refs, shared)
+                && !out.iter().any(|o: &Scheme| o.name == s.name)
+            {
+                out.push(s);
             }
         }
     }
@@ -657,7 +736,11 @@ pub fn schemes_in(container: &Path, base_for_refs: &Path) -> Vec<Scheme> {
 }
 
 fn buildable(e: &xml::Element, base: &Path) -> Option<(PathBuf, String, String)> {
-    let r = if e.name == "BuildableReference" { e } else { e.child("BuildableReference")? };
+    let r = if e.name == "BuildableReference" {
+        e
+    } else {
+        e.child("BuildableReference")?
+    };
     let container = r.attr("ReferencedContainer")?.strip_prefix("container:")?;
     Some((
         fsutil::normalize(&base.join(container)),
@@ -669,7 +752,10 @@ fn buildable(e: &xml::Element, base: &Path) -> Option<(PathBuf, String, String)>
 fn parse_scheme(path: &Path, base: &Path, shared: bool) -> Option<Scheme> {
     let doc = xml::parse(&std::fs::read_to_string(path).ok()?).ok()?;
     let mut build = Vec::new();
-    if let Some(entries) = doc.child("BuildAction").and_then(|b| b.child("BuildActionEntries")) {
+    if let Some(entries) = doc
+        .child("BuildAction")
+        .and_then(|b| b.child("BuildActionEntries"))
+    {
         for e in entries.children_named("BuildActionEntry") {
             if e.attr("buildForRunning") == Some("NO") {
                 continue;
@@ -690,7 +776,8 @@ fn parse_scheme(path: &Path, base: &Path, shared: bool) -> Option<Scheme> {
         path: path.to_path_buf(),
         build,
         launch,
-        launch_configuration: launch_action.and_then(|l| l.attr("buildConfiguration").map(str::to_string)),
+        launch_configuration: launch_action
+            .and_then(|l| l.attr("buildConfiguration").map(str::to_string)),
         shared,
     })
 }
@@ -699,7 +786,8 @@ fn parse_scheme(path: &Path, base: &Path, shared: bool) -> Option<Scheme> {
 /// through groups), in file order.
 pub fn workspace_projects(ws: &Path) -> Result<Vec<PathBuf>, ApiError> {
     let file = ws.join("contents.xcworkspacedata");
-    let doc = xml::parse(&fsutil::read_text(&file)?).map_err(|e| ApiError::invalid(format!("{}: {e}", file.display())))?;
+    let doc = xml::parse(&fsutil::read_text(&file)?)
+        .map_err(|e| ApiError::invalid(format!("{}: {e}", file.display())))?;
     let base = ws.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut out = Vec::new();
     fn visit(e: &xml::Element, dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
@@ -717,10 +805,10 @@ pub fn workspace_projects(ws: &Path) -> Result<Vec<PathBuf>, ApiError> {
             };
             match c.name.as_str() {
                 "FileRef" => {
-                    if let Some(p) = resolve(loc) {
-                        if fsutil::ext(&p) == "xcodeproj" {
-                            out.push(fsutil::normalize(&p));
-                        }
+                    if let Some(p) = resolve(loc)
+                        && fsutil::ext(&p) == "xcodeproj"
+                    {
+                        out.push(fsutil::normalize(&p));
                     }
                 }
                 "Group" => {

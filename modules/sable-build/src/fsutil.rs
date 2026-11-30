@@ -218,11 +218,13 @@ impl Tool {
         if verbose {
             eprintln!("  $ {}", self.describe());
         }
-        let out = self
-            .cmd
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| ApiError::internal(format!("{}: cannot run {:?}: {e}", self.label, self.cmd.get_program())))?;
+        let out = self.cmd.stdin(Stdio::null()).output().map_err(|e| {
+            ApiError::internal(format!(
+                "{}: cannot run {:?}: {e}",
+                self.label,
+                self.cmd.get_program()
+            ))
+        })?;
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         if !out.status.success() {
@@ -236,7 +238,12 @@ impl Tool {
             return Err(ApiError::new(
                 422,
                 "build_failed",
-                format!("{} failed ({}):\n{}", self.label, out.status, tail(&text, 200)),
+                format!(
+                    "{} failed ({}):\n{}",
+                    self.label,
+                    out.status,
+                    tail(&text, 200)
+                ),
             ));
         }
         if verbose && !stderr.trim().is_empty() {

@@ -25,7 +25,11 @@ struct P<'a> {
 
 impl P<'_> {
     fn err(&self, what: &str) -> String {
-        let line = self.s[..self.i.min(self.s.len())].iter().filter(|&&c| c == b'\n').count() + 1;
+        let line = self.s[..self.i.min(self.s.len())]
+            .iter()
+            .filter(|&&c| c == b'\n')
+            .count()
+            + 1;
         format!("line {line}: {what}")
     }
     fn ws(&mut self) -> Result<(), String> {
@@ -141,9 +145,12 @@ impl P<'_> {
                         b'f' => out.push(12),
                         b'v' => out.push(11),
                         b'U' | b'u' => {
-                            let hex = std::str::from_utf8(&self.s[self.i..(self.i + 4).min(self.s.len())])
-                                .unwrap_or("");
-                            let cp = u32::from_str_radix(hex, 16).map_err(|_| self.err("bad \\U escape"))?;
+                            let hex = std::str::from_utf8(
+                                &self.s[self.i..(self.i + 4).min(self.s.len())],
+                            )
+                            .unwrap_or("");
+                            let cp = u32::from_str_radix(hex, 16)
+                                .map_err(|_| self.err("bad \\U escape"))?;
                             self.i += 4;
                             let ch = char::from_u32(cp).unwrap_or('\u{fffd}');
                             let mut buf = [0u8; 4];

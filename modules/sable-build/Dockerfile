@@ -31,14 +31,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget gnupg ca-c
     wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor > /usr/share/keyrings/llvm.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-21 main" \
         > /etc/apt/sources.list.d/llvm.list && \
-    apt-get update && apt-get install -y --no-install-recommends lld-21 && \
+    apt-get update && apt-get install -y --no-install-recommends lld-21 llvm-21 && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=tools /OpenAppleMacrosServer /opt/sable/libexec/OpenAppleMacrosServer
 COPY --from=tools /sable-actool /opt/sable/libexec/sable-actool
 COPY --from=tools /macro-modules /opt/sable/libexec/macro-modules
 RUN mkdir -p /opt/sable/lib/plugins && \
     for m in $(cat /opt/sable/libexec/macro-modules); do : > /opt/sable/lib/plugins/lib$m.so; done && \
-    ln -s /usr/lib/llvm-21/bin/ld64.lld /opt/sable/libexec/ld64.lld
+    ln -s /usr/lib/llvm-21/bin/ld64.lld /opt/sable/libexec/ld64.lld && \
+    mkdir -p /opt/sable/libexec/darwin-bin && \
+    ln -s /usr/lib/llvm-21/bin/llvm-libtool-darwin /opt/sable/libexec/darwin-bin/libtool && \
+    ln -s /usr/lib/llvm-21/bin/llvm-lipo /opt/sable/libexec/darwin-bin/lipo && \
+    ln -s /usr/lib/llvm-21/bin/ld64.lld /opt/sable/libexec/darwin-bin/ld64.lld
 COPY --from=rust /sable /opt/sable/bin/sable
 ENV PATH=/opt/sable/bin:$PATH SABLE_BUILD_TOOLS=/opt/sable
 WORKDIR /work

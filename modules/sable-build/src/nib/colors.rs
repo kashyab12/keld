@@ -82,12 +82,20 @@ enum Comp {
 fn srgb_to_linear(v: f64) -> f64 {
     let s = v.signum();
     let v = v.abs();
-    s * if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    s * if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
 }
 fn linear_to_srgb(v: f64) -> f64 {
     let s = v.signum();
     let v = v.abs();
-    s * if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+    s * if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 fn mat(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
@@ -105,8 +113,15 @@ fn p3_to_srgb(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
         [-0.0420569, 1.0420571, 0.0],
         [-0.0196376, -0.0786361, 1.0982735],
     ];
-    let l = mat(&P3_TO_SRGB, [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b)]);
-    (linear_to_srgb(l[0]), linear_to_srgb(l[1]), linear_to_srgb(l[2]))
+    let l = mat(
+        &P3_TO_SRGB,
+        [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b)],
+    );
+    (
+        linear_to_srgb(l[0]),
+        linear_to_srgb(l[1]),
+        linear_to_srgb(l[2]),
+    )
 }
 
 /// Generic RGB (gamma 1.8, Apple RGB primaries, D65 adapted) to sRGB.
@@ -118,13 +133,20 @@ fn generic_rgb_to_srgb(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     ];
     let lin = |v: f64| v.signum() * v.abs().powf(1.8);
     let l = mat(&APPLE_TO_SRGB, [lin(r), lin(g), lin(b)]);
-    (linear_to_srgb(l[0]), linear_to_srgb(l[1]), linear_to_srgb(l[2]))
+    (
+        linear_to_srgb(l[0]),
+        linear_to_srgb(l[1]),
+        linear_to_srgb(l[2]),
+    )
 }
 
 fn components(c: &Element) -> Comp {
     let g = |k: &str| c.attr(k).and_then(|v| v.parse::<f64>().ok());
     let alpha = g("alpha").unwrap_or(1.0);
-    let space = c.attr("customColorSpace").or(c.attr("colorSpace")).unwrap_or("sRGB");
+    let space = c
+        .attr("customColorSpace")
+        .or(c.attr("colorSpace"))
+        .unwrap_or("sRGB");
     if let Some(w) = g("white") {
         let w = match space {
             "calibratedWhite" | "genericGrayColorSpace" => w.powf(1.8 / 2.2),
@@ -133,7 +155,11 @@ fn components(c: &Element) -> Comp {
         };
         return Comp::White(w, alpha);
     }
-    let (r, gg, b) = (g("red").unwrap_or(0.0), g("green").unwrap_or(0.0), g("blue").unwrap_or(0.0));
+    let (r, gg, b) = (
+        g("red").unwrap_or(0.0),
+        g("green").unwrap_or(0.0),
+        g("blue").unwrap_or(0.0),
+    );
     let (r, gg, b) = match space {
         "displayP3" => p3_to_srgb(r, gg, b),
         "calibratedRGB" => generic_rgb_to_srgb(r, gg, b),
@@ -168,19 +194,22 @@ pub fn encode(
         return Ok(system(nib, name, None));
     }
     let comp = components(c);
-    let space = c.attr("customColorSpace").or(c.attr("colorSpace")).unwrap_or("");
+    let space = c
+        .attr("customColorSpace")
+        .or(c.attr("colorSpace"))
+        .unwrap_or("");
     let a = &mut nib.a;
-    if let Comp::White(w, al) = comp {
-        if space == "genericGamma22GrayColorSpace" {
-            let name = match (w, al) {
-                (w, al) if w == 1.0 && al == 1.0 => Some("whiteColor"),
-                (w, al) if w == 0.0 && al == 0.0 => Some("clearColor"),
-                (w, al) if w == 0.0 && al == 1.0 => Some("blackColor"),
-                _ => None,
-            };
-            if let Some(n) = name {
-                return Ok(system_white(a, n, w, al));
-            }
+    if let Comp::White(w, al) = comp
+        && space == "genericGamma22GrayColorSpace"
+    {
+        let name = match (w, al) {
+            (w, al) if w == 1.0 && al == 1.0 => Some("whiteColor"),
+            (w, al) if w == 0.0 && al == 0.0 => Some("clearColor"),
+            (w, al) if w == 0.0 && al == 1.0 => Some("blackColor"),
+            _ => None,
+        };
+        if let Some(n) = name {
+            return Ok(system_white(a, n, w, al));
         }
     }
     let id = a.add("UIColor");
@@ -196,10 +225,16 @@ mod tests {
     #[test]
     fn conversions_match_interface_builder() {
         let (r, g, b) = super::p3_to_srgb(1.0, 0.0, 0.0);
-        assert!((r - 1.093).abs() < 0.002 && (g + 0.227).abs() < 0.003 && (b + 0.150).abs() < 0.003, "{r} {g} {b}");
+        assert!(
+            (r - 1.093).abs() < 0.002 && (g + 0.227).abs() < 0.003 && (b + 0.150).abs() < 0.003,
+            "{r} {g} {b}"
+        );
         assert!((0.33f64.powf(1.8 / 2.2) - 0.404).abs() < 0.001);
         let (r, g, b) = super::generic_rgb_to_srgb(0.1, 0.2, 0.3);
-        assert!((r - 0.128).abs() < 0.01 && (g - 0.263).abs() < 0.01 && (b - 0.373).abs() < 0.01, "{r} {g} {b}");
+        assert!(
+            (r - 0.128).abs() < 0.01 && (g - 0.263).abs() < 0.01 && (b - 0.373).abs() < 0.01,
+            "{r} {g} {b}"
+        );
         assert_eq!(super::fmt3(0.5333), "0.533");
         assert_eq!(super::fmt3(1.0), "1");
     }

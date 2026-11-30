@@ -13,7 +13,10 @@ pub struct Element {
 
 impl Element {
     pub fn attr(&self, k: &str) -> Option<&str> {
-        self.attrs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
+        self.attrs
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
     }
     pub fn child(&self, name: &str) -> Option<&Element> {
         self.children.iter().find(|c| c.name == name)
@@ -56,7 +59,11 @@ struct P<'a> {
 
 impl P<'_> {
     fn err(&self, m: &str) -> String {
-        let line = self.s[..self.i.min(self.s.len())].iter().filter(|&&c| c == b'\n').count() + 1;
+        let line = self.s[..self.i.min(self.s.len())]
+            .iter()
+            .filter(|&&c| c == b'\n')
+            .count()
+            + 1;
         format!("XML line {line}: {m}")
     }
     fn starts(&self, t: &str) -> bool {
@@ -161,7 +168,8 @@ impl P<'_> {
                 self.i += 9;
                 let start = self.i;
                 self.skip_until("]]>")?;
-                e.text.push_str(&String::from_utf8_lossy(&self.s[start..self.i - 3]));
+                e.text
+                    .push_str(&String::from_utf8_lossy(&self.s[start..self.i - 3]));
             } else if self.starts("<?") {
                 self.skip_until("?>")?;
             } else if self.starts("<") {
@@ -172,7 +180,8 @@ impl P<'_> {
                 while self.i < self.s.len() && self.s[self.i] != b'<' {
                     self.i += 1;
                 }
-                e.text.push_str(&unescape(&String::from_utf8_lossy(&self.s[start..self.i])));
+                e.text
+                    .push_str(&unescape(&String::from_utf8_lossy(&self.s[start..self.i])));
             }
         }
     }
@@ -199,7 +208,9 @@ pub fn unescape(s: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                u32::from_str_radix(&ent[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
             }
             _ if ent.starts_with('#') => ent[1..].parse().ok().and_then(char::from_u32),
             _ => None,

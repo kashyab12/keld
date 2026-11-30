@@ -44,9 +44,9 @@ pub struct Sdk {
 impl Sdk {
     pub fn from_record(dir: &Path, r: &Json) -> Result<Sdk, ApiError> {
         let at = |key: &str| -> Result<PathBuf, ApiError> {
-            let p = r
-                .str(key)
-                .ok_or_else(|| ApiError::internal(format!("{}: sdk.json lacks {key}", dir.display())))?;
+            let p = r.str(key).ok_or_else(|| {
+                ApiError::internal(format!("{}: sdk.json lacks {key}", dir.display()))
+            })?;
             let p = PathBuf::from(p);
             Ok(if p.is_absolute() { p } else { dir.join(p) })
         };
@@ -123,14 +123,26 @@ pub fn resolve(paths: &Paths, wanted: Option<&str>) -> Result<Sdk, ApiError> {
     ready.sort_by(|a, b| version_key(&a.version).cmp(&version_key(&b.version)));
     match (wanted, ready.len()) {
         (_, 0) => Err(ApiError::not_found(match wanted {
-            Some(w) if problems.is_empty() => format!("no imported SDK matches {w} (see `sable sdk ls`)"),
+            Some(w) if problems.is_empty() => {
+                format!("no imported SDK matches {w} (see `sable sdk ls`)")
+            }
             _ => problems.join("; "),
         })),
-        (Some(w), n) if n > 1 && !ready.iter().any(|s| s.id == w) => Err(ApiError::invalid(format!(
-            "--sdk {w} matches {}",
-            ready.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", ")
-        ))),
-        (Some(w), _) => Ok(ready.iter().find(|s| s.id == w).cloned().unwrap_or_else(|| ready.pop().unwrap())),
+        (Some(w), n) if n > 1 && !ready.iter().any(|s| s.id == w) => {
+            Err(ApiError::invalid(format!(
+                "--sdk {w} matches {}",
+                ready
+                    .iter()
+                    .map(|s| s.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )))
+        }
+        (Some(w), _) => Ok(ready
+            .iter()
+            .find(|s| s.id == w)
+            .cloned()
+            .unwrap_or_else(|| ready.pop().unwrap())),
         (None, _) => Ok(ready.pop().unwrap()),
     }
 }
@@ -165,9 +177,13 @@ fn find_source(xcode: &Path) -> Result<Source, ApiError> {
     let sdk = std::fs::canonicalize(sdks.join("iPhoneSimulator.sdk"))
         .ok()
         .or_else(|| {
-            std::fs::read_dir(&sdks).ok()?.flatten().map(|e| e.path()).find(|p| {
-                fsutil::file_name(p).starts_with("iPhoneSimulator") && fsutil::ext(p) == "sdk"
-            })
+            std::fs::read_dir(&sdks)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    fsutil::file_name(p).starts_with("iPhoneSimulator") && fsutil::ext(p) == "sdk"
+                })
         })
         .ok_or_else(|| {
             ApiError::invalid(format!(
@@ -248,7 +264,10 @@ pub fn import(paths: &Paths, o: &ImportOptions) -> Result<Json, ApiError> {
     apple::require_license(paths, o.accept_license)?;
     let src_path = fsutil::absolute(&o.path);
     if !src_path.exists() {
-        return Err(ApiError::not_found(format!("{} does not exist", src_path.display())));
+        return Err(ApiError::not_found(format!(
+            "{} does not exist",
+            src_path.display()
+        )));
     }
     let scratch = apple::Scratch::new(paths)?;
     if o.reference && fsutil::ext(&src_path) == "xip" {
@@ -263,10 +282,9 @@ pub fn import(paths: &Paths, o: &ImportOptions) -> Result<Json, ApiError> {
         ))
     })?;
     let s = find_source(&xcode)?;
-    let id = o
-        .id
-        .clone()
-        .unwrap_or_else(|| format!("iphonesimulator-{}-{}", s.version, s.build).to_lowercase());
+    let id =
+        o.id.clone()
+            .unwrap_or_else(|| format!("iphonesimulator-{}-{}", s.version, s.build).to_lowercase());
     if id.is_empty() || id.contains('/') || id.starts_with('.') {
         return Err(ApiError::invalid(format!("bad SDK id {id:?}")));
     }
@@ -292,17 +310,28 @@ pub fn import(paths: &Paths, o: &ImportOptions) -> Result<Json, ApiError> {
         record = record
             .set("mode", "reference")
             .set("sdk_path", s.sdk.display().to_string())
-            .set("swift_resource_dir", s.toolchain_lib.join("swift").display().to_string())
+            .set(
+                "swift_resource_dir",
+                s.toolchain_lib.join("swift").display().to_string(),
+            )
             .set(
                 "clang_resource_dir",
-                s.toolchain_lib.join("clang").join(&s.clang_version).display().to_string(),
+                s.toolchain_lib
+                    .join("clang")
+                    .join(&s.clang_version)
+                    .display()
+                    .to_string(),
             );
     } else {
         bytes += copy_tree(&s.sdk, &partial.join("iPhoneSimulator.sdk"), &|_| false)?;
         let swift = s.toolchain_lib.join("swift");
         for part in ["shims", "apinotes"] {
             if swift.join(part).exists() {
-                bytes += copy_tree(&swift.join(part), &partial.join("usr/lib/swift").join(part), &|_| false)?;
+                bytes += copy_tree(
+                    &swift.join(part),
+                    &partial.join("usr/lib/swift").join(part),
+                    &|_| false,
+                )?;
             }
         }
         bytes += copy_tree(
@@ -319,12 +348,23 @@ pub fn import(paths: &Paths, o: &ImportOptions) -> Result<Json, ApiError> {
         )
         .map_err(fsutil::io(&partial))?;
         let clang = s.toolchain_lib.join("clang").join(&s.clang_version);
-        bytes += copy_tree(&clang.join("include"), &partial.join(&clang_rel).join("include"), &|_| false)?;
+        bytes += copy_tree(
+            &clang.join("include"),
+            &partial.join(&clang_rel).join("include"),
+            &|_| false,
+        )?;
         let darwin = clang.join("lib/darwin");
-        for e in std::fs::read_dir(&darwin).map_err(fsutil::io(&darwin))?.flatten() {
+        for e in std::fs::read_dir(&darwin)
+            .map_err(fsutil::io(&darwin))?
+            .flatten()
+        {
             let name = fsutil::file_name(&e.path());
             if name.contains("iossim") && !name.contains("_dynamic") {
-                bytes += copy_tree(&e.path(), &partial.join(&clang_rel).join("lib/darwin").join(&name), &|_| false)?;
+                bytes += copy_tree(
+                    &e.path(),
+                    &partial.join(&clang_rel).join("lib/darwin").join(&name),
+                    &|_| false,
+                )?;
             }
         }
         record = record
@@ -351,13 +391,17 @@ pub fn import(paths: &Paths, o: &ImportOptions) -> Result<Json, ApiError> {
     std::fs::rename(&partial, &dest).map_err(fsutil::io(&dest))?;
     drop(scratch);
     let sdk = Sdk::from_record(&dest, &record)?;
-    Ok(record.set("path", dest.display().to_string()).set("ready", !sdk.id.is_empty()))
+    Ok(record
+        .set("path", dest.display().to_string())
+        .set("ready", !sdk.id.is_empty()))
 }
 
 pub fn remove(paths: &Paths, id: &str) -> Result<Json, ApiError> {
     let dir = apple::sdks_dir(paths).join(id);
     if id.is_empty() || id.contains('/') || !dir.join(KIND_FILE).is_file() {
-        return Err(ApiError::not_found(format!("no imported SDK {id} (see `sable sdk ls`)")));
+        return Err(ApiError::not_found(format!(
+            "no imported SDK {id} (see `sable sdk ls`)"
+        )));
     }
     fsutil::remove(&dir)?;
     Ok(Json::obj().set("removed", id))
@@ -413,7 +457,9 @@ pub fn cli(raw: &[String]) -> Result<i32, Fail> {
             let l = list(&paths);
             if !json {
                 if l.is_empty() {
-                    println!("no SDKs imported (sable sdk import /path/to/Xcode.app --accept-apple-license)");
+                    println!(
+                        "no SDKs imported (sable sdk import /path/to/Xcode.app --accept-apple-license)"
+                    );
                 }
                 for r in &l {
                     println!(
@@ -423,8 +469,14 @@ pub fn cli(raw: &[String]) -> Result<i32, Fail> {
                         r.str("build").unwrap_or(""),
                         r.str("xcode_version").unwrap_or(""),
                         r.str("mode").unwrap_or(""),
-                        if r.bool("ready") == Some(true) { "ready" } else { "NOT READY" },
-                        r.str("problem").map(|p| format!(": {p}")).unwrap_or_default()
+                        if r.bool("ready") == Some(true) {
+                            "ready"
+                        } else {
+                            "NOT READY"
+                        },
+                        r.str("problem")
+                            .map(|p| format!(": {p}"))
+                            .unwrap_or_default()
                     );
                 }
                 return Ok(0);
@@ -432,7 +484,10 @@ pub fn cli(raw: &[String]) -> Result<i32, Fail> {
             Json::Arr(l)
         }
         "rm" | "remove" => {
-            let id = a.positional.first().ok_or_else(|| Fail::Usage(USAGE.into()))?;
+            let id = a
+                .positional
+                .first()
+                .ok_or_else(|| Fail::Usage(USAGE.into()))?;
             let r = remove(&paths, id)?;
             if !json {
                 println!("removed {id}");

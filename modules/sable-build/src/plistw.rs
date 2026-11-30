@@ -64,7 +64,11 @@ impl Plist {
             Json::Num(n) => Plist::Real(*n),
             Json::Str(s) => Plist::Str(s.clone()),
             Json::Arr(a) => Plist::Arr(a.iter().map(Plist::from_json).collect()),
-            Json::Obj(m) => Plist::Dict(m.iter().map(|(k, v)| (k.clone(), Plist::from_json(v))).collect()),
+            Json::Obj(m) => Plist::Dict(
+                m.iter()
+                    .map(|(k, v)| (k.clone(), Plist::from_json(v)))
+                    .collect(),
+            ),
         }
     }
 
@@ -89,8 +93,12 @@ impl Plist {
             Plist::Str(v) => s.push_str(&format!("{pad}<string>{}</string>\n", escape(v))),
             Plist::Int(v) => s.push_str(&format!("{pad}<integer>{v}</integer>\n")),
             Plist::Real(v) => s.push_str(&format!("{pad}<real>{v}</real>\n")),
-            Plist::Bool(v) => s.push_str(&format!("{pad}<{}/>\n", if *v { "true" } else { "false" })),
-            Plist::Data(d) => s.push_str(&format!("{pad}<data>\n{pad}{}\n{pad}</data>\n", base64(d))),
+            Plist::Bool(v) => {
+                s.push_str(&format!("{pad}<{}/>\n", if *v { "true" } else { "false" }))
+            }
+            Plist::Data(d) => {
+                s.push_str(&format!("{pad}<data>\n{pad}{}\n{pad}</data>\n", base64(d)))
+            }
             Plist::Arr(a) if a.is_empty() => s.push_str(&format!("{pad}<array/>\n")),
             Plist::Arr(a) => {
                 s.push_str(&format!("{pad}<array>\n"));
@@ -145,14 +153,20 @@ impl From<Vec<Plist>> for Plist {
 }
 
 pub fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 pub fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
         for i in 0..4 {
             if i <= chunk.len() {

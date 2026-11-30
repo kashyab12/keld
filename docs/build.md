@@ -1,0 +1,343 @@
+# Building iOS apps on Linux: `sable sdk` and `sable build`
+
+`sable build` turns a real iOS project into a signed iOS Simulator app
+(`arm64-apple-ios-simulator`) on Linux, with no Mac. The same `.app` runs on
+Sable and, unchanged, on Apple's Simulator. It reads SwiftPM packages,
+`.xcodeproj` and `.xcworkspace` projects (schemes, targets, build settings,
+Swift package dependencies, storyboards, xibs, asset catalogs, string
+catalogs) and runs open tools only. Apple's SDK comes from your own Xcode via
+`sable sdk import`.
+
+Code: [`modules/sable-build`](../modules/sable-build). Corpus results:
+[evidence/build/RESULTS.md](../evidence/build/RESULTS.md).
+
+## Quick start
+
+```sh
+# The build image: open-source Swift 6.4, upstream LLVM lld, the macro plugin
+# server, the asset catalog compiler and `sable`. No Apple files inside.
+docker build -f modules/sable-build/Dockerfile -t sable-build .
+
+# Once: import the iPhoneSimulator SDK from your Xcode.app (or an Xcode .xip).
+docker run --rm -v /path/to/Xcode.app:/xcode:ro -v sable-home:/root/.sable sable-build \
+  sable sdk import /xcode --accept-apple-license
+
+# Build any project directory (or .xcworkspace / .xcodeproj / Package.swift).
+docker run --rm -v sable-home:/root/.sable -v "$PWD":/work sable-build \
+  sable build . -o out
+#   built com.example.MyApp (MyApp, Debug arm64) in 41.9s
+#     /work/out/MyApp.app
+```
+
+Then `sable build --run` (or `sable run out/MyApp.app`) installs and launches
+it on a Sable phone; on a Mac, `sable build --simulator` runs it on Apple's
+Simulator instead. Agents use the MCP tools `build` and `build_and_run`.
+
+```text
+sable sdk import XCODE [--accept-apple-license] [--reference] [--id ID]
+sable sdk ls | rm ID
+sable build [PATH] [--scheme S] [--target T] [--configuration Debug|Release] [--sdk ID]
+                   [-o DIR] [--derived-data DIR] [--clean] [-j N] [--skip-scripts] [-v] [--json]
+                   [--list]                      schemes, targets, configurations
+                   [--run [-d DEVICE] [--engine E]]
+                   [--simulator [UDID]]          (macOS) Apple's Simulator
+sable ibtool --compile OUT [--module M] FILE.storyboard|FILE.xib
+```
+
+`--json` prints one document (the `.app` path, bundle id, build time,
+warnings) or a structured error. Exit status: 0 ok, 1 error (the compiler's
+own diagnostics are in the message), 2 usage, 3 not supported.
+
+## `sable sdk import`
+
+Copies only what an open-source toolchain needs from your Xcode into the
+shared Apple asset store (`$SABLE_HOME/apple`, the same store `sable runtime
+import` uses; see [cli.md](cli.md)):
+
+```
+$SABLE_HOME/apple/sdks/iphonesimulator-27.2-24b8118/
+  sdk.json               id, SDK version and build, Xcode version, Swift interface compiler, source, mode
+  NOTICE.txt             where the files came from and the licence notice
+  iPhoneSimulator.sdk/   Platforms/iPhoneSimulator.platform/Developer/SDKs (headers, .tbd stubs, .swiftinterface)
+  usr/lib/swift/         toolchain resources: apinotes, iphonesimulator/ (compatibility libraries;
+                         prebuilt-modules left out), clang -> ../clang/21
+  usr/lib/clang/21/      clang builtin headers and lib/darwin/*iossim* runtime archives
+```
+
+That is 268 MB for Xcode 27.2, imported in about 4 s from a mounted
+Xcode.app. A `.xip` is expanded first (`xip` on macOS, `xar`+`pbzx`+`cpio` on
+Linux). `--reference` records paths into an Xcode.app instead of copying. No
+compiler, linker, actool, ibtool or macro plugin is taken from Xcode.
+
+Licence: the import is gated by `--accept-apple-license` (or
+`SABLE_ACCEPT_APPLE_LICENSE=1`), recorded once for every Apple import. Sable
+ships no Apple files; nothing under `$SABLE_HOME/apple` is committed, baked
+into an image or uploaded. Running Apple's SDK on non-Apple hardware is the
+user's call under their Xcode licence.
+
+## How a build works
+
+1. **Detect** the input: a `.xcworkspace` (one that lists projects), a
+   `.xcodeproj`, a `Package.swift`, or a folder of Swift sources, as
+   `xcodebuild` would pick it.
+2. **Choose** the scheme (`--scheme`, else the only scheme that runs an app,
+   else the scheme named after the only app target; Xcode's per-target
+   autocreated schemes also work) and its configuration (the scheme's launch
+   configuration, else Debug), then the target graph: explicit dependencies
+   plus targets whose products are linked or embedded, in dependency order.
+3. **Settings**: project and target configurations with their `.xcconfig`
+   files, `$(inherited)`, conditional keys (`[sdk=iphonesimulator*]`,
+   `[arch=arm64]`, `[config=…]`), `$(VAR:modifier)` (c99extidentifier,
+   rfc1034identifier, lower, upper, identifier, quote, base, file, dir,
+   default=…), and Xcode's defaults for the settings the build reads.
+4. **Swift packages**: a generated wrapper package depends on every package
+   product the graph uses (remote requirements as written in the project,
+   pinned by the project's `Package.resolved`; local packages by path), and
+   SwiftPM's native build system cross-compiles its closure for the
+   simulator. The app compiles against the resulting modules (search paths,
+   clang module maps and package macro plugins taken from SwiftPM's own
+   compile command) and links the package objects directly, as Xcode does.
+   Resource bundles are copied in, with their asset catalogs, storyboards and
+   string catalogs compiled. Binary `.xcframework`s are linked and, when
+   dynamic, embedded.
+5. **Per target**: run-script phases before sources; generate asset symbols
+   (`GeneratedAssetSymbols.swift`); `swiftc` (batch + incremental with an
+   output file map, or whole-module for Release) with the flags Xcode passes
+   (`-default-isolation=MainActor`, upcoming features, approachable
+   concurrency, compilation conditions, bridging header, `-emit-objc-header`,
+   module emission for frameworks); `clang` for C, Objective-C and C++;
+   link with `ld64.lld` (rpaths, frameworks phase, `OTHER_LDFLAGS`,
+   simulated entitlements in `__TEXT,__entitlements` and `__ents_der` as
+   Xcode does for the simulator).
+6. **Bundle**: process Info.plist (`INFOPLIST_FILE` with `$(VAR)` expansion,
+   `GENERATE_INFOPLIST_FILE` keys from `INFOPLIST_KEY_*`, scene manifest and
+   launch screen generation, the platform keys every simulator build has),
+   compile and copy resources, embed frameworks and extensions (copy-files
+   phases), and sign ad hoc, inner code first.
+
+SwiftPM app packages and source folders go through the same steps via a
+generated project in the derived-data directory. Derived data lives in
+`$SABLE_HOME/build/<project>-<hash>`; the SDK module cache is shared per SDK
+and toolchain, so only the first build of a session pays for compiling
+SwiftUI's interfaces.
+
+### Toolchain
+
+| Tool | Where it comes from | Notes |
+|---|---|---|
+| `swiftc`, `swift`, `clang` | the open-source Swift toolchain for Linux (swift.org 6.4.x for the iOS 27 SDK) | `$SABLE_SWIFT` or PATH. The SDK's Swift interfaces must come from the same Swift minor version; `sable build` refuses a mismatch with the versions named. |
+| `ld64.lld` | upstream LLVM lld (apt.llvm.org `lld-21`) | `$SABLE_LD64`, the tools directory, or PATH. The Swift toolchain's own lld is rejected: swiftlang's fork deliberately refuses every Apple platform (`lld/MachO/InputFiles.cpp`, `checkCompatibility`). |
+| `libtool`, `lipo` | LLVM (`llvm-libtool-darwin`, `llvm-lipo`) on a private PATH | SwiftPM requires them for Apple targets. |
+| Macro plugin server | [OpenAppleMacros](https://github.com/xtool-org/OpenAppleMacros) (MIT), pinned | Passed as `-external-plugin-path`. |
+| Asset catalog compiler | `sable-actool`: a small CLI over [AssetKit](https://github.com/xtool-org/AssetKit) (MIT), pinned, with [one patch](../modules/sable-build/tools/patches/assetkit-color-rendition.patch) | |
+| Storyboard/xib compiler, signer, Info.plist, string catalogs | this crate | std-only Rust |
+
+Three things the macOS-hosted Swift driver does by default and the
+Linux-hosted one does not had to be supplied explicitly: Darwin cross-import
+overlays (`-Xfrontend -enable-cross-import-overlays`, without which
+`_MapKit_SwiftUI`, `_PhotosUI_SwiftUI` and friends are missing), the
+toolchain resource directory from the SDK store, and SwiftPM's native build
+system (`--build-system native`: SwiftPM 6.4's default Swift Build engine
+needs Xcode's platform definitions).
+
+## Replacements for Xcode's closed tools
+
+### Interface Builder (ibtool): storyboards and xibs
+
+An original compiler (`modules/sable-build/src/nib`) writes the binary
+NIBArchive format UIKit loads, with ibtool's layout: a xib becomes one `.nib`;
+a storyboard becomes a `.storyboardc` with one nib per view controller that
+can be instantiated on its own (the initial one, those with a storyboard
+identifier, segue destinations), controllers reached only by relationship
+segues embedded in their parent's nib, one nib per controller view loaded with
+the controller as File's Owner, cross-nib references through
+`UpstreamPlaceholder-N` proxies, segue templates, prototype cells as nested
+nibs, and the Info.plist mapping identifiers to nib names. What each element
+encodes to was taken from ibtool's own output (Xcode 27.2), read with an
+original NIBArchive reader, and is checked by loading on Apple's Simulator:
+the corpus storyboards render identically.
+
+Supported:
+
+- Documents: iOS storyboards and xibs (File's Owner, First Responder and
+  custom placeholders; top-level views, gesture recognizers, bar button
+  items, custom objects).
+- Controllers: view, table view, collection view, navigation (bar, toolbar,
+  large titles, hidden bars) and tab bar controllers; navigation items (title,
+  prompt, left/right/back bar button items, large title mode); tab bar items
+  (title, image, selected image, system items, badge).
+- Segues: relationship (root, view controllers), show, show detail, push,
+  presentation and popover (presentation and transition styles, animates),
+  embed (container views), custom (segue class); triggered from controls,
+  table/collection cells, bar button items, gesture recognizers, or manually.
+- Views: view, container view, label, button (legacy per-state titles, images,
+  background images, colours, fonts; and `buttonConfiguration` styles plain,
+  gray, tinted, filled, borderless, bordered, borderedTinted,
+  borderedProminent with title, subtitle, image, padding, placement, corner
+  style, size, base colours), image view, stack view, scroll view, table view
+  (plain, grouped, inset grouped; prototype cells with content view, styles,
+  accessories, selection), collection view (flow layout: item size, spacing,
+  scroll direction, insets, estimated size; prototype cells), text field,
+  text view, switch, slider, stepper, segmented control, activity indicator,
+  progress view, page control, navigation bar, toolbar, tab bar, search bar,
+  plus date picker, picker view, visual effect view, map view and web view
+  with their defaults.
+- Attributes: frame, autoresizing mask, translatesAutoresizingMaskIntoConstraints,
+  content mode, clipping, alpha, hidden, opaque, tag, interaction flags,
+  background and tint colours, content hugging and compression resistance,
+  layout margins flags, custom classes and modules (Swift name mangling),
+  user-defined runtime attributes (boolean, number, string, localized string,
+  colour, image, point, size, rect, range, nil), accessibility identifier,
+  label, hint and element flag, text input traits.
+- Auto Layout: constraints with every attribute (including margins and
+  baselines), relation, multiplier (also `a:b`), constant, priority and
+  identifier; the safe area, keyboard and scroll view layout guides.
+- Connections: outlets, outlet collections, actions with every control event.
+- Colours: system colours, asset catalog colours (with fallback components),
+  sRGB, Display P3, calibrated RGB and white, device and gamma-2.2 gray,
+  converted the way Interface Builder stores them.
+- Fonts: system font in every weight, bold and italic system, text styles,
+  custom fonts by name.
+- Strings: storyboard strings are archived as localizable strings with
+  ibtool's keys (`<object id>.<property>`).
+
+Not supported (reported as an error naming the element):
+
+- static table view cells, custom collection view layout classes in the
+  storyboard, split view, page view, AVKit and SwiftUI hosting controller
+  scenes, view controllers inside xibs, storyboard references to other
+  storyboards, unwind segues (skipped with no template);
+- attributed strings (their plain characters are used), symbol image
+  configurations, trait variations (`variation` blocks) and size classes
+  beyond the base values, per-language storyboard localisation from
+  `.strings` files (Base is compiled; the `.strings` files are copied), and
+  IB-specific settings of date pickers, map views, web views and visual effect
+  views (they get their defaults).
+
+The NIB files are structurally the same as ibtool's (same classes, keys and
+object graph) except for object order, upstream placeholder numbering, and
+fallback colour components of system colours, which UIKit does not use.
+
+### Asset catalogs (actool)
+
+`sable-actool` runs AssetKit, a clean-room actool (MIT), on one catalog that
+merges all of a target's catalogs (as actool does), and writes `Assets.car`,
+the loose app icon PNGs SpringBoard reads and the Info.plist additions
+(`CFBundleIcons`, `CFBundleIconName`; `NSAccentColorName` comes from
+`ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME`). Sable adds:
+
+- the single-size universal 1024 pt app icon (Xcode 14+ default), expanded
+  into the iPhone 60 pt @2x/@3x, iPad 76 pt @2x and 83.5 pt @2x and 1024
+  marketing sizes actool derives, with an original PNG decoder and
+  area-averaging resampler; app icon sets without images are left out, as
+  actool leaves them out;
+- a patch to the pinned AssetKit that makes named colours resolvable: the
+  colour block tag on disk is `RLOC` with version 1, the CSI header has scale
+  and colour space 0, a TVL with tags 1004/1006 and a bitmap count of 1, and
+  the rendition key and facet carry element 85, part 217 and scale 1, as
+  actool writes them. Before it, `UIColor(named:)` returned nil and the accent
+  colour was ignored;
+- Swift asset symbols (`ColorResource`, `ImageResource`, `UIColor`, `Color`,
+  `ShapeStyle` and `UIImage` extensions), generated like Xcode's
+  `GeneratedAssetSymbols.swift`.
+
+Supported: image sets (PNG at 1x/2x/3x, sRGB and Display P3, dark and light
+appearances; SVG rasterised with `rsvg-convert` plus the preserved vector;
+JPEG), colour sets (sRGB and Display P3, hex or float components, appearances),
+app icon sets (per-size, or single-size as above), and folders with
+"provides namespace". Images are stored LZFSE-compressed instead of actool's
+deepmap2, which UIKit decodes the same way; a corpus image differs from
+actool's in 0.05% of the screen along anti-aliased edges.
+
+Not supported: PDF vector images, data sets, symbol image sets (custom SF
+Symbols), sticker packs, image stacks and texture sets, AR resources,
+per-device-class and memory/graphics-class variants beyond idiom and scale,
+and alternate app icons.
+
+### Macro plugins
+
+In the iOS 27 SDK SwiftUI's `@State`, `@Entry` and `@Animatable` are macros
+implemented by Xcode's closed `SwiftUIMacros` plugin, and `#Preview` needs
+`PreviewsMacros`, so no SwiftUI app compiles on Linux without replacements.
+OpenAppleMacros provides them (tracking Xcode 27.0): SwiftUI (`@State`,
+`@Entry`, `@Animatable`, `@AnimatableIgnored`), FoundationModels
+(`@Generable`, `@Guide`, `@SessionPropertyEntry`), and Previews (`#Preview`
+and `@Previewable` expand to nothing, which is fine for a running app).
+Observation, Foundation (`#Predicate`, `#Expression`) and Swift's own macros
+come with the open-source toolchain. Package macros (swift-syntax based) are
+built by SwiftPM for the host and loaded through SwiftPM's own plugin flags.
+
+Not supported: SwiftData (`@Model`, `@Query`, ...), AppIntents, TipKit and
+StateReporting macros; a project using them fails to compile with the
+compiler's "plugin not found" error.
+
+### String catalogs (xcstrings)
+
+An original compiler writes `<lang>.lproj/<Table>.strings` and `.stringsdict`:
+string units, plural variations, device variations, and `%#@name@`
+substitutions with their format specifiers; keys without a source-language
+value use the key. `.strings` and `.stringsdict` files are copied.
+
+Not supported: width variations, `STRING_CATALOG_GENERATE_SYMBOLS` (generated
+Swift symbols for catalog keys) and extracting new keys from source
+(`SWIFT_EMIT_LOC_STRINGS` has no effect).
+
+### Code signing
+
+An original ad-hoc signer (`sign.rs`) writes what `codesign --force --sign -`
+writes for a simulator build: a CodeDirectory (v0x20400, SHA-256, 16 KiB
+pages, special slots for Info.plist, requirements and CodeResources),
+an empty requirements set and an empty CMS wrapper, and
+`_CodeSignature/CodeResources` with Xcode's rules, sealing every resource and
+nested code by cdhash, inner code first. `codesign --verify --deep --strict`
+accepts the result. As Xcode does for the simulator, entitlements
+(`CODE_SIGN_ENTITLEMENTS` plus `application-identifier`) go into the
+`__TEXT,__entitlements` and `__ents_der` sections, not into the signature:
+the simulator refuses ad-hoc signatures that claim entitlements.
+
+### Not available on Linux
+
+- **Metal shaders** (`.metal`): no open compiler produces a `.metallib`
+  Apple's Metal accepts. The build warns and `default.metallib` is missing.
+  (xtool runs Apple's Windows Metal tools under Wine; not adopted here.)
+- **Core Data models** (`.xcdatamodeld`): not compiled yet; the `.momd` is
+  missing and the build warns.
+- **Core ML models**, **Intent definitions**, **Reality Composer** projects,
+  **App Intents metadata** (`appintentsmetadataprocessor`): skipped with a
+  warning.
+- **Test targets** are skipped; **watchOS apps** and other non-iOS products
+  are skipped with a warning.
+- **Run-script phases** run with the target's build settings in the
+  environment; when one fails (usually a macOS-only tool such as SwiftLint or
+  Crashlytics) the build warns and continues. `--skip-scripts` skips them.
+- **Build tool plugins** of Swift packages (e.g. SwiftLint's) are not run.
+- **CocoaPods** is not run: run `pod install` first; the `Pods` project then
+  builds like any other project (not part of the corpus yet).
+- Xcode's JSON project format (`project.xcproj`) is not read yet.
+
+## Corpus
+
+`scripts/build-corpus.py` builds each project twice, with Xcode on a Mac and
+with `sable build` in linux/arm64 Docker (or `--platform linux/amd64`),
+installs both on the same iPhone 17 Pro simulator (iOS 27.2, status bar
+pinned), screenshots each screen and diffs them (a pixel differs when a
+channel differs by more than 8). Third-party sources are cloned at pinned
+commits into a scratch directory and never committed.
+
+See [evidence/build/RESULTS.md](../evidence/build/RESULTS.md) for the table,
+build times and screenshots.
+
+## Running what you built
+
+- `sable build --run [-d DEVICE] [--engine E]` builds, then does exactly what
+  `sable run APP` does (start the daemon if needed, create or boot a phone,
+  install, launch) and prints the same output.
+- MCP: `build` returns the build result; `build_and_run` builds, installs and
+  launches on a phone (`phone`, `engine`), and returns a screenshot like every
+  action (`screenshot`, `format`). Both take `path`, `scheme`, `target`,
+  `configuration`, `sdk` and `clean`. A build error comes back as the tool
+  error with the compiler's diagnostics.
+- Until Sable's real-runtime backend renders frames (see
+  [real-runtime.md](real-runtime.md), Milestone 2), a real iOS app launched on
+  Sable runs to its run loop without frames; use `sable build --simulator` on
+  a Mac to see it on Apple's Simulator.

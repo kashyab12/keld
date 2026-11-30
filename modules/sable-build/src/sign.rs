@@ -28,7 +28,11 @@ const CSMAGIC_EMBEDDED_DER_ENTITLEMENTS: u32 = 0xfade7172;
 const CSMAGIC_BLOBWRAPPER: u32 = 0xfade0b01;
 
 fn bad(path: &Path, why: &str) -> ApiError {
-    ApiError::new(422, "build_failed", format!("signing {}: {why}", path.display()))
+    ApiError::new(
+        422,
+        "build_failed",
+        format!("signing {}: {why}", path.display()),
+    )
 }
 
 fn u32le(d: &[u8], o: usize) -> u32 {
@@ -56,7 +60,10 @@ struct Layout {
 
 fn layout(d: &[u8], path: &Path) -> Result<Layout, ApiError> {
     if d.len() < 32 || u32le(d, 0) != MH_MAGIC_64 {
-        return Err(bad(path, "not a thin 64-bit Mach-O (fat binaries are not signed by sable build)"));
+        return Err(bad(
+            path,
+            "not a thin 64-bit Mach-O (fat binaries are not signed by sable build)",
+        ));
     }
     let ncmds = u32le(d, 16);
     let sizeofcmds = u32le(d, 20);
@@ -69,7 +76,9 @@ fn layout(d: &[u8], path: &Path) -> Result<Layout, ApiError> {
         let cmd = u32le(d, off);
         let size = u32le(d, off + 4) as usize;
         if cmd == LC_SEGMENT_64 {
-            let name = std::str::from_utf8(&d[off + 8..off + 24]).unwrap_or("").trim_end_matches('\0');
+            let name = std::str::from_utf8(&d[off + 8..off + 24])
+                .unwrap_or("")
+                .trim_end_matches('\0');
             if name == "__LINKEDIT" {
                 linkedit = Some(off);
             }
@@ -145,7 +154,10 @@ pub fn sign_macho(
         None => {
             let end = 32 + l.sizeofcmds as usize;
             if end + 16 > l.first_section_offset {
-                return Err(bad(path, "no room for LC_CODE_SIGNATURE (relink with -headerpad)"));
+                return Err(bad(
+                    path,
+                    "no room for LC_CODE_SIGNATURE (relink with -headerpad)",
+                ));
             }
             d[end..end + 16].fill(0);
             put32le(&mut d, end, LC_CODE_SIGNATURE);
@@ -320,7 +332,9 @@ fn rules() -> Plist {
 fn nested_code(bundle: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for dir in ["Frameworks", "PlugIns", "Extensions", "AppClips", "Watch"] {
-        let Ok(entries) = std::fs::read_dir(bundle.join(dir)) else { continue };
+        let Ok(entries) = std::fs::read_dir(bundle.join(dir)) else {
+            continue;
+        };
         let mut v: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         v.sort();
         for p in v {
@@ -347,7 +361,11 @@ pub fn sign_bundle(bundle: &Path, entitlements: Option<&Plist>) -> Result<[u8; 2
     let mut nested: BTreeMap<String, [u8; 20]> = BTreeMap::new();
     for n in nested_code(bundle) {
         let h = sign_bundle(&n, None)?;
-        let rel = n.strip_prefix(bundle).unwrap().to_string_lossy().into_owned();
+        let rel = n
+            .strip_prefix(bundle)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         nested.insert(rel, h);
     }
     let info_path = bundle.join("Info.plist");
@@ -368,17 +386,27 @@ pub fn sign_bundle(bundle: &Path, entitlements: Option<&Plist>) -> Result<[u8; 2
     let mut files2 = Plist::dict();
     let nested_dirs: Vec<String> = nested.keys().cloned().collect();
     for f in walk_all(bundle) {
-        let rel = f.strip_prefix(bundle).unwrap().to_string_lossy().into_owned();
+        let rel = f
+            .strip_prefix(bundle)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         if rel == exe_name || rel.starts_with("_CodeSignature/") || rel.ends_with(".DS_Store") {
             continue;
         }
-        if nested_dirs.iter().any(|n| rel == *n || rel.starts_with(&format!("{n}/"))) {
+        if nested_dirs
+            .iter()
+            .any(|n| rel == *n || rel.starts_with(&format!("{n}/")))
+        {
             continue;
         }
         let meta = std::fs::symlink_metadata(&f).map_err(fsutil::io(&f))?;
         if meta.file_type().is_symlink() {
             let target = std::fs::read_link(&f).map_err(fsutil::io(&f))?;
-            files2.insert(&rel, Plist::dict().set("symlink", target.to_string_lossy().into_owned()));
+            files2.insert(
+                &rel,
+                Plist::dict().set("symlink", target.to_string_lossy().into_owned()),
+            );
             continue;
         }
         let data = fsutil::read(&f)?;
@@ -386,7 +414,11 @@ pub fn sign_bundle(bundle: &Path, entitlements: Option<&Plist>) -> Result<[u8; 2
         let h1 = Plist::Data(sha1(&data).to_vec());
         files.insert(
             &rel,
-            if optional { Plist::dict().set("hash", h1).set("optional", true) } else { h1 },
+            if optional {
+                Plist::dict().set("hash", h1).set("optional", true)
+            } else {
+                h1
+            },
         );
         if rel != "Info.plist" && rel != "PkgInfo" {
             let mut e = Plist::dict().set("hash2", Plist::Data(sha256(&data).to_vec()));
@@ -411,17 +443,28 @@ pub fn sign_bundle(bundle: &Path, entitlements: Option<&Plist>) -> Result<[u8; 2
     let cr_bytes = cr.to_xml().into_bytes();
     fsutil::write(&bundle.join("_CodeSignature/CodeResources"), &cr_bytes)?;
     if !exe.is_file() {
-        return Err(bad(bundle, &format!("bundle executable {exe_name} is missing")));
+        return Err(bad(
+            bundle,
+            &format!("bundle executable {exe_name} is missing"),
+        ));
     }
     let ents = entitlements.map(Entitlements::from_plist);
-    sign_macho(&exe, &ident, info_bytes.as_deref(), Some(&cr_bytes), ents.as_ref())
+    sign_macho(
+        &exe,
+        &ident,
+        info_bytes.as_deref(),
+        Some(&cr_bytes),
+        ents.as_ref(),
+    )
 }
 
 fn walk_all(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in entries.flatten() {
             let p = e.path();
             match std::fs::symlink_metadata(&p) {
@@ -441,7 +484,12 @@ fn der_len(n: usize, out: &mut Vec<u8>) {
     if n < 0x80 {
         out.push(n as u8);
     } else {
-        let bytes: Vec<u8> = n.to_be_bytes().iter().copied().skip_while(|b| *b == 0).collect();
+        let bytes: Vec<u8> = n
+            .to_be_bytes()
+            .iter()
+            .copied()
+            .skip_while(|b| *b == 0)
+            .collect();
         out.push(0x80 | bytes.len() as u8);
         out.extend(bytes);
     }
@@ -459,7 +507,10 @@ fn der_value(p: &Plist) -> Vec<u8> {
         Plist::Bool(b) => der(0x01, &[if *b { 0xff } else { 0 }]),
         Plist::Int(i) => {
             let mut bytes: Vec<u8> = i.to_be_bytes().to_vec();
-            while bytes.len() > 1 && ((bytes[0] == 0 && bytes[1] & 0x80 == 0) || (bytes[0] == 0xff && bytes[1] & 0x80 != 0)) {
+            while bytes.len() > 1
+                && ((bytes[0] == 0 && bytes[1] & 0x80 == 0)
+                    || (bytes[0] == 0xff && bytes[1] & 0x80 != 0))
+            {
                 bytes.remove(0);
             }
             der(0x02, &bytes)
@@ -493,9 +544,14 @@ mod tests {
     use super::*;
     #[test]
     fn der_matches_codesign() {
-        let p = Plist::dict().set("application-identifier", "FAKETEAMID.dev.sable.corpus.UIKitTemplate");
+        let p = Plist::dict().set(
+            "application-identifier",
+            "FAKETEAMID.dev.sable.corpus.UIKitTemplate",
+        );
         let d = der_entitlements(&p);
-        let expected_head = [0x70, 0x4a, 0x02, 0x01, 0x01, 0xb0, 0x45, 0x30, 0x43, 0x0c, 0x16];
+        let expected_head = [
+            0x70, 0x4a, 0x02, 0x01, 0x01, 0xb0, 0x45, 0x30, 0x43, 0x0c, 0x16,
+        ];
         assert_eq!(&d[..11], &expected_head);
         assert_eq!(d.len(), 0x4c);
     }

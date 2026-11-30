@@ -45,7 +45,8 @@ pub fn tools_dir() -> Option<PathBuf> {
 fn not_swiftlang_lld(path: &Path) -> bool {
     match std::process::Command::new(path).arg("--version").output() {
         Ok(o) => {
-            let v = String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr);
+            let v = String::from_utf8_lossy(&o.stdout).to_string()
+                + &String::from_utf8_lossy(&o.stderr);
             o.status.success() && v.contains("LLD") && !v.contains("swiftlang")
         }
         Err(_) => false,
@@ -60,7 +61,13 @@ fn find_ld64(tools: Option<&Path>) -> Result<PathBuf, ApiError> {
     if let Some(t) = tools {
         candidates.push(t.join("libexec/ld64.lld"));
     }
-    for name in ["ld64.lld", "ld64.lld-21", "ld64.lld-20", "ld64.lld-19", "ld64.lld-18"] {
+    for name in [
+        "ld64.lld",
+        "ld64.lld-21",
+        "ld64.lld-20",
+        "ld64.lld-19",
+        "ld64.lld-18",
+    ] {
         if let Some(p) = fsutil::which(name) {
             candidates.push(p);
         }
@@ -89,7 +96,11 @@ fn find_ld64(tools: Option<&Path>) -> Result<PathBuf, ApiError> {
             if candidates.is_empty() {
                 "nothing on PATH".to_string()
             } else {
-                candidates.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join(", ")
+                candidates
+                    .iter()
+                    .map(|c| c.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             }
         ),
     ))
@@ -133,7 +144,9 @@ impl Toolchain {
                         r.flatten()
                             .filter_map(|e| {
                                 let n = fsutil::file_name(&e.path());
-                                n.strip_prefix("lib")?.strip_suffix(".so").map(str::to_string)
+                                n.strip_prefix("lib")?
+                                    .strip_suffix(".so")
+                                    .map(str::to_string)
                             })
                             .collect()
                     })
@@ -182,20 +195,36 @@ impl Toolchain {
             .set("swiftc", self.swiftc.display().to_string())
             .set("swift_version", self.swift_version.as_str())
             .set("ld64", self.ld64.display().to_string())
-            .set("macro_plugin_server", self.plugin_server.as_ref().map(|p| p.display().to_string()))
+            .set(
+                "macro_plugin_server",
+                self.plugin_server.as_ref().map(|p| p.display().to_string()),
+            )
             .set(
                 "macro_modules",
-                Json::Arr(self.macro_modules.iter().map(|m| Json::from(m.as_str())).collect()),
+                Json::Arr(
+                    self.macro_modules
+                        .iter()
+                        .map(|m| Json::from(m.as_str()))
+                        .collect(),
+                ),
             )
-            .set("actool", self.actool.as_ref().map(|p| p.display().to_string()))
+            .set(
+                "actool",
+                self.actool.as_ref().map(|p| p.display().to_string()),
+            )
     }
 }
 
 /// The first `X.Y` in a compiler version string.
 pub fn minor_of(text: &str) -> String {
-    for word in text.split(|c: char| c == ' ' || c == '(' || c == '-') {
+    for word in text.split([' ', '(', '-']) {
         let parts: Vec<&str> = word.split('.').collect();
-        if parts.len() >= 2 && parts.iter().take(2).all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        if parts.len() >= 2
+            && parts
+                .iter()
+                .take(2)
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
             return format!("{}.{}", parts[0], parts[1]);
         }
     }
@@ -210,21 +239,42 @@ pub fn run_on_simulator(app: &Path, bundle_id: &str, udid: Option<&str>) -> Resu
         ));
     }
     let udid = udid.unwrap_or("booted").to_string();
-    Tool::new("xcrun", "simctl install").args(["simctl", "install", &udid]).arg(app).run(false)?;
-    let out = Tool::new("xcrun", "simctl launch")
-        .args(["simctl", "launch", "--terminate-running-process", &udid, bundle_id])
+    Tool::new("xcrun", "simctl install")
+        .args(["simctl", "install", &udid])
+        .arg(app)
         .run(false)?;
-    let pid = out.rsplit(':').next().and_then(|p| p.trim().parse::<f64>().ok()).unwrap_or(0.0);
-    Ok(Json::obj().set("udid", udid).set("bundle_id", bundle_id).set("pid", pid))
+    let out = Tool::new("xcrun", "simctl launch")
+        .args([
+            "simctl",
+            "launch",
+            "--terminate-running-process",
+            &udid,
+            bundle_id,
+        ])
+        .run(false)?;
+    let pid = out
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+    Ok(Json::obj()
+        .set("udid", udid)
+        .set("bundle_id", bundle_id)
+        .set("pid", pid))
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn minor() {
-        assert_eq!(super::minor_of("Swift version 6.4.3 (swift-6.4.3-RELEASE)"), "6.4");
         assert_eq!(
-            super::minor_of("Apple Swift version 6.4.2 effective-5.10 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)"),
+            super::minor_of("Swift version 6.4.3 (swift-6.4.3-RELEASE)"),
+            "6.4"
+        );
+        assert_eq!(
+            super::minor_of(
+                "Apple Swift version 6.4.2 effective-5.10 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)"
+            ),
             "6.4"
         );
     }

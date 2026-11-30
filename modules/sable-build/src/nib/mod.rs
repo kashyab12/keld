@@ -28,6 +28,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 type R<T> = Result<T, String>;
+/// Compiled nibs by name.
+type Nibs = Vec<(String, Vec<u8>)>;
 
 pub fn compile_xib(src: &Path, out: &Path, module: &str) -> R<()> {
     let doc = load(src)?;
@@ -59,7 +61,9 @@ fn load(src: &Path) -> R<Element> {
     }
     match doc.attr("targetRuntime") {
         Some("iOS.CocoaTouch") | None => Ok(doc),
-        Some(other) => Err(format!("targetRuntime {other} is not supported (iOS documents only)")),
+        Some(other) => Err(format!(
+            "targetRuntime {other} is not supported (iOS documents only)"
+        )),
     }
 }
 
@@ -130,7 +134,10 @@ const GESTURES: &[(&str, &str)] = &[
     ("swipeGestureRecognizer", "UISwipeGestureRecognizer"),
     ("pinchGestureRecognizer", "UIPinchGestureRecognizer"),
     ("rotationGestureRecognizer", "UIRotationGestureRecognizer"),
-    ("screenEdgePanGestureRecognizer", "UIScreenEdgePanGestureRecognizer"),
+    (
+        "screenEdgePanGestureRecognizer",
+        "UIScreenEdgePanGestureRecognizer",
+    ),
 ];
 
 fn lookup(table: &[(&str, &'static str)], name: &str) -> Option<&'static str> {
@@ -146,22 +153,84 @@ fn view_class(e: &Element) -> Option<&'static str> {
 /// Elements that carry no runtime object and are skipped wherever they appear.
 #[allow(dead_code)]
 const IGNORED: &[&str] = &[
-    "rect", "point", "size", "inset", "edgeInsets", "directionalEdgeInsets", "autoresizingMask",
-    "color", "fontDescription", "nil", "constraints", "subviews", "connections", "state",
-    "textInputTraits", "userDefinedRuntimeAttributes", "accessibility", "viewLayoutGuide",
-    "freeformSimulatedSizeMetrics", "simulatedStatusBarMetrics", "simulatedTopBarMetrics",
-    "simulatedBottomBarMetrics", "simulatedNavigationBarMetrics", "simulatedTabBarMetrics",
-    "simulatedScreenMetrics", "simulatedOrientationMetrics", "variation", "mask", "segments",
-    "prototypes", "cells", "items", "buttonConfiguration", "imageReference", "preferredSymbolConfiguration",
-    "attributedString", "string", "offsetWrapper", "real", "integer", "boolean", "keyCommands",
-    "dataDetectorType", "date", "locale", "tabBarAppearance", "navigationBarAppearance",
-    "toolbarAppearance", "accessibilityTraits", "customFonts", "backgroundConfiguration",
-    "layoutGuides", "sections", "contentConfiguration", "imageView", "label", "behavior",
-    "standardAppearance", "scrollEdgeAppearance", "compactAppearance", "barButtonItem",
-    "navigationItem", "tabBarItem", "collectionViewFlowLayout", "collectionViewLayout",
-    "searchBar", "tabBar", "navigationBar", "toolbar", "view", "tableViewCellContentView",
-    "collectionViewCellContentView", "wkWebViewConfiguration", "audiovisualMediaTypes",
-    "fontDescriptor", "symbolConfiguration", "mutableArray", "textAttributes",
+    "rect",
+    "point",
+    "size",
+    "inset",
+    "edgeInsets",
+    "directionalEdgeInsets",
+    "autoresizingMask",
+    "color",
+    "fontDescription",
+    "nil",
+    "constraints",
+    "subviews",
+    "connections",
+    "state",
+    "textInputTraits",
+    "userDefinedRuntimeAttributes",
+    "accessibility",
+    "viewLayoutGuide",
+    "freeformSimulatedSizeMetrics",
+    "simulatedStatusBarMetrics",
+    "simulatedTopBarMetrics",
+    "simulatedBottomBarMetrics",
+    "simulatedNavigationBarMetrics",
+    "simulatedTabBarMetrics",
+    "simulatedScreenMetrics",
+    "simulatedOrientationMetrics",
+    "variation",
+    "mask",
+    "segments",
+    "prototypes",
+    "cells",
+    "items",
+    "buttonConfiguration",
+    "imageReference",
+    "preferredSymbolConfiguration",
+    "attributedString",
+    "string",
+    "offsetWrapper",
+    "real",
+    "integer",
+    "boolean",
+    "keyCommands",
+    "dataDetectorType",
+    "date",
+    "locale",
+    "tabBarAppearance",
+    "navigationBarAppearance",
+    "toolbarAppearance",
+    "accessibilityTraits",
+    "customFonts",
+    "backgroundConfiguration",
+    "layoutGuides",
+    "sections",
+    "contentConfiguration",
+    "imageView",
+    "label",
+    "behavior",
+    "standardAppearance",
+    "scrollEdgeAppearance",
+    "compactAppearance",
+    "barButtonItem",
+    "navigationItem",
+    "tabBarItem",
+    "collectionViewFlowLayout",
+    "collectionViewLayout",
+    "searchBar",
+    "tabBar",
+    "navigationBar",
+    "toolbar",
+    "view",
+    "tableViewCellContentView",
+    "collectionViewCellContentView",
+    "wkWebViewConfiguration",
+    "audiovisualMediaTypes",
+    "fontDescriptor",
+    "symbolConfiguration",
+    "mutableArray",
+    "textAttributes",
 ];
 
 // ------------------------------------------------------------------ the compiler
@@ -298,7 +367,11 @@ impl Nib {
             self.connections.push(c);
         }
         // Upstream proxies go first among the top-level objects, after the two standard proxies.
-        let ups: Vec<Id> = self.upstream.iter().map(|(_, r)| self.upstream_id[r]).collect();
+        let ups: Vec<Id> = self
+            .upstream
+            .iter()
+            .map(|(_, r)| self.upstream_id[r])
+            .collect();
         let mut top: Vec<Id> = self.top[..2].to_vec();
         top.extend(&ups);
         top.extend(self.top[2..].iter().copied().filter(|t| !ups.contains(t)));
@@ -312,8 +385,16 @@ impl Nib {
         let all_arr = a.array("NSArray", &all);
         let conn = a.array("NSArray", &self.connections);
         let empty = a.array("NSArray", &[]);
-        let access = if self.access.is_empty() { empty } else { a.array("NSArray", &self.access) };
-        let kv = if self.kv.is_empty() { empty } else { a.array("NSArray", &self.kv) };
+        let access = if self.access.is_empty() {
+            empty
+        } else {
+            a.array("NSArray", &self.access)
+        };
+        let kv = if self.kv.is_empty() {
+            empty
+        } else {
+            a.array("NSArray", &self.kv)
+        };
         a.obj(0, "UINibTopLevelObjectsKey", top_arr);
         a.obj(0, "UINibObjectsKey", all_arr);
         a.obj(0, "UINibConnectionsKey", conn);
@@ -329,7 +410,12 @@ impl Nib {
 /// Everything below `e` (inclusive) that becomes an archive object, by IB id,
 /// stopping at nested nib boundaries (prototype cells).
 fn collect_ids<'d>(e: &'d Element, out: &mut Vec<&'d Element>, stop_cells: bool, is_root: bool) {
-    if !is_root && stop_cells && (e.name == "tableViewCell" || e.name == "collectionViewCell" || e.name == "collectionReusableView") {
+    if !is_root
+        && stop_cells
+        && (e.name == "tableViewCell"
+            || e.name == "collectionViewCell"
+            || e.name == "collectionReusableView")
+    {
         return;
     }
     if e.attr("id").is_some() && is_object_element(e) {
@@ -346,7 +432,12 @@ fn is_object_element(e: &Element) -> bool {
         || lookup(GESTURES, &e.name).is_some()
         || matches!(
             e.name.as_str(),
-            "constraint" | "barButtonItem" | "navigationItem" | "tabBarItem" | "collectionViewFlowLayout" | "viewLayoutGuide"
+            "constraint"
+                | "barButtonItem"
+                | "navigationItem"
+                | "tabBarItem"
+                | "collectionViewFlowLayout"
+                | "viewLayoutGuide"
         )
 }
 
@@ -367,7 +458,12 @@ impl<'d> Compiler<'d> {
     fn new(doc: &'d Element, module: &str, storyboard: bool) -> Compiler<'d> {
         let mut by_id = HashMap::new();
         let mut parent_of = HashMap::new();
-        fn index<'d>(e: &'d Element, parent: Option<&str>, by_id: &mut HashMap<String, &'d Element>, parent_of: &mut HashMap<String, String>) {
+        fn index<'d>(
+            e: &'d Element,
+            parent: Option<&str>,
+            by_id: &mut HashMap<String, &'d Element>,
+            parent_of: &mut HashMap<String, String>,
+        ) {
             let mut p = parent.map(str::to_string);
             if let Some(id) = e.attr("id") {
                 by_id.insert(id.to_string(), e);
@@ -439,7 +535,10 @@ impl<'d> Compiler<'d> {
                 "viewLayoutGuide" => "UILayoutGuide",
                 _ => "NSObject",
             });
-        let class = if e.attr("customClass").is_some() && e.name != "constraint" && e.name != "viewLayoutGuide" {
+        let class = if e.attr("customClass").is_some()
+            && e.name != "constraint"
+            && e.name != "viewLayoutGuide"
+        {
             "UIClassSwapper"
         } else {
             base
@@ -474,7 +573,11 @@ impl<'d> Compiler<'d> {
     }
 
     fn keyed_color(&self, nib: &mut Nib, e: &Element, key: &str) -> R<Option<Id>> {
-        match e.children.iter().find(|c| c.name == "color" && c.attr("key") == Some(key)) {
+        match e
+            .children
+            .iter()
+            .find(|c| c.name == "color" && c.attr("key") == Some(key))
+        {
             Some(c) => Ok(Some(self.color(nib, c)?)),
             None => Ok(None),
         }
@@ -489,9 +592,16 @@ impl<'d> Compiler<'d> {
         let id = a.add("UIFont");
         let fd_type = fd.and_then(|f| f.attr("type"));
         let style = fd.and_then(|f| f.attr("style"));
-        let size = fd.and_then(|f| f.attr("pointSize")).and_then(|v| v.parse().ok()).unwrap_or(default_size);
+        let size = fd
+            .and_then(|f| f.attr("pointSize"))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default_size);
         if let Some(style) = style {
-            let name = if style.contains("Headline") { ".SFUI-Semibold" } else { ".SFUI-Regular" };
+            let name = if style.contains("Headline") {
+                ".SFUI-Semibold"
+            } else {
+                ".SFUI-Regular"
+            };
             let n = a.string(name);
             a.obj(id, "UIFontName", n);
             a.str_key(id, "UIIBTextStyle", style);
@@ -499,7 +609,11 @@ impl<'d> Compiler<'d> {
             a.nil(id, "UIFontTextStyleForScaling");
             a.f64(id, "UIFontPointSizeForScaling", 0.0);
             a.f64(id, "UIFontMaximumPointSizeAfterScaling", 0.0);
-            a.int(id, "UIFontTraits", if style.contains("Headline") { 2 } else { 0 });
+            a.int(
+                id,
+                "UIFontTraits",
+                if style.contains("Headline") { 2 } else { 0 },
+            );
             a.boolean(id, "UISystemFont", true);
             a.obj(id, "NSName", n);
             a.f64(id, "NSSize", 17.0);
@@ -567,7 +681,14 @@ impl<'d> Compiler<'d> {
         let k = a.string("NSFontSizeAttribute");
         let v = a.number_f64(size);
         pairs.push((k, v));
-        let attrs = a.dict(if weight == "boldSystem" { "NSMutableDictionary" } else { "NSDictionary" }, &pairs);
+        let attrs = a.dict(
+            if weight == "boldSystem" {
+                "NSMutableDictionary"
+            } else {
+                "NSDictionary"
+            },
+            &pairs,
+        );
         a.obj(desc, "UIFontDescriptorAttributes", attrs);
         a.int(desc, "UIFontDescriptorOptions", 2147517444);
         a.obj(id, "UIFontDescriptor", desc);
@@ -602,14 +723,22 @@ impl<'d> Compiler<'d> {
     fn image_attr(&self, nib: &mut Nib, e: &Element, attr: &str) -> Option<Id> {
         let name = e.attr(attr)?;
         let system = e.attr("catalog") == Some("system")
-            || e.children.iter().any(|c| c.name == "imageReference" && c.attr("catalog") == Some("system") && c.attr("image") == Some(name));
+            || e.children.iter().any(|c| {
+                c.name == "imageReference"
+                    && c.attr("catalog") == Some("system")
+                    && c.attr("image") == Some(name)
+            });
         Some(self.image(nib, name, system))
     }
 
     // ------------------------------------------------------------- views
 
     fn frame(e: &Element) -> (f64, f64, f64, f64) {
-        match e.children.iter().find(|c| c.name == "rect" && c.attr("key") == Some("frame")) {
+        match e
+            .children
+            .iter()
+            .find(|c| c.name == "rect" && c.attr("key") == Some("frame"))
+        {
             Some(r) => (
                 f(r, "x").unwrap_or(0.0),
                 f(r, "y").unwrap_or(0.0),
@@ -668,7 +797,10 @@ impl<'d> Compiler<'d> {
     /// Encode a view subtree (allocation already done for the nib's subtree).
     fn view(&self, nib: &mut Nib, e: &Element) -> R<Id> {
         let base = view_class(e).ok_or_else(|| format!("<{}> is not a supported view", e.name))?;
-        let id = match e.attr("id").and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()) {
+        let id = match e
+            .attr("id")
+            .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
+        {
             Some(i) => i,
             None => self.alloc(nib, e),
         };
@@ -679,7 +811,9 @@ impl<'d> Compiler<'d> {
         // Subviews (cells and content views are special-cased by their owners).
         let mut subview_ids = Vec::new();
         let content_view = e.children.iter().find(|c| {
-            (c.name == "tableViewCellContentView" || c.name == "collectionViewCellContentView" || c.name == "view")
+            (c.name == "tableViewCellContentView"
+                || c.name == "collectionViewCellContentView"
+                || c.name == "view")
                 && c.attr("key") == Some("contentView")
         });
         if let Some(cv) = content_view {
@@ -690,7 +824,11 @@ impl<'d> Compiler<'d> {
                 if view_class(s).is_some() {
                     subview_ids.push(self.view(nib, s)?);
                 } else {
-                    return Err(format!("unsupported view <{}> (id {})", s.name, s.attr("id").unwrap_or("?")));
+                    return Err(format!(
+                        "unsupported view <{}> (id {})",
+                        s.name,
+                        s.attr("id").unwrap_or("?")
+                    ));
                 }
             }
         }
@@ -739,7 +877,11 @@ impl<'d> Compiler<'d> {
             nib.a.obj(id, "UITintColor", c);
         }
         if no(e, "translatesAutoresizingMaskIntoConstraints") {
-            nib.a.boolean(id, "UIViewDoesNotTranslateAutoresizingMaskIntoConstraints", true);
+            nib.a.boolean(
+                id,
+                "UIViewDoesNotTranslateAutoresizingMaskIntoConstraints",
+                true,
+            );
         }
         if let Some(cs) = e.child("constraints") {
             let mut ids = Vec::new();
@@ -753,7 +895,18 @@ impl<'d> Compiler<'d> {
         }
         let hh = e.attr("horizontalHuggingPriority");
         let vh = e.attr("verticalHuggingPriority");
-        if hh.is_some() || vh.is_some() || matches!(base, "UISlider" | "UISegmentedControl" | "UIPageControl" | "UIToolbar" | "UINavigationBar" | "UITabBar") {
+        if hh.is_some()
+            || vh.is_some()
+            || matches!(
+                base,
+                "UISlider"
+                    | "UISegmentedControl"
+                    | "UIPageControl"
+                    | "UIToolbar"
+                    | "UINavigationBar"
+                    | "UITabBar"
+            )
+        {
             let s = format!("{{{}, {}}}", hh.unwrap_or("250"), vh.unwrap_or("250"));
             nib.a.str_key(id, "UIViewContentHuggingPriority", &s);
         }
@@ -761,7 +914,8 @@ impl<'d> Compiler<'d> {
         let vc = e.attr("verticalCompressionResistancePriority");
         if hc.is_some() || vc.is_some() {
             let s = format!("{{{}, {}}}", hc.unwrap_or("750"), vc.unwrap_or("750"));
-            nib.a.str_key(id, "UIViewContentCompressionResistancePriority", &s);
+            nib.a
+                .str_key(id, "UIViewContentCompressionResistancePriority", &s);
         }
         if yes(e, "preservesSuperviewLayoutMargins") {
             nib.a.boolean(id, "UIViewPreservesSuperviewMargins", true);
@@ -769,11 +923,21 @@ impl<'d> Compiler<'d> {
         if no(e, "insetsLayoutMarginsFromSafeArea") {
             nib.a.int(id, "UIViewInsetsLayoutMarginsFromSafeArea", 0);
         }
-        // Layout guides that constraints reference.
+        // The safe area guide, when constraints reference it (the keyboard
+        // and scroll view guides are not listed; UIKit recreates them).
         let guides: Vec<Id> = e
             .children_named("viewLayoutGuide")
-            .filter_map(|g| g.attr("id").and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()))
-            .filter(|gid| nib.a.objects[*gid].1.iter().any(|(k, _)| k == "UILayoutGuideIdentifier"))
+            .filter(|g| g.attr("key") == Some("safeArea"))
+            .filter_map(|g| {
+                g.attr("id")
+                    .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
+            })
+            .filter(|gid| {
+                nib.a.objects[*gid]
+                    .1
+                    .iter()
+                    .any(|(k, _)| k == "UILayoutGuideIdentifier")
+            })
             .collect();
         if !guides.is_empty() {
             let arr = nib.a.array("NSMutableArray", &guides);
@@ -788,7 +952,14 @@ impl<'d> Compiler<'d> {
         Ok(id)
     }
 
-    fn view_specific(&self, nib: &mut Nib, id: Id, e: &Element, base: &str, subviews: &[Id]) -> R<()> {
+    fn view_specific(
+        &self,
+        nib: &mut Nib,
+        id: Id,
+        e: &Element,
+        base: &str,
+        subviews: &[Id],
+    ) -> R<()> {
         match base {
             "UILabel" => {
                 let t = e.attr("text").unwrap_or("");
@@ -802,16 +973,17 @@ impl<'d> Compiler<'d> {
                 };
                 nib.a.obj(id, "UITextColor", color);
                 nib.a.doubles(id, "UIShadowOffset", &[0.0, -1.0]);
-                if let Some(n) = e.attr("numberOfLines").and_then(|v| v.parse::<i64>().ok()) {
-                    if n != 1 {
-                        nib.a.int(id, "UINumberOfLines", n);
-                    }
+                if let Some(n) = e.attr("numberOfLines").and_then(|v| v.parse::<i64>().ok())
+                    && n != 1
+                {
+                    nib.a.int(id, "UINumberOfLines", n);
                 }
                 if yes(e, "adjustsFontSizeToFit") {
                     nib.a.boolean(id, "UIAdjustsFontSizeToFit", true);
                 }
                 if yes(e, "adjustsFontForContentSizeCategory") {
-                    nib.a.boolean(id, "UIAdjustsFontForContentSizeCategory", true);
+                    nib.a
+                        .boolean(id, "UIAdjustsFontForContentSizeCategory", true);
                 }
                 if let Some(lb) = e.attr("lineBreakMode") {
                     let m = line_break(lb);
@@ -819,8 +991,13 @@ impl<'d> Compiler<'d> {
                         nib.a.int(id, "UILineBreakMode", m);
                     }
                 }
-                nib.a.int(id, "UITextAlignment", text_alignment(e.attr("textAlignment")));
-                nib.a.boolean(id, "UIDisableUpdateTextColorOnTraitCollectionChange", false);
+                nib.a.int(
+                    id,
+                    "UITextAlignment",
+                    text_alignment(e.attr("textAlignment")),
+                );
+                nib.a
+                    .boolean(id, "UIDisableUpdateTextColorOnTraitCollectionChange", false);
                 if let Some(ms) = f(e, "minimumScaleFactor") {
                     nib.a.f32(id, "UIMinimumScaleFactor", ms);
                 }
@@ -830,7 +1007,11 @@ impl<'d> Compiler<'d> {
                         .child("attributedString")
                         .unwrap()
                         .children_named("fragment")
-                        .filter_map(|f| f.attr("content").map(str::to_string).or_else(|| f.child("string").map(|s| s.text.clone())))
+                        .filter_map(|f| {
+                            f.attr("content")
+                                .map(str::to_string)
+                                .or_else(|| f.child("string").map(|s| s.text.clone()))
+                        })
                         .collect();
                     let s = self.text(nib, &text, e, "text");
                     nib.a.objects[id].1.retain(|(k, _)| k != "UIText");
@@ -847,9 +1028,18 @@ impl<'d> Compiler<'d> {
             }
             "UIStackView" => {
                 let arr = nib.a.array("NSArray", subviews);
-                nib.a.doubles(id, "UIViewLayoutMargins", &[0.0, 0.0, 0.0, 0.0]);
+                nib.a
+                    .doubles(id, "UIViewLayoutMargins", &[0.0, 0.0, 0.0, 0.0]);
                 nib.a.obj(id, "UIStackViewArrangedSubviews", arr);
-                nib.a.int(id, "UIStackViewAxis", if e.attr("axis") == Some("vertical") { 1 } else { 0 });
+                nib.a.int(
+                    id,
+                    "UIStackViewAxis",
+                    if e.attr("axis") == Some("vertical") {
+                        1
+                    } else {
+                        0
+                    },
+                );
                 nib.a.int(
                     id,
                     "UIStackViewDistribution",
@@ -873,9 +1063,18 @@ impl<'d> Compiler<'d> {
                         _ => 0,
                     },
                 );
-                nib.a.f64(id, "UIStackViewSpacing", f(e, "spacing").unwrap_or(0.0));
-                nib.a.boolean(id, "UIStackViewBaselineRelative", yes(e, "baselineRelativeArrangement"));
-                nib.a.boolean(id, "UIStackViewLayoutMarginsRelative", yes(e, "layoutMarginsRelativeArrangement"));
+                nib.a
+                    .f64(id, "UIStackViewSpacing", f(e, "spacing").unwrap_or(0.0));
+                nib.a.boolean(
+                    id,
+                    "UIStackViewBaselineRelative",
+                    yes(e, "baselineRelativeArrangement"),
+                );
+                nib.a.boolean(
+                    id,
+                    "UIStackViewLayoutMarginsRelative",
+                    yes(e, "layoutMarginsRelativeArrangement"),
+                );
             }
             "UIButton" => self.button(nib, id, e)?,
             "UIScrollView" | "UITableView" | "UICollectionView" | "UITextView" => {
@@ -887,14 +1086,19 @@ impl<'d> Compiler<'d> {
                         let t = e.attr("text").unwrap_or("");
                         let s = self.text(nib, t, e, "text");
                         nib.a.obj(id, "UIText", s);
-                        let font = self.font(nib, e.keyed("fontDescription", "fontDescription"), 12.0)?;
+                        let font =
+                            self.font(nib, e.keyed("fontDescription", "fontDescription"), 12.0)?;
                         nib.a.obj(id, "UIFont", font);
                         let color = match self.keyed_color(nib, e, "textColor")? {
                             Some(c) => c,
                             None => self.system_label_color(nib),
                         };
                         nib.a.obj(id, "UITextColor", color);
-                        nib.a.int(id, "UITextAlignment", text_alignment(e.attr("textAlignment")));
+                        nib.a.int(
+                            id,
+                            "UITextAlignment",
+                            text_alignment(e.attr("textAlignment")),
+                        );
                         if no(e, "editable") {
                             nib.a.boolean(id, "UIEditable", false);
                         }
@@ -931,7 +1135,11 @@ impl<'d> Compiler<'d> {
                         nib.a.int(id, "UISelectionStyle", v);
                     }
                 }
-                nib.a.f32(id, "UIIndentationWidth", f(e, "indentationWidth").unwrap_or(10.0));
+                nib.a.f32(
+                    id,
+                    "UIIndentationWidth",
+                    f(e, "indentationWidth").unwrap_or(10.0),
+                );
                 nib.a.nil(id, "UISystemBackgroundView");
                 nib.a.nil(id, "UIContentConfigurationView");
                 if let Some(cv) = subviews.first() {
@@ -952,7 +1160,10 @@ impl<'d> Compiler<'d> {
                         .child("tableViewCellContentView")
                         .and_then(|cv| cv.child("subviews"))
                         .and_then(|s| s.children.iter().find(|c| c.attr("key") == Some(key)));
-                    match found.and_then(|f| f.attr("id")).and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()) {
+                    match found
+                        .and_then(|f| f.attr("id"))
+                        .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
+                    {
                         Some(x) => nib.a.obj(id, archive_key, x),
                         None => nib.a.nil(id, archive_key),
                     }
@@ -983,15 +1194,15 @@ impl<'d> Compiler<'d> {
             }
             "UISlider" => {
                 nib.a.f32(id, "UIValue", f(e, "value").unwrap_or(0.5));
-                if let Some(v) = f(e, "minValue") {
-                    if v != 0.0 {
-                        nib.a.f32(id, "UIMinValue", v);
-                    }
+                if let Some(v) = f(e, "minValue")
+                    && v != 0.0
+                {
+                    nib.a.f32(id, "UIMinValue", v);
                 }
-                if let Some(v) = f(e, "maxValue") {
-                    if v != 1.0 {
-                        nib.a.f32(id, "UIMaxValue", v);
-                    }
+                if let Some(v) = f(e, "maxValue")
+                    && v != 1.0
+                {
+                    nib.a.f32(id, "UIMaxValue", v);
                 }
                 nib.a.int(id, "UIBehavioralStyle", 0);
                 self.control(nib, id, e);
@@ -1003,10 +1214,10 @@ impl<'d> Compiler<'d> {
                     ("maximumValue", "UIMaximumValue", 100.0),
                     ("stepValue", "UIStepValue", 1.0),
                 ] {
-                    if let Some(v) = f(e, attr) {
-                        if v != default {
-                            nib.a.f64(id, key, v);
-                        }
+                    if let Some(v) = f(e, attr)
+                        && v != default
+                    {
+                        nib.a.f64(id, key, v);
                     }
                 }
             }
@@ -1029,7 +1240,13 @@ impl<'d> Compiler<'d> {
                 }
                 let arr = nib.a.array("NSMutableArray", &segs);
                 nib.a.obj(id, "UISegments", arr);
-                nib.a.int(id, "UISelectedSegmentIndex", e.attr("selectedSegmentIndex").and_then(|v| v.parse().ok()).unwrap_or(-1));
+                nib.a.int(
+                    id,
+                    "UISelectedSegmentIndex",
+                    e.attr("selectedSegmentIndex")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(-1),
+                );
                 if let Some(c) = self.keyed_color(nib, e, "selectedSegmentTintColor")? {
                     nib.a.obj(id, "UISelectedSegmentTintColor", c);
                 }
@@ -1042,7 +1259,11 @@ impl<'d> Compiler<'d> {
                     let s = self.text(nib, p, e, "placeholder");
                     nib.a.obj(id, "UIPlaceholder", s);
                 }
-                nib.a.int(id, "UITextAlignment", text_alignment(e.attr("textAlignment")));
+                nib.a.int(
+                    id,
+                    "UITextAlignment",
+                    text_alignment(e.attr("textAlignment")),
+                );
                 if let Some(t) = e.attr("text") {
                     let s = self.text(nib, t, e, "text");
                     nib.a.obj(id, "UIText", s);
@@ -1079,9 +1300,18 @@ impl<'d> Compiler<'d> {
             }
             "UIActivityIndicatorView" => {
                 let large = matches!(e.attr("style"), Some("large") | Some("whiteLarge"));
-                nib.a.int(id, "UIActivityIndicatorViewStyle-Modern", if large { 101 } else { 100 });
-                nib.a.int(id, "UIActivityIndicatorViewStyle", if large { 0 } else { 1 });
-                nib.a.boolean(id, "UIHidesWhenStopped", !no(e, "hidesWhenStopped"));
+                nib.a.int(
+                    id,
+                    "UIActivityIndicatorViewStyle-Modern",
+                    if large { 101 } else { 100 },
+                );
+                nib.a.int(
+                    id,
+                    "UIActivityIndicatorViewStyle",
+                    if large { 0 } else { 1 },
+                );
+                nib.a
+                    .boolean(id, "UIHidesWhenStopped", !no(e, "hidesWhenStopped"));
                 nib.a.boolean(id, "UIAnimating", yes(e, "animating"));
                 match self.keyed_color(nib, e, "color")? {
                     Some(c) => nib.a.obj(id, "UIColor", c),
@@ -1101,8 +1331,20 @@ impl<'d> Compiler<'d> {
                 }
             }
             "UIPageControl" => {
-                nib.a.int(id, "UINumberOfPages", e.attr("numberOfPages").and_then(|v| v.parse().ok()).unwrap_or(3));
-                nib.a.int(id, "UICurrentPage", e.attr("currentPage").and_then(|v| v.parse().ok()).unwrap_or(0));
+                nib.a.int(
+                    id,
+                    "UINumberOfPages",
+                    e.attr("numberOfPages")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(3),
+                );
+                nib.a.int(
+                    id,
+                    "UICurrentPage",
+                    e.attr("currentPage")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                );
                 if let Some(c) = self.keyed_color(nib, e, "currentPageIndicatorTintColor")? {
                     nib.a.obj(id, "UICurrentPageIndicatorTintColor", c);
                 }
@@ -1127,8 +1369,13 @@ impl<'d> Compiler<'d> {
                 if base == "UINavigationBar" && yes(e, "largeTitles") {
                     nib.a.boolean(id, "UIBarPrefersLargeTitles", true);
                 }
-                nib.a.int(id, "UIBarPosition", if base == "UIToolbar" { 1 } else { 2 });
-                nib.a.int(id, "UIBarTranslucence", if no(e, "translucent") { 2 } else { 1 });
+                nib.a
+                    .int(id, "UIBarPosition", if base == "UIToolbar" { 1 } else { 2 });
+                nib.a.int(
+                    id,
+                    "UIBarTranslucence",
+                    if no(e, "translucent") { 2 } else { 1 },
+                );
                 if let Some(c) = self.keyed_color(nib, e, "barTintColor")? {
                     nib.a.obj(id, "UIBarTintColor", c);
                 }
@@ -1186,12 +1433,27 @@ impl<'d> Compiler<'d> {
     }
 
     fn text_traits(&self, nib: &mut Nib, id: Id, e: &Element) {
-        let Some(t) = e.child("textInputTraits") else { return };
-        let map = |v: Option<&str>, table: &[(&str, i64)]| v.and_then(|v| table.iter().find(|(n, _)| *n == v).map(|(_, x)| *x));
-        if let Some(v) = map(t.attr("autocapitalizationType"), &[("none", 0), ("words", 1), ("sentences", 2), ("allCharacters", 3)]) {
+        let Some(t) = e.child("textInputTraits") else {
+            return;
+        };
+        let map = |v: Option<&str>, table: &[(&str, i64)]| {
+            v.and_then(|v| table.iter().find(|(n, _)| *n == v).map(|(_, x)| *x))
+        };
+        if let Some(v) = map(
+            t.attr("autocapitalizationType"),
+            &[
+                ("none", 0),
+                ("words", 1),
+                ("sentences", 2),
+                ("allCharacters", 3),
+            ],
+        ) {
             nib.a.int(id, "UIAutocapitalizationType", v);
         }
-        if let Some(v) = map(t.attr("autocorrectionType"), &[("default", 0), ("no", 1), ("yes", 2)]) {
+        if let Some(v) = map(
+            t.attr("autocorrectionType"),
+            &[("default", 0), ("no", 1), ("yes", 2)],
+        ) {
             nib.a.int(id, "UIAutocorrectionType", v);
         }
         if let Some(v) = map(
@@ -1241,7 +1503,8 @@ impl<'d> Compiler<'d> {
     }
 
     fn scroll(&self, nib: &mut Nib, id: Id, e: &Element) {
-        nib.a.int(id, "UIScrollViewIndicatorInsetAdjustmentBehavior", 1);
+        nib.a
+            .int(id, "UIScrollViewIndicatorInsetAdjustmentBehavior", 1);
         if no(e, "showsHorizontalScrollIndicator") {
             nib.a.boolean(id, "UIShowsHorizontalScrollIndicator", false);
         }
@@ -1270,7 +1533,8 @@ impl<'d> Compiler<'d> {
             Some("always") => 3,
             _ => 0,
         };
-        nib.a.int(id, "UIScrollViewContentInsetAdjustmentBehavior", behavior);
+        nib.a
+            .int(id, "UIScrollViewContentInsetAdjustmentBehavior", behavior);
         if e.attr("keyboardDismissMode") == Some("onDrag") {
             nib.a.int(id, "UIKeyboardDismissMode", 1);
         } else if e.attr("keyboardDismissMode") == Some("interactive") {
@@ -1280,7 +1544,9 @@ impl<'d> Compiler<'d> {
 
     fn table(&self, nib: &mut Nib, id: Id, e: &Element) -> R<()> {
         if e.attr("dataMode") == Some("static") {
-            return Err("table views with static cells are not supported yet (use prototype cells)".into());
+            return Err(
+                "table views with static cells are not supported yet (use prototype cells)".into(),
+            );
         }
         let style = match e.attr("style") {
             Some("grouped") => 1,
@@ -1297,12 +1563,33 @@ impl<'d> Compiler<'d> {
         nib.a.int(id, "UISeparatorStyle", sep);
         nib.a.int(id, "UISeparatorStyleIOS5AndLater", sep);
         nib.a.boolean(id, "UIPrefetchingEnabled", true);
-        nib.a.f32(id, "UIRowHeight", f(e, "rowHeight").unwrap_or(-1.0));
-        nib.a.f32(id, "UISectionHeaderHeight", f(e, "sectionHeaderHeight").unwrap_or(-1.0));
-        nib.a.f32(id, "UISectionFooterHeight", f(e, "sectionFooterHeight").unwrap_or(-1.0));
-        nib.a.f32(id, "UIEstimatedRowHeight", f(e, "estimatedRowHeight").unwrap_or(-1.0));
-        nib.a.f32(id, "UIEstimatedSectionHeaderHeight", f(e, "estimatedSectionHeaderHeight").unwrap_or(0.0));
-        nib.a.f32(id, "UIEstimatedSectionFooterHeight", f(e, "estimatedSectionFooterHeight").unwrap_or(0.0));
+        nib.a
+            .f32(id, "UIRowHeight", f(e, "rowHeight").unwrap_or(-1.0));
+        nib.a.f32(
+            id,
+            "UISectionHeaderHeight",
+            f(e, "sectionHeaderHeight").unwrap_or(-1.0),
+        );
+        nib.a.f32(
+            id,
+            "UISectionFooterHeight",
+            f(e, "sectionFooterHeight").unwrap_or(-1.0),
+        );
+        nib.a.f32(
+            id,
+            "UIEstimatedRowHeight",
+            f(e, "estimatedRowHeight").unwrap_or(-1.0),
+        );
+        nib.a.f32(
+            id,
+            "UIEstimatedSectionHeaderHeight",
+            f(e, "estimatedSectionHeaderHeight").unwrap_or(0.0),
+        );
+        nib.a.f32(
+            id,
+            "UIEstimatedSectionFooterHeight",
+            f(e, "estimatedSectionFooterHeight").unwrap_or(0.0),
+        );
         nib.a.f64(id, "UIFillerRowHeight", 0.0);
         nib.a.f64(id, "UISectionHeaderTopPadding", -1.0);
         nib.a.boolean(id, "UIInsetsContentViewsToSafeArea", true);
@@ -1310,64 +1597,129 @@ impl<'d> Compiler<'d> {
             .child("prototypes")
             .map(|p| p.children_named("tableViewCell").collect())
             .unwrap_or_default();
-        self.prototypes(nib, id, &cells, "UITableViewCellPrototypeNibs", "UITableViewCellPrototypeNibExternalObjects")?;
+        self.prototypes(
+            nib,
+            id,
+            &cells,
+            "UITableViewCellPrototypeNibs",
+            "UITableViewCellPrototypeNibExternalObjects",
+        )?;
         nib.a.int(id, "UISeparatorInsetReference", 0);
         Ok(())
     }
 
     fn collection(&self, nib: &mut Nib, id: Id, e: &Element) -> R<()> {
         nib.a.nil(id, "UIDelegate");
-        if let Some(l) = e.children.iter().find(|c| c.name == "collectionViewFlowLayout") {
-            let lid = match l.attr("id").and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()) {
+        if let Some(l) = e
+            .children
+            .iter()
+            .find(|c| c.name == "collectionViewFlowLayout")
+        {
+            let lid = match l
+                .attr("id")
+                .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
+            {
                 Some(x) => x,
                 None => nib.a.add("UICollectionViewFlowLayout"),
             };
             nib.all.push(lid);
-            if let Some(s) = l.children.iter().find(|c| c.name == "size" && c.attr("key") == Some("itemSize")) {
-                nib.a.doubles(lid, "UIItemSize", &[f(s, "width").unwrap_or(50.0), f(s, "height").unwrap_or(50.0)]);
+            if let Some(s) = l
+                .children
+                .iter()
+                .find(|c| c.name == "size" && c.attr("key") == Some("itemSize"))
+            {
+                nib.a.doubles(
+                    lid,
+                    "UIItemSize",
+                    &[
+                        f(s, "width").unwrap_or(50.0),
+                        f(s, "height").unwrap_or(50.0),
+                    ],
+                );
             }
-            if let Some(v) = f(l, "minimumLineSpacing") {
-                if v != 10.0 {
-                    nib.a.f64(lid, "UILineSpacing", v);
-                }
+            if let Some(v) = f(l, "minimumLineSpacing")
+                && v != 10.0
+            {
+                nib.a.f64(lid, "UILineSpacing", v);
             }
-            if let Some(v) = f(l, "minimumInteritemSpacing") {
-                if v != 10.0 {
-                    nib.a.f64(lid, "UIInteritemSpacing", v);
-                }
+            if let Some(v) = f(l, "minimumInteritemSpacing")
+                && v != 10.0
+            {
+                nib.a.f64(lid, "UIInteritemSpacing", v);
             }
             if l.attr("scrollDirection") == Some("horizontal") {
                 nib.a.int(lid, "UIScrollDirection", 1);
             }
-            if let Some(s) = l.children.iter().find(|c| c.name == "inset" && c.attr("key") == Some("sectionInset")) {
-                let v = [f(s, "minY").unwrap_or(0.0), f(s, "minX").unwrap_or(0.0), f(s, "maxY").unwrap_or(0.0), f(s, "maxX").unwrap_or(0.0)];
+            if let Some(s) = l
+                .children
+                .iter()
+                .find(|c| c.name == "inset" && c.attr("key") == Some("sectionInset"))
+            {
+                let v = [
+                    f(s, "minY").unwrap_or(0.0),
+                    f(s, "minX").unwrap_or(0.0),
+                    f(s, "maxY").unwrap_or(0.0),
+                    f(s, "maxX").unwrap_or(0.0),
+                ];
                 if v.iter().any(|x| *x != 0.0) {
                     nib.a.doubles(lid, "UISectionInset", &v);
                 }
             }
-            if l.attr("estimatedItemSize").is_some() || l.children.iter().any(|c| c.attr("key") == Some("estimatedItemSize")) {
-                if let Some(s) = l.children.iter().find(|c| c.attr("key") == Some("estimatedItemSize")) {
-                    nib.a.doubles(lid, "UIEstimatedItemSize", &[f(s, "width").unwrap_or(0.0), f(s, "height").unwrap_or(0.0)]);
-                }
+            if (l.attr("estimatedItemSize").is_some()
+                || l.children
+                    .iter()
+                    .any(|c| c.attr("key") == Some("estimatedItemSize")))
+                && let Some(s) = l
+                    .children
+                    .iter()
+                    .find(|c| c.attr("key") == Some("estimatedItemSize"))
+            {
+                nib.a.doubles(
+                    lid,
+                    "UIEstimatedItemSize",
+                    &[f(s, "width").unwrap_or(0.0), f(s, "height").unwrap_or(0.0)],
+                );
             }
             nib.a.obj(id, "UICollectionLayout", lid);
         } else if e.children.iter().any(|c| c.name == "collectionViewLayout") {
-            return Err("custom collection view layouts in storyboards are not supported yet".into());
+            return Err(
+                "custom collection view layouts in storyboards are not supported yet".into(),
+            );
         }
-        nib.a.boolean(id, "UIAllowsUserInitiatedMultipleSelection", true);
+        nib.a
+            .boolean(id, "UIAllowsUserInitiatedMultipleSelection", true);
         let cells: Vec<&Element> = e
             .child("cells")
-            .map(|p| p.children.iter().filter(|c| c.name == "collectionViewCell").collect())
+            .map(|p| {
+                p.children
+                    .iter()
+                    .filter(|c| c.name == "collectionViewCell")
+                    .collect()
+            })
             .unwrap_or_default();
-        self.prototypes(nib, id, &cells, "UICollectionViewCellNibDict", "UICollectionViewCellPrototypeNibExternalObjects")?;
-        nib.a.boolean(id, "UICollectionViewPrefetchingEnabled", true);
+        self.prototypes(
+            nib,
+            id,
+            &cells,
+            "UICollectionViewCellNibDict",
+            "UICollectionViewCellPrototypeNibExternalObjects",
+        )?;
+        nib.a
+            .boolean(id, "UICollectionViewPrefetchingEnabled", true);
         Ok(())
     }
 
     /// Prototype cells become nested nibs; references from a cell to objects
     /// outside it go through the cell nib's upstream placeholders, resolved
     /// in the enclosing nib.
-    fn prototypes(&self, nib: &mut Nib, owner: Id, cells: &[&Element], nibs_key: &str, externals_key: &str) -> R<()> {
+    fn prototypes(
+        &self,
+        nib: &mut Nib,
+        owner: Id,
+        cells: &[&Element],
+        nibs_key: &str,
+        externals_key: &str,
+    ) -> R<()> {
         if cells.is_empty() {
             return Ok(());
         }
@@ -1385,17 +1737,22 @@ impl<'d> Compiler<'d> {
             child.top.push(cid);
             self.connections_for(&mut child, &els)?;
             // Cell-triggered segues.
-            for s in cell.child("connections").into_iter().flat_map(|c| c.children_named("segue")) {
+            for s in cell
+                .child("connections")
+                .into_iter()
+                .flat_map(|c| c.children_named("segue"))
+            {
                 if let Some(sid) = s.attr("id") {
                     let t = child.resolve(&Ref::Segue(sid.to_string()));
-                    child.outlet(if cell.name == "tableViewCell" { "selectionSegueTemplate" } else { "selectionSegueTemplate" }, cid, t);
+                    child.outlet("selectionSegueTemplate", cid, t);
                 }
             }
             let ups = child.upstream.clone();
             let bytes = child.finish();
             let k = nib.a.string(&reuse);
             let uinib = nib.a.add("UINib");
-            nib.a.boolean(uinib, "captureEnclosingNIBBundleOnDecode", true);
+            nib.a
+                .boolean(uinib, "captureEnclosingNIBBundleOnDecode", true);
             let data = nib.a.add("NSData");
             nib.a.set(data, "NS.bytes", Val::Data(bytes));
             nib.a.obj(uinib, "archiveData", data);
@@ -1496,7 +1853,11 @@ impl<'d> Compiler<'d> {
             Some("bordered") => 5,
             Some("borderedTinted") => 6,
             Some("borderedProminent") => 7,
-            Some(other) => return Err(format!("button configuration style {other} is not supported yet")),
+            Some(other) => {
+                return Err(format!(
+                    "button configuration style {other} is not supported yet"
+                ));
+            }
         };
         let a = &mut nib.a;
         let id = a.add("UIButtonConfiguration");
@@ -1514,7 +1875,10 @@ impl<'d> Compiler<'d> {
             ("backgroundColor", Val::Obj(clear)),
             ("hasCustomized-backgroundColor", Val::Bool(false)),
             ("backgroundColorTransformerIdentifier", Val::Int(0)),
-            ("hasCustomized-backgroundColorTransformerIdentifier", Val::Bool(false)),
+            (
+                "hasCustomized-backgroundColorTransformerIdentifier",
+                Val::Bool(false),
+            ),
             ("visualEffect", Val::Nil),
             ("hasCustomized-visualEffect", Val::Bool(false)),
             ("visualEffectGroupName", Val::Nil),
@@ -1527,11 +1891,17 @@ impl<'d> Compiler<'d> {
             ("backgroundInsets", Val::Obj(insets)),
             ("hasCustomized-backgroundInsets", Val::Bool(false)),
             ("edgesAddingLayoutMarginsToBackgroundInsets", Val::Int(0)),
-            ("hasCustomized-edgesAddingLayoutMarginsToBackgroundInsets", Val::Bool(false)),
+            (
+                "hasCustomized-edgesAddingLayoutMarginsToBackgroundInsets",
+                Val::Bool(false),
+            ),
             ("strokeColor", Val::Obj(clear)),
             ("hasCustomized-strokeColor", Val::Bool(true)),
             ("strokeColorTransformerIdentifier", Val::Int(0)),
-            ("hasCustomized-strokeColorTransformerIdentifier", Val::Bool(false)),
+            (
+                "hasCustomized-strokeColorTransformerIdentifier",
+                Val::Bool(false),
+            ),
             ("strokeWidth", Val::F64(1.0)),
             ("hasCustomized-strokeWidth", Val::Bool(true)),
             ("strokeOutset", Val::F64(0.0)),
@@ -1561,20 +1931,32 @@ impl<'d> Compiler<'d> {
         a.int(id, "UIButtonConfigurationButtonSize", size);
         a.int(id, "UIButtonConfigurationMacIdiomStyle", 0);
         match self.keyed_color(nib, c, "baseBackgroundColor")? {
-            Some(col) => nib.a.obj(id, "UIButtonConfigurationBaseBackgroundColor", col),
+            Some(col) => nib
+                .a
+                .obj(id, "UIButtonConfigurationBaseBackgroundColor", col),
             None => nib.a.nil(id, "UIButtonConfigurationBaseBackgroundColor"),
         }
         match self.keyed_color(nib, c, "baseForegroundColor")? {
-            Some(col) => nib.a.obj(id, "UIButtonConfigurationBaseForegroundColor", col),
+            Some(col) => nib
+                .a
+                .obj(id, "UIButtonConfigurationBaseForegroundColor", col),
             None => nib.a.nil(id, "UIButtonConfigurationBaseForegroundColor"),
         }
         match self.image_attr(nib, c, "image") {
             Some(img) => nib.a.obj(id, "UIButtonConfigurationImage", img),
             None => nib.a.nil(id, "UIButtonConfigurationImage"),
         }
-        nib.a.nil(id, "UIButtonConfigurationPreferredSymbolConfigurationForImage");
-        nib.a.nil(id, "UIButtonConfigurationSymbolContentTransition");
-        nib.a.boolean(id, "UIButtonConfigurationShowsActivityIndicator", yes(c, "showsActivityIndicator"));
+        nib.a.nil(
+            id,
+            "UIButtonConfigurationPreferredSymbolConfigurationForImage",
+        );
+        nib.a
+            .nil(id, "UIButtonConfigurationSymbolContentTransition");
+        nib.a.boolean(
+            id,
+            "UIButtonConfigurationShowsActivityIndicator",
+            yes(c, "showsActivityIndicator"),
+        );
         let title = c.attr("title").unwrap_or("");
         let ts = self.text(nib, title, button, "configuration.title");
         let attrs = nib.a.dict("NSDictionary", &[]);
@@ -1583,7 +1965,11 @@ impl<'d> Compiler<'d> {
         nib.a.obj(at, "NSAttributes", attrs);
         nib.a.obj(id, "UIButtonConfigurationTitle", at);
         let sub = c.attr("subtitle").unwrap_or("");
-        let ss = if sub.is_empty() { nib.a.string("") } else { self.text(nib, sub, button, "configuration.subtitle") };
+        let ss = if sub.is_empty() {
+            nib.a.string("")
+        } else {
+            self.text(nib, sub, button, "configuration.subtitle")
+        };
         let st = nib.a.add("NSAttributedString");
         nib.a.obj(st, "NSString", ss);
         nib.a.obj(id, "UIButtonConfigurationSubtitle", st);
@@ -1593,23 +1979,40 @@ impl<'d> Compiler<'d> {
             Some("bottom") => 4,
             _ => 2,
         };
-        nib.a.int(id, "UIButtonConfigurationImagePlacement", placement);
-        nib.a.f32(id, "UIButtonConfigurationImagePadding", f(c, "imagePadding").unwrap_or(0.0));
-        nib.a.f32(id, "UIButtonConfigurationTitlePadding", f(c, "titlePadding").unwrap_or(1.0));
+        nib.a
+            .int(id, "UIButtonConfigurationImagePlacement", placement);
+        nib.a.f32(
+            id,
+            "UIButtonConfigurationImagePadding",
+            f(c, "imagePadding").unwrap_or(0.0),
+        );
+        nib.a.f32(
+            id,
+            "UIButtonConfigurationTitlePadding",
+            f(c, "titlePadding").unwrap_or(1.0),
+        );
         nib.a.int(id, "UIButtonConfigurationTitleAlignment", 0);
         Ok(id)
     }
 
     fn constraint(&self, nib: &mut Nib, c: &Element, owner: &Element) -> R<Id> {
-        let id = match c.attr("id").and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()) {
+        let id = match c
+            .attr("id")
+            .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
+        {
             Some(x) => x,
             None => nib.a.add("NSLayoutConstraint"),
         };
         nib.all.push(id);
         let owner_id = owner.attr("id").unwrap_or("");
         let first = c.attr("firstItem").unwrap_or(owner_id);
-        let fa = attribute(c.attr("firstAttribute").unwrap_or(""))
-            .ok_or_else(|| format!("constraint {}: unknown attribute {:?}", c.attr("id").unwrap_or("?"), c.attr("firstAttribute")))?;
+        let fa = attribute(c.attr("firstAttribute").unwrap_or("")).ok_or_else(|| {
+            format!(
+                "constraint {}: unknown attribute {:?}",
+                c.attr("id").unwrap_or("?"),
+                c.attr("firstAttribute")
+            )
+        })?;
         let fid = self.item(nib, first)?;
         nib.a.obj(id, "NSFirstItem", fid);
         nib.a.int(id, "NSFirstAttributeV2", fa);
@@ -1641,10 +2044,10 @@ impl<'d> Compiler<'d> {
             nib.a.f64(id, "NSConstantV2", constant);
         }
         nib.a.boolean(id, "NSShouldBeArchived", true);
-        if let Some(p) = c.attr("priority").and_then(|v| v.parse::<f64>().ok()) {
-            if p != 1000.0 {
-                nib.a.int(id, "NSPriority", p as i64);
-            }
+        if let Some(p) = c.attr("priority").and_then(|v| v.parse::<f64>().ok())
+            && p != 1000.0
+        {
+            nib.a.int(id, "NSPriority", p as i64);
         }
         if let Some(ident) = c.attr("identifier") {
             nib.a.str_key(id, "NSLayoutIdentifier", ident);
@@ -1664,38 +2067,77 @@ impl<'d> Compiler<'d> {
         let e = self.by_id.get(ib).copied();
         if let Some(g) = e.filter(|g| g.name == "viewLayoutGuide") {
             let gid = nib.resolve(&Ref::Obj(ib.to_string()));
-            if !nib.a.has(gid, "UILayoutGuideIdentifier") && nib.a.class_of(gid) == "UILayoutGuide" {
+            if !nib.a.has(gid, "UILayoutGuideIdentifier") && nib.a.class_of(gid) == "UILayoutGuide"
+            {
                 let owner_ib = self.parent_of.get(ib).cloned().unwrap_or_default();
                 let owner = nib.resolve(&Ref::Obj(owner_ib.clone()));
-                let ident = match g.attr("key") {
-                    Some("safeArea") => "UIViewSafeAreaLayoutGuide",
-                    Some("keyboard") => "UIViewKeyboardLayoutGuide",
-                    Some("contentLayoutGuide") => "UIScrollViewContentLayoutGuide",
-                    Some("frameLayoutGuide") => "UIScrollViewFrameLayoutGuide",
+                // Identifiers, flags and system constraints as ibtool writes
+                // them (Xcode 27.2): the safe area guide is archived, the
+                // keyboard and scroll view guides are recreated by UIKit.
+                let (ident, archived, sys): (&str, bool, &[(bool, i64, &str)]) = match g.attr("key")
+                {
+                    Some("safeArea") => (
+                        "UIViewSafeAreaLayoutGuide",
+                        true,
+                        &[
+                            (true, 3, "top"),
+                            (true, 1, "left"),
+                            (false, 4, "bottom"),
+                            (false, 2, "right"),
+                        ],
+                    ),
+                    Some("keyboard") => ("UIViewKeyboardLayoutGuide", false, &[]),
+                    Some("contentLayoutGuide") => {
+                        nib.a.set_class(gid, "_UIScrollViewLayoutGuide");
+                        (
+                            "UIScrollView-contentLayoutGuide",
+                            false,
+                            &[(true, 1, "minX"), (true, 3, "minY")],
+                        )
+                    }
+                    Some("frameLayoutGuide") => (
+                        "UIScrollView-frameLayoutGuide",
+                        false,
+                        &[
+                            (true, 1, "minX"),
+                            (true, 3, "minY"),
+                            (true, 7, "width"),
+                            (true, 8, "height"),
+                        ],
+                    ),
                     Some(other) => return Err(format!("layout guide {other} is not supported")),
                     None => return Err("layout guide without a key".into()),
                 };
                 nib.a.obj(gid, "UILayoutGuideOwningView", owner);
                 nib.a.str_key(gid, "UILayoutGuideIdentifier", ident);
                 nib.a.boolean(gid, "UILayoutGuideOwningViewIsLocked", true);
-                nib.a.boolean(gid, "UILayoutGuideShouldBeArchived", true);
-                nib.a.boolean(gid, "UILayoutGuideAllowsNegativeDimensions", true);
-                if ident == "UIViewSafeAreaLayoutGuide" {
-                    let mut sys = Vec::new();
-                    for (first_is_guide, attr, name) in [(true, 3, "top"), (true, 1, "left"), (false, 4, "bottom"), (false, 2, "right")] {
+                nib.a
+                    .boolean(gid, "UILayoutGuideShouldBeArchived", archived);
+                nib.a
+                    .boolean(gid, "UILayoutGuideAllowsNegativeDimensions", archived);
+                if sys.is_empty() {
+                    nib.a.nil(gid, "UILayoutGuideSystemConstraints");
+                } else {
+                    let mut ids = Vec::new();
+                    for (first_is_guide, attr, name) in sys {
                         let c = nib.a.add("NSLayoutConstraint");
-                        let (a1, a2) = if first_is_guide { (gid, owner) } else { (owner, gid) };
+                        let (a1, a2) = if *first_is_guide {
+                            (gid, owner)
+                        } else {
+                            (owner, gid)
+                        };
                         nib.a.obj(c, "NSFirstItem", a1);
-                        nib.a.int(c, "NSFirstAttributeV2", attr);
-                        nib.a.int(c, "NSFirstAttribute", attr);
+                        nib.a.int(c, "NSFirstAttributeV2", *attr);
+                        nib.a.int(c, "NSFirstAttribute", *attr);
                         nib.a.obj(c, "NSSecondItem", a2);
-                        nib.a.int(c, "NSSecondAttributeV2", attr);
-                        nib.a.int(c, "NSSecondAttribute", attr);
+                        nib.a.int(c, "NSSecondAttributeV2", *attr);
+                        nib.a.int(c, "NSSecondAttribute", *attr);
                         nib.a.boolean(c, "NSShouldBeArchived", false);
-                        nib.a.str_key(c, "NSLayoutIdentifier", &format!("UIViewSafeAreaLayoutGuide-{name}"));
-                        sys.push(c);
+                        nib.a
+                            .str_key(c, "NSLayoutIdentifier", &format!("{ident}-{name}"));
+                        ids.push(c);
                     }
-                    let arr = nib.a.array("NSArray", &sys);
+                    let arr = nib.a.array("NSArray", &ids);
                     nib.a.obj(gid, "UILayoutGuideSystemConstraints", arr);
                 }
             }
@@ -1705,14 +2147,18 @@ impl<'d> Compiler<'d> {
     }
 
     fn runtime_attributes(&self, nib: &mut Nib, id: Id, e: &Element) -> R<()> {
-        let Some(list) = e.child("userDefinedRuntimeAttributes") else { return Ok(()) };
+        let Some(list) = e.child("userDefinedRuntimeAttributes") else {
+            return Ok(());
+        };
         for at in list.children_named("userDefinedRuntimeAttribute") {
             let key = at.attr("keyPath").unwrap_or("");
             let value_el = at.children.iter().find(|c| c.attr("key") == Some("value"));
             let v = match at.attr("type").unwrap_or("") {
                 "boolean" => nib.a.number_bool(yes(at, "value")),
                 "number" => match value_el {
-                    Some(n) if n.name == "integer" => nib.a.number_int(f(n, "value").unwrap_or(0.0) as i64),
+                    Some(n) if n.name == "integer" => {
+                        nib.a.number_int(f(n, "value").unwrap_or(0.0) as i64)
+                    }
                     Some(n) => nib.a.number_f64(f(n, "value").unwrap_or(0.0)),
                     None => nib.a.number_f64(f(at, "value").unwrap_or(0.0)),
                 },
@@ -1729,10 +2175,32 @@ impl<'d> Compiler<'d> {
                 "point" | "size" | "rect" | "range" => {
                     let el = value_el.ok_or("runtime attribute without value")?;
                     let (special, key2, text) = match at.attr("type").unwrap() {
-                        "point" => (1, "NS.pointval", format!("{{{}, {}}}", num(f(el, "x")), num(f(el, "y")))),
-                        "size" => (2, "NS.sizeval", format!("{{{}, {}}}", num(f(el, "width")), num(f(el, "height")))),
-                        "rect" => (3, "NS.rectval", format!("{{{{{}, {}}}, {{{}, {}}}}}", num(f(el, "x")), num(f(el, "y")), num(f(el, "width")), num(f(el, "height")))),
-                        _ => (4, "NS.rangeval", format!("{{{}, {}}}", num(f(el, "location")), num(f(el, "length")))),
+                        "point" => (
+                            1,
+                            "NS.pointval",
+                            format!("{{{}, {}}}", num(f(el, "x")), num(f(el, "y"))),
+                        ),
+                        "size" => (
+                            2,
+                            "NS.sizeval",
+                            format!("{{{}, {}}}", num(f(el, "width")), num(f(el, "height"))),
+                        ),
+                        "rect" => (
+                            3,
+                            "NS.rectval",
+                            format!(
+                                "{{{{{}, {}}}, {{{}, {}}}}}",
+                                num(f(el, "x")),
+                                num(f(el, "y")),
+                                num(f(el, "width")),
+                                num(f(el, "height"))
+                            ),
+                        ),
+                        _ => (
+                            4,
+                            "NS.rangeval",
+                            format!("{{{}, {}}}", num(f(el, "location")), num(f(el, "length"))),
+                        ),
                     };
                     let nv = nib.a.add("NSValue");
                     nib.a.int(nv, "NS.special", special);
@@ -1760,7 +2228,9 @@ impl<'d> Compiler<'d> {
     }
 
     fn accessibility(&self, nib: &mut Nib, id: Id, e: &Element) {
-        let Some(ac) = e.keyed("accessibility", "accessibilityConfiguration") else { return };
+        let Some(ac) = e.keyed("accessibility", "accessibilityConfiguration") else {
+            return;
+        };
         let c = nib.a.add("UIRuntimeAccessibilityConfiguration");
         nib.a.obj(c, "UIAccessibileObject", id);
         if let Some(v) = ac.attr("identifier") {
@@ -1780,7 +2250,10 @@ impl<'d> Compiler<'d> {
     }
 
     fn bar_button(&self, nib: &mut Nib, e: &Element) -> R<Id> {
-        let id = match e.attr("id").and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()) {
+        let id = match e
+            .attr("id")
+            .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
+        {
             Some(x) => x,
             None => self.alloc(nib, e),
         };
@@ -1845,7 +2318,10 @@ impl<'d> Compiler<'d> {
     }
 
     fn tab_bar_item(&self, nib: &mut Nib, e: &Element) -> R<Id> {
-        let id = match e.attr("id").and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()) {
+        let id = match e
+            .attr("id")
+            .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
+        {
             Some(x) => x,
             None => self.alloc(nib, e),
         };
@@ -1887,7 +2363,10 @@ impl<'d> Compiler<'d> {
     }
 
     fn navigation_item(&self, nib: &mut Nib, e: &Element, bar: Option<Id>) -> R<Id> {
-        let id = match e.attr("id").and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()) {
+        let id = match e
+            .attr("id")
+            .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
+        {
             Some(x) => x,
             None => self.alloc(nib, e),
         };
@@ -1906,15 +2385,31 @@ impl<'d> Compiler<'d> {
             nib.a.obj(id, "UIPrompt", s);
         }
         for (key, single, plural) in [
-            ("leftBarButtonItem", "UILeftBarButtonItem", "UILeftBarButtonItems"),
-            ("rightBarButtonItem", "UIRightBarButtonItem", "UIRightBarButtonItems"),
+            (
+                "leftBarButtonItem",
+                "UILeftBarButtonItem",
+                "UILeftBarButtonItems",
+            ),
+            (
+                "rightBarButtonItem",
+                "UIRightBarButtonItem",
+                "UIRightBarButtonItems",
+            ),
         ] {
             let mut items = Vec::new();
             if let Some(b) = e.keyed("barButtonItem", key) {
                 items.push(self.bar_button(nib, b)?);
             }
-            let plural_key = if key.starts_with("left") { "leftBarButtonItems" } else { "rightBarButtonItems" };
-            if let Some(arr) = e.children.iter().find(|c| c.attr("key") == Some(plural_key)) {
+            let plural_key = if key.starts_with("left") {
+                "leftBarButtonItems"
+            } else {
+                "rightBarButtonItems"
+            };
+            if let Some(arr) = e
+                .children
+                .iter()
+                .find(|c| c.attr("key") == Some(plural_key))
+            {
                 for b in arr.children_named("barButtonItem") {
                     items.push(self.bar_button(nib, b)?);
                 }
@@ -1945,27 +2440,36 @@ impl<'d> Compiler<'d> {
 
     fn gesture(&self, nib: &mut Nib, e: &Element) -> R<Id> {
         let class = lookup(GESTURES, &e.name).unwrap();
-        let id = match e.attr("id").and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()) {
+        let id = match e
+            .attr("id")
+            .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
+        {
             Some(x) => x,
             None => self.alloc(nib, e),
         };
         nib.all.push(id);
         nib.a.int(id, "UIGestureRecognizer.allowedTouchTypes", 15);
-        nib.a.boolean(id, "UIGestureRecognizer.requiresExclusiveTouchType", true);
+        nib.a
+            .boolean(id, "UIGestureRecognizer.requiresExclusiveTouchType", true);
         if no(e, "cancelsTouchesInView") {
-            nib.a.boolean(id, "UIGestureRecognizer.cancelsTouchesInView", false);
+            nib.a
+                .boolean(id, "UIGestureRecognizer.cancelsTouchesInView", false);
         }
         match class {
             "UITapGestureRecognizer" => {
                 let imp = nib.a.add("UITapRecognizer");
-                if let Some(n) = e.attr("numberOfTapsRequired").and_then(|v| v.parse::<i64>().ok()) {
+                if let Some(n) = e
+                    .attr("numberOfTapsRequired")
+                    .and_then(|v| v.parse::<i64>().ok())
+                {
                     nib.a.int(imp, "UINumberOfTaps", n);
                 }
                 nib.a.obj(id, "UITapGestureRecognizer._imp", imp);
             }
             "UILongPressGestureRecognizer" => {
                 if let Some(d) = f(e, "minimumPressDuration") {
-                    nib.a.f64(id, "UILongPressGestureRecognizer.minimumPressDuration", d);
+                    nib.a
+                        .f64(id, "UILongPressGestureRecognizer.minimumPressDuration", d);
                 }
             }
             _ => {}
@@ -1978,32 +2482,46 @@ impl<'d> Compiler<'d> {
     /// handled by the storyboard layer.
     fn connections_for(&self, nib: &mut Nib, els: &[&Element]) -> R<()> {
         for e in els {
-            let Some(conns) = e.child("connections") else { continue };
+            let Some(conns) = e.child("connections") else {
+                continue;
+            };
             let source_ib = e.attr("id").unwrap_or("").to_string();
             for c in &conns.children {
                 match c.name.as_str() {
                     "outlet" => {
-                        let (Some(p), Some(d)) = (c.attr("property"), c.attr("destination")) else { continue };
+                        let (Some(p), Some(d)) = (c.attr("property"), c.attr("destination")) else {
+                            continue;
+                        };
                         let s = nib.resolve(&Ref::Obj(source_ib.clone()));
                         let dd = nib.resolve(&Ref::Obj(d.to_string()));
                         nib.outlet(p, s, dd);
                     }
                     "outletCollection" => {
-                        let (Some(p), Some(d)) = (c.attr("property"), c.attr("destination")) else { continue };
+                        let (Some(p), Some(d)) = (c.attr("property"), c.attr("destination")) else {
+                            continue;
+                        };
                         let s = nib.resolve(&Ref::Obj(source_ib.clone()));
                         let dd = nib.resolve(&Ref::Obj(d.to_string()));
                         let class = c.attr("collectionClass").unwrap_or("NSArray").to_string();
-                        nib.outlet_collections.entry((s, p.to_string())).or_insert((Vec::new(), class)).0.push(dd);
+                        nib.outlet_collections
+                            .entry((s, p.to_string()))
+                            .or_insert((Vec::new(), class))
+                            .0
+                            .push(dd);
                     }
                     "action" => {
-                        let (Some(sel), Some(d)) = (c.attr("selector"), c.attr("destination")) else { continue };
+                        let (Some(sel), Some(d)) = (c.attr("selector"), c.attr("destination"))
+                        else {
+                            continue;
+                        };
                         let s = nib.resolve(&Ref::Obj(source_ib.clone()));
                         let dd = nib.resolve(&Ref::Obj(d.to_string()));
-                        let mask = if lookup(GESTURES, &e.name).is_some() || e.name == "barButtonItem" {
-                            None
-                        } else {
-                            Some(event_mask(c.attr("eventType").unwrap_or("touchUpInside"))?)
-                        };
+                        let mask =
+                            if lookup(GESTURES, &e.name).is_some() || e.name == "barButtonItem" {
+                                None
+                            } else {
+                                Some(event_mask(c.attr("eventType").unwrap_or("touchUpInside"))?)
+                            };
                         nib.event(sel, s, dd, mask);
                     }
                     "segue" => {}
@@ -2028,7 +2546,8 @@ impl<'d> Compiler<'d> {
                     nib.local.insert(Ref::Obj(ib.to_string()), nib.files_owner);
                 }
                 "IBFirstResponder" => {
-                    nib.local.insert(Ref::Obj(ib.to_string()), nib.first_responder);
+                    nib.local
+                        .insert(Ref::Obj(ib.to_string()), nib.first_responder);
                 }
                 other => {
                     let px = nib.a.add("UIProxyObject");
@@ -2067,7 +2586,10 @@ impl<'d> Compiler<'d> {
                 self.finish_class(&mut nib, id, o, "NSObject");
                 id
             } else if controller_class(o).is_some() {
-                return Err(format!("view controllers in xibs (<{}>) are not supported yet", o.name));
+                return Err(format!(
+                    "view controllers in xibs (<{}>) are not supported yet",
+                    o.name
+                ));
             } else {
                 return Err(format!("unsupported top-level object <{}>", o.name));
             };
@@ -2083,7 +2605,10 @@ impl<'d> Compiler<'d> {
         }
         self.connections_for(&mut nib, &all_with_conn)?;
         if !nib.upstream.is_empty() {
-            return Err(format!("references to unknown objects: {:?}", nib.upstream.iter().map(|u| &u.1).collect::<Vec<_>>()));
+            return Err(format!(
+                "references to unknown objects: {:?}",
+                nib.upstream.iter().map(|u| &u.1).collect::<Vec<_>>()
+            ));
         }
         Ok(nib.finish())
     }
@@ -2112,12 +2637,17 @@ impl<'d> Compiler<'d> {
         let mut out = Vec::new();
         if let Some(scenes) = self.doc.child("scenes") {
             for s in scenes.children_named("scene") {
-                if let Some(objs) = s.child("objects") {
-                    if objs.children.iter().any(|o| o.attr("id") == Some(vc_id)) {
-                        for o in &objs.children {
-                            if o.attr("sceneMemberID").is_none() && o.name != "placeholder" && (lookup(GESTURES, &o.name).is_some() || view_class(o).is_some() || o.name == "barButtonItem") {
-                                out.push(o);
-                            }
+                if let Some(objs) = s.child("objects")
+                    && objs.children.iter().any(|o| o.attr("id") == Some(vc_id))
+                {
+                    for o in &objs.children {
+                        if o.attr("sceneMemberID").is_none()
+                            && o.name != "placeholder"
+                            && (lookup(GESTURES, &o.name).is_some()
+                                || view_class(o).is_some()
+                                || o.name == "barButtonItem")
+                        {
+                            out.push(o);
                         }
                     }
                 }
@@ -2126,7 +2656,7 @@ impl<'d> Compiler<'d> {
         out
     }
 
-    fn segues_of<'a>(e: &'a Element) -> Vec<&'a Element> {
+    fn segues_of(e: &Element) -> Vec<&Element> {
         let mut out = Vec::new();
         e.walk(&mut |x| {
             if let Some(c) = x.child("connections") {
@@ -2136,7 +2666,7 @@ impl<'d> Compiler<'d> {
         out
     }
 
-    fn storyboard(&self) -> R<(Vec<(String, Vec<u8>)>, Plist)> {
+    fn storyboard(&self) -> R<(Nibs, Plist)> {
         let vcs = self.scene_vcs();
         if vcs.is_empty() {
             return Err("storyboard has no view controllers".into());
@@ -2149,18 +2679,18 @@ impl<'d> Compiler<'d> {
         for vc in &vcs {
             if let Some(c) = vc.child("connections") {
                 for s in c.children_named("segue") {
-                    if s.attr("kind") == Some("relationship") {
-                        if let Some(d) = s.attr("destination") {
-                            relationship_children.insert(d.to_string());
-                        }
+                    if s.attr("kind") == Some("relationship")
+                        && let Some(d) = s.attr("destination")
+                    {
+                        relationship_children.insert(d.to_string());
                     }
                 }
             }
             for s in Self::segues_of(vc) {
-                if s.attr("kind") != Some("relationship") {
-                    if let Some(d) = s.attr("destination") {
-                        destinations.insert(d.to_string());
-                    }
+                if s.attr("kind") != Some("relationship")
+                    && let Some(d) = s.attr("destination")
+                {
+                    destinations.insert(d.to_string());
                 }
             }
         }
@@ -2175,11 +2705,20 @@ impl<'d> Compiler<'d> {
             }
         }
         let nib_name = |vc: &Element| -> String {
-            vc.attr("storyboardIdentifier").map(str::to_string).unwrap_or_else(|| {
-                format!("{}-{}", controller_class(vc).unwrap_or("UIViewController"), vc.attr("id").unwrap_or(""))
-            })
+            vc.attr("storyboardIdentifier")
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{}-{}",
+                        controller_class(vc).unwrap_or("UIViewController"),
+                        vc.attr("id").unwrap_or("")
+                    )
+                })
         };
-        let names: HashMap<String, String> = vcs.iter().map(|v| (v.attr("id").unwrap_or("").to_string(), nib_name(v))).collect();
+        let names: HashMap<String, String> = vcs
+            .iter()
+            .map(|v| (v.attr("id").unwrap_or("").to_string(), nib_name(v)))
+            .collect();
         let mut files = Vec::new();
         let mut map = Plist::dict();
         for vc in &entries {
@@ -2189,11 +2728,16 @@ impl<'d> Compiler<'d> {
             files.extend(view_nibs);
             map.insert(&name, Plist::Str(name.clone()));
         }
-        let mut info = Plist::dict().set("UIStoryboardVersion", Plist::Int(1)).set("UIViewControllerIdentifiersToNibNames", map);
-        if let Some(i) = initial {
-            if let Some(n) = names.get(i) {
-                info.insert("UIStoryboardDesignatedEntryPointIdentifier", Plist::Str(n.clone()));
-            }
+        let mut info = Plist::dict()
+            .set("UIStoryboardVersion", Plist::Int(1))
+            .set("UIViewControllerIdentifiersToNibNames", map);
+        if let Some(i) = initial
+            && let Some(n) = names.get(i)
+        {
+            info.insert(
+                "UIStoryboardDesignatedEntryPointIdentifier",
+                Plist::Str(n.clone()),
+            );
         }
         Ok((files, info))
     }
@@ -2203,11 +2747,19 @@ impl<'d> Compiler<'d> {
         entry: &Element,
         names: &HashMap<String, String>,
         relationship_children: &HashSet<String>,
-    ) -> R<(Vec<u8>, Vec<(String, Vec<u8>)>)> {
+    ) -> R<(Vec<u8>, Nibs)> {
         let mut nib = Nib::new(None);
         let mut view_nibs = Vec::new();
         let sb_string = nib.a.string("UIStoryboardPlaceholder");
-        let entry_id = self.encode_vc(&mut nib, entry, None, names, relationship_children, &mut view_nibs, sb_string)?;
+        let entry_id = self.encode_vc(
+            &mut nib,
+            entry,
+            None,
+            names,
+            relationship_children,
+            &mut view_nibs,
+            sb_string,
+        )?;
         nib.outlet("sceneViewController", nib.files_owner, entry_id);
         let _ = relationship_children;
         Ok((nib.finish(), view_nibs))
@@ -2224,8 +2776,15 @@ impl<'d> Compiler<'d> {
         view_nibs: &mut Vec<(String, Vec<u8>)>,
         sb_string: Id,
     ) -> R<Id> {
-        let base = controller_class(vc).ok_or_else(|| format!("<{}> is not a supported view controller", vc.name))?;
-        if matches!(vc.name.as_str(), "splitViewController" | "pageViewController" | "avPlayerViewController" | "hostingController") {
+        let base = controller_class(vc)
+            .ok_or_else(|| format!("<{}> is not a supported view controller", vc.name))?;
+        if matches!(
+            vc.name.as_str(),
+            "splitViewController"
+                | "pageViewController"
+                | "avPlayerViewController"
+                | "hostingController"
+        ) {
             return Err(format!("<{}> scenes are not supported yet", vc.name));
         }
         let vc_ib = vc.attr("id").unwrap_or("").to_string();
@@ -2245,7 +2804,11 @@ impl<'d> Compiler<'d> {
             for s in c.children_named("segue") {
                 if s.attr("kind") == Some("relationship") {
                     let d = s.attr("destination").unwrap_or("");
-                    let dest = self.by_id.get(d).copied().ok_or_else(|| format!("segue to unknown controller {d}"))?;
+                    let dest = self
+                        .by_id
+                        .get(d)
+                        .copied()
+                        .ok_or_else(|| format!("segue to unknown controller {d}"))?;
                     children.push((s.attr("relationship").unwrap_or("").to_string(), dest));
                 }
             }
@@ -2267,16 +2830,30 @@ impl<'d> Compiler<'d> {
                     if let Some(i) = s.attr("identifier") {
                         nib.a.str_key(t, "UIIdentifier", i);
                     }
-                    nib.a.str_key(t, "UIDestinationViewControllerIdentifier", &dest_name);
-                    nib.a.str_key(t, "UIActionName", if kind == "showDetail" { "showDetailViewController:sender:" } else { "showViewController:sender:" });
+                    nib.a
+                        .str_key(t, "UIDestinationViewControllerIdentifier", &dest_name);
+                    nib.a.str_key(
+                        t,
+                        "UIActionName",
+                        if kind == "showDetail" {
+                            "showDetailViewController:sender:"
+                        } else {
+                            "showViewController:sender:"
+                        },
+                    );
                     t
                 }
                 "presentation" | "modal" | "popoverPresentation" => {
-                    let t = nib.a.add(if kind == "popoverPresentation" { "UIStoryboardPopoverPresentationSegueTemplate" } else { "UIStoryboardPresentationSegueTemplate" });
+                    let t = nib.a.add(if kind == "popoverPresentation" {
+                        "UIStoryboardPopoverPresentationSegueTemplate"
+                    } else {
+                        "UIStoryboardPresentationSegueTemplate"
+                    });
                     if let Some(i) = s.attr("identifier") {
                         nib.a.str_key(t, "UIIdentifier", i);
                     }
-                    nib.a.str_key(t, "UIDestinationViewControllerIdentifier", &dest_name);
+                    nib.a
+                        .str_key(t, "UIDestinationViewControllerIdentifier", &dest_name);
                     if let Some(p) = s.attr("modalPresentationStyle") {
                         nib.a.int(
                             t,
@@ -2317,7 +2894,8 @@ impl<'d> Compiler<'d> {
                     if let Some(i) = s.attr("identifier") {
                         nib.a.str_key(t, "UIIdentifier", i);
                     }
-                    nib.a.str_key(t, "UIDestinationViewControllerIdentifier", &dest_name);
+                    nib.a
+                        .str_key(t, "UIDestinationViewControllerIdentifier", &dest_name);
                     nib.a.boolean(t, "UIPerformOnViewLoad", true);
                     nib.a.nil(t, "UIContainerView");
                     t
@@ -2330,7 +2908,8 @@ impl<'d> Compiler<'d> {
                     if let Some(cn) = self.class_name(s) {
                         nib.a.str_key(t, "UISegueClassName", &cn);
                     }
-                    nib.a.str_key(t, "UIDestinationViewControllerIdentifier", &dest_name);
+                    nib.a
+                        .str_key(t, "UIDestinationViewControllerIdentifier", &dest_name);
                     t
                 }
                 "unwind" => continue,
@@ -2349,7 +2928,15 @@ impl<'d> Compiler<'d> {
         if base == "UITabBarController" {
             let mut kids = Vec::new();
             for (_, child) in &children {
-                kids.push(self.encode_vc(nib, child, Some(id), names, rel, view_nibs, sb_string)?);
+                kids.push(self.encode_vc(
+                    nib,
+                    child,
+                    Some(id),
+                    names,
+                    rel,
+                    view_nibs,
+                    sb_string,
+                )?);
             }
             let arr = nib.a.array("NSMutableArray", &kids);
             nib.a.obj(id, "UIChildViewControllers", arr);
@@ -2357,7 +2944,10 @@ impl<'d> Compiler<'d> {
                 let mut els = Vec::new();
                 collect_ids(tb, &mut els, true, true);
                 for el in &els {
-                    if !nib.local.contains_key(&Ref::Obj(el.attr("id").unwrap_or("").to_string())) {
+                    if !nib
+                        .local
+                        .contains_key(&Ref::Obj(el.attr("id").unwrap_or("").to_string()))
+                    {
                         self.alloc(nib, el);
                     }
                 }
@@ -2365,7 +2955,11 @@ impl<'d> Compiler<'d> {
                 nib.a.obj(tbid, "UIDelegate", id);
                 let items: Vec<Id> = children
                     .iter()
-                    .filter_map(|(_, c)| c.keyed("tabBarItem", "tabBarItem").and_then(|t| t.attr("id")).and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()))
+                    .filter_map(|(_, c)| {
+                        c.keyed("tabBarItem", "tabBarItem")
+                            .and_then(|t| t.attr("id"))
+                            .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
+                    })
                     .collect();
                 let arr = nib.a.array("NSArray", &items);
                 nib.a.obj(tbid, "UIItems", arr);
@@ -2395,7 +2989,9 @@ impl<'d> Compiler<'d> {
             let mut kids = Vec::new();
             for (relname, child) in &children {
                 if relname == "rootViewController" {
-                    kids.push(self.encode_vc_in_nav(nib, child, id, bar_id, names, rel, view_nibs, sb_string)?);
+                    kids.push(self.encode_vc_in_nav(
+                        nib, child, id, bar_id, names, rel, view_nibs, sb_string,
+                    )?);
                 }
             }
             let arr = nib.a.array("NSMutableArray", &kids);
@@ -2405,7 +3001,11 @@ impl<'d> Compiler<'d> {
             if let Some(b) = bar_id {
                 let items: Vec<Id> = children
                     .iter()
-                    .filter_map(|(_, c)| c.keyed("navigationItem", "navigationItem").and_then(|t| t.attr("id")).and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()))
+                    .filter_map(|(_, c)| {
+                        c.keyed("navigationItem", "navigationItem")
+                            .and_then(|t| t.attr("id"))
+                            .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
+                    })
                     .collect();
                 let arr = nib.a.array("NSMutableArray", &items);
                 nib.a.obj(b, "UIItems", arr);
@@ -2432,15 +3032,15 @@ impl<'d> Compiler<'d> {
         } else {
             self.content_vc(nib, id, vc, parent, None, &templates, view_nibs)?;
         }
-        if base == "UITabBarController" {
-            if let Some(p) = parent {
-                nib.a.obj(id, "UIParentViewController", p);
-            }
+        if base == "UITabBarController"
+            && let Some(p) = parent
+        {
+            nib.a.obj(id, "UIParentViewController", p);
         }
-        if let Some(sbid) = vc.attr("storyboardIdentifier") {
-            if !nib.a.has(id, "UIStoryboardIdentifier") {
-                nib.a.str_key(id, "UIStoryboardIdentifier", sbid);
-            }
+        if let Some(sbid) = vc.attr("storyboardIdentifier")
+            && !nib.a.has(id, "UIStoryboardIdentifier")
+        {
+            nib.a.str_key(id, "UIStoryboardIdentifier", sbid);
         }
         if !templates.is_empty() && !nib.a.has(id, "UIStoryboardSegueTemplates") {
             let ts: Vec<Id> = templates.iter().map(|(t, _)| *t).collect();
@@ -2452,10 +3052,10 @@ impl<'d> Compiler<'d> {
         nib.outlet("storyboard", id, proxy);
         if let Some(c) = vc.child("connections") {
             for o in c.children_named("outlet") {
-                if let (Some(p), Some(d)) = (o.attr("property"), o.attr("destination")) {
-                    if let Some(dd) = nib.local.get(&Ref::Obj(d.to_string())).copied() {
-                        nib.outlet(p, id, dd);
-                    }
+                if let (Some(p), Some(d)) = (o.attr("property"), o.attr("destination"))
+                    && let Some(dd) = nib.local.get(&Ref::Obj(d.to_string())).copied()
+                {
+                    nib.outlet(p, id, dd);
                 }
             }
         }
@@ -2475,7 +3075,10 @@ impl<'d> Compiler<'d> {
                 let bid = nib.resolve(&Ref::Obj(b.attr("id").unwrap_or("").to_string()));
                 if let Some(c) = b.child("connections") {
                     for s in c.children_named("segue") {
-                        if let Some(t) = s.attr("id").and_then(|i| nib.local.get(&Ref::Segue(i.to_string())).copied()) {
+                        if let Some(t) = s
+                            .attr("id")
+                            .and_then(|i| nib.local.get(&Ref::Segue(i.to_string())).copied())
+                        {
                             nib.event("perform:", bid, t, None);
                         }
                     }
@@ -2505,10 +3108,14 @@ impl<'d> Compiler<'d> {
         sb_string: Id,
     ) -> R<Id> {
         let id = self.encode_vc(nib, vc, Some(nav), names, rel, view_nibs, sb_string)?;
-        if let (Some(b), Some(ni)) = (bar, vc.keyed("navigationItem", "navigationItem").and_then(|n| n.attr("id")).and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())) {
-            if !nib.a.has(ni, "UINavigationBar") {
-                nib.a.obj(ni, "UINavigationBar", b);
-            }
+        if let (Some(b), Some(ni)) = (
+            bar,
+            vc.keyed("navigationItem", "navigationItem")
+                .and_then(|n| n.attr("id"))
+                .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()),
+        ) && !nib.a.has(ni, "UINavigationBar")
+        {
+            nib.a.obj(ni, "UINavigationBar", b);
         }
         Ok(id)
     }
@@ -2530,7 +3137,10 @@ impl<'d> Compiler<'d> {
             let n = self.navigation_item(nib, ni, None)?;
             nib.a.obj(id, "UINavigationItem", n);
         }
-        let view = vc.children.iter().find(|c| c.attr("key") == Some("view") && view_class(c).is_some());
+        let view = vc
+            .children
+            .iter()
+            .find(|c| c.attr("key") == Some("view") && view_class(c).is_some());
         let vc_ib = vc.attr("id").unwrap_or("").to_string();
         if let Some(v) = view {
             let view_ib = v.attr("id").unwrap_or("");
@@ -2560,10 +3170,14 @@ impl<'d> Compiler<'d> {
             // Outlets of the controller pointing into its view.
             let mut vc_conns: Vec<&Element> = Vec::new();
             if let Some(c) = vc.child("connections") {
-                vc_conns.extend(c.children.iter().filter(|x| x.name == "outlet" || x.name == "outletCollection" || x.name == "action"));
+                vc_conns.extend(c.children.iter().filter(|x| {
+                    x.name == "outlet" || x.name == "outletCollection" || x.name == "action"
+                }));
             }
             for c in vc_conns {
-                let (Some(d), true) = (c.attr("destination"), c.name != "action") else { continue };
+                let (Some(d), true) = (c.attr("destination"), c.name != "action") else {
+                    continue;
+                };
                 // Only outlets whose destination is inside the view nib go there.
                 if !vn.local.contains_key(&Ref::Obj(d.to_string())) {
                     continue;
@@ -2575,7 +3189,11 @@ impl<'d> Compiler<'d> {
                     vn.outlet(p, s, dd);
                 } else {
                     let class = c.attr("collectionClass").unwrap_or("NSArray").to_string();
-                    vn.outlet_collections.entry((s, p.to_string())).or_insert((Vec::new(), class)).0.push(dd);
+                    vn.outlet_collections
+                        .entry((s, p.to_string()))
+                        .or_insert((Vec::new(), class))
+                        .0
+                        .push(dd);
                 }
             }
             vn.outlet("view", vn.files_owner, vid);
@@ -2585,7 +3203,10 @@ impl<'d> Compiler<'d> {
                 let _ = t;
                 let sid = s.attr("id").unwrap_or("").to_string();
                 let trigger = els.iter().find(|e| {
-                    e.child("connections").is_some_and(|c| c.children_named("segue").any(|x| x.attr("id") == Some(sid.as_str())))
+                    e.child("connections").is_some_and(|c| {
+                        c.children_named("segue")
+                            .any(|x| x.attr("id") == Some(sid.as_str()))
+                    })
                 });
                 let Some(trigger) = trigger else { continue };
                 let tid = vn.resolve(&Ref::Obj(trigger.attr("id").unwrap_or("").to_string()));
@@ -2631,7 +3252,11 @@ impl<'d> Compiler<'d> {
 
 fn num(v: Option<f64>) -> String {
     let v = v.unwrap_or(0.0);
-    if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") }
+    if v.fract() == 0.0 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
 }
 
 fn text_alignment(v: Option<&str>) -> i64 {
@@ -2707,7 +3332,13 @@ fn event_mask(v: &str) -> R<i64> {
 mod tests {
     #[test]
     fn mangles_swift_class_names() {
-        assert_eq!(super::mangle("UIKitTemplate", "ViewController"), "_TtC13UIKitTemplate14ViewController");
-        assert_eq!(super::mangle("StoryboardShowcase", "ListViewController"), "_TtC18StoryboardShowcase18ListViewController");
+        assert_eq!(
+            super::mangle("UIKitTemplate", "ViewController"),
+            "_TtC13UIKitTemplate14ViewController"
+        );
+        assert_eq!(
+            super::mangle("StoryboardShowcase", "ListViewController"),
+            "_TtC18StoryboardShowcase18ListViewController"
+        );
     }
 }

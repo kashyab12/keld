@@ -19,6 +19,7 @@ usage: scripts/build-corpus.py [--work DIR] [--platform linux/arm64] [--only NAM
                                [--image sable-build:arm64] [--sable-bin PATH] [--keep-sim]
 """
 import argparse
+import glob
 import json
 import os
 import shutil
@@ -49,6 +50,21 @@ def log(msg):
 
 
 def source_dir(entry, work):
+    if "fetch" in entry:
+        # Files fetched with gh at run time (not vendored), then a setup command.
+        dest = os.path.join(work, "src", entry["name"])
+        os.makedirs(dest, exist_ok=True)
+        for rel in entry["fetch"]["files"]:
+            r = sh(["/opt/homebrew/bin/gh", "api", f"repos/{entry['fetch']['repo']}/contents/{rel}", "--jq", ".content"])
+            if r.returncode:
+                raise RuntimeError(f"gh api {rel}: {r.stderr}")
+            import base64
+            open(os.path.join(dest, os.path.basename(rel)), "wb").write(base64.b64decode(r.stdout))
+        if "setup" in entry:
+            r = sh(["bash", "-c", entry["setup"]], cwd=dest)
+            if r.returncode:
+                raise RuntimeError(f"setup failed: {r.stderr}")
+        return dest
     if "git" not in entry:
         return os.path.join(CORPUS, entry["path"])
     dest = os.path.join(work, "src", entry["name"])
@@ -74,6 +90,17 @@ def container_flag(entry):
 
 def xcode_build(entry, src, work):
     dd = os.path.join(work, "xcode", entry["name"])
+    if entry.get("reference") == "none":
+        return {"ok": False, "none": True, "seconds": 0, "error": "no Xcode reference build exists for this kind of project"}
+    if "reference_cmd" in entry:
+        t = time.time()
+        r = sh(["bash", "-c", entry["reference_cmd"]], cwd=src)
+        secs = time.time() - t
+        os.makedirs(os.path.dirname(dd), exist_ok=True)
+        open(dd + ".log", "w").write(r.stdout + r.stderr)
+        if r.returncode:
+            return {"ok": False, "seconds": secs, "error": tail(r.stdout + r.stderr, 15)}
+        return {"ok": True, "seconds": secs, "app": os.path.join(src, entry["reference_app"])}
     cmd = ["xcodebuild", *container_flag(entry), "-scheme", entry["scheme"], "-configuration",
            entry.get("configuration", "Debug"), "-sdk", "iphonesimulator", "-destination",
            "generic/platform=iOS Simulator", "-derivedDataPath", dd, "ARCHS=arm64",
@@ -111,7 +138,7 @@ def linux_build(entry, src, work, args):
         r = sh(base + ["sable", "sdk", "import", "/xcode", "--accept-apple-license"])
         if r.returncode:
             return {"ok": False, "error": "sdk import: " + tail(r.stdout + r.stderr, 10)}
-    cmd = base + ["sable", "build", entry["project"], "-o", "/out", "--json"]
+    cmd = base + ["sable", "build", entry.get("project", "."), "-o", "/out", "--json"]
     if "scheme" in entry:
         cmd += ["--scheme", entry["scheme"]]
     if "configuration" in entry:
@@ -148,12 +175,19 @@ def shoot(udid, app, png, wait, args=()):
     r = sh(["xcrun", "simctl", "launch", udid, bid, *args])
     if r.returncode:
         return {"ok": False, "error": "launch: " + tail(r.stderr, 5)}
+    pid = r.stdout.strip().rsplit(":", 1)[-1].strip()
     time.sleep(wait)
-    alive = sh(["xcrun", "simctl", "spawn", udid, "launchctl", "list"]).stdout
-    running = any(bid in line for line in alive.splitlines())
+    # Simulator apps are host processes: alive means the app did not crash or exit.
+    running = pid.isdigit() and subprocess.run(["kill", "-0", pid], capture_output=True).returncode == 0
     sh(["xcrun", "simctl", "io", udid, "screenshot", png])
     sh(["xcrun", "simctl", "terminate", udid, bid])
-    return {"ok": running, "error": None if running else "app was not running after launch (crashed?)"}
+    crash = ""
+    if not running:
+        reports = sorted(glob.glob(os.path.expanduser("~/Library/Logs/DiagnosticReports/*.ips")), key=os.path.getmtime)
+        mine = [r for r in reports if os.path.basename(r).startswith(os.path.basename(app).rsplit(".", 1)[0]) and os.path.getmtime(r) > time.time() - wait - 30]
+        if mine:
+            crash = f" (crash report {mine[-1]})"
+    return {"ok": running, "pid": pid, "error": None if running else "app was not running after launch" + crash}
 
 
 def downscale(src, dst, factor=3):
@@ -266,6 +300,16 @@ def main():
                 row["xcode_launch"], row["linux_launch"] = first["xcode_launch"], first["linux_launch"]
                 row["diff"] = {"fraction": max(v.get("diff", {}).get("fraction", 1) for v in row["screens"].values())}
                 row["pass"] = bool(ok)
+            elif x.get("none") and lx["ok"]:
+                # No reference: the Linux build must launch and stay up; its screenshot is recorded.
+                la = os.path.join(work, "shots", f"{name}-linux.png")
+                os.makedirs(os.path.dirname(la), exist_ok=True)
+                rl = shoot(udid, lx["app"], la, args.wait + e.get("extra_wait", 0))
+                row["linux_launch"] = rl
+                if os.path.exists(la):
+                    downscale(la, os.path.join(shots, f"{name}-linux.png"))
+                row["pass"] = bool(rl["ok"])
+                row["note"] = "no Xcode reference (Xcode cannot build a bare SwiftPM package as an iOS app); launch-only check"
             else:
                 row["pass"] = False
             results[f"{name}@{args.platform}"] = row
@@ -291,11 +335,11 @@ def write_md(results, evidence):
         launch = r.get("linux_launch", {})
         lines.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
             r["name"], r.get("kind", ""), r.get("platform", ""),
-            f"{x['seconds']:.1f}s" if x.get("ok") else "failed",
+            f"{x['seconds']:.1f}s" if x.get("ok") else ("n/a" if x.get("none") else "failed"),
             f"{l['seconds']:.1f}s" if l.get("ok") else "failed",
             "yes" if launch.get("ok") else ("no" if launch else "-"),
             ", ".join(r.get("screens", {"launch": 0}).keys()),
-            f"{d['fraction'] * 100:.3f}%" if "fraction" in d else "-",
+            f"{d['fraction'] * 100:.3f}%" if "fraction" in d else ("no reference" if x.get("none") else "-"),
             "PASS" if r.get("pass") else "FAIL"))
     lines += ["", "Screenshots (Xcode, sable build, diff with differing pixels in red) are in `shots/`."]
     fails = [r for r in results.values() if not r.get("pass")]
