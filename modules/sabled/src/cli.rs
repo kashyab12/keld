@@ -98,7 +98,7 @@ pub fn is_product(args: &[String]) -> bool {
     }
     // Only the engine's own commands go to the engine; anything else gets the
     // product usage (exit 2), never the engine's parser.
-    if matches!(cmd.as_str(), "inspect" | "bench" | "sim") {
+    if matches!(cmd.as_str(), "inspect" | "bench" | "sim" | "xjit") {
         return false;
     }
     if cmd == "run" {
@@ -276,7 +276,7 @@ fn suggest(word: &str) -> Option<&'static str> {
     PRODUCT
         .iter()
         .copied()
-        .chain(["run", "inspect", "bench", "sim"])
+        .chain(["run", "inspect", "bench", "sim", "xjit"])
         .map(|c| (distance(word, c), c))
         .filter(|(d, _)| *d <= 2)
         .min()
