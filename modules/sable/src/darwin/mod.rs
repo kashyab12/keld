@@ -497,6 +497,9 @@ pub fn rd_bytes(addr: u64, len: usize) -> &'static [u8] {
 
 /// `sable sim [--root DIR] [--trace] EXE [ARGS...]`
 pub fn main(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("--index-patches") {
+        return mem::index_main(&args[1..]);
+    }
     prof::start();
     // Large host buffers (a frame is 12.6 MB at 3x) come from mmap and go back
     // to the kernel when freed. With glibc's sliding threshold they land in

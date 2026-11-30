@@ -15,7 +15,8 @@ Runs where Sable runs (scripts/density.sh shows the Docker setup):
       --app /sim/apps/SandboxDemo.app/SandboxDemo [--runs 5] [--modes normal,cold,warm]
 
 Time is from spawning `sable sim` to the first frame notification on the
-frame ring's FIFO. With SABLE_TIMING the app's CPU time to its first frame
+frame ring's FIFO; measured launches are killed at their first frame, so an
+unmeasured launch first records the prefetch list (--no-record skips it). With SABLE_TIMING the app's CPU time to its first frame
 is read from the log (`first frame (cpu N ms)`). Prints one JSON object.
 """
 import argparse
@@ -57,7 +58,7 @@ def drop_caches():
     subprocess.run(["sh", "-c", "sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null"], check=True)
 
 
-def launch(a, mode, i):
+def launch(a, mode, i, keep=0.0):
     d = os.path.join(a.work, f"{mode}{i}")
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
@@ -88,6 +89,8 @@ def launch(a, mode, i):
     th.start()
     infd = os.open(inp, os.O_RDWR)
     th.join(a.timeout)
+    if keep and "t" in first:
+        time.sleep(keep)  # the prefetch list is written just after the first frame
     p.kill()
     p.wait()
     os.close(infd)
@@ -114,8 +117,15 @@ def main():
     ap.add_argument("--zygote", default="/tmp/sable-launch-zygote")
     ap.add_argument("--drop-caches", action="store_true",
                     help="before each normal and cold launch, drop the page cache (sudo), so the runtime is read from disk")
+    ap.add_argument("--no-record", action="store_true",
+                    help="skip the unmeasured first launch that records the prefetch list")
     a = ap.parse_args()
     out = {"app": os.path.basename(a.app), "runs": a.runs, "modes": {}}
+    if not a.no_record:
+        # one unmeasured launch that lives past its first frame, so a cache
+        # without this app's prefetch list (SABLE_SIM_CACHE) gets one, as
+        # sabled's first launch of it would; later launches only read it
+        launch(a, "normal", "-record", keep=4)
     for mode in a.modes.split(","):
         stop_templates(a.zygote)
         if mode == "warm":
