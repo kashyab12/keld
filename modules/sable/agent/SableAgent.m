@@ -394,7 +394,7 @@ static id sable_class_link_imp(id self, SEL _cmd, id target, SEL sel) { return s
 
 static void sable_display_links(void) {
     Class base = objc_getClass("CADisplayLink");
-    if (!base) return;
+    if (!base || !getenv("SABLE_NO_VDISPLAY")) return; // with a display server, CADisplayLink is real
     sable_link_class = objc_allocateClassPair(base, "SableDisplayLink", 0);
     struct { const char *sel; IMP imp; const char *types; } m[] = {
         {"addToRunLoop:forMode:", (IMP)sable_link_add, "v32@0:8@16@24"},
@@ -455,12 +455,59 @@ static void sable_display_links(void) {
 // a launch. There is no render server here by design, so answer at once.
 static id sable_no_displays(id self, SEL _cmd) { return @[]; }
 static id sable_no_display(id self, SEL _cmd) { return nil; }
+// An in-process CoreAnimation window server with one virtual display at the
+// device's size and refresh rate (CAWindowServerVirtualDisplay), as backboardd
+// has a hardware one: CADisplay, CADisplayLink and the vsync that UIKit's
+// update cycle and AnimationKit run on exist as on a device. Without it
+// AnimationKit found no CADisplay for the screen and UIKit's update sequence
+// spun forever on the first tab switch. SABLE_NO_VDISPLAY=1: no display
+// server (timer-driven display links instead).
+static id (*sable_displays_orig)(id, SEL);
+static id (*sable_main_display_orig)(id, SEL);
+static id sable_window_server, sable_virtual_display;
+static void sable_make_virtual_display(void) {
+    if (sable_window_server) return;
+    // no hardware or Simulator framebuffer to detect: only our virtual display
+    const char *detect[] = {"_detectSimDisplays", "_detectDisplays"};
+    for (int i = 0; i < 2; i++) {
+        Method dm = class_getInstanceMethod(objc_getClass("CAWindowServer"), sel_registerName(detect[i]));
+        if (dm) method_setImplementation(dm, imp_implementationWithBlock(^(id me) {}));
+    }
+    NSString *(^key)(const char *) = ^NSString *(const char *n) {
+        NSString *__strong *p = (NSString *__strong *)dlsym(RTLD_DEFAULT, n);
+        return p ? *p : @(n);
+    };
+    double pw = env_double("SABLE_SCREEN_WIDTH", 1206), ph = env_double("SABLE_SCREEN_HEIGHT", 2622);
+    sable_window_server = MSG(id, id)(objc_getClass("CAWindowServer"), sel_registerName("serverWithOptions:"), nil);
+    NSDictionary *opts = @{key("kCAVirtualDisplayWidth") : @(pw), key("kCAVirtualDisplayHeight") : @(ph),
+                           key("kCAVirtualDisplayUpdateRate") : @(env_double("SABLE_REFRESH_RATE", 60))};
+    sable_virtual_display = INIT(id)([objc_getClass("CAWindowServerVirtualDisplay") alloc], sel_registerName("initWithOptions:"), opts);
+    if (sable_window_server && sable_virtual_display)
+        MSG(void, id)(sable_window_server, sel_registerName("addDisplay:"), sable_virtual_display);
+    sable_log([NSString stringWithFormat:@"virtual display: server %@ display %@", sable_window_server, sable_virtual_display]);
+}
+static id sable_vdisplays(id self, SEL _cmd) {
+    sable_make_virtual_display();
+    id d = sable_displays_orig(self, _cmd);
+    static int logged;
+    if (!logged++) sable_log([NSString stringWithFormat:@"virtual display: +[CADisplay displays] = %@", d]);
+    return d;
+}
+static id sable_vmain_display(id self, SEL _cmd) {
+    sable_make_virtual_display();
+    return sable_main_display_orig(self, _cmd);
+}
 static void sable_cadisplay(void) {
     Class c = objc_getClass("CADisplay");
     Method m = class_getClassMethod(c, sel_registerName("displays"));
+    Method mm = class_getClassMethod(c, sel_registerName("mainDisplay"));
+    if (!getenv("SABLE_NO_VDISPLAY")) {
+        if (m) sable_displays_orig = (id (*)(id, SEL))method_setImplementation(m, (IMP)sable_vdisplays);
+        if (mm) sable_main_display_orig = (id (*)(id, SEL))method_setImplementation(mm, (IMP)sable_vmain_display);
+        return;
+    }
     if (m) method_setImplementation(m, (IMP)sable_no_displays);
-    m = class_getClassMethod(c, sel_registerName("mainDisplay"));
-    if (m) method_setImplementation(m, (IMP)sable_no_display);
+    if (mm) method_setImplementation(mm, (IMP)sable_no_display);
 }
 
 // --- 2. CPU frames ---
@@ -646,7 +693,7 @@ static void *sable_test_scroll_thread(void *arg) {
         // wait for the tab switch to show, then for it to settle
         while (sable_frames == before && CACurrentMediaTime() - t < 20) usleep(50000);
         sable_log([NSString stringWithFormat:@"test scroll: tab switched after %.0f ms", 1000 * (CACurrentMediaTime() - t)]);
-        usleep(3000000);
+        usleep((useconds_t)(env_double("SABLE_AGENT_TEST_SETTLE_MS", 6000) * 1000));
     }
     int steps = (int)(v[5] / 8);
     for (int r = 0; r < (int)v[6]; r++) {
@@ -660,10 +707,11 @@ static void *sable_test_scroll_thread(void *arg) {
         }
         post(2, v[2], b);
         double t1 = CACurrentMediaTime();
-        usleep(1000000); // deceleration
+        unsigned long f1 = sable_frames;
+        usleep(1500000); // momentum (deceleration) after release
         double t2 = CACurrentMediaTime();
-        sable_log([NSString stringWithFormat:@"test scroll %d: %lu frames during the %.0f ms drag (%.1f fps), %lu more in the next %.0f ms",
-                   r, sable_frames - f0, 1000 * (t1 - t0), (sable_frames - f0) / (t1 - t0), 0UL, 1000 * (t2 - t1)]);
+        sable_log([NSString stringWithFormat:@"test scroll %d: %lu frames during the %.0f ms drag (%.1f fps), %lu frames in the %.0f ms after release",
+                   r, f1 - f0, 1000 * (t1 - t0), (f1 - f0) / (t1 - t0), sable_frames - f1, 1000 * (t2 - t1)]);
     }
     return NULL;
 }
