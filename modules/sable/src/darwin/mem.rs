@@ -209,6 +209,37 @@ pub fn fd_path(fd: i32) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// View services Sable runs inside the app (agent: service hosts): their
+/// executables load into the app as bundles. dyld refuses to dlopen a main
+/// executable, so the Mach-O header's filetype reads MH_BUNDLE in memory
+/// (header reads and mappings of offset 0); the file is not changed.
+const IN_PROCESS_SERVICES: &[&str] = &["ColorPickerUIService", "SharingUIService"];
+
+pub fn is_in_process_service(path: &str) -> bool {
+    IN_PROCESS_SERVICES
+        .iter()
+        .any(|n| path.ends_with(&format!("/Applications/{n}.app/{n}")))
+}
+
+/// Rewrite MH_EXECUTE (2) to MH_BUNDLE (8) in a copy of a header at `buf`
+/// holding file bytes [off, off + len).
+pub fn bundle_header(buf: u64, off: u64, len: u64) {
+    const FILETYPE: u64 = 12;
+    if off > FILETYPE || off + len < FILETYPE + 4 {
+        return;
+    }
+    let p = (buf + FILETYPE - off) as *mut u32;
+    unsafe {
+        let magic = std::ptr::read_unaligned((buf + 0u64.saturating_sub(off)) as *const u32);
+        if off == 0 && magic != 0xfeed_facf {
+            return;
+        }
+        if std::ptr::read_unaligned(p) == 2 {
+            std::ptr::write_unaligned(p, 8);
+        }
+    }
+}
+
 /// Map a file range. Executable mappings are mapped writable first, patched,
 /// then given their final protection.
 pub fn map_file(
@@ -250,6 +281,21 @@ pub fn map_file(
         return Err(sys::errno());
     }
     let path = fd_path(fd);
+    if off == 0 && path.as_deref().is_some_and(is_in_process_service) {
+        if !exec {
+            unsafe {
+                sys::mprotect(
+                    addr as *mut c_void,
+                    0x1000,
+                    sys::PROT_READ | sys::PROT_WRITE,
+                )
+            };
+        }
+        bundle_header(addr, 0, len.min(0x1000));
+        if !exec {
+            unsafe { sys::mprotect(addr as *mut c_void, 0x1000, host_prot(prot)) };
+        }
+    }
     if exec {
         patch_exec(addr, len, path.as_deref(), off);
         unsafe { sys::mprotect(addr as *mut c_void, maplen as usize, host_prot(prot)) };

@@ -426,7 +426,18 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             wr_bytes(a[1], &[0u8; 144]);
             ok(0)
         }
-        153 | 414 => lx(nr::PREAD64, [a[0], a[1], a[2], a[3], 0, 0]),
+        153 | 414 => {
+            let r = lx(nr::PREAD64, [a[0], a[1], a[2], a[3], 0, 0]);
+            // a view service's executable reads as a bundle (mem.rs)
+            if let Ret::Ok(n) = r
+                && a[3] < 16
+                && n + a[3] >= 16
+                && mem::fd_path(a[0] as i32).is_some_and(|p| mem::is_in_process_service(&p))
+            {
+                mem::bundle_header(a[1], a[3], n);
+            }
+            r
+        }
         154 | 415 => lx(nr::PWRITE64, [a[0], a[1], a[2], a[3], 0, 0]),
         120 | 411 => lx(nr::READV, [a[0], a[1], a[2], 0, 0, 0]),
         121 | 412 => lx(nr::WRITEV, [a[0], a[1], a[2], 0, 0, 0]),

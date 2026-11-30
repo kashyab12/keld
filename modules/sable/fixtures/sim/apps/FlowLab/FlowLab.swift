@@ -23,6 +23,12 @@ func at(_ name: String, _ v: UIView) {
 class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         flow("launched")
+        if let path = UserDefaults.standard.string(forKey: "dlopenTest") {
+            // how long a framework takes to dlopen in this process (soft-linking cost)
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let h = dlopen(path, RTLD_NOW)
+            flow("dlopen \((path as NSString).lastPathComponent) \(h != nil) \(Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)) ms")
+        }
         flow("locale \(Locale.current.identifier) firstWeekday \(Calendar.current.firstWeekday) languages \(Locale.preferredLanguages.prefix(1))")
         return true
     }

@@ -944,6 +944,221 @@ static void sable_locale(void) {
     [d setVolatileDomain:args forName:NSArgumentDomain];
 }
 
+// SABLE_AGENT_LOG_METHODS="Class:sel,+Class:sel,..." (debugging): log calls of
+// Objective-C methods that take and return pointer-sized values, with their
+// first argument and the caller. Retries for classes loaded later.
+static void sable_log_methods(void) {
+    const char *list = getenv("SABLE_AGENT_LOG_METHODS");
+    if (!list) return;
+    static NSMutableSet *done;
+    if (!done) done = [NSMutableSet set];
+    int pending = 0;
+    for (NSString *item in [@(list) componentsSeparatedByString:@","]) {
+        if ([done containsObject:item]) continue;
+        BOOL meta = [item hasPrefix:@"+"];
+        NSArray *kv = [[item stringByReplacingOccurrencesOfString:@"+" withString:@""] componentsSeparatedByString:@":"];
+        if (kv.count < 2) continue;
+        Class c = NSClassFromString(kv[0]);
+        NSString *selname = [[kv subarrayWithRange:NSMakeRange(1, kv.count - 1)] componentsJoinedByString:@":"];
+        SEL sel = NSSelectorFromString(selname);
+        Method m = c ? (meta ? class_getClassMethod(c, sel) : class_getInstanceMethod(c, sel)) : NULL;
+        if (!m) { pending++; continue; }
+        [done addObject:item];
+        __block void *(*orig)(id, SEL, void *, void *, void *, void *) = (void *(*)(id, SEL, void *, void *, void *, void *))method_getImplementation(m);
+        NSString *label = item;
+        method_setImplementation(m, imp_implementationWithBlock(^void *(id me, void *a, void *b, void *c2, void *d) {
+            void *ret = __builtin_return_address(0);
+            Dl_info info;
+            NSString *caller = ret && dladdr(ret, &info) && info.dli_sname ? @(info.dli_sname) : [NSString stringWithFormat:@"%p", ret];
+            sable_log([NSString stringWithFormat:@"method %@ on %@ arg %p from %@", label, [me class], a, caller]);
+            return orig(me, sel, a, b, c2, d);
+        }));
+        sable_log([NSString stringWithFormat:@"method: logging %@", label]);
+    }
+    if (pending) {
+        static int tries;
+        if (tries++ < 60) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ sable_log_methods(); });
+    }
+}
+
+// SABLE_AGENT_DLOPEN=path (experiment): dlopen an image at startup and report
+static void sable_dlopen_experiment(void) {
+    const char *p = getenv("SABLE_AGENT_DLOPEN");
+    if (!p) return;
+    double t0 = CACurrentMediaTime();
+    struct timespec c0, c1;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+    void *h = dlopen(p, RTLD_NOW);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+    sable_log([NSString stringWithFormat:@"dlopen %s -> %p %s in %.0f ms (cpu %.0f ms); class %@", p, h, h ? "" : dlerror(), (CACurrentMediaTime() - t0) * 1000,
+                                         ((c1.tv_sec - c0.tv_sec) * 1e9 + (c1.tv_nsec - c0.tv_nsec)) / 1e6,
+                                         NSClassFromString(@"_UIColorPickerContentViewController")]);
+    // SABLE_AGENT_DUMP_CLASSES=A,B,@Proto: methods, properties and ivars (debugging)
+    const char *list = getenv("SABLE_AGENT_DUMP_CLASSES");
+    for (NSString *n in list ? [@(list) componentsSeparatedByString:@","] : @[]) {
+        NSMutableString *out = [NSMutableString stringWithFormat:@"class %@:", n];
+        if ([n hasPrefix:@"@"]) {
+            Protocol *pr = NSProtocolFromString([n substringFromIndex:1]);
+            for (int req = 0; req < 2 && pr; req++)
+                for (int inst = 0; inst < 2; inst++) {
+                    unsigned k = 0;
+                    struct objc_method_description *d = protocol_copyMethodDescriptionList(pr, req, inst, &k);
+                    for (unsigned i = 0; i < k; i++) [out appendFormat:@"\n  %s%s %s %s", req ? "req " : "opt ", inst ? "-" : "+", sel_getName(d[i].name), d[i].types];
+                    free(d);
+                }
+        } else {
+            Class c = NSClassFromString(n);
+            [out appendFormat:@" super %@", class_getSuperclass(c)];
+            for (int meta = 0; meta < 2 && c; meta++) {
+                unsigned k = 0;
+                Method *ms = class_copyMethodList(meta ? object_getClass(c) : c, &k);
+                for (unsigned i = 0; i < k; i++) [out appendFormat:@"\n  %s%s %s", meta ? "+" : "-", sel_getName(method_getName(ms[i])), method_getTypeEncoding(ms[i])];
+                free(ms);
+            }
+            unsigned k = 0;
+            Ivar *iv = c ? class_copyIvarList(c, &k) : NULL;
+            for (unsigned i = 0; i < k; i++) [out appendFormat:@"\n  ivar %s %s", ivar_getName(iv[i]), ivar_getTypeEncoding(iv[i])];
+            free(iv);
+            Protocol *__unsafe_unretained *ps = c ? class_copyProtocolList(c, &k) : NULL;
+            for (unsigned i = 0; i < k; i++) [out appendFormat:@"\n  conforms %s", protocol_getName(ps[i])];
+            free(ps);
+        }
+        sable_log(out);
+    }
+}
+
+// --- View services, in process ---
+// System view services (the color picker, the share sheet) are apps of their
+// own on a device; UIKit hosts their scene in the app (scene hosting) and the
+// app never sees their process. Sable has no second process for them yet:
+// a service host loads the service's executable into the app (Sable presents
+// it to dyld as a bundle, darwin/mem.rs) and puts the service's own view
+// controller where UIKit would show the remote scene, wired to the same
+// delegate protocol, so what the app observes (delegate callbacks, results,
+// dismissal) is the same. One host per service, behind this table, so an
+// out-of-process host can replace one later. Services that must stay out of
+// process (the photo and document pickers: the app may only see what the
+// user picked) are refused with a clear not_supported log line instead.
+typedef struct {
+    const char *bundle_id;
+    const char *executable; // under the runtime root
+    void (*install)(void);  // hooks the UIKit side to this host
+} sable_service;
+
+static BOOL sable_service_load(const char *executable) {
+    static NSMutableDictionary *loaded;
+    if (!loaded) loaded = [NSMutableDictionary dictionary];
+    NSString *k = @(executable);
+    if (loaded[k]) return [loaded[k] boolValue];
+    const char *root = getenv("DYLD_ROOT_PATH");
+    // Frameworks the service soft-links (dlopen on first use) are loaded
+    // first: once the service image (outside the shared cache) is loaded,
+    // each later dlopen walks its dependency graph, and the color picker's
+    // cells soft-link AccessibilityUIUtilities while laying out.
+    dlopen("/System/Library/PrivateFrameworks/AccessibilityUIUtilities.framework/AccessibilityUIUtilities", RTLD_NOW);
+    NSString *path = [NSString stringWithFormat:@"%s%s", root ? root : "", executable];
+    void *h = dlopen(path.UTF8String, RTLD_NOW);
+    Dl_info info = {0};
+    void *sym = h ? dlsym(h, "_mh_execute_header") : NULL;
+    if (sym) dladdr(sym, &info);
+    sable_log([NSString stringWithFormat:@"service host: loaded %@ in process: %s (image at %p)", path, h ? "yes" : dlerror(), info.dli_fbase ?: sym]);
+    loaded[k] = @(h != NULL);
+    return h != NULL;
+}
+
+// The color picker (UIColorPickerViewController): its hosting impl
+// (_UIColorPickerSceneHostingImpl) gets the service's
+// _UIColorPickerContentViewController as the picker's child, with the impl
+// as its _UIColorPickerViewProvidingDelegate (as the remote scene's actions
+// arrive there on a device).
+static const char sable_cp_content_key = 0;
+static void sable_cp_set_color(id impl, SEL _cmd, UIColor *color);
+static void sable_cp_set_configuration(id impl, SEL _cmd, id configuration);
+static id sable_cp_content(id impl) { return objc_getAssociatedObject(impl, &sable_cp_content_key); }
+static void sable_cp_setup(id impl, SEL _cmd) {
+    UIViewController *picker = MSG(id)(impl, sel_registerName("delegateColorPickerViewController"));
+    // the service scene's root view controller: a navigation controller
+    // around the picker (title, close and eyedropper buttons, the content)
+    Class cls = sable_service_load("/Applications/ColorPickerUIService.app/ColorPickerUIService")
+                    ? NSClassFromString(@"_UIColorPickerUIServiceViewController")
+                    : Nil;
+    if (!cls || !picker) {
+        sable_log(@"service host: color picker not available in process");
+        return;
+    }
+    UIViewController *content = [[cls alloc] init];
+    [content loadViewIfNeeded];
+    id container = nil;
+    @try { container = [content valueForKey:@"_containerViewController"]; } @catch (id e) {}
+    if (!container || ![container respondsToSelector:sel_registerName("_setDelegate:")]) {
+        sable_log(@"service host: color picker: no container to wire");
+        return;
+    }
+    // what the service sends its host (selection, finish) reaches UIKit's
+    // hosting impl directly, as the remote scene's actions do on a device
+    MSG(void, id)(container, sel_registerName("_setDelegate:"), impl);
+    objc_setAssociatedObject(impl, &sable_cp_content_key, content, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    MSG(void, id)(picker, sel_registerName("_setChildViewController:"), content);
+    // what -clientIsReady sends the service once its scene connects: the
+    // configuration and the color selected now
+    id configuration = MSG(id)(picker, sel_registerName("_remoteConfiguration"));
+    if (configuration) sable_cp_set_configuration(impl, NULL, configuration);
+    sable_cp_set_color(impl, NULL, MSG(id)(picker, sel_registerName("_selectedColor")));
+    // and again once the sheet is on screen: the service's view applies the
+    // selection after it appears (a remote scene connects after that too)
+    __weak id weak_impl = impl;
+    __weak UIViewController *weak_picker = picker;
+    for (int i = 1; i <= 2; i++)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (weak_impl && weak_picker) sable_cp_set_color(weak_impl, NULL, MSG(id)(weak_picker, sel_registerName("_selectedColor")));
+        });
+    sable_log(@"service host: color picker in process");
+}
+static void sable_cp_set_color(id impl, SEL _cmd, UIColor *color) {
+    id content = sable_cp_content(impl);
+    if (getenv("SABLE_AGENT_LOG_SERVICES")) sable_log([NSString stringWithFormat:@"service host: color picker: selected color %@ (content %p)", color, content]);
+    if (!content || !color) return;
+    // on a device the color crosses to the service process encoded: a
+    // concrete color, not a dynamic (catalog) one
+    color = [UIColor colorWithCGColor:color.CGColor];
+    CGColorSpaceRef space = CGColorGetColorSpace(color.CGColor);
+    NSString *name = space ? (__bridge NSString *)CGColorSpaceGetName(space) : nil;
+    MSG(void, id, id)(content, sel_registerName("_setSelectedColor:colorSpace:"), color, name);
+}
+static void sable_cp_set_configuration(id impl, SEL _cmd, id configuration) {
+    id content = sable_cp_content(impl);
+    if (content && configuration) MSG(void, id)(content, sel_registerName("_setConfiguration:"), configuration);
+}
+static void sable_cp_dismiss_eyedropper(id impl, SEL _cmd, BOOL animated) {
+    id content = sable_cp_content(impl);
+    if (content) MSG(void, BOOL)(content, sel_registerName("dismissEyedropper:"), animated);
+}
+static id sable_cp_remote_sheet(id impl, SEL _cmd) { return nil; }
+static void sable_cp_install(void) {
+    Class impl = objc_getClass("_UIColorPickerSceneHostingImpl");
+    struct { const char *sel; IMP imp; } m[] = {
+        {"setupRemoteHosting", (IMP)sable_cp_setup},
+        {"setRemoteSelectedColor:", (IMP)sable_cp_set_color},
+        {"setRemoteConfiguration:", (IMP)sable_cp_set_configuration},
+        {"dismissEyedropper:", (IMP)sable_cp_dismiss_eyedropper},
+        {"_remoteSheet", (IMP)sable_cp_remote_sheet},
+    };
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) {
+        Method x = impl ? class_getInstanceMethod(impl, sel_registerName(m[i].sel)) : NULL;
+        if (x) method_setImplementation(x, m[i].imp);
+        else sable_log([NSString stringWithFormat:@"service host: color picker: no -%s", m[i].sel]);
+    }
+}
+
+static const sable_service sable_services[] = {
+    {"com.apple.UIKit.ColorPickerUIService", "/Applications/ColorPickerUIService.app/ColorPickerUIService", sable_cp_install},
+};
+
+static void sable_service_hosts(void) {
+    if (getenv("SABLE_NO_SERVICE_HOSTS")) return;
+    for (size_t i = 0; i < sizeof sable_services / sizeof sable_services[0]; i++) sable_services[i].install();
+}
+
 static void sable_display_links(void) {
     Class base = objc_getClass("CADisplayLink");
     if (!base || getenv("SABLE_VDISPLAY")) return; // with a display server, CADisplayLink is real
@@ -2566,6 +2781,8 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     sable_log([NSString stringWithFormat:@"loaded at %.0f ms", sable_ms()]);
     sable_trace_getter();
     sable_dump_layers_later();
+    sable_log_methods();
+    sable_dlopen_experiment();
     if (!getenv("SABLE_AGENT_HOST")) {
         // On the real Simulator (for comparisons) the agent only observes
         // (SABLE_AGENT_PROBE) or replays touches (SABLE_AGENT_INPUT).
@@ -2593,6 +2810,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     sable_display_links();
     sable_no_dictation_churn();
     sable_glass_fallback();
+    sable_service_hosts();
     sable_trace_update_time();
     sable_count_install();
     sable_display_corners();
