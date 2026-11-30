@@ -11,6 +11,9 @@
 //! from a host thread as soon as they start, so the reads go out in parallel
 //! and in file order while dyld_sim is still starting.
 //!
+//! The files the launch opened (plists, bundle Info.plists, fonts) are
+//! recorded too, and later launches open them from 8 threads at once.
+//!
 //! Keyed by the runtime root, its build and the executable. Nothing is
 //! recorded without SABLE_SIM_CACHE; SABLE_SIM_PREFETCH=0 turns it off.
 
@@ -40,6 +43,21 @@ fn list_path(root: &str, build: &str, exe: &str) -> Option<String> {
 }
 
 static LIST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+/// While recording (no list yet): files opened under the runtime root.
+static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OPENED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A successful open by the guest (absolute paths only, recorded while no
+/// list exists yet).
+pub fn note_open(path: u64) {
+    if !RECORDING.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let p = super::read_cstr(path);
+    if p.starts_with('/') {
+        OPENED.lock().unwrap().push(p);
+    }
+}
 
 /// At launch: start reading the recorded ranges, or arrange to record them.
 pub fn start(root: &str, build: &str, exe: &str) {
@@ -52,8 +70,31 @@ pub fn start(root: &str, build: &str, exe: &str) {
         return;
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
+        RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
         return;
     };
+    // files the launch opened: their inodes, directories and contents, read
+    // from a few threads at once (each cold open is a disk round trip)
+    let opens: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("open ").map(str::to_string))
+        .collect();
+    let opens = std::sync::Arc::new(opens);
+    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..8 {
+        let (opens, next) = (opens.clone(), next.clone());
+        super::thread::spawn_host("prefetch-open", move || {
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(p) = opens.get(i) else {
+                    break;
+                };
+                if let Ok(f) = std::fs::File::open(p) {
+                    unsafe { posix_fadvise(f.as_raw_fd(), 0, 2 << 20, POSIX_FADV_WILLNEED) };
+                }
+            }
+        });
+    }
     super::thread::spawn_host("prefetch", move || {
         let t0 = super::prof::now_ns();
         let mut bytes = 0u64;
@@ -86,9 +127,14 @@ pub fn record() {
     let Some(Some(path)) = LIST.get().cloned() else {
         return;
     };
-    if std::path::Path::new(&path).exists() {
+    if std::path::Path::new(&path).exists()
+        || !RECORDING.swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
+    let mut opened = std::mem::take(&mut *OPENED.lock().unwrap());
+    opened.sort();
+    opened.dedup();
     let regions: Vec<(u64, u64, String, u64)> = {
         let space = super::mem::SPACE.lock().unwrap();
         space
@@ -136,6 +182,9 @@ pub fn record() {
         }
         let mut out = String::new();
         let mut total = 0u64;
+        for p in &opened {
+            out.push_str(&format!("open {p}\n"));
+        }
         for (file, mut ranges) in by_file {
             ranges.sort();
             let mut merged: Vec<(u64, u64)> = vec![];
@@ -160,6 +209,10 @@ pub fn record() {
         if std::fs::write(&tmp, out).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
-        super::prof::mark(&format!("prefetch: recorded {} MB", total >> 20));
+        super::prof::mark(&format!(
+            "prefetch: recorded {} MB of mappings and {} opened files",
+            total >> 20,
+            opened.len()
+        ));
     });
 }

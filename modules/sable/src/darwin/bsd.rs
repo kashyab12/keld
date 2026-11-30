@@ -290,14 +290,26 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         3 | 396 => lx(nr::READ, [a[0], a[1], a[2], 0, 0, 0]),
         4 | 397 => lx(nr::WRITE, [a[0], a[1], a[2], 0, 0, 0]),
         5 | 398 if read_cstr(a[0]) == "/dev/console" => lx(nr::DUP, [2, 0, 0, 0, 0, 0]),
-        5 | 398 => lx(
-            nr::OPENAT,
-            [AT_FDCWD_LINUX, a[0], open_flags(a[1]), a[2], 0, 0],
-        ),
-        463 | 464 => lx(
-            nr::OPENAT,
-            [dirfd(a[0]), a[1], open_flags(a[2]), a[3], 0, 0],
-        ),
+        5 | 398 => {
+            let r = lx(
+                nr::OPENAT,
+                [AT_FDCWD_LINUX, a[0], open_flags(a[1]), a[2], 0, 0],
+            );
+            if matches!(r, Ret::Ok(_)) {
+                super::prefetch::note_open(a[0]);
+            }
+            r
+        }
+        463 | 464 => {
+            let r = lx(
+                nr::OPENAT,
+                [dirfd(a[0]), a[1], open_flags(a[2]), a[3], 0, 0],
+            );
+            if matches!(r, Ret::Ok(_)) {
+                super::prefetch::note_open(a[1]);
+            }
+            r
+        }
         6 | 399 => {
             if super::kq::is_kq(a[0]) {
                 super::kq::close(a[0]);
