@@ -1,0 +1,105 @@
+{
+  "host": "Local Linux arm64 container on Apple silicon",
+  "runtime": "iOS 27.2",
+  "device": "iPhone 18 Pro",
+  "app": "SandboxDemo",
+  "animation": "small",
+  "guest_cpus": 1,
+  "ring_slots": 2,
+  "method": "Sequential sable sim --zygote launches. First launch per variant discarded. Host monotonic timestamps are relative to starting the client. The child-running and first-frame markers use log receipt time. Notification uses the first readable ring FIFO event. Each row is one successful launch.",
+  "agent_sha256": {
+    "stock": "772f29a3298790d39a35a3ca289c798cb306fb621a5d11173a1feeb888ea70b7",
+    "render": "84977fe4cca0e71b479c6b0774688930ddc0d2105411a0cf553ca2af4584a215"
+  },
+  "render_override_env": {
+    "SIMCTL_CHILD_SABLE_EXCLUSION_AREA": "153.66666666666666,14.000000000000004,94.666666666666671,36.666666666666664"
+  },
+  "launch_ms": {
+    "stock": [
+      {
+        "child_running": 387.26,
+        "first_frame_marker": 1173.26,
+        "first_ring_notification": 1183.86
+      },
+      {
+        "child_running": 351.04,
+        "first_frame_marker": 547.23,
+        "first_ring_notification": 559.39
+      },
+      {
+        "child_running": 386.59,
+        "first_frame_marker": 640.98,
+        "first_ring_notification": 655.76
+      }
+    ],
+    "render": [
+      {
+        "child_running": 393.48,
+        "first_frame_marker": 2875.56,
+        "first_ring_notification": 2911.72
+      },
+      {
+        "child_running": 618.18,
+        "first_frame_marker": 3153.85,
+        "first_ring_notification": 3168.33
+      },
+      {
+        "child_running": 366.94,
+        "first_frame_marker": 2575.74,
+        "first_ring_notification": 2591.83
+      }
+    ],
+    "render_override": [
+      {
+        "child_running": 608.46,
+        "first_frame_marker": 968.55,
+        "first_ring_notification": 987.52
+      },
+      {
+        "child_running": 498.37,
+        "first_frame_marker": 714.34,
+        "first_ring_notification": 721.77
+      },
+      {
+        "child_running": 348.96,
+        "first_frame_marker": 639.26,
+        "first_ring_notification": 646.54
+      }
+    ],
+    "render_status_bar_disabled": [
+      {
+        "child_running": 470.61,
+        "first_frame_marker": 3192.97,
+        "first_ring_notification": 3217.3
+      },
+      {
+        "child_running": 586.11,
+        "first_frame_marker": 2545.56,
+        "first_ring_notification": 2564.06
+      },
+      {
+        "child_running": 331.29,
+        "first_frame_marker": 2189.7,
+        "first_ring_notification": 2202.22
+      }
+    ]
+  },
+  "instrumented_dlopen_ms": [
+    1805.9,
+    2151.45,
+    4596.05
+  ],
+  "static_first_frame": {
+    "launches_per_variant": 3,
+    "variants": [
+      "render",
+      "render_override"
+    ],
+    "frame": 1,
+    "width": 1206,
+    "height": 2622,
+    "bgra_bytes": 12648528,
+    "sha256": "98e1e6a1bdcb6dabf0e9b6829e9cccb00b89ce8f0a01875c27d6b1f513fb0308",
+    "status_bar_enabled": true
+  }
+}
