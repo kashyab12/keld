@@ -203,6 +203,13 @@ static id sable_local_opts(id self, SEL _cmd, id options) {
 }
 static id sable_local0(id self, SEL _cmd) { return sable_keep_context(sable_local_orig(self, sel_registerName("localContext"))); }
 static id sable_remote_as_local(id self, SEL _cmd, id options) { return sable_local_opts(self, _cmd, options); }
+// -[CAContext initRemoteWithOptions:] (UIKit's text effects and keyboard
+// windows use it): a local context too. With the in-process window server a
+// remote context would try to commit through it and QuartzCore aborts.
+static id (*sable_init_local_orig)(id, SEL, id, BOOL);
+static id sable_init_remote_as_local(id self, SEL _cmd, id options) {
+    return sable_keep_context(sable_init_local_orig(self, sel_registerName("initWithOptions:localContext:"), options, YES));
+}
 static id sable_remote_as_local0(id self, SEL _cmd) { return sable_local0(self, _cmd); }
 static void sable_local_contexts(void) {
     Class ca = objc_getClass("CAContext");
@@ -211,6 +218,12 @@ static void sable_local_contexts(void) {
     sable_local_orig = (id (*)(id, SEL))method_setImplementation(class_getClassMethod(ca, sel_registerName("localContext")), (IMP)sable_local0);
     method_setImplementation(class_getClassMethod(ca, sel_registerName("remoteContextWithOptions:")), (IMP)sable_remote_as_local);
     method_setImplementation(class_getClassMethod(ca, sel_registerName("remoteContext")), (IMP)sable_remote_as_local0);
+    Method il = class_getInstanceMethod(ca, sel_registerName("initWithOptions:localContext:"));
+    Method ir = class_getInstanceMethod(ca, sel_registerName("initRemoteWithOptions:"));
+    if (il && ir) {
+        sable_init_local_orig = (id (*)(id, SEL, id, BOOL))method_getImplementation(il);
+        method_setImplementation(ir, (IMP)sable_init_remote_as_local);
+    }
 }
 
 
@@ -220,18 +233,135 @@ static void sable_local_contexts(void) {
 // bar sits homeAffordanceOverlayAllowance above the bottom edge). Without
 // SpringBoard UIKit falls back to an empty context; answer with the device's.
 typedef struct { double top, left, bottom, right; } Insets;
-static Insets sable_portrait_insets(void) {
-    return (Insets){env_double("SABLE_SAFE_TOP", 62), 0, env_double("SABLE_SAFE_BOTTOM", 34), 0};
+
+// The device: what the device type (CoreSimulator's capabilities.plist,
+// passed by `sable sim --device-type` as SIMULATOR_CAPABILITIES) says about
+// its main screen. SABLE_SCREEN_WIDTH/HEIGHT/SCALE and SABLE_CORNER_RADIUS
+// override; without a device type the defaults are an iPhone 18 Pro.
+typedef struct {
+    double pw, ph, scale, corner, artwork;
+    BOOL island, home_button, pad;
+    long home_button_type;
+} SableDevice;
+static SableDevice sable_device(void) {
+    static SableDevice d;
+    static BOOL done;
+    if (done) return d;
+    done = YES;
+    d = (SableDevice){1206, 2622, 3, 62, 2622, YES, NO, NO, 2};
+    const char *cp = getenv("SIMULATOR_CAPABILITIES");
+    NSDictionary *caps = cp ? [NSDictionary dictionaryWithContentsOfFile:@(cp)][@"capabilities"] : nil;
+    if (caps) {
+        double (^num)(NSString *, double) = ^double(NSString *k, double dflt) {
+            id v = caps[k];
+            return [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : dflt;
+        };
+        NSDictionary *dims = caps[@"ScreenDimensionsCapability"];
+        if ([dims isKindOfClass:NSDictionary.class]) {
+            d.pw = [dims[@"main-screen-width"] doubleValue] ?: d.pw;
+            d.ph = [dims[@"main-screen-height"] doubleValue] ?: d.ph;
+            d.scale = [dims[@"main-screen-scale"] doubleValue] ?: d.scale;
+        }
+        d.corner = num(@"DeviceCornerRadius", 0);
+        d.island = [caps[@"DeviceSupportsDynamicIsland"] boolValue];
+        d.home_button_type = (long)num(@"HomeButtonType", 2);
+        d.home_button = d.home_button_type != 2;
+        id art = caps[@"ArtworkTraits"];
+        d.artwork = [art isKindOfClass:NSDictionary.class] && art[@"ArtworkDeviceSubType"] ? [art[@"ArtworkDeviceSubType"] doubleValue] : d.ph;
+        d.pad = [art isKindOfClass:NSDictionary.class] && [art[@"ArtworkDeviceIdiom"] isEqual:@"pad"];
+    }
+    d.pw = env_double("SABLE_SCREEN_WIDTH", d.pw);
+    d.ph = env_double("SABLE_SCREEN_HEIGHT", d.ph);
+    d.scale = env_double("SABLE_SCREEN_SCALE", d.scale);
+    d.corner = env_double("SABLE_CORNER_RADIUS", d.corner);
+    sable_log([NSString stringWithFormat:@"device: %s %.0fx%.0f @%.0fx, corner %.0f, %s, %s", d.pad ? "iPad" : "iPhone", d.pw, d.ph, d.scale, d.corner,
+               d.island ? "Dynamic Island" : "no island", d.home_button ? "home button" : "home indicator"]);
+    return d;
 }
-static Insets sable_landscape_insets(void) { return (Insets){0, 62, 20, 62}; }
-static double sable_home_affordance_allowance(void) { return env_double("SABLE_HOME_AFFORDANCE_ALLOWANCE", 21); }
-static double sable_periphery_top(void) { return env_double("SABLE_PERIPHERY_TOP", 50.666666666666664); }
+
+// The display's edges as UIKit computes them for this device from its
+// MobileGestalt answers (+[UISApplicationSupportDisplayEdgeInfo
+// defaultDisplayEdgeInfo]): the values SpringBoard would send.
+static Insets sable_insets_of(id wrapper) {
+    if (!wrapper) return (Insets){0, 0, 0, 0};
+    return (Insets){MSG(double)(wrapper, sel_registerName("topInset")), MSG(double)(wrapper, sel_registerName("leftInset")),
+                    MSG(double)(wrapper, sel_registerName("bottomInset")), MSG(double)(wrapper, sel_registerName("rightInset"))};
+}
+static id sable_edge_info(void) {
+    static id e;
+    if (!e) e = MSG(id)(objc_getClass("UISApplicationSupportDisplayEdgeInfo"), sel_registerName("defaultDisplayEdgeInfo"));
+    return e;
+}
+static Insets sable_portrait_insets(void) {
+    Insets i = sable_insets_of(MSG(id)(sable_edge_info(), sel_registerName("safeAreaInsetsPortrait")));
+    i.top = env_double("SABLE_SAFE_TOP", i.top);
+    i.bottom = env_double("SABLE_SAFE_BOTTOM", i.bottom);
+    return i;
+}
+static Insets sable_landscape_insets(void) {
+    return sable_insets_of(MSG(id)(sable_edge_info(), sel_registerName("safeAreaInsetsLandscapeLeft")));
+}
+static Insets sable_landscape_right_insets(void) {
+    return sable_insets_of(MSG(id)(sable_edge_info(), sel_registerName("safeAreaInsetsLandscapeRight")));
+}
+static double sable_home_affordance_allowance(void) {
+    id v = MSG(id)(sable_edge_info(), sel_registerName("homeAffordanceOverlayAllowance"));
+    return env_double("SABLE_HOME_AFFORDANCE_ALLOWANCE", [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 0);
+}
+static double sable_periphery_top(void) {
+    return env_double("SABLE_PERIPHERY_TOP", sable_insets_of(MSG(id)(sable_edge_info(), sel_registerName("peripheryInsets"))).top);
+}
+// Status bar: SpringBoard's height is the top inset, less the gap below the
+// Dynamic Island on island devices; the island is what bars avoid.
+static double sable_status_bar_height(void) {
+    double top = sable_portrait_insets().top;
+    // home-button devices have no top inset; their status bar is 20 pt
+    return env_double("SABLE_STATUS_BAR_HEIGHT", sable_device().island ? top - 8 : fmax(top, 20));
+}
+static CGRect sable_status_bar_avoidance(void) {
+    SableDevice d = sable_device();
+    if (!d.island) return CGRectZero;
+    double w = d.pw / d.scale;
+    return CGRectMake((w - 76) / 2, 0, 76, sable_status_bar_height());
+}
+
+
+// SpringBoard also sends the device's context (UISDeviceContext): its idiom,
+// class, corner radius and home button. UIKit's idiom comes from it; without
+// it every device is a phone.
+static id sable_device_context_imp(id self, SEL _cmd) {
+    static id ctx;
+    if (!ctx) {
+        SableDevice d = sable_device();
+        // UIKit reads the class as idiom + 1 (1 phone, 2 pad); idiom as UIUserInterfaceIdiom
+        NSDictionary *values = @{@"UISDeviceContextDeviceClassKey" : @(d.pad ? 2 : 1), @"UISDeviceContextDeviceIdiomKey" : @(d.pad ? 1 : 0),
+                                 @"UISDeviceContextDeviceCornerRadiusKey" : @(d.corner),
+                                 @"UISDeviceContextHomeButtonTypeKey" : @(d.home_button_type)};
+        ctx = INIT(id)([objc_getClass("UISDeviceContext") alloc], sel_registerName("initWithDeviceInfoValues:"), values);
+        sable_log([NSString stringWithFormat:@"device context %@ first asked by %@", ctx,
+                   getenv("SABLE_AGENT_DUMP") ? [[NSThread callStackSymbols] subarrayWithRange:NSMakeRange(1, 6)] : @""]);
+    }
+    return ctx;
+}
+static id sable_initial_device_context_imp(id self, SEL _cmd) { return sable_device_context_imp(nil, _cmd); }
+static void sable_device_context(void) {
+    if (getenv("SABLE_NO_DEVICE_CONTEXT")) return;
+    // UIKit reads the idiom from this loader's initial device context
+    Method l = class_getInstanceMethod(objc_getClass("_UIDeviceInitialDeviceConfigurationLoader"), sel_registerName("initialDeviceContext"));
+    if (l) method_setImplementation(l, (IMP)sable_initial_device_context_imp);
+    const char *sels[] = {"_loadedInitialContext", "defaultContext"};
+    for (int i = 0; i < 2; i++) {
+        Method m = class_getClassMethod(objc_getClass("UISDeviceContext"), sel_registerName(sels[i]));
+        if (m) method_setImplementation(m, (IMP)sable_device_context_imp);
+    }
+}
 
 static id sable_launch_display_context(void) {
     static id ctx;
     if (ctx) return ctx;
-    double pw = env_double("SABLE_SCREEN_WIDTH", 1206), ph = env_double("SABLE_SCREEN_HEIGHT", 2622);
-    id display = sable_display_configuration(pw, ph, env_double("SABLE_SCREEN_SCALE", 3));
+    SableDevice dev = sable_device();
+    double pw = dev.pw, ph = dev.ph;
+    id display = sable_display_configuration(pw, ph, dev.scale);
     if (!display) return nil;
     id edge = [objc_getClass("UISApplicationSupportDisplayEdgeInfo") new];
     Insets p = sable_portrait_insets(), l = sable_landscape_insets(), per = {sable_periphery_top(), 0, 0, 0};
@@ -242,12 +372,12 @@ static id sable_launch_display_context(void) {
     MSG(void, id)(edge, sel_registerName("setSafeAreaInsetsPortrait:"), ui(p));
     MSG(void, id)(edge, sel_registerName("setSafeAreaInsetsPortraitUpsideDown:"), ui(p));
     MSG(void, id)(edge, sel_registerName("setSafeAreaInsetsLandscapeLeft:"), ui(l));
-    MSG(void, id)(edge, sel_registerName("setSafeAreaInsetsLandscapeRight:"), ui(l));
+    MSG(void, id)(edge, sel_registerName("setSafeAreaInsetsLandscapeRight:"), ui(sable_landscape_right_insets()));
     MSG(void, id)(edge, sel_registerName("setPeripheryInsets:"), ui(per));
     MSG(void, id)(edge, sel_registerName("setHomeAffordanceOverlayAllowance:"), @(sable_home_affordance_allowance()));
     id m = INIT(id)([objc_getClass("UISMutableDisplayContext") alloc], sel_registerName("initWithDisplayConfiguration:"), display);
     MSG(void, id)(m, sel_registerName("setDisplayEdgeInfo:"), edge);
-    MSG(void, unsigned long)(m, sel_registerName("setArtworkSubtype:"), (unsigned long)env_double("SABLE_ARTWORK_SUBTYPE", ph));
+    MSG(void, unsigned long)(m, sel_registerName("setArtworkSubtype:"), (unsigned long)env_double("SABLE_ARTWORK_SUBTYPE", dev.artwork));
     MSG(void, unsigned long)(m, sel_registerName("setUserInterfaceStyle:"), 1);
     ctx = [m copy];
     sable_log([NSString stringWithFormat:@"launch display context %@ allowance %g", ctx,
@@ -333,7 +463,21 @@ static void sable_link_add(id self, SEL _cmd, NSRunLoop *rl, NSRunLoopMode mode)
             if (!s || s->paused || s->invalid || !s->target) return;
             s->timestamp = CACurrentMediaTime();
             s->targetTimestamp = s->timestamp + s->duration;
+            static NSCountedSet *fired;
+            if (getenv("SABLE_AGENT_LOG_EVENTS")) {
+                @synchronized(objc_getClass("CADisplayLink")) {
+                    if (!fired) fired = [NSCountedSet set];
+                    NSValue *k = [NSValue valueWithPointer:(__bridge void *)weakSelf];
+                    [fired addObject:k];
+                    NSUInteger c = [fired countForObject:k];
+                    if (c == 1 || c % 30 == 0)
+                        sable_log([NSString stringWithFormat:@"display link %p fire %lu on %@ t=%.2f", weakSelf, (unsigned long)c,
+                                   NSThread.currentThread.name, CACurrentMediaTime()]);
+                }
+            }
             ((void (*)(id, SEL, id))objc_msgSend)(s->target, s->selector, weakSelf);
+            if (getenv("SABLE_AGENT_LOG_EVENTS") && [fired countForObject:[NSValue valueWithPointer:(__bridge void *)weakSelf]] == 1)
+                sable_log([NSString stringWithFormat:@"display link %p first callback returned", weakSelf]);
             sable_request_frame();
         });
     if (st->paused) CFRunLoopTimerSetNextFireDate(t, 1e30);
@@ -373,6 +517,7 @@ static BOOL sable_link_paused(id self, SEL _cmd) { return sable_link_state(self)
 static void sable_link_set_paused(id self, SEL _cmd, BOOL p) {
     // a paused link must not wake its run loop 60 times a second
     SableLinkState *st = sable_link_state(self);
+    if (getenv("SABLE_AGENT_LOG_EVENTS")) sable_log([NSString stringWithFormat:@"display link %p paused=%d (on %@)", self, p, NSThread.currentThread.name]);
     if (st->paused == p) return;
     st->paused = p;
     CFAbsoluteTime next = p ? 1e30 : CFAbsoluteTimeGetCurrent() + st->duration;
@@ -384,7 +529,67 @@ static double sable_link_duration(id self, SEL _cmd) { return sable_link_state(s
 static void sable_link_ignore(id self, SEL _cmd, ...) {}
 static id sable_link_nil(id self, SEL _cmd) { return nil; }
 static Class sable_display_class;
+// The placeholder display answers CADisplay's API itself (its instance has no
+// render-server display behind it): the refresh rate and frame rates are the
+// device's, bounds the screen's, the id 1, and everything else zero, NO or
+// nil, by return type.
+// CADisplay's "rates" are frame durations in seconds
+static double sable_disp_rate(id self, SEL _cmd) { return 1.0 / env_double("SABLE_REFRESH_RATE", 60); }
+static long sable_disp_one(id self, SEL _cmd) { return 1; }
+static double sable_disp_scale(id self, SEL _cmd) { return env_double("SABLE_SCREEN_SCALE", 3); }
+static unsigned long sable_disp_point_scale(id self, SEL _cmd) { return (unsigned long)env_double("SABLE_SCREEN_SCALE", 3); }
+static long sable_disp_fps(id self, SEL _cmd) { return (long)env_double("SABLE_REFRESH_RATE", 60); }
+static unsigned sable_disp_id(id self, SEL _cmd) { return 1; }
+static long sable_disp_zero(id self, SEL _cmd, ...) { return 0; }
+static double sable_disp_zero_d(id self, SEL _cmd, ...) { return 0; }
+static id sable_disp_nil(id self, SEL _cmd, ...) { return nil; }
+static void sable_disp_void(id self, SEL _cmd, ...) {}
+static CGRect sable_disp_rect(id self, SEL _cmd, ...) { return CGRectZero; }
+static CGSize sable_disp_size(id self, SEL _cmd, ...) { return CGSizeZero; }
+static CGPoint sable_disp_point(id self, SEL _cmd, ...) { return CGPointZero; }
+static CAFrameRateRange sable_disp_range(id self, SEL _cmd, ...) {
+    float r = (float)env_double("SABLE_REFRESH_RATE", 60);
+    return CAFrameRateRangeMake(r, r, r);
+}
+static void sable_display_answers(Class cls) {
+    unsigned n = 0;
+    Method *ms = class_copyMethodList(objc_getClass("CADisplay"), &n);
+    for (unsigned i = 0; i < n; i++) {
+        SEL sel = method_getName(ms[i]);
+        const char *name = sel_getName(sel), *types = method_getTypeEncoding(ms[i]);
+        if (!types || !strcmp(name, "dealloc") || !strncmp(name, ".cxx", 4)) continue;
+        char ret[64];
+        method_getReturnType(ms[i], ret, sizeof ret);
+        IMP imp = NULL;
+        if (!strcmp(name, "refreshRate") || !strcmp(name, "hardwareRefreshRate") || !strcmp(name, "heartbeatRate") ||
+            !strcmp(name, "latency"))
+            imp = (IMP)sable_disp_rate;
+        else if (!strcmp(name, "minimumFrameDuration") || !strcmp(name, "isSupported")) imp = (IMP)sable_disp_one;
+        else if (!strcmp(name, "maximumLogicalScale") || !strcmp(name, "minimumLogicalScale")) imp = (IMP)sable_disp_scale;
+        else if (!strcmp(name, "pointScale")) imp = (IMP)sable_disp_point_scale;
+        else if (strstr(name, "FramesPerSecond")) imp = (IMP)sable_disp_fps;
+        else if (!strcmp(name, "displayId")) imp = (IMP)sable_disp_id;
+        else if (strchr("BcCsSiIlLqQ", ret[0]) && ret[1] == 0) imp = (IMP)sable_disp_zero;
+        else if ((ret[0] == 'd' || ret[0] == 'f') && ret[1] == 0) imp = (IMP)sable_disp_zero_d;
+        else if (ret[0] == '@' || ret[0] == '#' || ret[0] == '*' || ret[0] == '^') imp = (IMP)sable_disp_nil;
+        else if (ret[0] == 'v') imp = (IMP)sable_disp_void;
+        else if (!strncmp(ret, "{CGRect", 7)) imp = (IMP)sable_disp_rect;
+        else if (!strncmp(ret, "{CGSize", 7)) imp = (IMP)sable_disp_size;
+        else if (!strncmp(ret, "{CGPoint", 8)) imp = (IMP)sable_disp_point;
+        else if (!strncmp(ret, "{CAFrameRateRange", 17)) imp = (IMP)sable_disp_range;
+        else if (ret[0] == '{') sable_log([NSString stringWithFormat:@"placeholder display: no answer for -%s (%s)", name, ret]);
+        if (imp) class_addMethod(cls, sel, imp, types);
+    }
+    free(ms);
+}
+
+static id sable_display_placeholder(void) {
+    static id display;
+    if (!display && sable_display_class) display = class_createInstance(sable_display_class, 0);
+    return display;
+}
 static id sable_link_display(id self, SEL _cmd) {
+    return sable_display_placeholder();
     static id display;
     // SwiftUI requires a display object; this one stands for the main display
     if (!display) display = class_createInstance(sable_display_class, 0);
@@ -413,7 +618,7 @@ static id sable_class_link_imp(id self, SEL _cmd, id target, SEL sel) { return s
 
 static void sable_display_links(void) {
     Class base = objc_getClass("CADisplayLink");
-    if (!base) return;
+    if (!base || getenv("SABLE_VDISPLAY")) return; // with a display server, CADisplayLink is real
     sable_link_class = objc_allocateClassPair(base, "SableDisplayLink", 0);
     struct { const char *sel; IMP imp; const char *types; } m[] = {
         {"addToRunLoop:forMode:", (IMP)sable_link_add, "v32@0:8@16@24"},
@@ -452,6 +657,7 @@ static void sable_display_links(void) {
     for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) class_addMethod(sable_link_class, sel_registerName(m[i].sel), m[i].imp, m[i].types);
     objc_registerClassPair(sable_link_class);
     sable_display_class = objc_allocateClassPair(objc_getClass("CADisplay"), "SableDisplay", 0);
+    sable_display_answers(sable_display_class);
     objc_registerClassPair(sable_display_class);
     Method sm = class_getInstanceMethod(objc_getClass("UIScreen"), sel_registerName("displayLinkWithTarget:selector:"));
     if (sm) method_setImplementation(sm, (IMP)sable_screen_link_imp);
@@ -474,12 +680,94 @@ static void sable_display_links(void) {
 // a launch. There is no render server here by design, so answer at once.
 static id sable_no_displays(id self, SEL _cmd) { return @[]; }
 static id sable_no_display(id self, SEL _cmd) { return nil; }
+// An in-process CoreAnimation window server with one virtual display at the
+// device's size and refresh rate (CAWindowServerVirtualDisplay), as backboardd
+// has a hardware one: CADisplay, CADisplayLink and the vsync that UIKit's
+// update cycle and AnimationKit run on exist as on a device. Without it
+// AnimationKit found no CADisplay for the screen and UIKit's update sequence
+// spun forever on the first tab switch. Opt-in with SABLE_VDISPLAY=1: with a
+// running server every local context also commits to it, and a synchronizing
+// commit (text-field focus) aborts; QuartzCore's display query also aborts
+// with Sable's own libsystem. By default the screen's CADisplay is a
+// placeholder (below) and display links are timer-driven.
+static id (*sable_displays_orig)(id, SEL);
+static id (*sable_main_display_orig)(id, SEL);
+static id sable_window_server, sable_virtual_display;
+static void sable_make_virtual_display(void) {
+    if (sable_window_server) return;
+    // no hardware or Simulator framebuffer to detect: only our virtual display
+    const char *detect[] = {"_detectSimDisplays", "_detectDisplays"};
+    for (int i = 0; i < 2; i++) {
+        Method dm = class_getInstanceMethod(objc_getClass("CAWindowServer"), sel_registerName(detect[i]));
+        if (dm) method_setImplementation(dm, imp_implementationWithBlock(^(id me) {}));
+    }
+    NSString *(^key)(const char *) = ^NSString *(const char *n) {
+        NSString *__strong *p = (NSString *__strong *)dlsym(RTLD_DEFAULT, n);
+        return p ? *p : @(n);
+    };
+    double pw = sable_device().pw, ph = sable_device().ph;
+    sable_window_server = MSG(id, id)(objc_getClass("CAWindowServer"), sel_registerName("serverWithOptions:"), nil);
+    NSDictionary *opts = @{key("kCAVirtualDisplayWidth") : @(pw), key("kCAVirtualDisplayHeight") : @(ph),
+                           key("kCAVirtualDisplayUpdateRate") : @(env_double("SABLE_REFRESH_RATE", 60))};
+    sable_virtual_display = INIT(id)([objc_getClass("CAWindowServerVirtualDisplay") alloc], sel_registerName("initWithOptions:"), opts);
+    if (sable_window_server && sable_virtual_display)
+        MSG(void, id)(sable_window_server, sel_registerName("addDisplay:"), sable_virtual_display);
+    sable_log([NSString stringWithFormat:@"virtual display: server %@ display %@", sable_window_server, sable_virtual_display]);
+}
+static id sable_vdisplays(id self, SEL _cmd) {
+    sable_make_virtual_display();
+    id d = sable_displays_orig(self, _cmd);
+    static int logged;
+    if (!logged++) sable_log([NSString stringWithFormat:@"virtual display: +[CADisplay displays] = %@", d]);
+    return d;
+}
+static id sable_vmain_display(id self, SEL _cmd) {
+    sable_make_virtual_display();
+    return sable_main_display_orig(self, _cmd);
+}
 static void sable_cadisplay(void) {
     Class c = objc_getClass("CADisplay");
     Method m = class_getClassMethod(c, sel_registerName("displays"));
+    Method mm = class_getClassMethod(c, sel_registerName("mainDisplay"));
+    if (getenv("SABLE_VDISPLAY")) {
+        if (m) sable_displays_orig = (id (*)(id, SEL))method_setImplementation(m, (IMP)sable_vdisplays);
+        if (mm) sable_main_display_orig = (id (*)(id, SEL))method_setImplementation(mm, (IMP)sable_vmain_display);
+        return;
+    }
     if (m) method_setImplementation(m, (IMP)sable_no_displays);
-    m = class_getClassMethod(c, sel_registerName("mainDisplay"));
-    if (m) method_setImplementation(m, (IMP)sable_no_display);
+    if (mm) method_setImplementation(mm, (IMP)sable_no_display);
+}
+
+
+// The screen's CADisplay. AnimationKit asks -[FBSDisplayConfiguration CADisplay]
+// for it on every commit; nil made it log (an os_log lookup each time) and
+// never settle, so UIKit's update sequence spun forever on a tab switch. With
+// no display server the answer is the same placeholder display the agent's
+// display links report; display links on it are the agent's timer links.
+static id sable_display_placeholder(void);
+static id (*sable_config_cadisplay_orig)(id, SEL);
+static id sable_config_cadisplay(id self, SEL _cmd) {
+    id d = sable_config_cadisplay_orig ? sable_config_cadisplay_orig(self, _cmd) : nil;
+    if (d) return d;
+    // only for AnimationKit: UIKit queries a real display's state (isCloned, ...)
+    // (AnimationKit reaches it through a UIKit helper: look a few frames up
+    // the frame-pointer chain)
+    void **fp = __builtin_frame_address(0);
+    for (int i = 0; i < 4 && fp; i++) {
+        void *ret = fp[1];
+        Dl_info info;
+        if (ret && dladdr(ret, &info) && info.dli_fname && strstr(info.dli_fname, "AnimationKit"))
+            return sable_display_placeholder();
+        fp = (void **)fp[0];
+    }
+    return nil;
+}
+static void sable_config_display(void) {
+    // off by default: with it AnimationKit animates on timer links and multi-touch
+    // gestures (pinch) stop completing; tab switches still need more than this
+    if (getenv("SABLE_VDISPLAY") || !getenv("SABLE_AK_DISPLAY")) return;
+    Method m = class_getInstanceMethod(objc_getClass("FBSDisplayConfiguration"), sel_registerName("CADisplay"));
+    if (m) sable_config_cadisplay_orig = (id (*)(id, SEL))method_setImplementation(m, (IMP)sable_config_cadisplay);
 }
 
 // --- 2. CPU frames ---
@@ -665,7 +953,7 @@ static void *sable_test_scroll_thread(void *arg) {
         // wait for the tab switch to show, then for it to settle
         while (sable_frames == before && CACurrentMediaTime() - t < 20) usleep(50000);
         sable_log([NSString stringWithFormat:@"test scroll: tab switched after %.0f ms", 1000 * (CACurrentMediaTime() - t)]);
-        usleep(3000000);
+        usleep((useconds_t)(env_double("SABLE_AGENT_TEST_SETTLE_MS", 6000) * 1000));
     }
     int steps = (int)(v[5] / 8);
     for (int r = 0; r < (int)v[6]; r++) {
@@ -679,10 +967,11 @@ static void *sable_test_scroll_thread(void *arg) {
         }
         post(2, v[2], b);
         double t1 = CACurrentMediaTime();
-        usleep(1000000); // deceleration
+        unsigned long f1 = sable_frames;
+        usleep(1500000); // momentum (deceleration) after release
         double t2 = CACurrentMediaTime();
-        sable_log([NSString stringWithFormat:@"test scroll %d: %lu frames during the %.0f ms drag (%.1f fps), %lu more in the next %.0f ms",
-                   r, sable_frames - f0, 1000 * (t1 - t0), (sable_frames - f0) / (t1 - t0), 0UL, 1000 * (t2 - t1)]);
+        sable_log([NSString stringWithFormat:@"test scroll %d: %lu frames during the %.0f ms drag (%.1f fps), %lu frames in the %.0f ms after release",
+                   r, f1 - f0, 1000 * (t1 - t0), (f1 - f0) / (t1 - t0), sable_frames - f1, 1000 * (t2 - t1)]);
     }
     return NULL;
 }
@@ -710,7 +999,26 @@ static void *sable_test_taps_thread(void *arg) {
     return NULL;
 }
 
+
+// SABLE_AGENT_HITCH=1: log main-thread stalls (gaps over 50 ms between run
+// loop callbacks while the loop is awake) with the activity that ended them.
+static void sable_hitch_monitor(void) {
+    if (!getenv("SABLE_AGENT_HITCH")) return;
+    static double last;
+    static BOOL sleeping;
+    CFRunLoopObserverRef o = CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopAllActivities, true, 0,
+        ^(CFRunLoopObserverRef obs, CFRunLoopActivity act) {
+            double now = CACurrentMediaTime();
+            if (last && !sleeping && now - last > 0.05)
+                sable_log([NSString stringWithFormat:@"hitch: main thread busy %.0f ms (until activity %lu)", 1000 * (now - last), (unsigned long)act]);
+            sleeping = act == kCFRunLoopBeforeWaiting;
+            last = now;
+        });
+    CFRunLoopAddObserver(CFRunLoopGetMain(), o, kCFRunLoopCommonModes);
+}
+
 static void sable_start_test_scroll(void) {
+    sable_hitch_monitor();
     if (getenv("SABLE_AGENT_TEST_TAPS")) {
         pthread_t tt;
         pthread_create(&tt, NULL, sable_test_taps_thread, NULL);
@@ -780,10 +1088,12 @@ static void sable_dump_display(UIWindow *w);
 static void sable_render(void) {
     UIWindow *win = sable_key_window();
     if (!win) return;
-    double scale = env_double("SABLE_SCREEN_SCALE", 3);
+    double scale = sable_device().scale;
     if (!sable_ctx) {
-        sable_w = (size_t)env_double("SABLE_SCREEN_WIDTH", 1206);
-        sable_h = (size_t)env_double("SABLE_SCREEN_HEIGHT", 2622);
+        sable_w = (size_t)sable_device().pw;
+        sable_h = (size_t)sable_device().ph;
+        // tell Sable the screen, for input bounds (points)
+        sable_call(5, (long)sable_w, (long)sable_h, (long)(scale * 1000), 0); // display()
         sable_pixels = calloc(sable_w * sable_h, 4);
         sable_last = calloc(sable_w * sable_h, 4);
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -834,8 +1144,32 @@ static void sable_render(void) {
                                                 (long)px.origin.y, (long)px.size.width, (long)px.size.height)
                                   : sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)(sable_w * 4));
             sable_frames++;
-            if (sable_frames == 1)
+            if (sable_frames == 1) {
                 sable_log([NSString stringWithFormat:@"first frame presented at %.0f ms (#%ld, %zux%zu, ca renderer)", sable_ms(), n, sable_w, sable_h]);
+                if (getenv("SABLE_AGENT_DUMP")) {
+                    sable_log([NSString stringWithFormat:@"dump window %@ safeArea %@", win, NSStringFromUIEdgeInsets(win.safeAreaInsets)]);
+                    sable_log([NSString stringWithFormat:@"dump traits %@ device idiom %ld", win.traitCollection, (long)UIDevice.currentDevice.userInterfaceIdiom]);
+                    {
+                        id ldr = MSG(id)(objc_getClass("_UIApplicationConfigurationLoader"), sel_registerName("sharedLoader"));
+                        id ic = MSG(id)(ldr, sel_registerName("applicationInitializationContext"));
+                        sable_log([NSString stringWithFormat:@"dump init context local=%d device=%@", MSG(BOOL)(ldr, sel_registerName("usesLocalInitializationContext")),
+                                   MSG(id)(ic, sel_registerName("deviceContext"))]);
+                        id app = UIApplication.sharedApplication;
+                        id fbs = MSG(id)(win.windowScene, sel_registerName("_FBSScene"));
+                        id st = MSG(id)(fbs, sel_registerName("settings"));
+                        sable_log([NSString stringWithFormat:@"dump classic app=%@ settings=%@",
+                                   [app respondsToSelector:sel_registerName("_classicMode")] ? @(MSG(long)(app, sel_registerName("_classicMode"))) : @"-",
+                                   st]);
+                    }
+                    {
+                        CFTypeRef (*mg)(CFStringRef, void *) = dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+                        for (NSString *k in @[@"DeviceClassNumber", @"DeviceClass", @"ProductType", @"HWModelStr", @"DeviceName"])
+                            sable_log([NSString stringWithFormat:@"dump MG %@ = %@", k, mg ? (__bridge_transfer id)mg((__bridge CFStringRef)k, NULL) : nil]);
+                    }
+                    sable_dump_display(win);
+                    sable_log([NSString stringWithFormat:@"dump hierarchy %@", MSG(id)(win, sel_registerName("recursiveDescription"))]);
+                }
+            }
             return;
         }
     }
@@ -899,6 +1233,10 @@ static void sable_render(void) {
 
 
 static void sable_dump_display(UIWindow *w) {
+    {
+        id e = MSG(id)(objc_getClass("UISApplicationSupportDisplayEdgeInfo"), sel_registerName("defaultDisplayEdgeInfo"));
+        sable_log([NSString stringWithFormat:@"dump default edge info %@", e]);
+    }
     // what UIKit made of the display: screen kind, corner radius, bounding
     // path, and the launch display context's edge values
     NSMutableString *b = [NSMutableString string];
@@ -1302,8 +1640,8 @@ static void sable_host_scene(void) {
         return;
     }
     sable_runningboard();
-    double pw = env_double("SABLE_SCREEN_WIDTH", 1206), ph = env_double("SABLE_SCREEN_HEIGHT", 2622);
-    double scale = env_double("SABLE_SCREEN_SCALE", 3);
+    SableDevice dev = sable_device();
+    double pw = dev.pw, ph = dev.ph, scale = dev.scale;
     id display = sable_display_configuration(pw, ph, scale);
     // UIKit made its main screen at launch from the (absent) hardware display;
     // give it this display so the scene's screen is the main, embedded screen.
@@ -1328,22 +1666,21 @@ static void sable_host_scene(void) {
     MSG(void, BOOL)(settings, sel_registerName("setForeground:"), YES);
     MSG(void, long)(settings, sel_registerName("setInterfaceOrientation:"), 1);
     MSG(void, double)(settings, sel_registerName("setLevel:"), 1.0);
-    // The rest of the device profile, as SpringBoard sends it to an app on an
-    // iPhone 18 Pro (read from the real Simulator with SABLE_AGENT_PROBE=1).
+    // The rest of the device profile, as SpringBoard sends it: from the
+    // device type and UIKit's own edge computation for it.
     Insets portrait = sable_portrait_insets(), landscape = sable_landscape_insets();
     MSG(void, Insets)(settings, sel_registerName("setSafeAreaInsetsPortrait:"), portrait);
     MSG(void, Insets)(settings, sel_registerName("setSafeAreaInsetsPortraitUpsideDown:"), portrait);
     MSG(void, Insets)(settings, sel_registerName("setSafeAreaInsetsLandscapeLeft:"), landscape);
-    MSG(void, Insets)(settings, sel_registerName("setSafeAreaInsetsLandscapeRight:"), landscape);
+    MSG(void, Insets)(settings, sel_registerName("setSafeAreaInsetsLandscapeRight:"), sable_landscape_right_insets());
     MSG(void, Insets)(settings, sel_registerName("setPeripheryInsets:"), (Insets){sable_periphery_top(), 0, 0, 0});
-    double sb = env_double("SABLE_STATUS_BAR_HEIGHT", 54);
+    double sb = sable_status_bar_height();
     MSG(void, double, long)(settings, sel_registerName("setDefaultStatusBarHeight:forOrientation:"), sb, 1);
     MSG(void, double, long)(settings, sel_registerName("setDefaultStatusBarHeight:forOrientation:"), sb, 2);
-    MSG(void, CGRect)(settings, sel_registerName("setStatusBarAvoidanceFrame:"), CGRectMake(163, 0, 76, sb));
+    MSG(void, CGRect)(settings, sel_registerName("setStatusBarAvoidanceFrame:"), sable_status_bar_avoidance());
     MSG(void, double)(settings, sel_registerName("setHomeAffordanceOverlayAllowance:"), sable_home_affordance_allowance());
     MSG(void, long)(settings, sel_registerName("setUserInterfaceStyle:"), 1); // light
-    id corners = INIT(double)([cls("BSCornerRadiusConfiguration") alloc], sel_registerName("initWithCornerRadius:"),
-                                 env_double("SABLE_CORNER_RADIUS", 62));
+    id corners = INIT(double)([cls("BSCornerRadiusConfiguration") alloc], sel_registerName("initWithCornerRadius:"), dev.corner);
     MSG(void, id)(settings, sel_registerName("setCornerRadiusConfiguration:"), corners);
     MSG(void, BOOL)(settings, sel_registerName("setCanShowAlerts:"), YES);
     if ([settings respondsToSelector:sel_registerName("setDisplayConfiguration:")])
@@ -1635,6 +1972,12 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     sable_probe_mig_routines();
     sable_local_contexts();
+    sable_device_context();
+    sable_config_display();
+    {
+        long (*idiom)(void) = dlsym(RTLD_DEFAULT, "_UIDeviceNativeUserInterfaceIdiom");
+        if (idiom && getenv("SABLE_AGENT_DUMP")) sable_log([NSString stringWithFormat:@"native idiom at load: %ld", idiom()]);
+    }
     sable_cadisplay();
     sable_display_links();
     sable_display_corners();
