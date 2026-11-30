@@ -166,6 +166,25 @@ device type. iOS 26 runtimes need the dyld shared cache that CoreSimulator built
 `sable runtime import` finds it on a Mac, or takes `--dyld-cache DIR`. How each
 version difference is handled: [real-runtime.md](real-runtime.md#runtime-versions).
 
+### Qualifying a new runtime
+
+On a Mac with Docker, once the runtime is installed (`xcodebuild
+-downloadPlatform iOS -buildVersion 27.3`):
+
+```sh
+scripts/qualify-runtime.sh 27.3 OUT --baseline ROW_OF_A_TESTED_RUNTIME
+```
+
+It creates its own device, checks the agent's selectors against the runtime,
+runs this matrix's row (milestone 1, both apps, frames, a tap) with
+`SABLE_ALLOW_UNTESTED_RUNTIME=1`, and writes `OUT/report.md`. That is either
+PASS or the first divergence: a guest crash, an agent exception or failed
+probe, calls Sable does not implement that the baseline runtime did not make,
+or missing frames or taps, with symbolized context. Milestone 1 is retried
+once so an intermittent failure is told apart. On PASS, add the version to
+`loader::TESTED` and a row here. `scripts/lab/versions_remote.sh` then checks
+every runtime under `/lab/apple` through sabled on a lab box.
+
 ## Checked
 
 - `cargo test -p sable --test dx`: on macOS arm64 (interp) and on linux/arm64
