@@ -1,41 +1,46 @@
 #!/bin/sh
-# One row of the runtime version matrix (docs/support-matrix.md), on an
-# Apple-silicon Mac with Docker:
+# One row of the runtime version matrix (docs/support-matrix.md):
 #
-#   scripts/version-matrix.sh --device UDID [--skip-m1] OUT_DIR
+#   scripts/version-matrix.sh --device UDID [--phase oracle|all] OUT_DIR
 #
-# For the booted Simulator device UDID (its runtime and device type):
-#  1. milestone 1: scripts/real-runtime.sh (fixture tools on the Simulator and
-#     under Sable in linux/arm64 Docker);
-#  2. on the real Simulator: UIKitTemplate and SandboxDemo (scripts/build-sim-apps.sh)
-#     with the agent in probe mode (scene settings profile, safe areas), a
-#     screenshot, and the same tap replayed through the agent, then a screenshot;
-#  3. under Sable in Docker: each app launched with the agent, the captured
-#     scene profile and the device type, one tap through --input
-#     (scripts/sim-app-run.py), frames before and after;
-#  4. per-pixel comparison below the status bar (scripts/frame-tool.py diff).
-# OUT_DIR/summary.txt holds the row. Apple's runtime, the SDK-built apps and
-# every frame stay on this Mac (OUT_DIR, SABLE_SIM_WORK); nothing is committed.
+# For the booted Simulator device UDID (its runtime and device type), on an
+# Apple-silicon Mac:
+#  1. the oracle (--phase oracle stops after it): the milestone-1 fixture tools
+#     (modules/sable/fixtures/sim/*.m) built and run on the real Simulator, and
+#     UIKitTemplate and SandboxDemo (scripts/build-sim-apps.sh) launched with
+#     the agent in probe mode (scene settings profile, safe areas), a
+#     screenshot, the same tap replayed through the agent, a screenshot. It
+#     writes OUT_DIR/row.env (runtime, screen, safe area, tap point), OUT_DIR/m1
+#     and OUT_DIR/APP/{scene.profile,real-*.png};
+#  2. Sable's half, scripts/matrix-sable.sh, in linux/arm64 Docker on this Mac:
+#     the same tools and apps under Sable, compared per pixel below the status
+#     bar, into OUT_DIR/summary.txt.
+# The nightly lab job (scripts/lab/nightly.py) runs the oracle on the lab's
+# Mac host and matrix-sable.sh on a clean Graviton instead. Apple's runtime,
+# the SDK-built tools and apps and every frame stay on the machines that ran
+# them (OUT_DIR, SABLE_SIM_WORK); nothing is committed.
 set -eu
 cd "$(dirname "$0")/.."
 REPO=$PWD
 DEVICE=""
-SKIP_M1=0
+PHASE=all
 while [ $# -gt 1 ]; do
   case "$1" in
     --device) DEVICE=$2; shift ;;
-    --skip-m1) SKIP_M1=1 ;;
+    --phase) PHASE=$2; shift ;;
+    --skip-m1) ;; # accepted for old callers: milestone 1 is part of every row
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
-OUT=${1:?usage: version-matrix.sh --device UDID [--skip-m1] OUT_DIR}
+OUT=${1:?usage: version-matrix.sh --device UDID [--phase oracle|all] OUT_DIR}
 [ -n "$DEVICE" ] || { echo "--device UDID is required" >&2; exit 2; }
+case "$PHASE" in oracle|all) ;; *) echo "--phase is oracle or all" >&2; exit 2 ;; esac
 : "${DEVELOPER_DIR:=/Applications/Xcode.app/Contents/Developer}"
 export DEVELOPER_DIR
 IMAGE=${SABLE_DEV_IMAGE:-sable-arm-dev:latest}
 WORK=${SABLE_SIM_WORK:-$OUT/work}
-mkdir -p "$OUT" "$WORK/hostlib" "$WORK/cache" "$WORK/target" "$WORK/agent" "$WORK/apps"
+mkdir -p "$OUT" "$WORK/cache" "$WORK/target" "$WORK/agent" "$WORK/apps"
 OUT=$(cd "$OUT" && pwd)
 
 info=$(xcrun simctl list -j | python3 -c '
@@ -60,36 +65,29 @@ ROOT=$(echo "$info" | sed -n 1p)
 DTYPE=$(echo "$info" | sed -n 2p)
 set -- $(echo "$info" | sed -n 3p); VERSION=$1; BUILD=$2; MODEL=$3
 set -- $(echo "$info" | sed -n 4p); PW=$1; PH=$2; SCALE=$3
-echo "device $DEVICE: iOS $VERSION ($BUILD), $(basename "$DTYPE") ${PW}x${PH}@${SCALE}"
+DEVICE_NAME=$(basename "$DTYPE" .simdevicetype)
+echo "device $DEVICE: iOS $VERSION ($BUILD), $DEVICE_NAME ${PW}x${PH}@${SCALE}"
 echo "runtime root $ROOT"
 # iOS 26 and earlier runtimes ship no dyld shared cache: CoreSimulator builds
-# it on this Mac when a device boots. Mount it when the runtime root has none.
-CACHE_ARGS=""
+# it on this Mac when a device boots.
+CACHE_DIR=""
 if [ ! -f "$ROOT/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64" ]; then
-  RT_BUILD=$(plutil -extract ProductBuildVersion raw "$ROOT/System/Library/CoreServices/SystemVersion.plist")
-  CACHE_DIR=$(ls -d /Library/Developer/CoreSimulator/Caches/dyld/*/*."$RT_BUILD" 2>/dev/null | tail -1)
-  [ -n "$CACHE_DIR" ] || { echo "no dyld shared cache for $RT_BUILD (boot a device on this runtime once)" >&2; exit 1; }
-  CACHE_ARGS="-v $CACHE_DIR:/sim/dyldcache:ro -e SABLE_SIM_DYLD_CACHE=/sim/dyldcache"
+  CACHE_DIR=$(ls -d /Library/Developer/CoreSimulator/Caches/dyld/*/*."$BUILD" 2>/dev/null | tail -1)
+  [ -n "$CACHE_DIR" ] || { echo "no dyld shared cache for $BUILD (boot a device on this runtime once)" >&2; exit 1; }
 fi
 
-SUMMARY=$OUT/summary.txt
-echo "iOS $VERSION ($BUILD) on $(basename "$DTYPE" .simdevicetype)" > "$SUMMARY"
+# 1a. milestone 1 on the real Simulator
+rm -rf "$OUT/m1"; mkdir -p "$OUT/m1/bin"
+for src in modules/sable/fixtures/sim/*.m; do
+  name=$(basename "$src" .m)
+  xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -fobjc-arc -O1 \
+    -framework Foundation -framework CoreData -lsqlite3 "$src" -o "$OUT/m1/bin/$name"
+  xcrun simctl spawn "$DEVICE" "$OUT/m1/bin/$name" > "$OUT/m1/$name.simulator" 2>/dev/null || true
+done
 
-# 1. milestone 1
-if [ "$SKIP_M1" = 0 ]; then
-  if SABLE_SIM_WORK=$WORK scripts/real-runtime.sh --device "$DEVICE" > "$OUT/m1.log" 2>&1; then
-    echo "milestone1: pass" >> "$SUMMARY"
-  else
-    echo "milestone1: FAIL (see m1.log)" >> "$SUMMARY"
-  fi
-  grep -E "^test |test result" "$OUT/m1.log" >> "$SUMMARY" || true
-fi
-
-# 2. the real Simulator
+# 1b. the apps on the real Simulator
 scripts/build-sim-agent.sh "$WORK/agent" >/dev/null
 [ -d "$WORK/apps/SandboxDemo.app" ] || scripts/build-sim-apps.sh "$WORK/apps" >/dev/null
-cp /usr/lib/system/libsystem_kernel.dylib /usr/lib/system/libsystem_platform.dylib \
-   /usr/lib/system/libsystem_pthread.dylib "$WORK/hostlib/"
 AGENT=$WORK/agent/libSableAgent.dylib
 PT_W=$((PW / SCALE)); PT_H=$((PH / SCALE))
 # The tap: SandboxDemo's "+" button, centred 50 pt right of the middle,
@@ -131,47 +129,35 @@ bundle_id() { plutil -extract CFBundleIdentifier raw "$WORK/apps/$1.app/Info.pli
 for app in UIKitTemplate SandboxDemo; do real $app "$(bundle_id $app)"; done
 # safe areas as the real Simulator reports them, for the launch display context
 SAFE=$(sed -n 's/.*probe window.*safeArea {\([0-9.]*\), [0-9.]*, \([0-9.]*\), [0-9.]*}.*/\1 \2/p' "$OUT/SandboxDemo/probe.log" | head -1)
-set -- ${SAFE:-0 0}; SAFE_TOP=$1; SAFE_BOTTOM=$2
+set -- ${SAFE:-0 0}; SAFE_TOP=${1%.*}; SAFE_BOTTOM=${2%.*}
+cat > "$OUT/row.env" <<EOF
+VERSION=$VERSION
+BUILD=$BUILD
+MODEL=$MODEL
+DEVICE_NAME="$DEVICE_NAME"
+PW=$PW
+PH=$PH
+SCALE=$SCALE
+SAFE_TOP=$SAFE_TOP
+SAFE_BOTTOM=$SAFE_BOTTOM
+TAP_X=$TAP_X
+TAP_Y=$TAP_Y
+EOF
+echo "oracle: $OUT/row.env"
+[ "$PHASE" = oracle ] && exit 0
 
-# 3. Sable
-PASS="-e SIMCTL_CHILD_SIMULATOR_MODEL_IDENTIFIER=$MODEL -e SIMCTL_CHILD_SIMULATOR_MAINSCREEN_WIDTH=$PW -e SIMCTL_CHILD_SIMULATOR_MAINSCREEN_HEIGHT=$PH -e SIMCTL_CHILD_SIMULATOR_MAINSCREEN_SCALE=$SCALE.000000 -e SIMCTL_CHILD_SABLE_SCREEN_WIDTH=$PW -e SIMCTL_CHILD_SABLE_SCREEN_HEIGHT=$PH -e SIMCTL_CHILD_SABLE_SCREEN_SCALE=$SCALE"
-[ "$SAFE_TOP" = 0 ] || PASS="$PASS -e SIMCTL_CHILD_SABLE_SAFE_TOP=$SAFE_TOP -e SIMCTL_CHILD_SABLE_SAFE_BOTTOM=$SAFE_BOTTOM"
-PASS="$PASS $(env | sed -n 's/^\(SIMCTL_CHILD_[A-Za-z0-9_]*\)=.*/-e \1/p' | tr '\n' ' ')"
+# 2. Sable's half in linux/arm64 Docker
+CACHE_ARGS=""
+[ -n "$CACHE_DIR" ] && CACHE_ARGS="-v $CACHE_DIR:/sim/dyldcache:ro"
 # shellcheck disable=SC2086
-docker run --rm --platform linux/arm64 $PASS $CACHE_ARGS \
+docker run --rm --platform linux/arm64 $CACHE_ARGS \
   -v "$REPO":/src -w /src \
   -v "$WORK/target":/target -e CARGO_TARGET_DIR=/target \
   -v "$ROOT":/sim/root:ro -v "$DTYPE":/sim/devicetype:ro \
   -v "$WORK/apps":/sim/apps:ro -v "$WORK/agent":/sim/agent:ro \
-  -v "$WORK/hostlib":/sim/hostlib:ro -v "$WORK/cache":/sim/cache -v "$OUT":/out \
-  -e SABLE_SIM_HOST_LIBS=/sim/hostlib -e SABLE_SIM_CACHE=/sim/cache \
-  ${SABLE_ALLOW_UNTESTED_RUNTIME:+-e SABLE_ALLOW_UNTESTED_RUNTIME=1} \
-  "$IMAGE" sh -c "cargo build --release -p sable -q && for app in UIKitTemplate SandboxDemo; do
-      [ -f /out/\$app/scene.profile ] && export SIMCTL_CHILD_SABLE_SCENE_PROFILE=/out/\$app/scene.profile || unset SIMCTL_CHILD_SABLE_SCENE_PROFILE
-      python3 scripts/sim-app-run.py --sable /target/release/sable --root /sim/root --device-type /sim/devicetype \
-        --agent /sim/agent/libSableAgent.dylib --app /sim/apps/\$app.app/\$app --out /out/\$app/sable --tap $TAP_X $TAP_Y
-    done" > "$OUT/sable.log" 2>&1 || echo "docker run failed (see sable.log)" >> "$SUMMARY"
-
-# 4. compare below the status bar (54 pt on Dynamic Island phones) and above the home indicator
-Y0=$((SAFE_TOP > 0 ? (SAFE_TOP + 0) * SCALE : 162)); Y1=$((PH - 34 * SCALE))
-for app in UIKitTemplate SandboxDemo; do
-  d=$OUT/$app
-  # SandboxDemo: stop above its floating glass tab bar (83 pt), which Sable does not draw
-  [ $app = SandboxDemo ] && Y1=$((PH - 84 * SCALE)) || Y1=$((PH - 34 * SCALE))
-  r=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))))' "$d/sable/result.json" 2>/dev/null || echo '{}')
-  echo "$app sable: $r" >> "$SUMMARY"
-  for s in before after; do
-    if [ -f "$d/sable/$s.png" ] && [ -f "$d/real-$s.png" ]; then
-      echo "$app $s: $(python3 scripts/frame-tool.py diff "$d/real-$s.png" "$d/sable/$s.png" "$d/diff-$s.png" --rows=$Y0:$Y1)" >> "$SUMMARY"
-    else
-      echo "$app $s: no frame" >> "$SUMMARY"
-    fi
-  done
-  if [ -f "$d/sable/before.png" ] && [ -f "$d/sable/after.png" ]; then
-    echo "$app tap changed sable frame: $(cmp -s "$d/sable/before.png" "$d/sable/after.png" && echo no || echo yes)" >> "$SUMMARY"
-  fi
-  if [ -f "$d/real-before.png" ] && [ -f "$d/real-after.png" ]; then
-    echo "$app tap changed real frame (below status bar): $(python3 scripts/frame-tool.py diff "$d/real-before.png" "$d/real-after.png" --rows=$Y0:$Y1 | sed 's/.*identical/identical/')" >> "$SUMMARY"
-  fi
-done
-cat "$SUMMARY"
+  -v "$WORK/cache":/sim/cache -v "$OUT":/out -e SABLE_SIM_CACHE=/sim/cache \
+  "$IMAGE" sh -c "cargo build --release -p sable -q && sh scripts/matrix-sable.sh --sable /target/release/sable \
+      --root /sim/root --device-type /sim/devicetype --agent /sim/agent/libSableAgent.dylib --apps /sim/apps \
+      ${CACHE_DIR:+--dyld-cache /sim/dyldcache} /out" > "$OUT/sable.log" 2>&1 ||
+  echo "docker run failed (see sable.log)" >> "$OUT/summary.txt"
+cat "$OUT/summary.txt"

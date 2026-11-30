@@ -69,10 +69,34 @@ print(d.get("runtime"), "|", d.get("device_type"), "|", json.dumps(d.get("screen
   "$SABLE" logs --tail 40 -d "$dev" > "$d/logs.txt" 2>&1
   "$SABLE" device rm "$dev" > /dev/null 2>&1
 }
-run_case "iOS 26.5" "iPhone 15 Pro" 23F73
-run_case "iOS 27.0" "iPhone 15 Pro" 24A434
-run_case "iOS 27.1" "iPhone Duo" 24A94425
-run_case "iOS 27.2" "iPhone 15 Pro" 24B8117
-run_case "iOS 27.2" "iPhone Duo" 24B91016s
+# one case per imported runtime: a general runtime on iPhone 15 Pro, a
+# device-specific one on the device type it is limited to (matched as sabled
+# matches it: identifier, model identifier or product class)
+python3 - "$OUT/runtimes.json" /lab/apple/devicetypes <<'PY' > "$OUT/cases.txt"
+import json, os, plistlib, sys
+types = {}
+for d in os.listdir(sys.argv[2]):
+    p = os.path.join(sys.argv[2], d, "Contents/Resources/profile.plist")
+    try:
+        pr = plistlib.load(open(p, "rb"))
+    except Exception:
+        continue
+    name = d[:-len(".simdevicetype")]
+    ids = {name, "com.apple.CoreSimulator.SimDeviceType." + name.replace(" ", "-"), pr.get("modelIdentifier"),
+           pr.get("productClass"), "com.apple.CoreSimulator.SimDeviceType." + str(pr.get("productClass"))}
+    ids |= set(pr.get("representedModelIdentifiers", []))
+    types[name] = ids
+for r in json.load(open(sys.argv[1])):
+    if r.get("kind") != "ios-simulator":
+        continue
+    restricted = r.get("restricted_to_device_types") or []
+    t = "iPhone 15 Pro"
+    if restricted:
+        t = next((n for n, ids in types.items() if ids & set(restricted)), None)
+        if not t:
+            continue
+    print(f"iOS {r['version']}|{t}|{r['build']}")
+PY
+while IFS='|' read -r sel type want; do run_case "$sel" "$type" "$want" < /dev/null; done < "$OUT/cases.txt"
 "$SABLE" daemon stop > /dev/null 2>&1
 echo "done: $S"
