@@ -593,10 +593,10 @@ index 3cd50fb..a988f12 100644
      var width: UInt32
 diff --git a/Sources/AssetKit/Rendition/SymbolRenderer.swift b/Sources/AssetKit/Rendition/SymbolRenderer.swift
 new file mode 100644
-index 0000000..285d2e2
+index 0000000..fe6b990
 --- /dev/null
 +++ b/Sources/AssetKit/Rendition/SymbolRenderer.swift
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,468 @@
 +import Foundation
 +
 +/// `.symbolset` (custom SF Symbols), as actool writes them (Xcode 27.2):
@@ -776,8 +776,17 @@ index 0000000..285d2e2
 +        func fail(_ why: String) -> XCAssetCompilerError {
 +            .svgRasterizationFailed(asset: asset, filename: filename, underlying: why)
 +        }
-+        guard let groupStart = text.range(of: #"<g[^>]*id="Regular-M"[^>]*>"#, options: .regularExpression) else {
-+            throw fail("the symbol template has no Regular-M glyph")
++        // Regular-M (classic templates), else Regular-S or Regular-L (variable
++        // templates carry only one scale); the guides follow the scale.
++        var found: (Range<String.Index>, String)?
++        for scale in ["M", "S", "L"] {
++            if let r = text.range(of: #"<g[^>]*id="Regular-"# + scale + #""[^>]*>"#, options: .regularExpression) {
++                found = (r, scale)
++                break
++            }
++        }
++        guard let (groupStart, scale) = found else {
++            throw fail("the symbol template has no Regular-M, Regular-S or Regular-L glyph")
 +        }
 +        let groupTag = String(text[groupStart])
 +        var tx = 0.0, ty = 0.0
@@ -812,7 +821,7 @@ index 0000000..285d2e2
 +            search = r.upperBound
 +        }
 +        if paths.isEmpty || !bbox.valid {
-+            throw fail("the Regular-M glyph has no paths (shapes must be converted to paths)")
++            throw fail("the Regular-\(scale) glyph has no paths (shapes must be converted to paths)")
 +        }
 +        // Guides: baseline and cap line of the M scale, from their "M x y L x y" paths.
 +        func guideY(_ id: String) -> Double? {
@@ -821,10 +830,10 @@ index 0000000..285d2e2
 +            let n = numbers(Substring(d))
 +            return n.count >= 2 ? n[1] : nil
 +        }
-+        let baseline = guideY("Baseline-M") ?? ty
-+        let capline = guideY("Capline-M") ?? (baseline - 70.459)
++        let baseline = guideY("Baseline-" + scale) ?? ty
++        let capline = guideY("Capline-" + scale) ?? (baseline - 70.459)
 +        let capHeight = baseline - capline
-+        guard capHeight > 0 else { throw fail("the template's Capline-M is not above Baseline-M") }
++        guard capHeight > 0 else { throw fail("the template's Capline-\(scale) is not above Baseline-\(scale)") }
 +        // Path coordinates are relative to the group origin (left margin, baseline).
 +        let dy = ty - baseline
 +        _ = tx

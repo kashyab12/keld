@@ -244,6 +244,12 @@ fn swift_build_args(env: &Env, scratch: &Path, whole_module: bool) -> Vec<String
                 "-B{}",
                 env.tc.ld64.parent().unwrap_or(Path::new("/")).display()
             ),
+            // ...and with the SDK store's clang resources, so clang links its
+            // iOS-simulator runtime (__isPlatformVersionAtLeast and friends).
+            "-Xclang-linker".to_string(),
+            "-resource-dir".to_string(),
+            "-Xclang-linker".to_string(),
+            env.sdk.clang_resource.display().to_string(),
         ])
     {
         a.push("-Xswiftc".into());
