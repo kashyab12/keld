@@ -51,8 +51,13 @@ sable screenshot after.png     # now green
 sable logs                     # the app's output, plus Sable's launch and exit lines
 ```
 
-Open `http://127.0.0.1:7480/` for a live view you can click to tap. In Docker,
-add `?token=` and the contents of `docker exec sable cat /data/token`.
+Open `http://127.0.0.1:7480/` for a live view: each phone inside its device
+frame, with touch circles. Click to tap, drag to swipe. `/dashboard` shows every
+phone on the host in a grid. In Docker, add `?token=` and the contents of
+`docker exec sable cat /data/token`.
+
+`sable screenshot shot.png --frame --touches` saves the same look: the phone
+around the screen and the last gesture's touch circles.
 
 When something fails, the error says why and gives a `hint:` with the next
 step. Exit status 3 means the runtime can't do that yet, and retrying won't help.
@@ -88,7 +93,8 @@ sable runtime import "/path/to/iOS 27.2.simruntime" --reference --accept-apple-l
 sable runtime import "/sim/iOS 27.2.simruntime" --host-libs /sim/hostlib \
   --agent /sim/libSableAgent.dylib --device-type "/sim/iPhone 18 Pro.simdevicetype" --accept-apple-license
 
-sable device create ios --runtime ios-27.2-24b8117     # --scale 1: much cheaper frames
+sable devicetype ls                                    # iPhones and iPads from your Xcode
+sable device create ios --type 'iPhone 17 Pro' --runtime 'iOS 27.2'   # --scale 1: much cheaper frames
 sable run MyApp.app -d ios                             # first launch: 6-25 s to the first frame
 sable tap 200 400 -d ios; sable type "hello" -d ios; sable swipe 200 600 200 200 -d ios
 ```
