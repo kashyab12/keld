@@ -566,3 +566,41 @@ EXPORT void *os_channel_get_next_slot(void *r, void *s, void *p) { (void)r; (voi
 EXPORT int os_channel_advance_slot(void *r, void *s) { (void)r; (void)s; errno = ENOTSUP; return -1; }
 EXPORT void os_channel_set_slot_properties(void *r, void *s, void *p) { (void)r; (void)s; (void)p; }
 EXPORT int os_channel_sync(void *c, int m) { (void)c; (void)m; errno = ENOTSUP; return -1; }
+
+/* ---- variadic System V IPC entry points ---- */
+
+EXPORT int msgsys(int which, ...) {
+  va_list ap;
+  va_start(ap, which);
+  long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long), d = va_arg(ap, long);
+  va_end(ap);
+  return (int)ret(sys5(252, which, a, b, c, d));
+}
+EXPORT int semsys(int which, ...) {
+  va_list ap;
+  va_start(ap, which);
+  long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long), d = va_arg(ap, long);
+  va_end(ap);
+  return (int)ret(sys5(251, which, a, b, c, d));
+}
+EXPORT int shmsys(int which, ...) {
+  va_list ap;
+  va_start(ap, which);
+  long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long);
+  va_end(ap);
+  return (int)ret(sys4(253, which, a, b, c));
+}
+EXPORT int semctl(int id, int num, int cmd, ...) {
+  va_list ap;
+  va_start(ap, cmd);
+  long arg = va_arg(ap, long);
+  va_end(ap);
+  return (int)ret(sys4(254, id, num, cmd, arg));
+}
+EXPORT int openat_dprotected_np(int fd, const char *path, int flags, int cls, int dpflags, ...) {
+  va_list ap;
+  va_start(ap, dpflags);
+  int mode = mode_arg(flags, ap);
+  va_end(ap);
+  return (int)ret(sys6(SYS_openat_dprotected_np, fd, (long)path, flags, cls, dpflags, mode));
+}

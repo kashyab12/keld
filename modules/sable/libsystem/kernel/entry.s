@@ -42,3 +42,22 @@ __exit:
 	mov	x16, #1
 	svc	#0x80
 	brk	#1
+
+// int __pipe(int fds[2]): as pipe
+	.globl ___pipe
+	.p2align 2
+___pipe:
+	b	_pipe
+
+// pid_t __vfork(void): x1 is 1 in the child (no shared address space under
+// Sable; XNU's vfork semantics otherwise)
+	.globl ___vfork
+	.p2align 2
+___vfork:
+	mov	x16, #66
+	svc	#0x80
+	b.cs	1f
+	cbz	x1, 2f
+	mov	x0, #0
+2:	ret
+1:	b	___sable_cerror

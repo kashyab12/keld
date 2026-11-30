@@ -272,7 +272,7 @@ enum {
   SYS_proc_info = 336, SYS_pthread_fchdir = 349, SYS_bsdthread_create = 360,
   SYS_bsdthread_terminate = 361, SYS_bsdthread_register = 366,
   SYS_workq_open = 367, SYS_workq_kernreturn = 368, SYS_thread_selfid = 372,
-  SYS_bsdthread_ctl = 478, SYS_open_nocancel = 398, SYS_fcntl_nocancel = 406,
+  SYS_bsdthread_ctl = 478, SYS_openat_dprotected_np = 218, SYS_open_nocancel = 398, SYS_fcntl_nocancel = 406,
   SYS_sigsuspend_nocancel = 410, SYS_guarded_open_np = 441,
   SYS_proc_rlimit_control = 446, SYS_clonefileat = 462, SYS_openat = 463,
   SYS_openat_nocancel = 464, SYS_csrctl = 483, SYS_renameatx_np = 488,

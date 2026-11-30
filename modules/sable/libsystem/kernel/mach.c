@@ -1313,3 +1313,33 @@ EXPORT void mach_error(const char *str, kern_return_t kr) {
   write(2, " ", 1);
   write(2, hex, (size_t)n);
 }
+
+/* ---- for the generated MIG stubs (mig_gen.c) ---- */
+
+/* Send the request in m (header filled but for the reply port), receive the
+ * reply into the same buffer of max bytes and check it is reply_id. A
+ * simple reply with a nonzero RetCode returns it. */
+HIDDEN kern_return_t __sable_mig_rpc(mach_msg_header_t *m, mach_msg_size_t max, int reply_id) {
+  mach_port_t reply = mig_get_reply_port();
+  m->msgh_local_port = reply;
+  mach_msg_return_t mr = msg2_kind(m, MACH_SEND_MSG | MACH_RCV_MSG, m->msgh_size, max, reply, 0, 0,
+                                   MACH64_SEND_KOBJECT_CALL);
+  if (mr != MACH_MSG_SUCCESS) {
+    if (mr >= 0x10004000 && mr <= 0x1000400f) mig_dealloc_reply_port(reply);
+    return mr;
+  }
+  if (m->msgh_id == 71) return MIG_SERVER_DIED;
+  if (m->msgh_id != reply_id) {
+    mach_msg_destroy(m);
+    return MIG_REPLY_MISMATCH;
+  }
+  if (!(m->msgh_bits & MACH_MSGH_BITS_COMPLEX)) {
+    kern_return_t rc;
+    sable_copy(&rc, (unsigned char *)m + 32, 4);
+    if (rc != KERN_SUCCESS) return rc;
+  }
+  return KERN_SUCCESS;
+}
+HIDDEN kern_return_t __sable_mig_send(mach_msg_header_t *m) {
+  return msg2_kind(m, MACH_SEND_MSG, m->msgh_size, 0, 0, 0, 0, MACH64_SEND_KOBJECT_CALL);
+}
