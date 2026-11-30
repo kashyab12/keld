@@ -14,7 +14,7 @@ FROM swift:6.4.3-bookworm AS tools
 # OpenAppleMacros (MIT): open SwiftUIMacros/PreviewsMacros/FoundationModelsMacros, plus
 # SwiftDataMacros, AppIntentsMacros and FoundationMacros (swift-foundation's, built for
 # Apple's Foundation) from patches/openapplemacros-modules.patch.
-COPY modules/sable-build/tools/patches /patches
+COPY modules/sable-build/tools/patches/openapplemacros-*.patch /patches/
 RUN git clone https://github.com/xtool-org/OpenAppleMacros /oam && cd /oam && \
     git checkout b29af51df1f1d6d4168c73955ad247ca1d1866ad && \
     git apply /patches/openapplemacros-entry-optional.patch && \
@@ -32,6 +32,7 @@ RUN cd /tools && swift package resolve && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-parallel.patch && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-symbol-sets.patch && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-catalog-colors.patch && \
+    patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-symbol-layout.patch && \
     swift build -c release --product sable-actool --static-swift-stdlib && \
     cp "$(swift build -c release --show-bin-path)/sable-actool" /sable-actool
 
