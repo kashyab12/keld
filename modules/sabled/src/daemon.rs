@@ -1769,8 +1769,23 @@ impl Daemon {
             ));
         }
         let line = format!("{{\"type\":\"orientation\",\"orientation\":\"{orientation}\"}}");
-        app.set_landscape(orientation.starts_with("landscape"));
-        self.input(&app, vec![(line, Duration::ZERO)])
+        let landscape = orientation.starts_with("landscape");
+        app.set_landscape(landscape);
+        let out = self.input(&app, vec![(line, Duration::ZERO)])?;
+        // UIKit lays the app out again before the turned frame: on a busy
+        // host that can come after the input's quiet spell. The action's
+        // screenshot shows the turned app, so wait for a frame of that shape.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && app.exited().is_none() {
+            match app.latest_frame() {
+                Ok(f) if (f.width > f.height) == landscape => break,
+                _ => {
+                    let n = app.frames();
+                    app.wait_frames(n + 1, Duration::from_millis(100));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// A phone of this device type and runtime, if one exists (booted first).
