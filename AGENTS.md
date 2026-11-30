@@ -53,7 +53,10 @@ Conventions:
   each phone's `capabilities`, with notes on limits.
   - Under the built-in `sable-profile`: `swipe`, `pinch`, `type_text`,
     `press_key`, `press_button`, `rotate` and `open_url`.
-  - On the real runtime: volume buttons, `rotate` and `open_url`.
+  - On the real runtime: volume buttons and `open_url`.
+- **Rotation (real runtime):** after `rotate` to a landscape, screenshots are
+  wider than tall (the app upright) and tap coordinates are the turned
+  screen's points.
 - **Real-runtime limits:** swipes scroll without momentum (no fling), and
   `type_text` takes printable ASCII without autocorrect. The software keyboard
   appears when you focus a field and accepts taps. Use `set_keyboard_mode`

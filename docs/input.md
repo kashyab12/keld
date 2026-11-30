@@ -46,8 +46,14 @@ still works.
   hit by its first contact. `sable device keyboard NAME hardware` hides the
   software keyboard on subsequent app launches. `software` restores it.
 - **Home and lock** update the scene's settings (`foreground`), as SpringBoard
-  does. **Orientation** would set `interfaceOrientation` and the frame, but the
-  render path draws portrait only, so sabled refuses `rotate` for now.
+  does. **Orientation** sets the scene's `interfaceOrientation` (its frame stays
+  the display's, as on the device) and UIKit lays the window out turned. In
+  landscape the agent's frames turn with it: wider than tall, the app upright,
+  as the Simulator's screenshots show it, and touches are in the turned
+  screen's points. `landscape_left` is the device turned left (the
+  Simulator's Rotate Left: interface orientation 3, the Dynamic Island on the
+  left); `landscape_right` the other way. Framed screenshots draw the device
+  turned the same way.
 - **After each event**, the agent lays out the key window, flushes
   CoreAnimation and asks for a frame. UIKit's update cycle can stop ticking
   under Sable (with a focused text field, or during scroll deceleration), and

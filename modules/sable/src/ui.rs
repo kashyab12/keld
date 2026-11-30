@@ -364,6 +364,12 @@ impl DirtyRect {
 /// "n slot [sha256]\n" on the notify pipe. A reader checks for the same
 /// nonzero frame number before and after copying.
 /// The SHA-256 is computed only for every `sha_every`-th frame (0: never).
+/// At offset 1024 + 8 * k, u32 width and u32 height of the frame in slot k
+/// (0: the header's): a rotated screen swaps them, with the same slot size,
+/// and the header's width, height and stride follow the newest frame. At
+/// 1536 + 4 * k, u32 orientation of the frame in slot k (0 or 1 portrait,
+/// 3 landscape_left, 4 landscape_right: the device turned left or right, the
+/// app upright in the frame).
 pub struct FrameRing {
     pub file: std::fs::File,
     pub notify: std::fs::File,
@@ -374,6 +380,8 @@ pub struct FrameRing {
     /// Damage since the next slot was last published.
     recent: std::collections::VecDeque<DirtyRect>,
     last_published: Option<u32>,
+    /// The orientation recorded with each frame (see the layout above).
+    pub orientation: u32,
     /// The whole file mapped shared (address, length), so frames are copied
     /// into it with memcpy. With pwrite the kernel's user copy and per-page
     /// locking were 15% of a busy host's CPU at 48 animating apps. 0 if the
@@ -481,8 +489,34 @@ impl FrameRing {
             height,
             recent: std::collections::VecDeque::new(),
             last_published: None,
+            orientation: 1,
             map,
         })
+    }
+    /// Frames from now on are `width` x `height`, the same number of pixels
+    /// (the screen rotated). The next `slots` frames are written whole.
+    pub fn resize(&mut self, width: u64, height: u64) -> Result<()> {
+        if width * height != self.width * self.height {
+            return Err(format!(
+                "frame size {width}x{height} does not fit the ring's {}x{} slots",
+                self.width, self.height
+            ));
+        }
+        let mut h = Vec::new();
+        for v in [width as u32, height as u32, width as u32 * 4] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        self.put(12, &h)?;
+        self.width = width;
+        self.height = height;
+        self.last_published = None;
+        Ok(())
+    }
+    fn slot_size(&self, slot: u32) -> Result<()> {
+        let mut b = (self.width as u32).to_le_bytes().to_vec();
+        b.extend_from_slice(&(self.height as u32).to_le_bytes());
+        self.put(1024 + 8 * slot as u64, &b)?;
+        self.put(1536 + 4 * slot as u64, &self.orientation.to_le_bytes())
     }
     /// Publish frame `n` (1-based) of which only rows [y0, y1) changed since
     /// frame n-1 (see `present_rect`).
@@ -550,6 +584,7 @@ impl FrameRing {
                 }
             }
         }
+        self.slot_size(slot)?;
         self.put_seq(slot, n)?;
         self.last_published = Some(n);
         let mut line = format!("{n} {slot}");
@@ -727,6 +762,32 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn frame_ring_resizes_for_rotation() {
+        let dir = std::env::temp_dir().join(format!("sable-ring-rot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ring, notify) = (dir.join("ring"), dir.join("notify"));
+        let file = std::fs::File::create(&notify).unwrap();
+        let mut r = FrameRing::create_sized(ring.to_str().unwrap(), file, 2, 0, 4, 6).unwrap();
+        r.present_rows(1, &[1; 4 * 6 * 4], 0, 6).unwrap();
+        assert!(r.resize(5, 5).is_err());
+        r.resize(6, 4).unwrap();
+        r.orientation = 3;
+        // a partial dirty region right after a rotation still writes whole frames
+        r.present_rows(2, &[2; 6 * 4 * 4], 0, 1).unwrap();
+        r.present_rows(3, &[3; 6 * 4 * 4], 0, 1).unwrap();
+        let data = std::fs::read(&ring).unwrap();
+        let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        assert_eq!((word(12), word(16), word(20)), (6, 4, 24));
+        assert_eq!((word(1024), word(1028)), (6, 4)); // slot 0: frame 3
+        assert_eq!((word(1032), word(1036)), (6, 4)); // slot 1: frame 2
+        assert_eq!((word(1536), word(1540)), (3, 3));
+        let at = RING_HEADER as usize;
+        assert!(data[at..at + 96].iter().all(|&b| b == 3));
+        assert!(data[at + 96..at + 192].iter().all(|&b| b == 2));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

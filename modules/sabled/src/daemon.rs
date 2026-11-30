@@ -112,7 +112,7 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             .set("type_text", note("keys go through UIKit's hardware-keyboard path; the text reaches the first responder through UIKeyInput (no autocorrect or predictive text: the keyboard's input manager runs in an InputUI process Sable does not have)"))
             .set("press_key", yes())
             .set("press_button", note("home and lock move the app to the background (lock again, or launch_app, to return); volume buttons are not supported: there is no system volume service"))
-            .set("rotate", no("the real runtime renders portrait frames only for now"))
+            .set("rotate", note("portrait and both landscapes; frames turn with the app (wider than tall in landscape) and taps use the turned screen's points. portrait_upside_down only changes the interface orientation when the app supports it (Face ID iPhones do not)"))
             .set("open_url", no("opening URLs needs LaunchServices and SpringBoard, which Sable does not provide yet"));
         for &(service, reason) in instance::VIEW_SERVICE_LIMITS {
             caps = caps.set(service, no(reason));
@@ -165,6 +165,36 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
         }
         caps
     }
+}
+
+/// The agent's status bar settings (SABLE_STATUS_*) from a phone's record.
+fn status_bar_env(record: &Json) -> Vec<(String, String)> {
+    let Some(sb) = record.get("status_bar") else {
+        return Vec::new();
+    };
+    let mut v = Vec::new();
+    if let Some(t) = sb.str("time") {
+        v.push(("SABLE_STATUS_TIME", t.to_string()));
+    }
+    for (k, e) in [
+        ("battery", "SABLE_STATUS_BATTERY"),
+        ("wifi", "SABLE_STATUS_WIFI"),
+    ] {
+        if let Some(n) = sb.num(k) {
+            v.push((e, (n as i64).to_string()));
+        }
+    }
+    for (k, e) in [
+        ("charging", "SABLE_STATUS_CHARGING"),
+        ("cellular", "SABLE_STATUS_CELLULAR"),
+    ] {
+        if let Some(b) = sb.bool(k) {
+            v.push((e, if b { "1" } else { "0" }.to_string()));
+        }
+    }
+    v.into_iter()
+        .map(|(k, val)| (format!("SIMCTL_CHILD_{k}"), val))
+        .collect()
 }
 
 fn require(caps: &Json, op: &str) -> Result<(), ApiError> {
@@ -726,6 +756,57 @@ impl Daemon {
         Ok(j)
     }
 
+    /// The status bar a real-runtime phone shows, as `simctl status_bar
+    /// override` sets the Simulator's: `time` ("9:41", the default, or "live"
+    /// for the clock), `battery` (0-100), `charging`, `wifi` (bars 0-3) and
+    /// `cellular` (the "no service" dots or "Carrier"); `clear` drops the
+    /// overrides. Applied from the app's next launch.
+    pub fn set_status_bar(&self, id: &str, b: &Json) -> Result<Json, ApiError> {
+        let mut devices = self.devices.lock().unwrap();
+        let d = devices
+            .get_mut(id)
+            .ok_or_else(|| ApiError::not_found(format!("no device {id}")))?;
+        let mut sb = if b.bool("clear") == Some(true) {
+            Json::obj()
+        } else {
+            d.record
+                .get("status_bar")
+                .cloned()
+                .unwrap_or_else(Json::obj)
+        };
+        if let Json::Obj(map) = b {
+            for (k, v) in map {
+                match (k.as_str(), v) {
+                    ("clear", Json::Bool(_)) => {}
+                    ("time", Json::Str(t))
+                        if t == "live"
+                            || (!t.is_empty()
+                                && t.len() <= 16
+                                && t.chars().all(|c| c.is_ascii_graphic() || c == ' ')) =>
+                    {
+                        sb = sb.set("time", t.as_str())
+                    }
+                    ("battery", Json::Num(n)) if (0.0..=100.0).contains(n) => {
+                        sb = sb.set("battery", n.round())
+                    }
+                    ("wifi", Json::Num(n)) if (0.0..=3.0).contains(n) => {
+                        sb = sb.set("wifi", n.round())
+                    }
+                    ("charging" | "cellular", Json::Bool(x)) => sb = sb.set(k, *x),
+                    _ => {
+                        return Err(ApiError::invalid(format!(
+                            "status_bar: bad {k}: time is \"H:MM\" or \"live\", battery 0-100, wifi 0-3, charging and cellular true or false"
+                        )));
+                    }
+                }
+            }
+        }
+        d.record = d.record.clone().set("status_bar", sb);
+        store::write_json(&self.paths.device(id).join("device.json"), &d.record)
+            .map_err(ApiError::internal)?;
+        Ok(self.device_json(d))
+    }
+
     /// Render scale for a real-runtime device: 3 (the device's own, default)
     /// or 1 (points: about 6x less CPU per frame).
     pub fn set_device_scale(&self, id: &str, scale: f64) -> Result<Json, ApiError> {
@@ -1084,6 +1165,7 @@ impl Daemon {
             "SIMCTL_CHILD_SABLE_KEYBOARD".into(),
             record.str("keyboard_mode").unwrap_or("software").into(),
         ));
+        type_env.extend(status_bar_env(record));
         let ring_path = ring_path(id, seq, run_dir);
         let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
             agent: a,
@@ -1343,7 +1425,11 @@ impl Daemon {
 
     fn check_point(&self, id: &str, x: f64, y: f64) -> Result<(), ApiError> {
         let (_, record) = self.device_kind(id)?;
-        let sc = self.screen_of(&record);
+        let mut sc = self.screen_of(&record);
+        // turned to landscape: points are the turned screen's
+        if self.running(id).is_some_and(|a| a.landscape()) {
+            std::mem::swap(&mut sc.width, &mut sc.height);
+        }
         if !(x.is_finite()
             && y.is_finite()
             && x >= 0.0
@@ -1736,7 +1822,23 @@ impl Daemon {
             ));
         }
         let line = format!("{{\"type\":\"orientation\",\"orientation\":\"{orientation}\"}}");
-        self.input(&app, vec![(line, Duration::ZERO)])
+        let landscape = orientation.starts_with("landscape");
+        app.set_landscape(landscape);
+        let out = self.input(&app, vec![(line, Duration::ZERO)])?;
+        // UIKit lays the app out again before the turned frame: on a busy
+        // host that can come after the input's quiet spell. The action's
+        // screenshot shows the turned app, so wait for a frame of that shape.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && app.exited().is_none() {
+            match app.latest_frame() {
+                Ok(f) if (f.width > f.height) == landscape => break,
+                _ => {
+                    let n = app.frames();
+                    app.wait_frames(n + 1, Duration::from_millis(100));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// A phone of this device type and runtime, if one exists (booted first).
@@ -2068,6 +2170,50 @@ pub fn render(
     touches: &[crate::frame::Touch],
 ) -> Picture {
     let touches = if look.touches { touches } else { &[] };
+    // A landscape frame (the app upright, the device turned left or right) is
+    // turned back to the device's own portrait for the device drawing, and the
+    // drawing is turned with it: the island and home indicator sit where they
+    // are on the turned device.
+    let turned = matches!(frame.orientation, 3 | 4)
+        && frame.width > frame.height
+        && spec.width < spec.height;
+    if look.frame && turned {
+        let left = frame.orientation == 3; // turned left: the device's top is on the left
+        let (px, pw, ph) = crate::frame::rotate_bgra(&frame.bgra, frame.width, frame.height, left);
+        let (w_pt, h_pt) = (
+            frame.width as f64 / frame.scale as f64,
+            frame.height as f64 / frame.scale as f64,
+        );
+        let ts: Vec<crate::frame::Touch> = touches
+            .iter()
+            .map(|t| {
+                let (x, y) = if left {
+                    (h_pt - t.y, t.x)
+                } else {
+                    (t.y, w_pt - t.x)
+                };
+                crate::frame::Touch {
+                    x,
+                    y,
+                    alpha: t.alpha,
+                }
+            })
+            .collect();
+        let (bgra, cw, ch, l) = crate::frame::compose(spec, &px, pw, ph, &ts, look.k);
+        let (bgra, w, h) = crate::frame::rotate_bgra(&bgra, cw, ch, !left);
+        let (sx, sy, sw, sh) = (
+            l.screen_x * look.k,
+            l.screen_y * look.k,
+            spec.width * look.k,
+            spec.height * look.k,
+        );
+        let screen = if left {
+            (sy, cw as f64 - (sx + sw), sh, sw)
+        } else {
+            (ch as f64 - (sy + sh), sx, sh, sw)
+        };
+        return Picture { bgra, w, h, screen };
+    }
     if look.frame {
         let (bgra, w, h, l) = crate::frame::compose(
             spec,
@@ -2628,6 +2774,7 @@ fn route(
                     ok(d.set_keyboard_mode(id, mode)?)
                 }
                 ("POST", ["boot"]) => ok(d.boot(id)?),
+                ("POST", ["status_bar"]) => ok(d.set_status_bar(id, &body_json(req)?)?),
                 ("POST", ["shutdown"]) => ok(d.shutdown(id)?),
                 ("GET", ["apps"]) => ok(d.list_apps(id)?),
                 ("POST", ["apps"]) => {
@@ -2837,6 +2984,7 @@ fn live_images(
     let mut shown = 0u64;
     let tick = Duration::from_secs_f64(1.0 / fps);
     let mut r = crate::frame::Renderer::new(spec, look.frame, look.k, opaque.then_some(look.bg));
+    let mut turned = false;
     while !stop() {
         let animating = look.touches && app.touches_animating();
         let timeout = if animating || was_animating {
@@ -2858,7 +3006,35 @@ fn live_images(
             };
             last_frame = frame.number.max(f);
             shown = frame.number;
+            // a landscape frame: the whole image, drawn turned, each time
+            // (the incremental renderer draws the portrait device)
+            if matches!(frame.orientation, 3 | 4) && frame.width > frame.height {
+                let touches = if look.touches {
+                    app.live_touches()
+                } else {
+                    Vec::new()
+                };
+                let mut p = render(spec, &frame, look, &touches);
+                if opaque {
+                    for px in p.bgra.as_chunks_mut::<4>().0 {
+                        let a = 255 - px[3] as u32;
+                        for (c, bgc) in [(0usize, look.bg[2]), (1, look.bg[1]), (2, look.bg[0])] {
+                            px[c] = (px[c] as u32 + bgc as u32 * a / 255).min(255) as u8;
+                        }
+                        px[3] = 255;
+                    }
+                }
+                turned = true;
+                if !emit(&p.bgra, p.w, p.h, None, shown) {
+                    break;
+                }
+                std::thread::sleep(tick);
+                continue;
+            }
             dirty = r.update(&frame.bgra, frame.width, frame.height);
+            if std::mem::take(&mut turned) {
+                dirty = None; // back from landscape: the whole image
+            }
         }
         let touches = if look.touches {
             app.live_touches()
@@ -3155,3 +3331,35 @@ fn ring_path(id: &str, seq: impl std::fmt::Display, run_dir: &Path) -> PathBuf {
 }
 
 const DASHBOARD: &str = include_str!("dashboard.html");
+
+#[cfg(test)]
+mod status_bar_tests {
+    use super::*;
+
+    #[test]
+    fn status_bar_settings_become_the_agents_environment() {
+        assert!(status_bar_env(&Json::obj()).is_empty());
+        let rec = Json::obj().set(
+            "status_bar",
+            Json::obj()
+                .set("time", "live")
+                .set("battery", 42.0)
+                .set("wifi", 1.0)
+                .set("charging", true)
+                .set("cellular", false),
+        );
+        let mut env = status_bar_env(&rec);
+        env.sort();
+        let want: Vec<(String, String)> = [
+            ("SABLE_STATUS_BATTERY", "42"),
+            ("SABLE_STATUS_CELLULAR", "0"),
+            ("SABLE_STATUS_CHARGING", "1"),
+            ("SABLE_STATUS_TIME", "live"),
+            ("SABLE_STATUS_WIFI", "1"),
+        ]
+        .iter()
+        .map(|(k, v)| (format!("SIMCTL_CHILD_{k}"), v.to_string()))
+        .collect();
+        assert_eq!(env, want);
+    }
+}

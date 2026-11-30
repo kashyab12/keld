@@ -105,10 +105,13 @@ are usually harmless, and counts them. `--verbose` shows them.
   for printable ASCII. To hide the keyboard on the phone's next app launch,
   use `sable device keyboard NAME hardware`. Use `software` to restore it.
 - SwiftUI tab bars don't switch tabs yet. Translucent "glass" bars draw
-  incompletely, and there is no status bar.
+  incompletely. The status bar is UIKit's own, drawn as the Simulator shows
+  it (`SABLE_STATUS_TIME=9:41` pins the clock).
 - An app can stop drawing after typing followed by a swipe. Sable warns when
   this happens; relaunch the app (`sable app launch BUNDLE_ID`) to recover.
-- Volume buttons, rotation and opening URLs return `not_supported`.
+- `rotate` turns the app: in landscape, screenshots are wider than tall and
+  taps use the turned screen's points.
+- Volume buttons and opening URLs return `not_supported`.
 - Apps reach the internet over HTTP and HTTPS (certificates checked by the
   runtime's own trustd). sabled's default `SABLE_PHONE_NETWORK=on` refuses
   private, link-local and metadata addresses (EHOSTUNREACH, logged): a

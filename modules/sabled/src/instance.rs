@@ -83,6 +83,9 @@ pub struct Frame {
     pub height: usize,
     /// Pixels per point.
     pub scale: usize,
+    /// 1 portrait; 3 landscape_left, 4 landscape_right (the device turned
+    /// left or right; the app is upright in the frame, which is wider than tall).
+    pub orientation: u32,
     pub bgra: Vec<u8>,
 }
 
@@ -148,6 +151,7 @@ pub struct Instance {
     events: Mutex<u64>,
     /// Set when sabled stops the app (terminate, relaunch, shutdown).
     stopping: std::sync::atomic::AtomicBool,
+    landscape: std::sync::atomic::AtomicBool,
     touches: Mutex<Touches>,
     /// Set when the app last used the CPU without presenting frames.
     pub warning: Mutex<Option<String>>,
@@ -362,6 +366,7 @@ impl Instance {
             changed: Condvar::new(),
             events: Mutex::new(0),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            landscape: std::sync::atomic::AtomicBool::new(false),
             touches: Mutex::new(Touches::default()),
             warning: Mutex::new(None),
             quiet_actions: std::sync::atomic::AtomicU32::new(0),
@@ -708,6 +713,15 @@ impl Instance {
     pub fn frames(&self) -> u64 {
         self.progress.lock().unwrap().frames
     }
+    /// Whether the phone was last turned to landscape (`rotate`): input
+    /// points are then the turned screen's.
+    pub fn landscape(&self) -> bool {
+        self.landscape.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set_landscape(&self, on: bool) {
+        self.landscape
+            .store(on, std::sync::atomic::Ordering::Relaxed)
+    }
     pub fn exited(&self) -> Option<String> {
         self.progress.lock().unwrap().exited.clone()
     }
@@ -759,19 +773,42 @@ impl Instance {
             ring.file
                 .read_exact_at(&mut tag, header_at)
                 .map_err(|e| e.to_string())?;
+            // the slot's own size (a rotated screen swaps width and height)
+            let mut dims = [0u8; 8];
+            ring.file
+                .read_exact_at(&mut dims, 1024 + 8 * slot)
+                .map_err(|e| e.to_string())?;
+            let mut orient = [0u8; 4];
+            ring.file
+                .read_exact_at(&mut orient, 1536 + 4 * slot)
+                .map_err(|e| e.to_string())?;
+            let (sw, sh) = (
+                u32::from_le_bytes(dims[..4].try_into().unwrap()) as usize,
+                u32::from_le_bytes(dims[4..].try_into().unwrap()) as usize,
+            );
+            let (width, height, stride) = if sw > 0 && sh > 0 && sw * sh == ring.width * ring.height
+            {
+                (sw, sh, sw * 4)
+            } else {
+                (ring.width, ring.height, ring.stride)
+            };
             if before == u64::from_le_bytes(tag) && before >= n {
-                let bgra = if ring.stride == ring.width * 4 {
+                let bgra = if stride == width * 4 {
                     raw
                 } else {
-                    raw.chunks(ring.stride)
-                        .flat_map(|r| r[..ring.width * 4].to_vec())
+                    raw.chunks(stride)
+                        .flat_map(|r| r[..width * 4].to_vec())
                         .collect()
                 };
                 return Ok(Frame {
                     number: before,
-                    width: ring.width,
-                    height: ring.height,
+                    width,
+                    height,
                     scale: self.scale,
+                    orientation: match u32::from_le_bytes(orient) {
+                        o @ (3 | 4) if width > height => o,
+                        _ => 1,
+                    },
                     bgra,
                 });
             }

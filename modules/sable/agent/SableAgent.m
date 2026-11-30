@@ -31,6 +31,7 @@
 #include <mach/mach_time.h>
 #include <malloc/malloc.h>
 #include <pthread.h>
+#include <sys/sysctl.h>
 #include <stdatomic.h>
 
 static id sable_xpc_to_plist(xpc_object_t o);
@@ -295,6 +296,9 @@ static id sable_edge_info(void) {
 }
 static Insets sable_portrait_insets(void) {
     Insets i = sable_insets_of(MSG(id)(sable_edge_info(), sel_registerName("safeAreaInsetsPortrait")));
+    // UIKit has no edge info for iPads; on home-indicator iPads SpringBoard's
+    // gives apps a 20 pt bottom safe area (the Simulator, iPadOS 27.2)
+    if (!i.top && !i.bottom && sable_device().pad && !sable_device().home_button) i.bottom = 20;
     i.top = env_double("SABLE_SAFE_TOP", i.top);
     i.bottom = env_double("SABLE_SAFE_BOTTOM", i.bottom);
     return i;
@@ -307,17 +311,84 @@ static Insets sable_landscape_right_insets(void) {
 }
 static double sable_home_affordance_allowance(void) {
     id v = MSG(id)(sable_edge_info(), sel_registerName("homeAffordanceOverlayAllowance"));
-    return env_double("SABLE_HOME_AFFORDANCE_ALLOWANCE", [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 0);
+    // UIKit has no edge info for iPads; SpringBoard gives home-indicator iPads 20 pt
+    double dflt = [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : sable_device().pad && !sable_device().home_button ? 20 : 0;
+    return env_double("SABLE_HOME_AFFORDANCE_ALLOWANCE", dflt);
 }
 static double sable_periphery_top(void) {
     return env_double("SABLE_PERIPHERY_TOP", sable_insets_of(MSG(id)(sable_edge_info(), sel_registerName("peripheryInsets"))).top);
 }
 // Status bar: SpringBoard's height is the top inset, less the gap below the
 // Dynamic Island on island devices; the island is what bars avoid.
+// UIKit's own height for the status bar of this screen (from the layout it
+// picks for it) once the main screen exists; before that the top inset rule.
 static double sable_status_bar_height(void) {
+    if (getenv("SABLE_STATUS_BAR_HEIGHT")) return env_double("SABLE_STATUS_BAR_HEIGHT", 20);
+    static double h;
+    if (h > 0) return h;
+    // SpringBoard's status bar on home-indicator iPads is 32 pt (iPadOS 27.2
+    // in the Simulator), taller than UIKit's own layout for them (24 pt)
+    if (sable_device().pad && !sable_device().home_button) return h = 32;
+    Class c = objc_getClass("_UIStatusBar");
+    SEL sel = sel_registerName("intrinsicContentSizeForTargetScreen:orientation:onLockScreen:");
+    UIScreen *screen = objc_getClass("UIScreen") ? MSG(id)(objc_getClass("UIScreen"), sel_registerName("mainScreen")) : nil;
+    if (c && screen && [c respondsToSelector:sel]) {
+        CGSize sz = MSG(CGSize, id, long, BOOL)(c, sel, screen, 1, NO);
+        if (sz.height > 0) {
+            h = sz.height;
+            sable_log([NSString stringWithFormat:@"status bar height %g (UIKit's for this screen)", h]);
+            return h;
+        }
+    }
     double top = sable_portrait_insets().top;
     // home-button devices have no top inset; their status bar is 20 pt
-    return env_double("SABLE_STATUS_BAR_HEIGHT", sable_device().island ? top - 8 : fmax(top, 20));
+    return sable_device().island ? top - 8 : fmax(top, 20);
+}
+// The display's exclusion area (the sensor housing the Dynamic Island sits
+// over), in portrait points, as SpringBoard sends it: SpringBoard's own
+// system-aperture metrics (SpringBoardUIServices, which know each device,
+// the Simulator's included) give the sensor region's size and its inset from
+// the top edge; it is centred. UIKit picks the status bar's layout from it
+// (a split status bar around the island) and the status bar avoids it.
+// SABLE_EXCLUSION_AREA="x,y,w,h" overrides; empty on devices without one.
+static CGRect sable_exclusion_area(void) {
+    static CGRect r;
+    static BOOL done;
+    if (done) return r;
+    done = YES;
+    const char *o = getenv("SABLE_EXCLUSION_AREA");
+    if (o) {
+        double x, y, w, h;
+        if (sscanf(o, "%lf,%lf,%lf,%lf", &x, &y, &w, &h) == 4) r = CGRectMake(x, y, w, h);
+        return r;
+    }
+    SableDevice d = sable_device();
+    if (!d.island && !d.home_button && !d.pad) {
+        // a notch: SpringBoard's rectangles for each sensor-bar class (the
+        // device type's profile.plist), measured in the Simulator (iOS 27.2):
+        // 01 iPhone 11 and XR, 02 X, XS and 11 Pro, 03-05 iPhone 12 to 16e
+        const char *cp = getenv("SIMULATOR_CAPABILITIES");
+        NSString *profile = cp ? [[@(cp) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"profile.plist"] : nil;
+        NSString *bar = profile ? [NSDictionary dictionaryWithContentsOfFile:profile][@"sensorBarImage"] : nil;
+        CGSize sz = [bar hasSuffix:@"_01"] ? CGSizeMake(227, 32) : [bar hasSuffix:@"_02"] ? CGSizeMake(209, 30) : CGSizeMake(161.33333333333334, 33.666666666666664);
+        if (bar || sable_portrait_insets().top > 20) r = CGRectMake((d.pw / d.scale - sz.width) / 2, 0, sz.width, sz.height);
+        sable_log([NSString stringWithFormat:@"exclusion area %@ (notch, %@)", NSStringFromCGRect(r), bar ?: @"no sensor bar class"]);
+        return r;
+    }
+    if (!d.island) return r;
+    dlopen("/System/Library/PrivateFrameworks/SpringBoardUIServices.framework/SpringBoardUIServices", RTLD_LAZY);
+    Class c = objc_getClass("SBUISystemApertureLayoutMetrics");
+    id m = c ? MSG(id)(c, sel_registerName("sharedInstanceForEmbeddedDisplay")) : nil;
+    if (!m) {
+        sable_log(@"exclusion area: no system aperture metrics");
+        return r;
+    }
+    CGSize sz = MSG(CGSize)(m, sel_registerName("sensorRegionSize"));
+    NSDirectionalEdgeInsets in = MSG(NSDirectionalEdgeInsets)(m, sel_registerName("minimumScreenEdgeInsets"));
+    double w = d.pw / d.scale;
+    if (sz.width > 0 && sz.height > 0) r = CGRectMake((w - sz.width) / 2, in.top, sz.width, sz.height);
+    sable_log([NSString stringWithFormat:@"exclusion area %@ (sensor region %@, top %g)", NSStringFromCGRect(r), NSStringFromCGSize(sz), in.top]);
+    return r;
 }
 static CGRect sable_status_bar_avoidance(void) {
     SableDevice d = sable_device();
@@ -334,8 +405,10 @@ static id sable_device_context_imp(id self, SEL _cmd) {
     static id ctx;
     if (!ctx) {
         SableDevice d = sable_device();
-        // UIKit reads the class as idiom + 1 (1 phone, 2 pad); idiom as UIUserInterfaceIdiom
-        NSDictionary *values = @{@"UISDeviceContextDeviceClassKey" : @(d.pad ? 2 : 1), @"UISDeviceContextDeviceIdiomKey" : @(d.pad ? 1 : 0),
+        // UIKit reads the class as idiom + 1 (1 phone, 2 pad). SpringBoard sends
+        // the idiom key as 0 on iPhones and iPads alike (measured in the
+        // Simulator); 1 made UIKit run iPad apps with the phone idiom.
+        NSDictionary *values = @{@"UISDeviceContextDeviceClassKey" : @(d.pad ? 2 : 1), @"UISDeviceContextDeviceIdiomKey" : @0,
                                  @"UISDeviceContextDeviceCornerRadiusKey" : @(d.corner),
                                  @"UISDeviceContextHomeButtonTypeKey" : @(d.home_button_type)};
         ctx = INIT(id)([objc_getClass("UISDeviceContext") alloc], sel_registerName("initWithDeviceInfoValues:"), values);
@@ -378,6 +451,10 @@ static id sable_launch_display_context(void) {
     MSG(void, id)(edge, sel_registerName("setHomeAffordanceOverlayAllowance:"), @(sable_home_affordance_allowance()));
     id m = INIT(id)([objc_getClass("UISMutableDisplayContext") alloc], sel_registerName("initWithDisplayConfiguration:"), display);
     MSG(void, id)(m, sel_registerName("setDisplayEdgeInfo:"), edge);
+    CGRect ex = sable_exclusion_area();
+    if (!CGRectIsEmpty(ex) && objc_getClass("UISDisplaySingleRectShape"))
+        MSG(void, id)(m, sel_registerName("setExclusionArea:"),
+                      INIT(CGRect)([objc_getClass("UISDisplaySingleRectShape") alloc], sel_registerName("initWithRect:"), ex));
     MSG(void, unsigned long)(m, sel_registerName("setArtworkSubtype:"), (unsigned long)env_double("SABLE_ARTWORK_SUBTYPE", dev.artwork));
     MSG(void, unsigned long)(m, sel_registerName("setUserInterfaceStyle:"), 1);
     ctx = [m copy];
@@ -692,6 +769,43 @@ static CGColorRef sable_matrix_on_white(id value) {
     CGColorSpaceRelease(srgb);
     return col;
 }
+// A standalone glass shape (a floating glass button: a glass backdrop over one
+// SDF element of its own size, not match-animated to another layer, unlike
+// the tab bar's platter) gets the same fill, border and shadow on the
+// backdrop itself. Checked once the backdrop's filters and the element's
+// radius are both set (after the transaction that builds them).
+static void sable_glass_shape(CALayer *shape);
+static const char sable_glass_key = 0;
+static void sable_glass_elements(CALayer *l, int depth, NSMutableArray *out) {
+    for (CALayer *c in l.sublayers) {
+        if ([c isKindOfClass:objc_getClass("CASDFElementLayer")]) [out addObject:c];
+        else if (depth < 3) sable_glass_elements(c, depth + 1, out);
+    }
+}
+static void sable_glass_check_backdrop(CALayer *backdrop) {
+    if (!backdrop || !objc_getAssociatedObject(backdrop, &sable_glass_key)) return;
+    NSMutableArray *els = [NSMutableArray array];
+    sable_glass_elements(backdrop, 0, els);
+    if (els.count != 1) return;
+    CALayer *e = els[0];
+    if ([e animationForKey:@"match-bounds"]) return; // a shape drawn on its source layer
+    CGSize b = backdrop.bounds.size, s = e.bounds.size;
+    if (s.width <= 0 || fabs(s.width - b.width) > 1 || fabs(s.height - b.height) > 1) return;
+    sable_glass_shape(backdrop);
+    if (e.cornerRadius > 0) backdrop.cornerRadius = MIN(e.cornerRadius, MIN(b.width, b.height) / 2);
+}
+static void sable_glass_check_later(CALayer *l) {
+    __weak CALayer *w = l;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CALayer *x = w;
+        // the backdrop itself, or the backdrop an element sits in
+        for (int i = 0; x && i < 4; i++, x = x.superlayer)
+            if (objc_getAssociatedObject(x, &sable_glass_key)) {
+                sable_glass_check_backdrop(x);
+                return;
+            }
+    });
+}
 static void sable_backdrop_filters(CALayer *l, NSArray *fs) {
     BOOL glass = NO;
     id matrix = nil;
@@ -701,6 +815,10 @@ static void sable_backdrop_filters(CALayer *l, NSArray *fs) {
         if ([t isEqual:@"colorMatrix"] || [t isEqual:@"vibrantColorMatrix"]) matrix = [f valueForKey:@"inputColorMatrix"];
     }
     if ([l respondsToSelector:sel_registerName("setEnabled:")]) MSG(void, BOOL)(l, sel_registerName("setEnabled:"), NO);
+    if (glass) {
+        objc_setAssociatedObject(l, &sable_glass_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        sable_glass_check_later(l);
+    }
     if (!glass && matrix) {
         CGColorRef c = sable_matrix_on_white(matrix);
         l.backgroundColor = c;
@@ -819,6 +937,12 @@ static void sable_glass_fallback(void) {
             if ([key isEqual:@"match-bounds"] && [anim respondsToSelector:sel_registerName("sourceLayer")])
                 sable_glass_shape([(id)anim valueForKey:@"sourceLayer"]);
         }), method_getTypeEncoding(a));
+        Method r = class_getInstanceMethod(CALayer.class, @selector(setCornerRadius:));
+        __block void (*set_radius)(id, SEL, CGFloat) = (void (*)(id, SEL, CGFloat))method_getImplementation(r);
+        class_addMethod(element, @selector(setCornerRadius:), imp_implementationWithBlock(^(CALayer *me, CGFloat radius) {
+            set_radius(me, @selector(setCornerRadius:), radius);
+            sable_glass_check_later(me);
+        }), method_getTypeEncoding(r));
     }
 }
 
@@ -1656,9 +1780,30 @@ static void sable_dump_layers_later(void) {
 // _initWithOptions: gets that context instead of a GL/Metal one, renders the
 // window's own CAContext (backdrops, filters and all), and reports the region
 // that changed since the last frame (updateBounds).
-static id sable_car;
-static void *sable_ogl;
+// Rendering is split into horizontal bands, one software CARenderer (with its
+// own CA::OGL::SWContext) per band, all rendering the same display context
+// into their rows of the frame buffer on their own threads: CA's software
+// rasterizer is single-threaded scanline code, and a full 3x frame is 3.2
+// million pixels. SABLE_RENDER_BANDS (default 1: QuartzCore's own fan-out,
+// below) sets the number of bands.
+#define SABLE_MAX_BANDS 16
+struct sable_band {
+    id car;
+    void *ogl;
+    size_t y0, y1;       // rows of the frame buffer it renders this frame
+    double ms;           // last render time
+    dispatch_semaphore_t go, done;
+};
+static struct sable_band sable_bands[SABLE_MAX_BANDS];
+static int sable_nbands;
+static uint8_t *sable_frame_pixels;
+static int sable_bands_used; // in the last frame
+// a band for every this many changed pixels (about 1 ms of rasterizing):
+// small changes stay on one thread
+static const double sable_band_min_pixels = 256 * 1024;
+static id sable_car; // band 0's renderer: set once the renderers exist
 static id sable_display_context;
+static CALayer *sable_display_root, *sable_display_host;
 static double sable_next_frame = INFINITY; // when the compositor next needs a frame
 static double sable_last_frame;            // start of the last rendered frame
 static id sable_window_context(UIWindow *win) {
@@ -1672,23 +1817,12 @@ static id sable_window_context(UIWindow *win) {
     }
     return nil;
 }
-static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, double scale) {
+static void *sable_band_main(void *arg);
+static BOOL sable_band_setup(struct sable_band *b, size_t w, size_t h) {
     void *(*ogl_new)(const void *, void *, unsigned) = dlsym(RTLD_DEFAULT, "CARenderOGLNew");
     const void *callbacks = dlsym(RTLD_DEFAULT, "kCARenderSoftwareCallbacks");
-    void (*set_dest)(void *, void *, long, unsigned long, void *, long, int, int, int, int) =
-        dlsym(RTLD_DEFAULT, "CARenderSoftwareSetDestination");
     void (*set_flags)(void *, uint32_t) = dlsym(RTLD_DEFAULT, "CARenderOGLSetFeatureFlags");
     void (*set_cs)(void *, CGColorSpaceRef) = dlsym(RTLD_DEFAULT, "CARenderOGLSetColorSpace");
-    id ctx = sable_window_context(win);
-    if (!ogl_new || !callbacks || !set_dest || !ctx) {
-        @synchronized(objc_getClass("CAContext")) {
-            for (id c in sable_contexts)
-                sable_log([NSString stringWithFormat:@"ca renderer: context %@ id %u layer %@ (window layer %@)", c,
-                           MSG(unsigned)(c, sel_registerName("contextId")), MSG(id)(c, sel_registerName("layer")), win.layer]);
-        }
-        sable_log([NSString stringWithFormat:@"ca renderer: missing pieces (ogl_new %p callbacks %p set_dest %p context %@)", ogl_new, callbacks, set_dest, ctx]);
-        return NO;
-    }
     CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     id r = INIT(id)([objc_getClass("CARenderer") alloc], sel_registerName("_initWithOptions:"),
                     @{@"kCARendererColorSpace" : (__bridge id)srgb});
@@ -1702,7 +1836,242 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     if (set_cs) set_cs(ogl, *(CGColorSpaceRef *)(priv + 72) ?: srgb);
     *(uint16_t *)((char *)octx + 1480) |= (uint16_t)env_double("SABLE_CA_F1480", 4);
     if (set_flags) set_flags(ogl, *(uint32_t *)(priv + 88) | (uint32_t)env_double("SABLE_CA_FEATURES", 3)); // bit 0: top-down rows, bit 1: top-down textures
-    set_dest(ogl, pixels, (long)sable_stride, 32, NULL, 0, 0, 0, (int)w, (int)h);
+    // the destination (rows of the frame buffer) is set for each frame
+    if (b == &sable_bands[0]) MSG(void, id)(r, sel_registerName("setContext:"), sable_display_context);
+    MSG(void, CGRect)(r, sel_registerName("setBounds:"), CGRectMake(0, 0, w, h));
+    b->car = r;
+    b->ogl = ogl;
+    return YES;
+}
+// --- The status bar ---
+// On the device and in the Simulator SpringBoard draws the status bar over the
+// app (its own window, composited by the render server). Here it is UIKit's
+// own status bar view (_UIStatusBar, the class SpringBoard's bar is built
+// on), made in the app process and composited by the agent's display context
+// above the app's window, as the render server does. UIKit picks its layout
+// for the screen (a split bar around the Dynamic Island, the classic one on
+// home-button phones, the iPad's) from the display's exclusion area; the
+// data (time, battery, Wi-Fi, cellular) is what the Simulator shows by
+// default, with the clock at 9:41 (SABLE_STATUS_TIME="H:MM", or "live").
+// SABLE_STATUS_BAR=0 turns it off. SABLE_STATUS_BATTERY (percent), SABLE_STATUS_CHARGING=1,
+// SABLE_STATUS_WIFI (bars, 0 none) and SABLE_STATUS_CELLULAR=0 (no
+// "no service" dots) change the rest.
+// It follows the app: hidden when the app hides it (and on phones in
+// landscape, as UIKit does), dark or light content as the app asks.
+static UIView *sable_status_bar;
+static NSString *sable_status_time;
+static long sable_drawn_orientation; // the orientation frames are drawn for (below)
+static id sable_entry(const char *cls, NSDictionary *values) {
+    id e = [objc_getClass(cls) new];
+    [e setValue:@YES forKey:@"enabled"];
+    for (NSString *k in values) [e setValue:values[k] forKey:k];
+    return e;
+}
+// The clock, as the status bar's long time ("9:41 AM": home-button phones,
+// iPads) and short time ("9:41": the split bar beside the island). AM/PM
+// follow a narrow no-break space (U+202F), as Apple's formatters write it.
+// The clock is 9:41 unless SABLE_STATUS_TIME says otherwise ("live": the
+// time of day), as `simctl status_bar override` pins the Simulator's: frames
+// and screenshots stay the same from one minute to the next.
+static BOOL sable_clock_live(void) {
+    const char *t = getenv("SABLE_STATUS_TIME");
+    return t && !strcmp(t, "live");
+}
+static NSString *sable_clock(void) {
+    NSString *t;
+    if (!sable_clock_live()) {
+        t = getenv("SABLE_STATUS_TIME") && *getenv("SABLE_STATUS_TIME") ? @(getenv("SABLE_STATUS_TIME")) : @"9:41";
+        if ([t rangeOfString:@"M"].location == NSNotFound) t = [t stringByAppendingString:@" AM"];
+    } else {
+        static NSDateFormatter *f;
+        if (!f) {
+            f = [NSDateFormatter new];
+            f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+            f.dateFormat = @"h:mm a";
+        }
+        t = [f stringFromDate:NSDate.date];
+    }
+    return [t stringByReplacingOccurrencesOfString:@" " withString:@"\u202F"];
+}
+static NSString *sable_short_clock(NSString *t) {
+    NSRange r = [t rangeOfString:@"\u202F"];
+    return r.location == NSNotFound ? t : [t substringToIndex:r.location];
+}
+static id sable_status_data(void) {
+    id d = [objc_getClass("_UIStatusBarData") new];
+    NSString *time = sable_clock();
+    sable_status_time = time;
+    [d setValue:sable_entry("_UIStatusBarDataStringEntry", @{@"stringValue" : time}) forKey:@"timeEntry"];
+    [d setValue:sable_entry("_UIStatusBarDataStringEntry", @{@"stringValue" : sable_short_clock(time)}) forKey:@"shortTimeEntry"];
+    if (sable_device().pad) {
+        // iPads show the date beside the time
+        NSString *date = getenv("SABLE_STATUS_DATE") ? @(getenv("SABLE_STATUS_DATE")) : nil;
+        if (!date) {
+            NSDateFormatter *f = [NSDateFormatter new];
+            f.dateFormat = @"EEE MMM d";
+            date = [f stringFromDate:NSDate.date];
+        }
+        [d setValue:sable_entry("_UIStatusBarDataStringEntry", @{@"stringValue" : date}) forKey:@"dateEntry"];
+    }
+    // SpringBoard's battery is the solid body UIKit draws in percentage
+    // mode, without the number (hidden below)
+    [d setValue:sable_entry("_UIStatusBarDataBatteryEntry", @{@"capacity" : @(env_double("SABLE_STATUS_BATTERY", 100)),
+                                                              @"state" : @(getenv("SABLE_STATUS_CHARGING") && atoi(getenv("SABLE_STATUS_CHARGING")) ? 1 : 0),
+                                                              @"prominentlyShowsDetailString" : @YES})
+         forKey:@"mainBatteryEntry"];
+    double bars = env_double("SABLE_STATUS_WIFI", 3);
+    if (bars > 0)
+        [d setValue:sable_entry("_UIStatusBarDataWifiEntry", @{@"status" : @5, @"displayValue" : @(bars), @"rawValue" : @(bars)}) forKey:@"wifiEntry"];
+    // the Simulator has no cellular radio: four dots ("no service") beside
+    // the island, "Carrier" on home-button phones
+    if (sable_device().home_button && !sable_device().pad)
+        [d setValue:sable_entry("_UIStatusBarDataCellularEntry", @{@"status" : @0, @"string" : @"Carrier"}) forKey:@"cellularEntry"];
+    else if (env_double("SABLE_STATUS_CELLULAR", 1) != 0)
+        [d setValue:sable_entry("_UIStatusBarDataCellularEntry", @{@"status" : @1}) forKey:@"cellularEntry"];
+    return d;
+}
+// After each update: hide the battery's number (above), and drop the
+// status bar items' idle gaussian blurs (radius 0, kept for UIKit's item
+// transitions): they draw nothing, but QuartzCore's CPU renderer runs each as
+// an offscreen pass, in every render band, about 4 ms a frame.
+static void sable_status_bar_tidy(UIView *v) {
+    if ([v respondsToSelector:sel_registerName("percentageLabel")]) {
+        UIView *label = MSG(id)(v, sel_registerName("percentageLabel"));
+        label.hidden = YES;
+    }
+    NSArray *fs = v.layer.filters;
+    if (fs.count) {
+        BOOL idle = YES;
+        for (id f in fs) {
+            id type = [f respondsToSelector:sel_registerName("type")] ? MSG(id)(f, sel_registerName("type")) : nil;
+            id radius = [f valueForKey:@"inputRadius"];
+            if (![type isEqual:@"gaussianBlur"] || [radius doubleValue] > 0) idle = NO;
+        }
+        if (idle) v.layer.filters = nil;
+    }
+    for (UIView *s in v.subviews) sable_status_bar_tidy(s);
+}
+// The battery's solid body is masked shape layers, which QuartzCore's CPU
+// renderer draws through an offscreen pass in every frame that touches the
+// status bar (2.5 ms of a full frame). It changes only with the data: drawn
+// once into a bitmap (its own -renderInContext:) that stands in for its
+// layers until the next update.
+static void sable_status_bar_freeze_battery(UIView *v, BOOL freeze) {
+    if ([NSStringFromClass(v.class) isEqual:@"_UIStatusBarBatteryView"]) {
+        CALayer *l = v.layer;
+        for (CALayer *s in l.sublayers) s.hidden = NO;
+        if ([v respondsToSelector:sel_registerName("percentageLabel")]) ((UIView *)MSG(id)(v, sel_registerName("percentageLabel"))).hidden = YES;
+        l.contents = nil;
+        if (freeze && !CGRectIsEmpty(l.bounds) && !getenv("SABLE_STATUS_LIVE_BATTERY")) {
+            UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat];
+            f.scale = sable_device().scale;
+            UIImage *img = [[[UIGraphicsImageRenderer alloc] initWithBounds:l.bounds format:f] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+                [l renderInContext:c.CGContext];
+            }];
+            for (CALayer *s in l.sublayers) s.hidden = YES;
+            l.contentsScale = sable_device().scale;
+            l.contents = (__bridge id)img.CGImage;
+        }
+        return;
+    }
+    for (UIView *s in v.subviews) sable_status_bar_freeze_battery(s, freeze);
+}
+static void sable_status_bar_setup(UIWindow *win) {
+    if (getenv("SABLE_STATUS_BAR") && !strcmp(getenv("SABLE_STATUS_BAR"), "0")) return;
+    Class c = objc_getClass("_UIStatusBar");
+    if (!c) return;
+    UIView *sb = INIT(long)([c alloc], sel_registerName("initWithStyle:"), 0);
+    MSG(void, id)(sb, sel_registerName("setTargetScreen:"), win.screen);
+    MSG(void, long)(sb, sel_registerName("setOrientation:"), 1);
+    double w = sable_device().pw / sable_device().scale;
+    sb.frame = CGRectMake(0, 0, w, sable_status_bar_height());
+    MSG(void, CGRect)(sb, sel_registerName("setAvoidanceFrame:"), sable_status_bar_avoidance());
+    MSG(void, id)(sb, sel_registerName("updateWithData:"), sable_status_data());
+    [sb layoutIfNeeded];
+    sable_status_bar_tidy(sb); // after layout, which sets the items up
+    sable_status_bar_freeze_battery(sb, YES);
+    // On top of the app window's own layers, in the app's context: a sibling
+    // of the app's CALayerHost in the display context would make QuartzCore
+    // render the whole app as an offscreen group, in every band (about 4.5 ms
+    // a full frame). It is kept on top before each frame (below).
+    [win.layer addSublayer:sb.layer];
+    [CATransaction flush];
+    sable_status_bar = sb;
+    sable_log([NSString stringWithFormat:@"status bar: %@ %@", NSStringFromCGRect(sb.frame), MSG(id)(sb, sel_registerName("visualProvider"))]);
+    if (sable_clock_live()) {
+        // a frame when the minute changes, for the clock
+        double now = CFAbsoluteTimeGetCurrent();
+        CFRunLoopTimerRef t = CFRunLoopTimerCreateWithHandler(NULL, (floor(now / 60) + 1) * 60 + 0.05, 60, 0, 0, ^(CFRunLoopTimerRef timer) {
+            sable_request_frame();
+        });
+        CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
+    }
+}
+// Before each frame: follow the app's status bar state, the orientation and
+// the clock. Changes go in their own transaction.
+static void sable_status_bar_update(UIWindow *win) {
+    UIView *sb = sable_status_bar;
+    if (!sb) return;
+    UIStatusBarManager *m = win.windowScene.statusBarManager;
+    long o = sable_drawn_orientation;
+    BOOL land = o == 3 || o == 4;
+    BOOL hidden = m.statusBarHidden || (land && !sable_device().pad);
+    // the topmost layer of the key window (views the app added since are above it)
+    if (sb.layer.superlayer != win.layer || win.layer.sublayers.lastObject != sb.layer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [sb.layer removeFromSuperlayer];
+        [win.layer addSublayer:sb.layer];
+        [CATransaction commit];
+        static int raised;
+        if (getenv("SABLE_AGENT_STATS") && raised++ < 5)
+            sable_log([NSString stringWithFormat:@"status bar raised over %@", win.layer.sublayers.count > 1 ? win.layer.sublayers[win.layer.sublayers.count - 2] : nil]);
+    }
+    // UIStatusBarStyle: light content is white; the default follows the interface style
+    long style = m.statusBarStyle == UIStatusBarStyleLightContent ||
+                         (m.statusBarStyle == UIStatusBarStyleDefault && win.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark)
+                     ? 1
+                     : 0;
+    static long last_style, last_o = 1;
+    static BOOL last_hidden;
+    NSString *time = hidden ? sable_status_time : sable_clock();
+    if (hidden == last_hidden && style == last_style && o == last_o && [time isEqual:sable_status_time]) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    sb.hidden = hidden;
+    if (style != last_style) MSG(void, long)(sb, sel_registerName("setStyle:"), style);
+    if (o != last_o) {
+        MSG(void, long)(sb, sel_registerName("setOrientation:"), o);
+        double scale = sable_device().scale;
+        sb.frame = CGRectMake(0, 0, sable_w / scale, sable_status_bar_height());
+    }
+    BOOL update = ![time isEqual:sable_status_time] || style != last_style || o != last_o;
+    if (update) sable_status_bar_freeze_battery(sb, NO);
+    if (![time isEqual:sable_status_time]) MSG(void, id)(sb, sel_registerName("updateWithData:"), sable_status_data());
+    [sb layoutIfNeeded];
+    sable_status_bar_tidy(sb);
+    if (update) sable_status_bar_freeze_battery(sb, YES);
+    [CATransaction commit];
+    [CATransaction flush];
+    last_hidden = hidden;
+    last_style = style;
+    last_o = o;
+}
+static void sable_status_bar_setup(UIWindow *win);
+static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, double scale) {
+    void *(*ogl_new)(const void *, void *, unsigned) = dlsym(RTLD_DEFAULT, "CARenderOGLNew");
+    const void *callbacks = dlsym(RTLD_DEFAULT, "kCARenderSoftwareCallbacks");
+    void *set_dest = dlsym(RTLD_DEFAULT, "CARenderSoftwareSetDestination");
+    id ctx = sable_window_context(win);
+    if (!ogl_new || !callbacks || !set_dest || !ctx) {
+        @synchronized(objc_getClass("CAContext")) {
+            for (id c in sable_contexts)
+                sable_log([NSString stringWithFormat:@"ca renderer: context %@ id %u layer %@ (window layer %@)", c,
+                           MSG(unsigned)(c, sel_registerName("contextId")), MSG(id)(c, sel_registerName("layer")), win.layer]);
+        }
+        sable_log([NSString stringWithFormat:@"ca renderer: missing pieces (ogl_new %p callbacks %p set_dest %p context %@)", ogl_new, callbacks, set_dest, ctx]);
+        return NO;
+    }
     // The display's side, as the system compositor does it: our own context
     // whose root scales points to pixels and hosts the app window's context.
     CALayer *root = [CALayer layer];
@@ -1711,6 +2080,7 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     root.bounds = CGRectMake(0, 0, w, h);
     root.sublayerTransform = CATransform3DMakeScale(scale, scale, 1);
     root.geometryFlipped = getenv("SABLE_CA_ROOTFLIP") != NULL;
+
     CALayer *host = [objc_getClass("CALayerHost") layer];
     MSG(void, unsigned)(host, sel_registerName("setContextId:"), MSG(unsigned)(ctx, sel_registerName("contextId")));
     host.anchorPoint = CGPointZero;
@@ -1720,12 +2090,46 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     id display = MSG(id)(objc_getClass("CAContext"), sel_registerName("localContext"));
     MSG(void, id)(display, sel_registerName("setLayer:"), root);
     [CATransaction flush];
-    MSG(void, id)(r, sel_registerName("setContext:"), display);
-    MSG(void, CGRect)(r, sel_registerName("setBounds:"), CGRectMake(0, 0, w, h));
     sable_display_context = display;
-    sable_car = r;
-    sable_ogl = ogl;
-    sable_log([NSString stringWithFormat:@"ca renderer: software CARenderer on context %@", ctx]);
+    sable_display_root = root;
+    sable_display_host = host;
+    sable_status_bar_setup(win);
+
+    int ncpu = 1;
+    size_t sz = sizeof ncpu;
+    sysctlbyname("hw.activecpu", &ncpu, &sz, NULL, 0);
+    // 1: QuartzCore's own dispatch_apply fans the scanlines out across the
+    // phone's CPU budget (SABLE_CPUS, from which the workqueue answers
+    // QOS_MAX_PARALLELISM). At the same budget that is faster and cheaper
+    // than bands (Graviton, full 3x frame, 4 CPUs: 1 band 7.2 ms at 132% CPU,
+    // 4 bands 9.6 ms at 228%); bands only help with spare cores outside the
+    // budget. SABLE_RENDER_BANDS=N turns them on.
+    int n = (int)env_double("SABLE_RENDER_BANDS", 1);
+    if (n > ncpu) n = ncpu;
+    if (n < 1) n = 1;
+    if (n > SABLE_MAX_BANDS) n = SABLE_MAX_BANDS;
+    sable_frame_pixels = pixels;
+    for (int i = 0; i < n; i++) {
+        struct sable_band *b = &sable_bands[i];
+        if (!sable_band_setup(b, w, h)) {
+            if (i == 0) return NO;
+            n = i;
+            break;
+        }
+        if (i > 0) {
+            b->go = dispatch_semaphore_create(0);
+            b->done = dispatch_semaphore_create(0);
+            pthread_t t;
+            pthread_attr_t at;
+            pthread_attr_init(&at);
+            pthread_attr_set_qos_class_np(&at, QOS_CLASS_USER_INTERACTIVE, 0);
+            pthread_create(&t, &at, sable_band_main, b);
+            pthread_detach(t);
+        }
+    }
+    sable_nbands = n;
+    sable_car = sable_bands[0].car;
+    sable_log([NSString stringWithFormat:@"ca renderer: %d software CARenderer band%s on context %@", n, n == 1 ? "" : "s", ctx]);
     return YES;
 }
 static void sable_composite_keyboard(void) {
@@ -1733,7 +2137,7 @@ static void sable_composite_keyboard(void) {
     static uint32_t attached;
     UIWindow *w = sable_visible_keyboard();
     uint32_t context = w ? MSG(uint32_t)(w, sel_registerName("_contextId")) : 0;
-    if (attached == context) return;
+    if (attached == context && (!context || CGRectEqualToRect(host.bounds, w.bounds))) return;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     [host removeFromSuperlayer];
@@ -1751,29 +2155,94 @@ static void sable_composite_keyboard(void) {
     [CATransaction flush];
     attached = context;
 }
-// returns the changed rectangle in points (empty: nothing changed)
+// Band 0's CARenderer builds the frame's CA::Render::Update (only one update
+// may exist at a time: it links the render tree's shared layer nodes into a
+// list through the nodes themselves). Every band renders that same update,
+// which CA::OGL::Renderer::render takes as const, into its own rows: band
+// i > 0 lends it to its own CARenderer (private slot +80) for -render and
+// takes it back before -endFrame, replaying endFrame's context flush.
+static void *sable_update_of(id car) { return *(void **)(*(char **)((char *)(__bridge void *)car + 8) + 80); }
+static void sable_set_update_of(id car, void *u) { *(void **)(*(char **)((char *)(__bridge void *)car + 8) + 80) = u; }
+// A band renders rows [y0, y1): those rows of the frame buffer are its
+// destination, at (0, y0) in the renderer's pixel space, and they are its OGL
+// context's bounds (x, y, w, h as int32 at +0x288). CA::OGL::render fills
+// those from the update only while they are unset, and the software
+// rasterizer clips every polygon to them; the destination alone does not
+// limit the work.
+static void sable_band_target(struct sable_band *b) {
+    static void (*set_dest)(void *, void *, long, unsigned long, void *, long, int, int, int, int);
+    if (!set_dest) set_dest = dlsym(RTLD_DEFAULT, "CARenderSoftwareSetDestination");
+    int bh = (int)(b->y1 - b->y0);
+    set_dest(b->ogl, sable_frame_pixels + b->y0 * sable_stride, (long)sable_stride, 32, NULL, 0, 0, (int)b->y0, (int)sable_w, bh);
+    char *priv = *(char **)((char *)(__bridge void *)b->car + 8);
+    int32_t *bounds = (int32_t *)(*(char **)(priv + 24) + 0x288);
+    bounds[0] = 0;
+    bounds[1] = (int32_t)b->y0;
+    bounds[2] = (int32_t)sable_w;
+    bounds[3] = bh;
+}
+static void sable_band_draw(struct sable_band *b, void *update) {
+    double t0 = CACurrentMediaTime();
+    sable_band_target(b);
+    @autoreleasepool {
+        if (b == &sable_bands[0]) {
+            MSG(void)(b->car, sel_registerName("render"));
+        } else {
+            sable_set_update_of(b->car, update);
+            MSG(void)(b->car, sel_registerName("render"));
+            sable_set_update_of(b->car, NULL);
+            // -[CARenderer endFrame]: the OGL context's end of frame (vtable
+            // slot 63), "flush" unless private flag 0x200 is set
+            char *priv = *(char **)((char *)(__bridge void *)b->car + 8);
+            void *octx = *(void **)(priv + 24);
+            void (*end)(void *, bool) = (*(void (***)(void *, bool))octx)[504 / 8];
+            end(octx, !(*(uint16_t *)(priv + 112) & 0x200));
+        }
+    }
+    b->ms = 1000 * (CACurrentMediaTime() - t0);
+}
+static void *sable_band_main(void *arg) {
+    struct sable_band *b = arg;
+    pthread_setname_np("sable-render-band");
+    for (;;) {
+        dispatch_semaphore_wait(b->go, DISPATCH_TIME_FOREVER);
+        sable_band_draw(b, sable_update_of(sable_bands[0].car));
+        dispatch_semaphore_signal(b->done);
+    }
+    return NULL;
+}
+// returns the changed rectangle in pixels (empty: nothing changed)
 static CGRect sable_car_render(void) {
-    MSG(void, double, void *)(sable_car, sel_registerName("beginFrameAtTime:timeStamp:"), CACurrentMediaTime(), NULL);
-    {
-        static void (*allow)(void *, bool);
-        if (!allow) allow = dlsym(RTLD_DEFAULT, "CARenderUpdateSetAllowsHostedContexts");
-        char *priv = *(char **)((char *)(__bridge void *)sable_car + 8);
-        void *update = *(void **)(priv + 80);
-        if (allow && update) allow(update, true);
-    }
-    CGRect dirty = MSG(CGRect)(sable_car, sel_registerName("updateBounds"));
+    static void (*allow)(void *, bool);
+    static double (*next_time)(void *);
+    if (!allow) allow = dlsym(RTLD_DEFAULT, "CARenderUpdateSetAllowsHostedContexts");
+    if (!next_time) next_time = dlsym(RTLD_DEFAULT, "CARenderUpdateGetNextTime");
+    id car = sable_bands[0].car;
+    MSG(void, double, void *)(car, sel_registerName("beginFrameAtTime:timeStamp:"), CACurrentMediaTime(), NULL);
+    void *update = sable_update_of(car);
+    if (allow && update) allow(update, true);
+    CGRect dirty = MSG(CGRect)(car, sel_registerName("updateBounds"));
     if (!CGRectIsEmpty(dirty)) {
-        MSG(void, CGRect)(sable_car, sel_registerName("addUpdateRect:"), dirty);
-        MSG(void)(sable_car, sel_registerName("render"));
+        MSG(void, CGRect)(car, sel_registerName("addUpdateRect:"), dirty);
+        // the changed rows, split among k bands by area; band 0 draws on
+        // this thread, through its own CARenderer
+        CGRect px = CGRectIntegral(dirty);
+        size_t y0 = (size_t)fmax(0, CGRectGetMinY(px)), y1 = (size_t)fmin(sable_h, CGRectGetMaxY(px));
+        int k = (int)ceil(px.size.width * (y1 - y0) / sable_band_min_pixels);
+        if (k > sable_nbands) k = sable_nbands;
+        if (k > (int)(y1 - y0) / 16) k = (int)(y1 - y0) / 16;
+        if (k < 1) k = 1;
+        for (int i = 0; i < k; i++) {
+            sable_bands[i].y0 = y0 + (y1 - y0) * i / k;
+            sable_bands[i].y1 = y0 + (y1 - y0) * (i + 1) / k;
+        }
+        for (int i = 1; i < k; i++) dispatch_semaphore_signal(sable_bands[i].go);
+        sable_band_draw(&sable_bands[0], update);
+        for (int i = 1; i < k; i++) dispatch_semaphore_wait(sable_bands[i].done, DISPATCH_TIME_FOREVER);
+        sable_bands_used = k;
     }
-    {
-        static double (*next_time)(void *);
-        if (!next_time) next_time = dlsym(RTLD_DEFAULT, "CARenderUpdateGetNextTime");
-        char *priv = *(char **)((char *)(__bridge void *)sable_car + 8);
-        void *update = *(void **)(priv + 80);
-        sable_next_frame = next_time && update ? next_time(update) : INFINITY;
-    }
-    MSG(void)(sable_car, sel_registerName("endFrame"));
+    sable_next_frame = next_time && update ? next_time(update) : INFINITY;
+    MSG(void)(car, sel_registerName("endFrame"));
     return dirty;
 }
 
@@ -1920,6 +2389,20 @@ static void sable_start_test_scroll(void) {
 // Animations run in the compositor, not in the app: while CARenderer says a
 // next frame is due (nextFrameTime), render then, at most at the refresh rate.
 static void sable_render(void);
+// Frame grid slots: slot k is [k - 0.1, k + 0.9) periods, so a wakeup up to a
+// tenth of a period before its tick counts as that tick.
+static double sable_period(void) {
+    static double p;
+    if (!p) p = 1.0 / env_double("SABLE_REFRESH_RATE", 60);
+    return p;
+}
+static long sable_grid_slot(double t) { return (long)floor(t / sable_period() + 0.1); }
+// Input that arrived after the last frame is answered at once, off the grid,
+// once that frame is this old: a tap during an animation does not wait up to
+// a period for the next tick (a variable-refresh display does the same).
+static _Atomic double sable_input_arrived;
+static const double sable_input_min_gap = 0.004;
+static double sable_grid_tick(long slot) { return slot * sable_period(); }
 static void sable_schedule_next_frame(void) {
     static CFRunLoopTimerRef timer;
     // CARenderUpdateGetNextTime can report no next frame for a frame that
@@ -1937,8 +2420,11 @@ static void sable_schedule_next_frame(void) {
         sable_log([NSString stringWithFormat:@"next frame time %f (now %f)", next, CACurrentMediaTime()]);
     if (!(next < 1e30) || next <= 0) return;
     double now = CACurrentMediaTime();
-    // on the display's frame grid: one period after the last frame began
-    double at = fmax(next, sable_last_frame + 1.0 / env_double("SABLE_REFRESH_RATE", 60));
+    // On the display's frame grid (vsync): the first grid tick after the
+    // frame that was last rendered, never one period after it began. Timer
+    // wakeups are a little late; measured from the last frame, each late
+    // wakeup would push every later frame back (60 fps became 50-58).
+    double at = fmax(next, sable_grid_tick(sable_grid_slot(sable_last_frame) + 1));
     if (!timer) {
         timer = CFRunLoopTimerCreateWithHandler(NULL, 1e30, 1e30, 0, 0, ^(CFRunLoopTimerRef t) {
             @autoreleasepool { sable_render(); }
@@ -1970,12 +2456,53 @@ static void sable_test_animation(UIWindow *win) {
     sable_log([NSString stringWithFormat:@"test animation: %s", kind]);
 }
 
+// The interface orientation frames are drawn for. In landscape UIKit lays the
+// window out landscape (the scene's frame stays the display's), so the frame
+// buffer turns landscape too: width and height swap, the same bytes, and the
+// display's root and host layers take the landscape size. Frames are what
+// the Simulator's screenshots show: the app upright.
+static _Atomic long sable_wanted_orientation = 1;
+static long sable_drawn_orientation = 1;
+static BOOL sable_is_landscape(long o) { return o == 3 || o == 4; }
+static void sable_apply_orientation(double scale) {
+    long o = sable_wanted_orientation;
+    if (o == sable_drawn_orientation) return;
+    BOOL land = sable_is_landscape(o), was = sable_is_landscape(sable_drawn_orientation);
+    sable_drawn_orientation = o;
+    if (land == was) return;
+    size_t pw = (size_t)sable_device().pw, ph = (size_t)sable_device().ph;
+    sable_w = land ? ph : pw;
+    sable_h = land ? pw : ph;
+    sable_stride = sable_w * 4;
+    memset(sable_pixels, 0, sable_stride * sable_h);
+    if (sable_ctx) {
+        CGContextRelease(sable_ctx);
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        sable_ctx = CGBitmapContextCreate(sable_pixels, sable_w, sable_h, 8, sable_stride, cs,
+                                          kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        CGColorSpaceRelease(cs);
+    }
+    if (sable_display_root) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        sable_display_root.bounds = CGRectMake(0, 0, sable_w, sable_h);
+        sable_display_host.bounds = CGRectMake(0, 0, sable_w / scale, sable_h / scale);
+        [CATransaction commit];
+        [CATransaction flush];
+        for (int i = 0; i < sable_nbands; i++)
+            MSG(void, CGRect)(sable_bands[i].car, sel_registerName("setBounds:"), CGRectMake(0, 0, sable_w, sable_h));
+    }
+    sable_log([NSString stringWithFormat:@"display: %s frames, %zux%zu", land ? "landscape" : "portrait", sable_w, sable_h]);
+}
+
 static void sable_dump_display(UIWindow *w);
 static void sable_render(void) {
     UIWindow *win = sable_key_window();
     if (!win) return;
     sable_glass_sync();
     double scale = sable_device().scale;
+    if (sable_ctx) sable_apply_orientation(scale);
+    sable_status_bar_update(win);
     if (!sable_ctx) {
         sable_w = (size_t)sable_device().pw;
         sable_h = (size_t)sable_device().ph;
@@ -1998,20 +2525,23 @@ static void sable_render(void) {
             sable_car_setup(win, sable_pixels, sable_w, sable_h, scale);
         }
         if (sable_car) {
-            // at most one frame per display refresh
-            double period = 1.0 / env_double("SABLE_REFRESH_RATE", 60);
-            if (sable_frames && CACurrentMediaTime() - sable_last_frame < period * 0.9) {
-                sable_next_frame = sable_last_frame + period;
+            // at most one frame per display refresh (grid slot)
+            double now = CACurrentMediaTime();
+            BOOL input = sable_input_arrived > sable_last_frame && now - sable_last_frame >= sable_input_min_gap;
+            if (sable_frames && !input && sable_grid_slot(now) <= sable_grid_slot(sable_last_frame)) {
+                sable_next_frame = sable_grid_tick(sable_grid_slot(sable_last_frame) + 1);
                 sable_schedule_next_frame();
                 return;
             }
             double t0 = CACurrentMediaTime();
-            sable_last_frame = t0;
             sable_composite_keyboard();
             CGRect dirty = sable_car_render();
+            // only a frame that changed something takes its grid slot
+            if (!CGRectIsEmpty(dirty) || !sable_frames) sable_last_frame = t0;
             double ms = 1000 * (CACurrentMediaTime() - t0);
             if (getenv("SABLE_AGENT_STATS") && !CGRectIsEmpty(dirty)) {
-                sable_log([NSString stringWithFormat:@"ca frame: dirty %@ in %.1f ms", NSStringFromCGRect(dirty), ms]);
+                sable_log([NSString stringWithFormat:@"ca frame: dirty %@ in %.1f ms (%d band%s) at %.4f", NSStringFromCGRect(dirty), ms,
+                           sable_bands_used, sable_bands_used == 1 ? "" : "s", t0]);
                 static double win_start;
                 static unsigned long win_frames;
                 double now = CACurrentMediaTime();
@@ -2380,19 +2910,31 @@ static void sable_press_button(uint32_t code, BOOL down) {
     }
 }
 
-// UIInterfaceOrientation: 1 portrait, 2 upside down, 3 landscape right
-// (home button on the right), 4 landscape left. The wire codes are 1 portrait,
-// 2 upside down, 3 landscape_left, 4 landscape_right (device rotated left/right).
+// UIInterfaceOrientation: 1 portrait, 2 upside down, 3 landscape right (the
+// home side of the device on the right), 4 landscape left. The wire codes are
+// 1 portrait, 2 upside down, 3 landscape_left, 4 landscape_right: the device
+// turned left (counterclockwise) or right, the Simulator's Rotate Left and
+// Rotate Right. Turned left, the home side is on the right (and the Dynamic
+// Island on the left): interface orientation 3.
 static void sable_set_orientation(uint32_t code) {
-    long o = code == 1 ? 1 : code == 2 ? 2 : code == 3 ? 4 : 3;
-    double pw = env_double("SABLE_SCREEN_WIDTH", 1206), ph = env_double("SABLE_SCREEN_HEIGHT", 2622), sc = env_double("SABLE_SCREEN_SCALE", 3);
-    BOOL landscape = o == 3 || o == 4;
-    CGRect frame = landscape ? CGRectMake(0, 0, ph / sc, pw / sc) : CGRectMake(0, 0, pw / sc, ph / sc);
+    long o = code == 1 ? 1 : code == 2 ? 2 : code == 3 ? 3 : 4;
+    // FrontBoard scene frames are in the display's space: only the
+    // orientation changes, and UIKit turns its window and screen
+    sable_wanted_orientation = o;
     if (sable_update_scene(^(id s) {
             MSG(void, long)(s, sel_registerName("setInterfaceOrientation:"), o);
-            MSG(void, CGRect)(s, sel_registerName("setFrame:"), frame);
         }))
         sable_log([NSString stringWithFormat:@"interface orientation %ld", o]);
+    sable_request_frame();
+    if (getenv("SABLE_AGENT_TRACE_ROTATION"))
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            UIWindow *w = sable_key_window();
+            CALayer *l = w.layer;
+            sable_log([NSString stringWithFormat:@"rotation: safe area %@ window frame %@ bounds %@ layer frame %@ position %@ transform %@ scene orientation %ld screen bounds %@ coordinateSpace %@",
+                       NSStringFromUIEdgeInsets(w.safeAreaInsets), NSStringFromCGRect(w.frame), NSStringFromCGRect(w.bounds), NSStringFromCGRect(l.frame), NSStringFromCGPoint(l.position),
+                       NSStringFromCGAffineTransform(CATransform3DGetAffineTransform(l.transform)), (long)w.windowScene.interfaceOrientation,
+                       NSStringFromCGRect(w.screen.bounds), NSStringFromCGRect(w.screen.coordinateSpace.bounds)]);
+        });
 }
 
 // The record Sable's wait_input fills (crate::input in Sable).
@@ -2425,6 +2967,8 @@ static void sable_after_input(void) {
 
 static void sable_dispatch_input(struct sable_input ev) {
     if (!ev.reserved[0]) ev.reserved[0] = mach_absolute_time();
+    sable_input_arrived = CACurrentMediaTime(); // the render path may answer it off the frame grid
+    if (getenv("SABLE_AGENT_TRACE_INPUT")) sable_log([NSString stringWithFormat:@"input kind %u phase %u at %.4f", ev.kind, ev.phase, (double)sable_input_arrived]);
     if (getenv("SABLE_AGENT_HOST")) sable_after_input();
     dispatch_async(dispatch_get_main_queue(), ^{
         switch (ev.kind) {

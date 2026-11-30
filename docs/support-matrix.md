@@ -30,6 +30,11 @@ and corner radius come from the type. Safe areas and the status bar are set
 per class (Dynamic Island, notch, home button, iPad): measured on iPhone 18
 Pro, and taken from Apple's published values for the others. So on
 other types an app's layout margins can be a few points off the Simulator's.
+On the real runtime frames include the status bar, UIKit's own drawn as the
+Simulator shows it for the type (split around the Dynamic Island, the classic
+bar on home-button phones, the iPad's), with the island's exclusion area from
+SpringBoard's own metrics; like Simulator and device screenshots they leave
+out the home indicator and the island itself.
 The `sable-profile` runtime has one fixed 390x844 screen and takes no type.
 
 Every screenshot, stream and the viewer can draw the phone in its device frame
@@ -55,7 +60,7 @@ with Show Touches circles. See [api.md](api.md#device-frames-and-touches).
 | press key (return, delete, escape, tab, arrows, characters) | not yet | yes |
 | home, lock | not yet | yes: the app's scene moves to the background; lock again (or launch the app) to return |
 | volume buttons | not yet | not yet: no system volume service |
-| rotate | not yet | not yet: the real runtime renders portrait frames only |
+| rotate | not yet | yes: portrait and both landscapes; frames turn with the app (wider than tall in landscape) and taps use the turned screen's points. Upside down only where the app allows it |
 | open URL | not yet | not yet: needs LaunchServices and SpringBoard |
 | the software keyboard in frames | n/a | visible by default when a field requests it. Its keys accept taps. Hardware mode hides it on the next app launch. |
 | network: URLSession, Network.framework, getaddrinfo | n/a | yes, HTTP and HTTPS. sabled phones get the internet without the host's private, link-local and metadata addresses (`SABLE_PHONE_NETWORK=on`, the default; `open` allows them, `loopback` and `off` close it). Certificates are checked by the runtime's own trustd, run as a separate Sable process ([daemons.md](daemons.md)) |
@@ -278,7 +283,8 @@ glass and update-scheduler frame source (StoryboardShowcase, SwiftDataTemplate).
     touch (reported to the real-runtime work).
 - `tests/real_input.rs` (gated on Apple files, runs in linux/arm64 Docker)
   drives SandboxDemo and InputLab through sabled with everything above, plus
-  the not_supported answers for volume and rotation.
+  the not_supported answer for volume, and turns SandboxDemo to both
+  landscapes and back (frames, framed screenshots, a tap in landscape).
 - Cold start in a clean `debian:bookworm-slim` arm64 container took 128 s:
   `scripts/install.sh` (apt, rustup, build) 125 s, then `sable demo`,
   screenshot, tap and screenshot, each under 130 ms.
