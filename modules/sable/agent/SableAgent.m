@@ -631,6 +631,18 @@ static void sable_link_dealloc(id self, SEL _cmd) {
 static id sable_screen_link_imp(id self, SEL _cmd, id target, SEL sel) { return sable_link_create(target, sel); }
 static id sable_class_link_imp(id self, SEL _cmd, id target, SEL sel) { return sable_link_create(target, sel); }
 
+// No dictation service runs under Sable. AssistantServices still reports a
+// dictation "availability change" again and again once a text field has
+// focus, and UIKit answers each one by rebuilding the keyboard dock (probing
+// the app bundle for its glyph images): thousands of times a second, which
+// held the main thread for seconds after typing and kept a CPU busy. The
+// availability never changes here, so UIKit is not told.
+static void sable_no_dictation_churn(void) {
+    SEL sel = sel_registerName("dictationConnnectionDidChangeAvailability:"); // sic, UIKit's spelling
+    Method m = class_getInstanceMethod(objc_getClass("UIDictationController"), sel);
+    if (m) method_setImplementation(m, imp_implementationWithBlock(^(id me, id connection) {}));
+}
+
 static void sable_display_links(void) {
     Class base = objc_getClass("CADisplayLink");
     if (!base || getenv("SABLE_VDISPLAY")) return; // with a display server, CADisplayLink is real
@@ -1908,7 +1920,15 @@ static void sable_trace_getter(void) {
     NSArray *parts = [@(t) componentsSeparatedByString:@":"];
     Class c = NSClassFromString(parts[0]);
     Method m = c ? class_getInstanceMethod(c, NSSelectorFromString(parts[1])) : NULL;
-    if (!m) { sable_log([NSString stringWithFormat:@"trace: no method %s", t]); return; }
+    if (!m) {
+        // not loaded yet (a framework UIKit loads later): try again shortly
+        static int tries;
+        if (tries++ < 60)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ sable_trace_getter(); });
+        else
+            sable_log([NSString stringWithFormat:@"trace: no method %s", t]);
+        return;
+    }
     static double (*orig)(id, SEL);
     static NSMutableSet *seen;
     seen = [NSMutableSet set];
@@ -1916,6 +1936,8 @@ static void sable_trace_getter(void) {
     SEL sel = method_getName(m);
     method_setImplementation(m, imp_implementationWithBlock(^double(id me) {
         double v = orig(me, sel);
+        static long calls;
+        if (++calls % 1000 == 0) sable_log([NSString stringWithFormat:@"trace %s: %ld calls", t, calls]);
         NSArray *st = [NSThread callStackSymbols];
         NSString *key = st.count > 1 ? st[1] : @"";
         if (![seen containsObject:key]) {
@@ -1999,6 +2021,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     }
     sable_cadisplay();
     sable_display_links();
+    sable_no_dictation_churn();
     sable_display_corners();
     sable_launch_context();
     __block BOOL done = NO;
