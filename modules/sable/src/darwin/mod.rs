@@ -543,10 +543,12 @@ pub fn main(args: &[String]) -> i32 {
         return 2;
     }
     // namespaces and cgroup need a single-threaded process (confine/mod.rs)
+    prof::mark("sandbox: early layers");
     if let Err(e) = crate::confine::early(crate::confine::network()) {
         eprintln!("sable sim: {e}");
         return 125;
     }
+    prof::mark("sandbox: early layers done");
     TRACE.store(trace, Ordering::Relaxed);
     if std::env::var("SABLE_SECURITY_TEST_LEAK").as_deref() == Ok("1") {
         // tests/sandbox.rs: the exploit fixture's stand-in for an info leak

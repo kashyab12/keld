@@ -115,7 +115,9 @@ pub fn confine(root: &str, exe: &str) -> Result<(), String> {
             s.rw(r);
         }
     }
+    crate::darwin::prof::mark("sandbox: confining");
     let report = super::apply(&s)?;
+    crate::darwin::prof::mark("sandbox: confined");
     crate::darwin::log(&report.summary());
     Ok(())
 }
@@ -134,7 +136,9 @@ pub fn child() -> Result<(), String> {
             rw.push(d.to_path_buf());
         }
     }
+    crate::darwin::prof::mark("sandbox: narrowing");
     let s = super::narrow_child(&rw)?;
+    crate::darwin::prof::mark("sandbox: narrowed");
     crate::darwin::log(&format!("sandbox (zygote child): {s}"));
     Ok(())
 }
