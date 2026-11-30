@@ -1,0 +1,36 @@
+{
+  "role": "arm",
+  "started_at": "2026-11-30T03:56:29.124987+00:00",
+  "instance_type": "c7g.large",
+  "instance_id": "i-0edc0aae08421d89f",
+  "availability_zone": "us-east-1b",
+  "ami": "ami-06091221e434950ae",
+  "uname": "Linux ip-172-31-81-228 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:51:09 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux",
+  "kernel": "7.0.0-1018-aws",
+  "os_release": "Ubuntu 24.04.5 LTS",
+  "lscpu": "Architecture:                            aarch64\nCPU op-mode(s):                          32-bit, 64-bit\nByte Order:                              Little Endian\nCPU(s):                                  2\nOn-line CPU(s) list:                     0,1\nVendor ID:                               ARM\nModel name:                              Neoverse-V1\nModel:                                   1\nThread(s) per core:                      1\nCore(s) per socket:                      2\nSocket(s):                               1\nStepping:                                r1p1\nBogoMIPS:                                2100.00\nFlags:                                   fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm paca pacg dcpodp svei8mm svebf16 i8mm bf16 dgh rng\nL1d cache:                               128 KiB (2 instances)\nL1i cache:                               128 KiB (2 instances)\nL2 cache:                                2 MiB (2 instances)\nL3 cache:                                32 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0,1\nVulnerability Gather data sampling:      Not affected\nVulnerability Ghostwrite:                Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             Not affected\nVulnerability L1tf:                      Not affected\nVulnerability Mds:                       Not affected\nVulnerability Meltdown:                  Not affected\nVulnerability Mmio stale data:           Not affected\nVulnerability Old microcode:             Not affected\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; CSV2, BHB\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Not affected",
+  "cpu_model": "Neoverse-V1",
+  "nproc": "2",
+  "memory": "Mem:            3800         579        1810           0        1586        3220",
+  "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
+  "clocksource": "arch_sys_counter",
+  "sable_build": {
+    "returncode": 0,
+    "seconds": 18.8
+  },
+  "sable_sha256": "c19e7744c088168bdad8b891a7205c8d13ea489abf6c07c663b01423dae0bca6",
+  "sable_xjit_help": "sable: sable xjit requires an x86-64 Linux host",
+  "elf_sha256": {
+    "coremark": "cecbdefed6b713e36bfb0e14a7af0c5a7fed9b3b347c66c9a53421eaa308fd67",
+    "zlib": "ea84857ee355e94f89228691931fb86235d9f3d00ffb97ae30efb6225aa6400e",
+    "json": "a34dffda4ec1de9205b4a5d07c0c2775813e6381efd0c445ac98f3c84768c75b",
+    "atomics": "1e9c021b7360ba1341ce06714ad1f40e54de07921edf423c9e953703ddb8fb7a"
+  },
+  "macho_sha256": {
+    "compute": "688d787599f324ab66040ea5a5c5934bd6dc2aa014d25e9a14194d6f6d631a24",
+    "checksum": "295aa066e680e77490220c38ccfa564f943d7f470ea9f8cde0ca714fde4d8a19",
+    "workload": "b67e1318144f45e51e23154e22c14e789583a856151e3d521cb64b01224263f9"
+  },
+  "finished_at": "2026-11-30T03:59:09.412335+00:00",
+  "skipped_after_warmup_timeout": []
+}

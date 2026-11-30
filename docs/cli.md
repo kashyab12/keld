@@ -75,7 +75,9 @@ Every import of Apple files goes through `sabled::apple` and lands in one place:
 ```
 $SABLE_HOME/apple/
   LICENSE-ACCEPTED     written once by --accept-apple-license; covers every import
-  runtimes/<id>/       runtime.json, root/ (or a reference), hostlib/, cache/   (sable runtime import)
+  runtimes/<id>/       runtime.json, root/ (or a reference), cache/, hostlib/ (only with --host-libs)   (sable runtime import)
+  devicetypes/NAME.simdevicetype/Contents/Resources/{capabilities,profile}.plist
+                       device types: property lists only                       (sable devicetype import)
   sdks/<id>/           sdk.json and the SDK/toolchain files                     (sable sdk import)
   tmp/                 apple::Scratch dirs: .xip expansion, removed after use
 ```
@@ -99,12 +101,21 @@ $SABLE_HOME/apple/
 
 | Command | Owner |
 |---|---|
-| `sable demo`, `sable run APP`, `device`, `app`, `tap`, `long-press`, `swipe`, `type`, `key`, `button`, `screenshot`, `stream`, `logs` | sabled |
+| `sable demo`, `sable run APP`, `device`, `app`, `tap`, `long-press`, `swipe`, `pinch`, `type`, `key`, `button`, `rotate`, `screenshot`, `stream`, `logs` | sabled |
 | `sable runtime import\|ls\|rm` | sabled |
+| `sable devicetype ls\|import DIR`, `sable frame [--type NAME] [--output F.svg\|F.png]` | sabled |
 | `sable daemon`, `mcp`, `info` | sabled |
 | `sable sdk import\|ls\|rm` | sable-build |
 | `sable build [PATH] [--scheme S] [--configuration C] [--run] [-d DEVICE]` | sable-build |
 | `sable inspect`, `run FILE ENGINE`, `bench`, `sim` | engine |
+
+Device-frame art lives in `sabled::frame` with no daemon dependencies, so other
+crates and tools (a grid video, a report) can reuse it: build a
+`DeviceSpec` (`devicetype::find(paths, name).spec`, `DeviceSpec::from_capabilities`
+or `DeviceSpec::generic`), then `frame::layout` for geometry, `frame::svg` for
+vector art, or `frame::compose(spec, bgra, w, h, touches, scale)` to put a
+screen and touch circles inside the frame as BGRA pixels.
+`modules/sabled/examples/frames.rs` renders it for a set of device types.
 
 MCP tools: [api.md](api.md) lists the core set. sable-build adds `build` and
 `build_and_run`.

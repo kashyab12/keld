@@ -1,0 +1,29 @@
+{
+ "role": "x86",
+ "started_at": "2026-11-30T01:24:36.127168+00:00",
+ "instance_type": "c7i.large",
+ "instance_id": "i-0feeab7d075afb537",
+ "availability_zone": "us-east-1b",
+ "ami": "ami-0b9493369813fed42",
+ "uname": "Linux ip-172-31-94-187 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:17:32 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux",
+ "kernel": "7.0.0-1018-aws",
+ "os_release": "Ubuntu 24.04.5 LTS",
+ "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+ "nproc": "2",
+ "memory": "Mem:            3812         654        1680           2        1740        3158",
+ "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
+ "clocksource": "tsc",
+ "qemu_version": "qemu-aarch64 version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)\nCopyright (c) 2003-2023 Fabrice Bellard and the QEMU Project developers",
+ "qemu_package": "qemu-user 1:8.2.2+ds-0ubuntu1.18"
+}
+cargo build --release: {'returncode': 0, 'seconds': 12.9}
+x86  elf    coremark  qemu        rep=-1   27.239s ok
+x86  elf    coremark  xjit-cache  rep=-1   17.860s ok
+x86  elf    coremark  xjit-exit   rep=-1  300.001s FAIL rc=-9 TIMEOUT
+x86  elf    zlib      qemu        rep=-1   13.805s ok
+x86  elf    zlib      xjit-cache  rep=-1   10.848s ok
+x86  elf    zlib      xjit-exit   rep=-1  164.047s ok
+x86  elf    json      qemu        rep=-1   37.245s ok
+x86  elf    json      xjit-cache  rep=-1   16.584s ok
+x86  elf    json      xjit-exit   rep=-1  300.002s FAIL rc=-9 TIMEOUT
+x86  elf    atomics   qemu        rep=-1    1.976s FAIL rc=1

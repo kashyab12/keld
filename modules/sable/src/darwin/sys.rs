@@ -60,6 +60,7 @@ pub const SIGPIPE: i32 = 13;
 pub const SIGSYS: i32 = 31;
 pub const SIGUSR1: i32 = 10;
 pub const SIGUSR2: i32 = 12;
+pub const SIGPROF: i32 = 27;
 
 /// glibc `struct sigaction` on aarch64.
 #[repr(C)]
@@ -150,6 +151,7 @@ pub mod nr {
     pub const MMAP: i64 = 222;
     pub const MPROTECT: i64 = 226;
     pub const GETRANDOM: i64 = 278;
+    pub const MEMFD_CREATE: i64 = 279;
     pub const SECCOMP: i64 = 277;
     pub const STATX: i64 = 291;
 }

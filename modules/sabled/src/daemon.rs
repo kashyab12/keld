@@ -17,7 +17,7 @@ use std::time::Duration;
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub const RENDER_GAP: &str = "the real iOS runtime backend runs your app through UIApplicationMain, but does not render frames or accept input yet (the FrontBoard scene handoff is in progress: Milestone 2 in `sable docs real-runtime`)";
+pub const RENDER_GAP: &str = "this runtime has no Sable agent, so the app runs headless (no frames or input): re-import the runtime with --agent DYLIB (built on a Mac with scripts/build-sim-agent.sh)";
 
 struct Device {
     record: Json,
@@ -33,30 +33,39 @@ pub struct Daemon {
     devices: Mutex<BTreeMap<String, Device>>,
 }
 
-/// How the profile renders: fixed screen in points.
-fn screen_for(kind: &str) -> Json {
-    if kind == "profile" {
+/// A device's screen: points, and the pixels per point frames are rendered at.
+#[derive(Clone, Copy, Debug)]
+pub struct Screen {
+    pub width: f64,
+    pub height: f64,
+    pub scale: u32,
+}
+impl Screen {
+    fn json(&self) -> Json {
         Json::obj()
-            .set("width", PROFILE_WIDTH)
-            .set("height", PROFILE_HEIGHT)
-            .set("scale", 1)
+            .set("width", self.width)
+            .set("height", self.height)
+            .set("scale", self.scale)
             .set("units", "points")
-    } else {
-        // SABLE_SCREEN_* defaults in the darwin backend: 1206x2622 px at 3x.
-        Json::obj()
-            .set("width", 402)
-            .set("height", 874)
-            .set("scale", 3)
-            .set("units", "points")
+    }
+    fn width_px(&self) -> u32 {
+        (self.width * self.scale as f64).round() as u32
+    }
+    fn height_px(&self) -> u32 {
+        (self.height * self.scale as f64).round() as u32
     }
 }
 
+pub const SWIPE_NOTE: &str = "swipes move the finger at 60 Hz and rest it for 0.16 s before lifting, so they scroll without momentum: a fling's deceleration stalls the app's update cycle under Sable for now";
+
 /// Which operations work for a runtime kind on this host, and why not.
-pub fn capabilities(kind: &str) -> Json {
+/// `agent`: an imported runtime has Sable's agent (frames and input).
+pub fn capabilities(kind: &str, agent: bool) -> Json {
     let yes = || Json::obj().set("supported", true);
+    let note = |n: &str| Json::obj().set("supported", true).set("note", n);
     let no = |why: &str| Json::obj().set("supported", false).set("reason", why);
     if kind == "profile" {
-        let touch_only = "the sable-profile runtime delivers touch began and ended only, with no touch moves; tap and long_press work. Neither runtime supports swipes yet";
+        let touch_only = "the sable-profile runtime delivers touch began and ended only, with no touch moves; tap and long_press work";
         Json::obj()
             .set("launch", yes())
             .set("terminate", yes())
@@ -66,6 +75,7 @@ pub fn capabilities(kind: &str) -> Json {
             .set("stream", yes())
             .set("logs", yes())
             .set("swipe", no(touch_only))
+            .set("pinch", no(touch_only))
             .set(
                 "type_text",
                 no("the sable-profile runtime has no keyboard or text input"),
@@ -78,24 +88,49 @@ pub fn capabilities(kind: &str) -> Json {
                 "press_button",
                 no("the sable-profile runtime has no home screen or hardware buttons"),
             )
+            .set("rotate", no("the sable-profile screen is fixed portrait"))
             .set(
                 "open_url",
                 no("the sable-profile runtime has no URL handling"),
             )
-    } else if store::sim_backend_available() {
+    } else if store::sim_backend_available() && agent {
         Json::obj()
             .set("launch", yes())
             .set("terminate", yes())
             .set("logs", yes())
-            .set("screenshot", no(RENDER_GAP))
-            .set("stream", no(RENDER_GAP))
-            .set("tap", no(RENDER_GAP))
-            .set("long_press", no(RENDER_GAP))
-            .set("swipe", no(RENDER_GAP))
-            .set("type_text", no(RENDER_GAP))
-            .set("press_key", no(RENDER_GAP))
-            .set("press_button", no(RENDER_GAP))
-            .set("open_url", no(RENDER_GAP))
+            .set("screenshot", yes())
+            .set("stream", yes())
+            .set("tap", yes())
+            .set("long_press", yes())
+            .set("swipe", note(SWIPE_NOTE))
+            .set("pinch", yes())
+            .set("type_text", note("keys go through UIKit's hardware-keyboard path; the text reaches the first responder through UIKeyInput (no autocorrect or predictive text: the keyboard's input manager runs in an InputUI process Sable does not have)"))
+            .set("press_key", yes())
+            .set("press_button", note("home and lock move the app to the background (lock again, or launch_app, to return); volume buttons are not supported: there is no system volume service"))
+            .set("rotate", no("the real runtime renders portrait frames only for now"))
+            .set("open_url", no("opening URLs needs LaunchServices and SpringBoard, which Sable does not provide yet"))
+    } else if store::sim_backend_available() {
+        let why = "this runtime has no Sable agent, so apps run headless: build it on a Mac (scripts/build-sim-agent.sh) and re-import the runtime with --agent DYLIB";
+        let mut caps = Json::obj()
+            .set("launch", yes())
+            .set("terminate", yes())
+            .set("logs", yes());
+        for op in [
+            "screenshot",
+            "stream",
+            "tap",
+            "long_press",
+            "swipe",
+            "pinch",
+            "type_text",
+            "press_key",
+            "press_button",
+            "rotate",
+            "open_url",
+        ] {
+            caps = caps.set(op, no(why));
+        }
+        caps
     } else {
         let why = "the real iOS runtime backend runs on Linux arm64 only (it executes simulator code natively)";
         let mut caps = Json::obj();
@@ -108,9 +143,11 @@ pub fn capabilities(kind: &str) -> Json {
             "tap",
             "long_press",
             "swipe",
+            "pinch",
             "type_text",
             "press_key",
             "press_button",
+            "rotate",
             "open_url",
         ] {
             caps = caps.set(op, no(why));
@@ -292,7 +329,7 @@ pub fn linked_libraries(executable: &Path) -> Vec<String> {
 
 fn real_runtime_advice() -> &'static str {
     if crate::store::sim_backend_available() {
-        "This host (Linux arm64) can run Apple's runtime: copy the iOS .simruntime and /usr/lib/system/libsystem_{kernel,platform,pthread}.dylib from a Mac, then `sable runtime import RUNTIME --host-libs DIR --accept-apple-license`, `sable device create ios --runtime ID` and `sable run APP -d ios`. Apps reach their run loop there but do not render yet."
+        "This host (Linux arm64) can run Apple's runtime: copy the iOS .simruntime from a Mac (or an Xcode .xip), then `sable runtime import RUNTIME --accept-apple-license`, `sable device create ios --runtime ID` and `sable run APP -d ios`. Apps reach their run loop there but do not render yet."
     } else {
         "Apple's runtime runs only on Linux arm64 hosts, so on this host only Sable's UIKit subset is available."
     }
@@ -398,14 +435,93 @@ impl Daemon {
         }
     }
 
+    fn device_runtime(&self, record: &Json) -> Option<Json> {
+        runtime::get(
+            &self.paths,
+            record.str("runtime").unwrap_or(PROFILE_RUNTIME),
+        )
+    }
+
+    /// This device's capabilities (its runtime's kind, and whether it has the agent).
+    fn caps_for(&self, record: &Json) -> Json {
+        let kind = self.runtime_kind(record);
+        let agent = kind == "ios-simulator"
+            && self
+                .device_runtime(record)
+                .is_some_and(|r| r.str("agent").is_some());
+        capabilities(&kind, agent)
+    }
+
+    /// This device's screen in points and its render scale.
+    pub fn screen_of(&self, record: &Json) -> Screen {
+        let spec = self.spec_of(record);
+        let scale = record
+            .num("scale")
+            .map(|v| v.clamp(1.0, 3.0))
+            .unwrap_or(spec.scale) as u32;
+        Screen {
+            width: spec.width,
+            height: spec.height,
+            scale,
+        }
+    }
+
+    /// This device's type, if it has one.
+    fn type_of(&self, record: &Json) -> Option<crate::devicetype::DeviceType> {
+        let name = record.str("device_type").map(str::to_string).or_else(|| {
+            self.device_runtime(record)?
+                .str("default_device_type")
+                .map(str::to_string)
+        })?;
+        crate::devicetype::find(&self.paths, &name)
+    }
+
+    /// What this device looks like (screen, corners, cutout), for its frame.
+    pub fn spec_of(&self, record: &Json) -> crate::frame::DeviceSpec {
+        if self.runtime_kind(record) == "profile" {
+            return crate::frame::DeviceSpec::generic(
+                "Sable profile",
+                PROFILE_WIDTH as f64,
+                PROFILE_HEIGHT as f64,
+                40.0,
+            );
+        }
+        match self.type_of(record) {
+            Some(t) => t.spec,
+            None => {
+                // a runtime imported before device types: its recorded screen
+                let rt = self
+                    .device_runtime(record)
+                    .and_then(|r| r.get("screen").cloned())
+                    .unwrap_or_else(Json::obj);
+                let s = rt.num("scale").unwrap_or(3.0).max(1.0);
+                let mut d = crate::frame::DeviceSpec::generic(
+                    "iPhone",
+                    rt.num("width_px").unwrap_or(1206.0) / s,
+                    rt.num("height_px").unwrap_or(2622.0) / s,
+                    62.0,
+                );
+                d.scale = s;
+                d.cutout = crate::frame::Cutout::DynamicIsland;
+                d
+            }
+        }
+    }
+
     fn device_json(&self, d: &Device) -> Json {
         let kind = self.runtime_kind(&d.record);
         let mut j = d.record.clone();
         j = j
             .set("state", if d.booted { "booted" } else { "shutdown" })
             .set("backend", kind.as_str())
-            .set("screen", screen_for(&kind))
-            .set("capabilities", capabilities(&kind));
+            .set("screen", self.screen_of(&d.record).json())
+            .set("device", self.spec_of(&d.record).json())
+            .set(
+                "runtime_name",
+                self.device_runtime(&d.record)
+                    .map(|r| runtime::display_name(&r)),
+            )
+            .set("capabilities", self.caps_for(&d.record));
         if let Some(app) = &d.app {
             let exited = app.exited();
             j = j.set(
@@ -479,10 +595,58 @@ impl Daemon {
         runtime_id: Option<&str>,
         engine: Option<&str>,
     ) -> Result<Json, ApiError> {
-        let runtime_id = runtime_id.unwrap_or(PROFILE_RUNTIME);
-        let rt = runtime::get(&self.paths, runtime_id).ok_or_else(|| {
-            ApiError::not_found(format!("no runtime {runtime_id} (sable runtime ls)"))
+        self.create_device_typed(name, runtime_id, engine, None)
+    }
+
+    /// Create a device on a runtime (id, "iOS 27.2" or "27.2") with a device
+    /// type ("iPhone 17 Pro"; default: the runtime's).
+    pub fn create_device_typed(
+        &self,
+        name: Option<&str>,
+        runtime_sel: Option<&str>,
+        engine: Option<&str>,
+        device_type: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        let sel = runtime_sel.unwrap_or(PROFILE_RUNTIME);
+        let rt = runtime::resolve(&self.paths, sel).ok_or_else(|| {
+            let names: Vec<String> = runtime::list(&self.paths)
+                .iter()
+                .map(runtime::display_name)
+                .collect();
+            ApiError::not_found(format!("no runtime {sel:?}"))
+                .hint(format!("runtimes: {}", names.join(", ")))
         })?;
+        let runtime_id = rt.str("id").unwrap_or(PROFILE_RUNTIME).to_string();
+        let runtime_id = runtime_id.as_str();
+        let type_name = if rt.str("kind") == Some("profile") {
+            if device_type.is_some() {
+                return Err(ApiError::invalid(
+                    "the sable-profile runtime has one fixed 390x844 screen; device types need an imported iOS runtime",
+                ));
+            }
+            None
+        } else {
+            let want = device_type
+                .or(rt.str("default_device_type"))
+                .unwrap_or("iPhone 18 Pro");
+            let t = crate::devicetype::find(&self.paths, want).ok_or_else(|| {
+                ApiError::not_found(format!("no device type {want:?}")).hint("`sable devicetype ls` lists them; import more with `sable devicetype import DIR`")
+            })?;
+            let version = rt.str("version").unwrap_or("");
+            if !crate::devicetype::supports(&t, version) {
+                let ok: Vec<String> = crate::devicetype::list(&self.paths)
+                    .into_iter()
+                    .filter(|x| crate::devicetype::supports(x, version))
+                    .map(|x| x.name)
+                    .take(12)
+                    .collect();
+                return Err(
+                    ApiError::invalid(format!("{} does not run iOS {version}", t.name))
+                        .hint(format!("device types for iOS {version}: {}", ok.join(", "))),
+                );
+            }
+            Some(t.name)
+        };
         let engine = engine.unwrap_or(store::default_engine());
         if !store::ENGINES.contains(&engine) {
             return Err(ApiError::invalid("engine must be interp, jit or native"));
@@ -529,6 +693,7 @@ impl Daemon {
             .set("id", id.as_str())
             .set("name", name.as_str())
             .set("runtime", runtime_id)
+            .set("device_type", type_name)
             .set("engine", engine)
             .set("created_at", store::now_unix());
         store::write_json(&dir.join("device.json"), &record).map_err(ApiError::internal)?;
@@ -541,6 +706,27 @@ impl Daemon {
         let j = self.device_json(&d);
         devices.insert(id, d);
         Ok(j)
+    }
+
+    /// Render scale for a real-runtime device: 3 (the device's own, default)
+    /// or 1 (points: about 6x less CPU per frame).
+    pub fn set_device_scale(&self, id: &str, scale: f64) -> Result<Json, ApiError> {
+        if !(scale == 1.0 || scale == 2.0 || scale == 3.0) {
+            return Err(ApiError::invalid("scale must be 1, 2 or 3"));
+        }
+        let mut devices = self.devices.lock().unwrap();
+        let d = devices
+            .get_mut(id)
+            .ok_or_else(|| ApiError::not_found(format!("no device {id}")))?;
+        if self.runtime_kind(&d.record) == "profile" && scale != 1.0 {
+            return Err(ApiError::invalid(
+                "the sable-profile screen is fixed at scale 1",
+            ));
+        }
+        d.record = d.record.clone().set("scale", scale);
+        store::write_json(&self.paths.device(id).join("device.json"), &d.record)
+            .map_err(ApiError::internal)?;
+        Ok(self.device_json(d))
     }
 
     pub fn boot(&self, id: &str) -> Result<Json, ApiError> {
@@ -725,7 +911,7 @@ impl Daemon {
         Ok(Json::obj().set("uninstalled", app.bundle_id))
     }
 
-    fn running(&self, id: &str) -> Option<Arc<Instance>> {
+    pub fn running(&self, id: &str) -> Option<Arc<Instance>> {
         let devices = self.devices.lock().unwrap();
         devices.get(id)?.app.clone()
     }
@@ -737,7 +923,7 @@ impl Daemon {
 
     pub fn launch(&self, id: &str, bundle: &str) -> Result<Json, ApiError> {
         let (kind, record) = self.device_kind(id)?;
-        require(&capabilities(&kind), "launch")?;
+        require(&self.caps_for(&record), "launch")?;
         let app = self.find_installed(id, bundle)?;
         if kind == "profile"
             && let Some((problem, hint)) = profile_diagnosis(&app)
@@ -830,6 +1016,41 @@ impl Daemon {
                 .ok_or_else(|| ApiError::not_found("runtime gone"))?;
             runtime::check(&rt).map_err(|e| ApiError::new(409, "runtime_not_ready", e))?;
             let rdir = self.paths.runtimes().join(rid);
+            let screen = self.screen_of(&record);
+            let agent_path = rt.str("agent").map(PathBuf::from);
+            let dtype = self.type_of(&record);
+            let device_type = dtype
+                .as_ref()
+                .map(|t| t.dir.clone())
+                .or_else(|| rt.str("device_type").map(PathBuf::from));
+            let type_env: Vec<(String, String)> = dtype
+                .as_ref()
+                .map(|t| {
+                    crate::devicetype::agent_env(t)
+                        .into_iter()
+                        .flat_map(|(k, v)| {
+                            [(format!("SIMCTL_CHILD_{k}"), v.clone()), (k.to_string(), v)]
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ring_path = if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
+                PathBuf::from(format!(
+                    "/dev/shm/sable-{id}-{seq}-{}.ring",
+                    std::process::id()
+                ))
+            } else {
+                run_dir.join("frames.ring")
+            };
+            let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
+                agent: a,
+                device_type: device_type.as_deref(),
+                run_dir: &run_dir,
+                ring_path: ring_path.clone(),
+                width_px: screen.width_px(),
+                height_px: screen.height_px(),
+                scale: screen.scale,
+            });
             Instance::launch_sim(
                 &app.bundle_id,
                 instance::SimLaunch {
@@ -840,7 +1061,8 @@ impl Daemon {
                     home: &dir.join("data"),
                     executable: &app.executable,
                     log: &log,
-                    env: Vec::new(),
+                    env: type_env,
+                    agent,
                 },
             )
             .map_err(ApiError::internal)?
@@ -851,8 +1073,11 @@ impl Daemon {
                 d.app = Some(Arc::clone(&inst));
             }
         }
-        let frames = if inst.has_frames() || kind == "profile" {
+        let frames = if kind == "profile" {
             inst.wait_frames(1, LAUNCH_TIMEOUT)
+        } else if inst.has_frames() {
+            // The real runtime: the first launch also indexes the shared cache.
+            inst.wait_frames(1, Duration::from_secs(180))
         } else {
             std::thread::sleep(Duration::from_millis(500));
             0
@@ -884,8 +1109,13 @@ impl Daemon {
                 "the app is running but has not presented a frame within 30 s",
             );
         }
-        if kind != "profile" {
+        if kind != "profile" && !inst.has_frames() {
             out = out.set("note", RENDER_GAP);
+        } else if kind != "profile" && frames == 0 {
+            out = out.set(
+                "warning",
+                "the app is running but has not presented a frame within 180 s: read `sable logs`",
+            );
         }
         Ok(out)
     }
@@ -915,8 +1145,8 @@ impl Daemon {
 
     /// The running app that accepts input / renders, after capability checks.
     fn live(&self, id: &str, op: &str) -> Result<Arc<Instance>, ApiError> {
-        let (kind, _) = self.device_kind(id)?;
-        require(&capabilities(&kind), op)?;
+        let (_, record) = self.device_kind(id)?;
+        require(&self.caps_for(&record), op)?;
         let app = self.running(id).ok_or_else(|| {
             ApiError::new(
                 409,
@@ -949,35 +1179,54 @@ impl Daemon {
             .map_err(|e| ApiError::new(409, "no_frame", e))
     }
 
-    fn check_point(x: f64, y: f64) -> Result<(), ApiError> {
+    fn check_point(&self, id: &str, x: f64, y: f64) -> Result<(), ApiError> {
+        let (_, record) = self.device_kind(id)?;
+        let sc = self.screen_of(&record);
         if !(x.is_finite()
             && y.is_finite()
             && x >= 0.0
             && y >= 0.0
-            && x < PROFILE_WIDTH as f64
-            && y < PROFILE_HEIGHT as f64)
+            && x < sc.width
+            && y < sc.height)
         {
             return Err(ApiError::invalid(format!(
-                "point ({x}, {y}) is off screen: x in [0, {PROFILE_WIDTH}), y in [0, {PROFILE_HEIGHT}) points"
+                "point ({x}, {y}) is off screen: x in [0, {}), y in [0, {}) points",
+                sc.width, sc.height
             )));
         }
         Ok(())
+    }
+
+    fn round3(v: f64) -> Json {
+        Json::Num((v * 1000.0).round() / 1000.0)
     }
 
     fn touch(phase: &str, x: f64, y: f64) -> String {
         // Three decimals keep the line within the engine's strict 256-byte limit.
         format!(
             "{{\"type\":\"touch\",\"phase\":\"{phase}\",\"x\":{},\"y\":{}}}",
-            Json::Num((x * 1000.0).round() / 1000.0),
-            Json::Num((y * 1000.0).round() / 1000.0)
+            Self::round3(x),
+            Self::round3(y)
         )
     }
 
-    /// Deliver a touch sequence and wait for the frames it causes.
+    fn touches(phase: &str, points: &[(f64, f64)]) -> String {
+        let pts: Vec<String> = points
+            .iter()
+            .map(|(x, y)| format!("[{},{}]", Self::round3(*x), Self::round3(*y)))
+            .collect();
+        format!(
+            "{{\"type\":\"touch\",\"phase\":\"{phase}\",\"touches\":[{}]}}",
+            pts.join(",")
+        )
+    }
+
+    /// Deliver input lines (each followed by its pause) and wait for the frames
+    /// they cause. The profile presents once per event; the real runtime
+    /// presents when pixels change, so there the call waits until the screen
+    /// has been still for 0.4 s (at most 5 s).
     fn input(&self, app: &Instance, lines: Vec<(String, Duration)>) -> Result<Json, ApiError> {
         let before = app.frames();
-        // The profile's run loop presents once after every event it consumes.
-        let expected = before + lines.len() as u64;
         for (line, pause) in &lines {
             app.send_events(std::slice::from_ref(line))
                 .map_err(|e| ApiError::new(409, "no_app", e))?;
@@ -985,7 +1234,24 @@ impl Daemon {
                 std::thread::sleep(*pause);
             }
         }
-        let after = app.wait_frames(expected, INPUT_TIMEOUT);
+        let (after, settled) = if app.backend == "profile" {
+            let expected = before + lines.len() as u64;
+            let after = app.wait_frames(expected, INPUT_TIMEOUT);
+            (after, after >= expected)
+        } else {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut seen = app.frames();
+            loop {
+                let n = app.wait_frames(seen + 1, Duration::from_millis(400));
+                if n == seen || app.exited().is_some() {
+                    break (n, true);
+                }
+                seen = n;
+                if std::time::Instant::now() > deadline {
+                    break (n, false);
+                }
+            }
+        };
         if let Some(status) = app.exited() {
             return Err(ApiError::app_failed(format!(
                 "the app exited while handling input ({status}). Last log lines:\n{}",
@@ -996,16 +1262,22 @@ impl Daemon {
             .set("events", lines.len())
             .set("frame", after)
             .set("frames_presented", after - before)
-            .set("settled", after >= expected))
+            .set("settled", settled))
     }
 
     pub fn tap(&self, id: &str, x: f64, y: f64) -> Result<Json, ApiError> {
         let app = self.live(id, "tap")?;
-        Self::check_point(x, y)?;
+        self.check_point(id, x, y)?;
+        // A finger stays down briefly, as a real tap does (UIKit highlights on touch-down).
+        let hold = if app.backend == "profile" {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(60)
+        };
         self.input(
             &app,
             vec![
-                (Self::touch("began", x, y), Duration::ZERO),
+                (Self::touch("began", x, y), hold),
                 (Self::touch("ended", x, y), Duration::ZERO),
             ],
         )
@@ -1013,7 +1285,7 @@ impl Daemon {
 
     pub fn long_press(&self, id: &str, x: f64, y: f64, ms: u64) -> Result<Json, ApiError> {
         let app = self.live(id, "long_press")?;
-        Self::check_point(x, y)?;
+        self.check_point(id, x, y)?;
         if ms > 10_000 {
             return Err(ApiError::invalid("duration_ms must be at most 10000"));
         }
@@ -1026,10 +1298,273 @@ impl Daemon {
         )
     }
 
+    /// One finger from (x1, y1) to (x2, y2) over `ms`, moves at 60 Hz, then a
+    /// short hold before lifting (see SWIPE_NOTE).
+    pub fn swipe(
+        &self,
+        id: &str,
+        from: (f64, f64),
+        to: (f64, f64),
+        ms: u64,
+    ) -> Result<Json, ApiError> {
+        let app = self.live(id, "swipe")?;
+        self.check_point(id, from.0, from.1)?;
+        self.check_point(id, to.0, to.1)?;
+        if !(50..=10_000).contains(&ms) {
+            return Err(ApiError::invalid("duration_ms must be 50..10000"));
+        }
+        let steps = ((ms as f64) / 1000.0 * 60.0).ceil().max(2.0) as u64;
+        let step = Duration::from_millis(ms / steps);
+        let mut lines = vec![(Self::touch("began", from.0, from.1), step)];
+        for i in 1..=steps {
+            // ease out: the finger slows to a stop
+            let u = i as f64 / steps as f64;
+            let t = 1.0 - (1.0 - u).powi(3);
+            lines.push((
+                Self::touch(
+                    "moved",
+                    from.0 + (to.0 - from.0) * t,
+                    from.1 + (to.1 - from.1) * t,
+                ),
+                step,
+            ));
+        }
+        // ...and rests before lifting, with the sub-point jitter of a resting
+        // finger, so the velocity UIKit samples is near zero (no fling).
+        for k in 0..10 {
+            let j = if k % 2 == 0 { 0.05 } else { -0.05 };
+            lines.push((
+                Self::touch("moved", to.0, (to.1 + j).max(0.0)),
+                Duration::from_millis(16),
+            ));
+        }
+        lines.push((Self::touch("ended", to.0, to.1), Duration::ZERO));
+        self.input(&app, lines)
+    }
+
+    /// Two fingers on a horizontal line through (x, y), from 100 points apart
+    /// to 100 * scale points apart, over `ms`.
+    pub fn pinch(&self, id: &str, x: f64, y: f64, scale: f64, ms: u64) -> Result<Json, ApiError> {
+        let app = self.live(id, "pinch")?;
+        self.check_point(id, x, y)?;
+        if !(scale.is_finite() && (0.1..=10.0).contains(&scale)) {
+            return Err(ApiError::invalid("scale must be 0.1..10"));
+        }
+        if !(50..=10_000).contains(&ms) {
+            return Err(ApiError::invalid("duration_ms must be 50..10000"));
+        }
+        let (_, record) = self.device_kind(id)?;
+        let w = self.screen_of(&record).width;
+        let at = |d: f64| -> [(f64, f64); 2] {
+            [((x - d / 2.0).max(0.0), y), ((x + d / 2.0).min(w - 0.5), y)]
+        };
+        let (d0, d1) = (100.0, 100.0 * scale);
+        let steps = ((ms as f64) / 1000.0 * 60.0).ceil().max(2.0) as u64;
+        let step = Duration::from_millis(ms / steps);
+        let mut lines = vec![(Self::touches("began", &at(d0)), step)];
+        for i in 1..=steps {
+            let d = d0 + (d1 - d0) * i as f64 / steps as f64;
+            let pause = if i == steps {
+                Duration::from_millis(100)
+            } else {
+                step
+            };
+            lines.push((Self::touches("moved", &at(d)), pause));
+        }
+        lines.push((Self::touches("ended", &at(d1)), Duration::ZERO));
+        self.input(&app, lines)
+    }
+
+    fn key_line(usage: u32, down: bool) -> String {
+        format!("{{\"type\":\"key\",\"usage\":{usage},\"down\":{down}}}")
+    }
+
+    fn key_press(usage: u32, shift: bool) -> Vec<(String, Duration)> {
+        let gap = Duration::from_millis(12);
+        let mut v = Vec::new();
+        if shift {
+            v.push((Self::key_line(0xE1, true), gap));
+        }
+        v.push((Self::key_line(usage, true), gap));
+        v.push((Self::key_line(usage, false), gap));
+        if shift {
+            v.push((Self::key_line(0xE1, false), gap));
+        }
+        v
+    }
+
+    /// Type ASCII text as US-keyboard key presses.
+    pub fn type_text(&self, id: &str, text: &str) -> Result<Json, ApiError> {
+        let app = self.live(id, "type_text")?;
+        if text.is_empty() || text.len() > 2000 {
+            return Err(ApiError::invalid("text must be 1..2000 characters"));
+        }
+        let mut lines = Vec::new();
+        let mut bad = Vec::new();
+        for c in text.chars() {
+            match crate::keys::usage_for_char(c) {
+                Some((usage, shift)) => lines.extend(Self::key_press(usage, shift)),
+                None => bad.push(c),
+            }
+        }
+        if !bad.is_empty() {
+            return Err(ApiError::invalid(format!(
+                "type_text types ASCII on a US keyboard layout; cannot type {bad:?}"
+            ))
+            .hint(
+                "send those characters another way, or type only printable ASCII, tab and newline",
+            ));
+        }
+        self.input(&app, lines)
+            .map(|j| j.set("characters", text.chars().count()))
+    }
+
+    /// Press a named key (return, delete, escape, tab, space, arrows) or a single character.
+    pub fn press_key(&self, id: &str, key: &str) -> Result<Json, ApiError> {
+        let app = self.live(id, "press_key")?;
+        let (usage, shift) = crate::keys::usage_for_name(key).ok_or_else(|| {
+            ApiError::invalid(format!("unknown key {key:?}")).hint(format!(
+                "keys: {} or one ASCII character",
+                crate::keys::NAMES.join(", ")
+            ))
+        })?;
+        self.input(&app, Self::key_press(usage, shift))
+    }
+
+    pub fn press_button(&self, id: &str, button: &str) -> Result<Json, ApiError> {
+        let app = self.live(id, "press_button")?;
+        match button {
+            "home" | "lock" => {}
+            "volume_up" | "volume_down" => {
+                return Err(ApiError::not_supported(
+                    "press_button: volume buttons are not supported: there is no system volume service under Sable",
+                ));
+            }
+            _ => {
+                return Err(ApiError::invalid(format!("unknown button {button:?}"))
+                    .hint("buttons: home, lock"));
+            }
+        }
+        let line = |down: bool| {
+            (
+                format!("{{\"type\":\"button\",\"button\":\"{button}\",\"down\":{down}}}"),
+                Duration::from_millis(80),
+            )
+        };
+        self.input(&app, vec![line(true), line(false)])
+    }
+
+    pub fn rotate(&self, id: &str, orientation: &str) -> Result<Json, ApiError> {
+        let app = self.live(id, "rotate")?;
+        if !matches!(
+            orientation,
+            "portrait" | "portrait_upside_down" | "landscape_left" | "landscape_right"
+        ) {
+            return Err(ApiError::invalid(
+                "orientation must be portrait, portrait_upside_down, landscape_left or landscape_right",
+            ));
+        }
+        let line = format!("{{\"type\":\"orientation\",\"orientation\":\"{orientation}\"}}");
+        self.input(&app, vec![(line, Duration::ZERO)])
+    }
+
+    /// A phone of this device type and runtime, if one exists (booted first).
+    pub fn find_device(
+        &self,
+        device_type: Option<&str>,
+        runtime_sel: Option<&str>,
+    ) -> Option<String> {
+        let rt = runtime_sel
+            .and_then(|r| runtime::resolve(&self.paths, r))
+            .and_then(|r| r.str("id").map(str::to_string));
+        if runtime_sel.is_some() && rt.is_none() {
+            return None;
+        }
+        let devices = self.devices.lock().unwrap();
+        let mut matches: Vec<(&String, &Device)> = devices
+            .iter()
+            .filter(|(_, d)| {
+                rt.as_deref()
+                    .is_none_or(|r| d.record.str("runtime") == Some(r))
+            })
+            .filter(|(_, d)| {
+                device_type.is_none_or(|t| {
+                    let have = d.record.str("device_type").map(str::to_string).or_else(|| {
+                        self.device_runtime(&d.record)
+                            .and_then(|r| r.str("default_device_type").map(str::to_string))
+                    });
+                    have.is_some_and(|h| h.eq_ignore_ascii_case(t))
+                })
+            })
+            .collect();
+        matches.sort_by_key(|(_, d)| !d.booted);
+        matches.first().map(|(id, _)| (*id).clone())
+    }
+
+    /// The device-frame spec for a device.
+    pub fn spec_for(&self, id: &str) -> Result<crate::frame::DeviceSpec, ApiError> {
+        let (_, record) = self.device_kind(id)?;
+        Ok(self.spec_of(&record))
+    }
+
+    /// One raw touch event (the viewer's mouse): {"phase", "x", "y"} or
+    /// {"phase", "touches": [[x, y], ...]}. Moves and several fingers need
+    /// the swipe/pinch capability.
+    pub fn raw_touch(&self, id: &str, b: &Json) -> Result<Json, ApiError> {
+        let phase = b.str("phase").unwrap_or("");
+        if !matches!(phase, "began" | "moved" | "ended" | "cancelled") {
+            return Err(ApiError::invalid(
+                "phase must be began, moved, ended or cancelled",
+            ));
+        }
+        let points: Vec<(f64, f64)> = match (b.get("touches"), b.num("x"), b.num("y")) {
+            (Some(t), _, _) => t
+                .as_array()
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        p.as_array().first()?.as_f64()?,
+                        p.as_array().get(1)?.as_f64()?,
+                    ))
+                })
+                .collect(),
+            (None, Some(x), Some(y)) => vec![(x, y)],
+            _ => return Err(ApiError::invalid("send x and y, or touches: [[x, y], ...]")),
+        };
+        if points.is_empty() || points.len() > 5 {
+            return Err(ApiError::invalid("1 to 5 touches"));
+        }
+        let op = if points.len() > 1 {
+            "pinch"
+        } else if phase == "moved" {
+            "swipe"
+        } else {
+            "tap"
+        };
+        let app = self.live(id, op)?;
+        for &(x, y) in &points {
+            self.check_point(id, x, y)?;
+        }
+        let line = if points.len() == 1 {
+            Self::touch(phase, points[0].0, points[0].1)
+        } else {
+            Self::touches(phase, &points)
+        };
+        app.send_events(&[line])
+            .map_err(|e| ApiError::new(409, "no_app", e))?;
+        Ok(Json::obj().set("sent", phase))
+    }
+
+    /// Fail with not_supported when this device's runtime cannot do `op`.
+    pub fn require_op(&self, id: &str, op: &str) -> Result<(), ApiError> {
+        let (_, record) = self.device_kind(id)?;
+        require(&self.caps_for(&record), op)
+    }
+
     /// Operations the API defines but this device's runtime cannot do yet.
     pub fn unsupported(&self, id: &str, op: &str) -> Result<Json, ApiError> {
-        let (kind, _) = self.device_kind(id)?;
-        require(&capabilities(&kind), op)?;
+        let (_, record) = self.device_kind(id)?;
+        require(&self.caps_for(&record), op)?;
         Err(ApiError::internal(format!(
             "{op} is marked supported but has no implementation"
         )))
@@ -1069,23 +1604,39 @@ impl Daemon {
         device: Option<&str>,
         engine: Option<&str>,
     ) -> Result<Json, ApiError> {
+        self.run_on(path, device, engine, None, None)
+    }
+
+    /// `sable run` with a device type and runtime: reuse a matching phone or make one.
+    pub fn run_on(
+        &self,
+        path: &Path,
+        device: Option<&str>,
+        engine: Option<&str>,
+        device_type: Option<&str>,
+        runtime_sel: Option<&str>,
+    ) -> Result<Json, ApiError> {
+        let typed = device_type.is_some() || runtime_sel.is_some();
+        let make = |name: Option<&str>| -> Result<String, ApiError> {
+            Ok(self
+                .create_device_typed(name, runtime_sel, engine, device_type)?
+                .str("id")
+                .unwrap_or("")
+                .to_string())
+        };
         let id = match device {
             Some(sel) => match self.resolve(Some(sel)) {
                 Ok(id) => id,
-                Err(e) if e.code == "not_found" => self
-                    .create_device(Some(sel), None, engine)?
-                    .str("id")
-                    .unwrap_or("")
-                    .to_string(),
+                Err(e) if e.code == "not_found" => make(Some(sel))?,
                 Err(e) => return Err(e),
+            },
+            None if typed => match self.find_device(device_type, runtime_sel) {
+                Some(id) => id,
+                None => make(None)?,
             },
             None => match self.resolve(None) {
                 Ok(id) => id,
-                Err(e) if e.code == "not_found" => self
-                    .create_device(None, None, engine)?
-                    .str("id")
-                    .unwrap_or("")
-                    .to_string(),
+                Err(e) if e.code == "not_found" => make(None)?,
                 Err(e) => return Err(e),
             },
         };
@@ -1130,8 +1681,12 @@ impl Daemon {
             .set(
                 "backends",
                 Json::obj()
-                    .set("profile", capabilities("profile"))
-                    .set("ios-simulator", capabilities("ios-simulator")),
+                    .set("profile", capabilities("profile", false))
+                    .set("ios-simulator", capabilities("ios-simulator", true))
+                    .set(
+                        "ios-simulator-without-agent",
+                        capabilities("ios-simulator", false),
+                    ),
             )
     }
 }
@@ -1155,6 +1710,163 @@ pub fn encode(
                 .hint("png is exact; jpeg is smaller; raw is BGRA8 bytes, 4 per pixel, row by row"),
         ),
     }
+}
+
+/// How an image of the screen should look: inside the device frame or bare,
+/// with touch circles or not, at `k` pixels per point.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Look {
+    pub frame: bool,
+    pub touches: bool,
+    pub k: f64,
+    /// Background behind a framed JPEG (which has no transparency), RGB.
+    pub bg: [u8; 3],
+}
+
+impl Look {
+    /// From `frame=1&touches=1&scale=K` (query) or `{"frame":true,...}` (body).
+    pub fn parse(req: Option<&Request>, body: Option<&Json>) -> Result<Look, ApiError> {
+        let flag = |k: &str| {
+            body.and_then(|b| b.bool(k)).unwrap_or(false)
+                || req.is_some_and(|r| matches!(r.q(k), Some("1" | "true")))
+        };
+        let k = body
+            .and_then(|b| b.num("scale"))
+            .or_else(|| req.and_then(|r| r.q("scale")).and_then(|v| v.parse().ok()))
+            .unwrap_or(1.0);
+        if !(0.25..=3.0).contains(&k) {
+            return Err(ApiError::invalid(
+                "scale (image pixels per point) must be 0.25..3",
+            ));
+        }
+        let bg = body
+            .and_then(|b| b.str("bg"))
+            .or_else(|| req.and_then(|r| r.q("bg")))
+            .and_then(|h| {
+                let h = h.trim_start_matches('#');
+                (h.len() == 6)
+                    .then(|| u32::from_str_radix(h, 16).ok())
+                    .flatten()
+            })
+            .map(|v| [(v >> 16) as u8, (v >> 8) as u8, v as u8])
+            .unwrap_or([0x16, 0x16, 0x1a]);
+        Ok(Look {
+            frame: flag("frame"),
+            touches: flag("touches"),
+            k,
+            bg,
+        })
+    }
+    fn plain(&self) -> bool {
+        !self.frame && !self.touches && self.k == 1.0
+    }
+}
+
+/// A rendered image and where the screen sits in it (pixels).
+pub struct Picture {
+    pub bgra: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+    pub screen: (f64, f64, f64, f64),
+}
+
+/// Render the screen as `look` asks: framed or bare, touches or not.
+pub fn render(
+    spec: &crate::frame::DeviceSpec,
+    frame: &Frame,
+    look: Look,
+    touches: &[crate::frame::Touch],
+) -> Picture {
+    let touches = if look.touches { touches } else { &[] };
+    if look.frame {
+        let (bgra, w, h, l) = crate::frame::compose(
+            spec,
+            &frame.bgra,
+            frame.width,
+            frame.height,
+            touches,
+            look.k,
+        );
+        return Picture {
+            bgra,
+            w,
+            h,
+            screen: (
+                l.screen_x * look.k,
+                l.screen_y * look.k,
+                spec.width * look.k,
+                spec.height * look.k,
+            ),
+        };
+    }
+    let (pw, ph) = (
+        frame.width as f64 / frame.scale as f64,
+        frame.height as f64 / frame.scale as f64,
+    );
+    let mut c = crate::frame::Canvas::new(pw, ph, look.k);
+    c.image(
+        &frame.bgra,
+        frame.width,
+        frame.height,
+        crate::frame::RRect(0.0, 0.0, pw, ph, 0.0),
+    );
+    crate::frame::draw_touches(&mut c, touches, 0.0, 0.0);
+    Picture {
+        w: c.w,
+        h: c.h,
+        bgra: c.px,
+        screen: (0.0, 0.0, pw * look.k, ph * look.k),
+    }
+}
+
+/// Encode a screenshot: the plain case keeps the exact points image.
+pub fn encode_look(
+    spec: &crate::frame::DeviceSpec,
+    frame: &Frame,
+    look: Look,
+    touches: &[crate::frame::Touch],
+    format: &str,
+    quality: u8,
+) -> Result<(Vec<u8>, &'static str, Picture), ApiError> {
+    if look.plain() {
+        let (bytes, mime) = encode(frame, format, quality)?;
+        let (w, h) = (frame.width / frame.scale, frame.height / frame.scale);
+        return Ok((
+            bytes,
+            mime,
+            Picture {
+                bgra: Vec::new(),
+                w,
+                h,
+                screen: (0.0, 0.0, w as f64, h as f64),
+            },
+        ));
+    }
+    let p = render(spec, frame, look, touches);
+    let (bytes, mime) = match format {
+        "png" => (codec::png_from_bgra(&p.bgra, p.w, p.h), "image/png"),
+        "jpeg" | "jpg" => {
+            // JPEG has no alpha: flatten the (premultiplied) image onto bg
+            let mut flat = p.bgra.clone();
+            for px in flat.as_chunks_mut::<4>().0 {
+                let a = 255 - px[3] as u32;
+                for (c, bgc) in [(0usize, look.bg[2]), (1, look.bg[1]), (2, look.bg[0])] {
+                    px[c] = (px[c] as u32 + bgc as u32 * a / 255).min(255) as u8;
+                }
+                px[3] = 255;
+            }
+            (
+                codec::jpeg_from_bgra(&flat, p.w, p.h, quality),
+                "image/jpeg",
+            )
+        }
+        _ => {
+            return Err(ApiError::invalid(
+                "framed or touch screenshots are png or jpeg",
+            ));
+        }
+    };
+    Ok((bytes, mime, p))
 }
 
 pub fn frame_meta(frame: &Frame) -> Json {
@@ -1452,11 +2164,19 @@ fn with_screenshot(
     if want {
         let frame = d.screenshot(id)?;
         let format = body.str("format").or(req.q("format")).unwrap_or("png");
-        let (bytes, mime) = encode(&frame, format, 80)?;
+        let look = Look::parse(Some(req), Some(body))?;
+        let spec = d.spec_for(id)?;
+        let touches = d
+            .running(id)
+            .map(|a| a.recent_touches())
+            .unwrap_or_default();
+        let (bytes, mime, p) = encode_look(&spec, &frame, look, &touches, format, 80)?;
         out = out.set(
             "screenshot",
             frame_meta(&frame)
                 .set("mime", mime)
+                .set("image_width", p.w)
+                .set("image_height", p.h)
                 .set("data", codec::base64(&bytes)),
         );
     }
@@ -1502,6 +2222,35 @@ fn route(
             }
         }
         ("GET", ["v1", "runtimes"]) => ok(Json::Arr(runtime::list(&d.paths))),
+        ("GET", ["dashboard"]) => Ok(Some(Reply::Bytes(
+            "text/html; charset=utf-8",
+            DASHBOARD.as_bytes().to_vec(),
+            vec![],
+        ))),
+        ("GET", ["v1", "devicetypes"]) => ok(Json::Arr(
+            crate::devicetype::list(&d.paths)
+                .iter()
+                .map(crate::devicetype::json)
+                .collect(),
+        )),
+        ("POST", ["v1", "devicetypes", "import"]) => {
+            local_paths(req)?;
+            let b = body_json(req)?;
+            let path = b
+                .str("path")
+                .ok_or_else(|| ApiError::invalid("path is required"))?;
+            let names = crate::devicetype::import(&d.paths, Path::new(path))?;
+            ok(Json::obj().set("imported", names))
+        }
+        ("GET", ["v1", "devicetypes", name, "frame.svg"]) => {
+            let t = crate::devicetype::find(&d.paths, name)
+                .ok_or_else(|| ApiError::not_found(format!("no device type {name:?}")))?;
+            Ok(Some(Reply::Bytes(
+                "image/svg+xml",
+                crate::frame::svg(&t.spec, None).into_bytes(),
+                vec![],
+            )))
+        }
         ("POST", ["v1", "runtimes", "import"]) => {
             local_paths(req)?;
             let b = body_json(req)?;
@@ -1514,6 +2263,8 @@ fn route(
                 host_libs: b.str("host_libs").map(PathBuf::from),
                 accept_license: b.bool("accept_apple_license").unwrap_or(false),
                 with_apps: b.bool("with_apps").unwrap_or(false),
+                agent: b.str("agent").map(PathBuf::from),
+                device_type: b.str("device_type").map(PathBuf::from),
             };
             ok(runtime::import(&d.paths, &o)?)
         }
@@ -1521,7 +2272,16 @@ fn route(
         ("GET", ["v1", "devices"]) => ok(d.list_devices()),
         ("POST", ["v1", "devices"]) => {
             let b = body_json(req)?;
-            let dev = d.create_device(b.str("name"), b.str("runtime"), b.str("engine"))?;
+            let dev = d.create_device_typed(
+                b.str("name"),
+                b.str("runtime"),
+                b.str("engine"),
+                b.str("type").or(b.str("device_type")),
+            )?;
+            let dev = match b.num("scale") {
+                Some(sc) => d.set_device_scale(dev.str("id").unwrap_or(""), sc)?,
+                None => dev,
+            };
             Ok(Some(Reply::Json(201, dev)))
         }
         ("POST", ["v1", "run"]) => {
@@ -1530,7 +2290,13 @@ fn route(
             let path = b
                 .str("path")
                 .ok_or_else(|| ApiError::invalid("path is required"))?;
-            ok(d.run(Path::new(path), b.str("device"), b.str("engine"))?)
+            ok(d.run_on(
+                Path::new(path),
+                b.str("device"),
+                b.str("engine"),
+                b.str("type"),
+                b.str("runtime"),
+            )?)
         }
         (_, ["v1", "devices", sel, rest @ ..]) => {
             let id = d.resolve(Some(sel))?;
@@ -1571,37 +2337,114 @@ fn route(
                     let out = d.long_press(id, need_num(&b, "x")?, need_num(&b, "y")?, ms)?;
                     ok(with_screenshot(d, id, req, &b, out)?)
                 }
-                ("POST", [op @ ("swipe" | "type" | "key" | "button" | "open_url")]) => {
-                    let op = match *op {
+                ("POST", [op @ ("swipe" | "pinch" | "type" | "key" | "button" | "rotate")]) => {
+                    // the capability first: an unsupported action is 501 whatever the body
+                    let cap = match *op {
                         "type" => "type_text",
                         "key" => "press_key",
                         "button" => "press_button",
                         o => o,
                     };
-                    ok(d.unsupported(id, op)?)
+                    d.require_op(id, cap)?;
+                    let b = body_json(req)?;
+                    let ms = |dflt: f64| b.num("duration_ms").unwrap_or(dflt).max(0.0) as u64;
+                    let s = |k: &str| {
+                        b.str(k)
+                            .ok_or_else(|| ApiError::invalid(format!("{k} is required")))
+                    };
+                    let out = match *op {
+                        "swipe" => d.swipe(
+                            id,
+                            (need_num(&b, "start_x")?, need_num(&b, "start_y")?),
+                            (need_num(&b, "end_x")?, need_num(&b, "end_y")?),
+                            ms(300.0),
+                        )?,
+                        "pinch" => d.pinch(
+                            id,
+                            need_num(&b, "x")?,
+                            need_num(&b, "y")?,
+                            need_num(&b, "scale")?,
+                            ms(500.0),
+                        )?,
+                        "type" => d.type_text(id, s("text")?)?,
+                        "key" => d.press_key(id, s("key")?)?,
+                        "button" => d.press_button(id, s("button")?)?,
+                        _ => d.rotate(id, s("orientation")?)?,
+                    };
+                    ok(with_screenshot(d, id, req, &b, out)?)
                 }
+                ("POST", ["open_url"]) => ok(d.unsupported(id, "open_url")?),
                 ("GET", ["screenshot"]) => {
                     let frame = d.screenshot(id)?;
+                    let look = Look::parse(Some(req), None)?;
+                    let spec = d.spec_for(id)?;
+                    let touches = d
+                        .running(id)
+                        .map(|a| a.recent_touches())
+                        .unwrap_or_default();
                     let format = req.q("format").unwrap_or("png");
                     if format == "json" {
-                        let (bytes, mime) = encode(&frame, "png", 80)?;
+                        let (bytes, mime, p) =
+                            encode_look(&spec, &frame, look, &touches, "png", 80)?;
                         return ok(frame_meta(&frame)
                             .set("mime", mime)
+                            .set("image_width", p.w)
+                            .set("image_height", p.h)
                             .set("data", codec::base64(&bytes)));
                     }
                     let quality = req.q("quality").and_then(|q| q.parse().ok()).unwrap_or(80);
-                    let (bytes, mime) = encode(&frame, format, quality)?;
+                    let (bytes, mime, p) =
+                        encode_look(&spec, &frame, look, &touches, format, quality)?;
                     let headers = vec![
                         ("X-Sable-Frame", frame.number.to_string()),
                         ("X-Sable-Width", (frame.width / frame.scale).to_string()),
                         ("X-Sable-Height", (frame.height / frame.scale).to_string()),
                         ("X-Sable-Units", "points".to_string()),
+                        (
+                            "X-Sable-Screen-Rect",
+                            format!(
+                                "{} {} {} {}",
+                                p.screen.0, p.screen.1, p.screen.2, p.screen.3
+                            ),
+                        ),
                     ];
                     Ok(Some(Reply::Bytes(mime, bytes, headers)))
                 }
+                ("GET", ["frame"]) => {
+                    let spec = d.spec_for(id)?;
+                    let l = crate::frame::layout(&spec);
+                    ok(Json::obj()
+                        .set("device", spec.json())
+                        .set("width", l.width)
+                        .set("height", l.height)
+                        .set(
+                            "screen",
+                            Json::obj()
+                                .set("x", l.screen_x)
+                                .set("y", l.screen_y)
+                                .set("width", spec.width)
+                                .set("height", spec.height)
+                                .set("radius", l.screen_radius),
+                        )
+                        .set("units", "points"))
+                }
+                ("GET", ["frame.svg"]) => {
+                    let spec = d.spec_for(id)?;
+                    Ok(Some(Reply::Bytes(
+                        "image/svg+xml",
+                        crate::frame::svg(&spec, None).into_bytes(),
+                        vec![],
+                    )))
+                }
+                ("POST", ["touch"]) => {
+                    let b = body_json(req)?;
+                    ok(d.raw_touch(id, &b)?)
+                }
                 ("GET", ["stream"]) => {
                     let app = d.live(id, "stream")?;
-                    stream_mjpeg(&app, req, stream);
+                    let look = Look::parse(Some(req), None)?;
+                    let spec = d.spec_for(id)?;
+                    stream_mjpeg(&app, &spec, look, req, stream);
                     Ok(None)
                 }
                 ("GET", ["ws"]) => {
@@ -1641,7 +2484,62 @@ fn route(
     }
 }
 
-fn stream_mjpeg(app: &Instance, req: &Request, stream: &mut TcpStream) {
+/// Encoded images of the screen whenever it changes: a new app frame, or
+/// (with touches drawn) a finger moving or a lifted finger's circle fading.
+/// `emit` returns false to stop.
+fn live_images(
+    app: &Instance,
+    spec: &crate::frame::DeviceSpec,
+    look: Look,
+    (format, quality): (&str, u8),
+    fps: f64,
+    stop: &dyn Fn() -> bool,
+    emit: &mut dyn FnMut(Vec<u8>, u64) -> bool,
+) {
+    let (mut last_frame, mut last_seq) = (0u64, 0u64);
+    let mut was_animating = false;
+    let tick = Duration::from_secs_f64(1.0 / fps);
+    while !stop() {
+        let animating = look.touches && app.touches_animating();
+        let timeout = if animating || was_animating {
+            tick
+        } else {
+            Duration::from_millis(500)
+        };
+        let (f, s) = app.wait_change(last_frame, last_seq, timeout);
+        if app.exited().is_some() && f <= last_frame {
+            break;
+        }
+        let changed =
+            f > last_frame || (look.touches && (s > last_seq || animating || was_animating));
+        was_animating = animating;
+        last_seq = s;
+        if !changed {
+            continue;
+        }
+        let Ok(frame) = app.latest_frame() else {
+            continue;
+        };
+        last_frame = frame.number.max(f);
+        let Ok((bytes, _, _)) =
+            encode_look(spec, &frame, look, &app.live_touches(), format, quality)
+        else {
+            break;
+        };
+        if !emit(bytes, frame.number) {
+            break;
+        }
+        std::thread::sleep(tick);
+    }
+}
+
+fn stream_mjpeg(
+    app: &Instance,
+    spec: &crate::frame::DeviceSpec,
+    look: Look,
+    req: &Request,
+    stream: &mut TcpStream,
+) {
     let quality = req.q("quality").and_then(|q| q.parse().ok()).unwrap_or(70);
     let limit: u64 = req
         .q("frames")
@@ -1661,36 +2559,27 @@ fn stream_mjpeg(app: &Instance, req: &Request, stream: &mut TcpStream) {
     {
         return;
     }
-    let mut last = 0;
-    let mut sent = 0;
-    while sent < limit {
-        let n = app.wait_frames(last + 1, Duration::from_secs(5));
-        if app.exited().is_some() && n <= last {
-            break;
-        }
-        if n <= last {
-            continue;
-        }
-        let Ok(frame) = app.latest_frame() else { break };
-        last = frame.number;
-        let Ok((jpeg, _)) = encode(&frame, "jpeg", quality) else {
-            break;
-        };
-        let head = format!(
-            "--sableframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Sable-Frame: {}\r\n\r\n",
-            jpeg.len(),
-            frame.number
-        );
-        if stream.write_all(head.as_bytes()).is_err()
-            || stream.write_all(&jpeg).is_err()
-            || stream.write_all(b"\r\n").is_err()
-            || stream.flush().is_err()
-        {
-            break;
-        }
-        sent += 1;
-        std::thread::sleep(Duration::from_secs_f64(1.0 / fps));
-    }
+    let mut sent = 0u64;
+    live_images(
+        app,
+        spec,
+        look,
+        ("jpeg", quality),
+        fps,
+        &|| false,
+        &mut |jpeg, n| {
+            let head = format!(
+                "--sableframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Sable-Frame: {n}\r\n\r\n",
+                jpeg.len()
+            );
+            let ok = stream.write_all(head.as_bytes()).is_ok()
+                && stream.write_all(&jpeg).is_ok()
+                && stream.write_all(b"\r\n").is_ok()
+                && stream.flush().is_ok();
+            sent += 1;
+            ok && sent < limit
+        },
+    );
 }
 
 fn follow_logs(path: &Path, initial: &str, stream: &mut TcpStream) {
@@ -1824,33 +2713,32 @@ fn websocket(
             closed.store(true, std::sync::atomic::Ordering::SeqCst);
         });
     }
-    let mut last = 0;
-    while !closed.load(std::sync::atomic::Ordering::SeqCst) {
-        let n = app.wait_frames(last + 1, Duration::from_millis(500));
-        if app.exited().is_some() && n <= last {
-            let _ = ws_send(
-                &writer,
-                0x1,
-                Json::obj()
-                    .set("type", "exit")
-                    .set("status", app.exited())
-                    .to_string()
-                    .as_bytes(),
-            );
-            break;
-        }
-        if n <= last {
-            continue;
-        }
-        let Ok(frame) = app.latest_frame() else { break };
-        last = frame.number;
-        let (bytes, _) = encode(&frame, format, quality)?;
-        if ws_send(&writer, 0x2, &bytes).is_err() {
-            break;
-        }
+    let look = Look::parse(Some(req), None)?;
+    let spec = d.spec_for(id)?;
+    let stop = || closed.load(std::sync::atomic::Ordering::SeqCst);
+    live_images(
+        app,
+        &spec,
+        look,
+        (format, quality),
+        30.0,
+        &stop,
+        &mut |bytes, _| ws_send(&writer, 0x2, &bytes).is_ok(),
+    );
+    if let Some(status) = app.exited() {
+        let _ = ws_send(
+            &writer,
+            0x1,
+            Json::obj()
+                .set("type", "exit")
+                .set("status", status)
+                .to_string()
+                .as_bytes(),
+        );
     }
     let _ = ws_send(&writer, 0x8, &[]);
     Ok(())
 }
 
 const VIEWER: &str = include_str!("viewer.html");
+const DASHBOARD: &str = include_str!("dashboard.html");

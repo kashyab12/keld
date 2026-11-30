@@ -1,0 +1,15 @@
+round  0 in 1036847 out 930178 scores 252159 tree 59612f24c94cb7bc text e311cc567c5bbe77
+round  8 in 1037405 out 930971 scores -4879646 tree 19511bed6fa0b32c text f3205ddf3dcba09d
+round 16 in 1039172 out 930325 scores 169486 tree 315d39c4aaa461da text e8e41b37c908fd3e
+round 24 in 1036833 out 930507 scores -1158013 tree 6fde7d31650591be text b3b1f4f7dd9c4e0b
+round 32 in 1037922 out 928331 scores 362285 tree 2ce78beef54cceca text 30b4a18d3b2f5486
+round 40 in 1036716 out 927661 scores 6814665 tree f70ee9f6f60e3b86 text 98e3840cad248bfc
+round 48 in 1037802 out 930933 scores 1756500 tree 5cce46b6946c6a00 text b324154ac9c1aa39
+round 56 in 1036644 out 929573 scores 1487262 tree 4c5c901f3d5db0a1 text 774b17585b4ba4d6
+round 64 in 1037779 out 930372 scores -3838300 tree 8e6073bd3fa2a4b9 text ce04359749e04c14
+round 72 in 1038018 out 931890 scores -2632411 tree da5b344a4ea8707e text a9a136fc55bddd1c
+round 80 in 1037459 out 928729 scores 4862482 tree e0c37fad7078bb56 text 990b31e80f5bbb7b
+round 88 in 1038763 out 931134 scores 2347719 tree c382ba1127aaa45e text 8aee683f355f771d
+round 96 in 1036609 out 932311 scores -4116662 tree 78f884fcb8950040 text 48b26f7ea36dea22
+cJSON 1.7.19 rounds 100 records 6000 bytes 103812207 checksum 0bf2cf0aa308a93d
+json-bench OK

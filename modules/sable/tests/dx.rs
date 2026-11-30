@@ -157,7 +157,7 @@ fn screen_is(d: &Daemon, dev: &str, color: [u8; 4]) -> u64 {
     let px = r.body().unwrap();
     assert_eq!(px.len(), 390 * 844 * 4);
     assert!(
-        px.chunks_exact(4).all(|p| p == color),
+        px.as_chunks::<4>().0.iter().all(|p| *p == color),
         "frame {frame} is not uniformly {color:?}"
     );
     frame
@@ -254,7 +254,7 @@ fn firstframe_end_to_end_over_http_mcp_and_websocket() {
     let (w, h, px) = png_pixels(&png);
     assert_eq!((w, h), (390, 844));
     assert!(
-        px.chunks_exact(4).all(|p| p == [0, 255, 0, 255]),
+        px.as_chunks::<4>().0.iter().all(|p| *p == [0, 255, 0, 255]),
         "PNG is RGBA green"
     );
     screen_is(&d, &dev, GREEN);
@@ -768,19 +768,17 @@ fn runtime_import_copies_only_what_sable_needs() {
         "duplicate import is a conflict"
     );
     assert!(run(&["runtime", "rm", "ios-99.0-99a1"]).status.success());
-    // Acceptance is recorded once and covers later imports.
-    let later = run(&[
-        "runtime",
-        "import",
-        simruntime.to_str().unwrap(),
-        "--host-libs",
-        libs.to_str().unwrap(),
-    ]);
+    // Acceptance is recorded once and covers later imports. Without
+    // --host-libs the runtime uses Sable's own host libraries.
+    let later = run(&["runtime", "import", simruntime.to_str().unwrap(), "--json"]);
     assert!(
         later.status.success(),
         "{}",
         String::from_utf8_lossy(&later.stderr)
     );
+    let v = Json::parse(&String::from_utf8_lossy(&later.stdout)).unwrap();
+    assert_eq!(v.bool("ready"), Some(true), "{}", v.pretty());
+    assert_eq!(v.str("libsystem"), Some("sable"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1051,4 +1049,308 @@ fn cli_usage_errors_help_docs_and_refused_launch_logs() {
     assert!(
         String::from_utf8_lossy(&r.stdout).contains("[sabled] launch dev.example.Broken refused")
     );
+}
+
+/// A stand-in NAME.simdevicetype (property lists only, no Apple bytes).
+fn device_type(dir: &Path, name: &str, caps: &str, profile: &str) {
+    let res = dir.join(format!("{name}.simdevicetype/Contents/Resources"));
+    std::fs::create_dir_all(&res).unwrap();
+    let plist = |body: &str| {
+        format!(r#"<?xml version="1.0"?><plist version="1.0"><dict>{body}</dict></plist>"#)
+    };
+    std::fs::write(res.join("capabilities.plist"), plist(caps)).unwrap();
+    std::fs::write(res.join("profile.plist"), plist(profile)).unwrap();
+}
+
+#[test]
+fn device_types_frames_and_touches() {
+    let d = start("frames");
+    let dir = d.home.join("in");
+    let types = dir.join("DeviceTypes");
+    device_type(
+        &types,
+        "iPhone 99 Pro",
+        "<key>capabilities</key><dict><key>main-screen-width</key><integer>1206</integer>\
+         <key>main-screen-height</key><integer>2622</integer><key>main-screen-scale</key><integer>3</integer>\
+         <key>DeviceCornerRadius</key><real>62</real><key>DeviceSupportsDynamicIsland</key><true/></dict>",
+        "<key>minRuntimeVersion</key><string>99.0</string>",
+    );
+    device_type(
+        &types,
+        "iPhone 98",
+        "<key>capabilities</key><dict><key>main-screen-width</key><integer>750</integer>\
+         <key>main-screen-height</key><integer>1334</integer><key>main-screen-scale</key><integer>2</integer>\
+         <key>HomeButtonType</key><integer>1</integer></dict>",
+        "<key>maxRuntimeVersion</key><string>98.9</string>",
+    );
+    device_type(
+        &types,
+        "Apple Watch 99",
+        "<key>main-screen-width</key><integer>400</integer>",
+        "",
+    );
+    let sable = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .env("SABLE_HOME", &d.home)
+            .env("SABLE_ADDR", &d.addr)
+            .output()
+            .unwrap()
+    };
+    let r = sable(&["devicetype", "import", types.to_str().unwrap(), "--json"]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v = Json::parse(&String::from_utf8_lossy(&r.stdout)).unwrap();
+    assert_eq!(
+        v.get("imported").unwrap().as_array().len(),
+        2,
+        "iPhones and iPads only"
+    );
+
+    let list = ok(&d, "GET", "/v1/devicetypes", None);
+    let names: Vec<&str> = list
+        .as_array()
+        .iter()
+        .filter_map(|t| t.str("name"))
+        .collect();
+    assert_eq!(names, ["iPhone 98", "iPhone 99 Pro"]);
+    let pro = &list.as_array()[1];
+    assert_eq!(
+        (pro.num("width"), pro.num("height")),
+        (Some(402.0), Some(874.0))
+    );
+    assert_eq!(pro.str("cutout"), Some("dynamic_island"));
+    assert_eq!(list.as_array()[0].bool("home_button"), Some(true));
+
+    let get = |path: &str| {
+        let r = http::request(&d.addr, "GET", path, "", &[], None, None).unwrap();
+        let headers = r.headers.clone();
+        (r.status, headers, r.body().unwrap())
+    };
+    let (status, _, svg) = get("/v1/devicetypes/iPhone%2099%20Pro/frame.svg");
+    assert_eq!(status, 200);
+    let svg = String::from_utf8(svg).unwrap();
+    assert!(
+        svg.starts_with("<svg") && svg.contains("original Sable drawing"),
+        "{svg}"
+    );
+    let png = d.home.join("frame.png");
+    let r = sable(&[
+        "frame",
+        "--type",
+        "iPhone 98",
+        "--output",
+        png.to_str().unwrap(),
+        "--scale",
+        "1",
+    ]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let (w, h, _) = png_pixels(&std::fs::read(&png).unwrap());
+    assert!(
+        w > 375 && h > 667,
+        "the frame surrounds the 375x667 screen: {w}x{h}"
+    );
+
+    // A real runtime (stand-in) picks its device types by name and checks
+    // which iOS versions each one runs.
+    let rt = dir.join("iOS 99.0.simruntime/Contents/Resources/RuntimeRoot");
+    std::fs::create_dir_all(rt.join("usr/lib")).unwrap();
+    std::fs::create_dir_all(rt.join("System/Library/CoreServices")).unwrap();
+    std::fs::write(rt.join("usr/lib/dyld_sim"), b"stand-in").unwrap();
+    std::fs::write(
+        rt.join("System/Library/CoreServices/SystemVersion.plist"),
+        br#"<?xml version="1.0"?><plist version="1.0"><dict><key>ProductVersion</key><string>99.0</string><key>ProductBuildVersion</key><string>99A1</string></dict></plist>"#,
+    )
+    .unwrap();
+    let libs = dir.join("hostlib");
+    std::fs::create_dir_all(&libs).unwrap();
+    for l in sabled::runtime::HOST_LIBS {
+        std::fs::write(libs.join(l), b"stand-in").unwrap();
+    }
+    std::fs::write(dir.join("agent.dylib"), b"stand-in").unwrap();
+    let r = sable(&[
+        "runtime",
+        "import",
+        dir.join("iOS 99.0.simruntime").to_str().unwrap(),
+        "--host-libs",
+        libs.to_str().unwrap(),
+        "--agent",
+        dir.join("agent.dylib").to_str().unwrap(),
+        "--device-type",
+        types.join("iPhone 99 Pro.simdevicetype").to_str().unwrap(),
+        "--accept-apple-license",
+    ]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let (status, v) = call(
+        &d,
+        "POST",
+        "/v1/devices",
+        Some(
+            Json::obj()
+                .set("name", "old")
+                .set("runtime", "iOS 99.0")
+                .set("type", "iPhone 98"),
+        ),
+    );
+    assert_eq!(status, 400, "{}", v.pretty());
+    let err = v.get("error").unwrap();
+    assert!(
+        err.str("message")
+            .unwrap()
+            .contains("does not run iOS 99.0"),
+        "{}",
+        v.pretty()
+    );
+    assert!(
+        err.str("hint").unwrap().contains("iPhone 99 Pro"),
+        "{}",
+        v.pretty()
+    );
+    let r = sable(&[
+        "device",
+        "create",
+        "new",
+        "--type",
+        "iphone 99 pro",
+        "--runtime",
+        "iOS 99.0",
+        "--json",
+    ]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v = Json::parse(&String::from_utf8_lossy(&r.stdout)).unwrap();
+    assert_eq!(
+        v.get("device").unwrap().str("name"),
+        Some("iPhone 99 Pro"),
+        "{}",
+        v.pretty()
+    );
+    assert_eq!(
+        v.get("screen").unwrap().num("width"),
+        Some(402.0),
+        "{}",
+        v.pretty()
+    );
+    let layout = ok(&d, "GET", "/v1/devices/new/frame", None);
+    assert_eq!(layout.get("screen").unwrap().num("width"), Some(402.0));
+    assert!(layout.num("width").unwrap() > 402.0);
+    let (status, v) = call(
+        &d,
+        "POST",
+        "/v1/devices",
+        Some(Json::obj().set("name", "p").set("type", "iPhone 99 Pro")),
+    );
+    assert_eq!(
+        status,
+        400,
+        "the profile runtime has one screen: {}",
+        v.pretty()
+    );
+    ok(&d, "DELETE", "/v1/devices/new", None);
+
+    // MCP lists every device type.
+    let r = http::request(
+        &d.addr,
+        "POST",
+        "/mcp",
+        "application/json",
+        Json::obj()
+            .set("jsonrpc", "2.0")
+            .set("id", 1)
+            .set("method", "tools/call")
+            .set(
+                "params",
+                Json::obj()
+                    .set("name", "list_devices")
+                    .set("arguments", Json::obj()),
+            )
+            .to_string()
+            .as_bytes(),
+        None,
+        None,
+    )
+    .unwrap();
+    let text = String::from_utf8_lossy(&r.body().unwrap()).into_owned();
+    assert!(
+        text.contains("iPhone 99 Pro") && text.contains("device_types"),
+        "{text}"
+    );
+
+    // The profile phone in its frame: the screen sits inside the drawing,
+    // and a tap leaves a touch circle when touches are asked for.
+    let app = firstframe(&d.home.join("bundles"));
+    let run = ok(
+        &d,
+        "POST",
+        "/v1/run",
+        Some(Json::obj().set("path", app.to_str().unwrap())),
+    );
+    let dev = run.get("device").unwrap().str("id").unwrap().to_string();
+    let layout = ok(&d, "GET", &format!("/v1/devices/{dev}/frame"), None);
+    let (lw, lh) = (layout.num("width").unwrap(), layout.num("height").unwrap());
+    let screen = layout.get("screen").unwrap();
+    let (sx, sy) = (screen.num("x").unwrap(), screen.num("y").unwrap());
+    assert_eq!(
+        (screen.num("width"), screen.num("height")),
+        (Some(390.0), Some(844.0))
+    );
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/tap"),
+        Some(Json::obj().set("x", 100).set("y", 400)),
+    );
+    screen_is(&d, &dev, BLUE);
+    let pixel = |png: &[u8], x: f64, y: f64| {
+        let (w, _, px) = png_pixels(png);
+        let at = (y as usize * w as usize + x as usize) * 4;
+        px[at..at + 4].to_vec()
+    };
+    let (status, headers, framed) =
+        get(&format!("/v1/devices/{dev}/screenshot?format=png&frame=1"));
+    assert_eq!(status, 200);
+    let (w, h, _) = png_pixels(&framed);
+    assert_eq!((w as f64, h as f64), (lw.ceil(), lh.ceil()));
+    assert_eq!(
+        headers.get("x-sable-screen-rect").map(String::as_str),
+        Some(format!("{sx} {sy} 390 844").as_str())
+    );
+    assert_eq!(
+        pixel(&framed, sx + 200.0, sy + 200.0),
+        [0, 0, 255, 255],
+        "blue screen inside the frame"
+    );
+    assert_ne!(
+        pixel(&framed, 2.0, sy + 400.0),
+        [0, 0, 255, 255],
+        "frame outside the screen"
+    );
+    let (_, _, touched) = get(&format!(
+        "/v1/devices/{dev}/screenshot?format=png&frame=1&touches=1"
+    ));
+    let p = pixel(&touched, sx + 100.0, sy + 400.0);
+    assert!(
+        p[0] > 60 && p[1] > 60,
+        "a light touch circle over blue: {p:?}"
+    );
+    let (_, _, plain) = get(&format!(
+        "/v1/devices/{dev}/screenshot?format=png&touches=1"
+    ));
+    let (w, h, _) = png_pixels(&plain);
+    assert_eq!(
+        (w, h),
+        (390, 844),
+        "touches without the frame keep the screen size"
+    );
+    assert!(pixel(&plain, 100.0, 400.0)[0] > 60);
+    let (_, _, scaled) = get(&format!(
+        "/v1/devices/{dev}/screenshot?format=png&frame=1&scale=2"
+    ));
+    let (w, _, _) = png_pixels(&scaled);
+    assert_eq!(w as f64, (lw * 2.0).ceil());
+    let (status, _) = call(
+        &d,
+        "GET",
+        &format!("/v1/devices/{dev}/screenshot?scale=9"),
+        None,
+    );
+    assert_eq!(status, 400, "scale is bounded");
 }

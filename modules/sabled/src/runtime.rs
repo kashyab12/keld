@@ -4,9 +4,11 @@
 //! libSystem providers (the FirstFrame UI profile). It runs on every host.
 //!
 //! An `ios-simulator` runtime is Apple's iOS Simulator runtime (dyld_sim and the
-//! simulator shared cache) plus three macOS host libraries. Sable never ships
-//! these: `sable runtime import` copies them from files the user already has
-//! into `$SABLE_HOME/runtimes/<id>` (or records where they are, `--reference`).
+//! simulator shared cache). Sable never ships it: `sable runtime import` copies
+//! it from files the user already has into `$SABLE_HOME/runtimes/<id>` (or
+//! records where it is, `--reference`). The three host libraries a simulator
+//! process loads from macOS are Sable's own (docs/libsystem.md); `--host-libs
+//! DIR` makes a runtime use other copies instead, for comparisons.
 use crate::error::ApiError;
 use crate::json::Json;
 use crate::store::{self, PROFILE_RUNTIME, Paths};
@@ -26,6 +28,11 @@ pub struct ImportOptions {
     pub host_libs: Option<PathBuf>,
     pub accept_license: bool,
     pub with_apps: bool,
+    /// Sable's agent dylib (modules/sable/agent, built for the simulator):
+    /// it gives real-runtime apps a scene, frames and input.
+    pub agent: Option<PathBuf>,
+    /// A CoreSimulator device type (NAME.simdevicetype): screen and MobileGestalt answers.
+    pub device_type: Option<PathBuf>,
 }
 
 /// Built-in profile runtime plus every imported runtime.
@@ -77,13 +84,15 @@ pub fn check(runtime: &Json) -> Result<(), String> {
     if !root.join("usr/lib/dyld_sim").is_file() {
         return Err(format!("{} has no usr/lib/dyld_sim", root.display()));
     }
-    let libs = Path::new(runtime.str("host_libs").unwrap_or(""));
-    for lib in HOST_LIBS {
-        if !libs.join(lib).is_file() {
-            return Err(format!(
-                "host library {lib} is missing (re-import with --host-libs DIR containing {})",
-                HOST_LIBS.join(", ")
-            ));
+    // host libraries other than Sable's are an opt-in (--host-libs)
+    if let Some(libs) = runtime.str("host_libs").filter(|d| !d.is_empty()) {
+        for lib in HOST_LIBS {
+            if !Path::new(libs).join(lib).is_file() {
+                return Err(format!(
+                    "host library {lib} is missing from {libs} (re-import without --host-libs to use Sable's own, or with a DIR containing {})",
+                    HOST_LIBS.join(", ")
+                ));
+            }
         }
     }
     Ok(())
@@ -202,29 +211,32 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
     let id = format!("ios-{product}-{build}").to_ascii_lowercase();
     let dir = paths.runtimes().join(&id);
     if dir.join("runtime.json").exists() {
+        if o.agent.is_some() || o.device_type.is_some() {
+            // Re-importing with --agent/--device-type adds them to the runtime.
+            let record = store::read_json(&dir.join("runtime.json")).map_err(ApiError::internal)?;
+            let record = attach_agent_and_device(paths, &dir, record, o)?;
+            store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
+            let ready = check(&record).is_ok();
+            return Ok(record.set("updated", true).set("ready", ready));
+        }
         return Err(ApiError::new(
             409,
             "conflict",
             format!("runtime {id} is already imported (sable runtime rm {id} first)"),
-        ));
+        )
+        .hint("to add the agent or a device type to it, re-run the import with --agent DYLIB or --device-type DIR"));
     }
-    let libs_src = match &o.host_libs {
-        Some(d) => Some(d.clone()),
-        None if cfg!(target_os = "macos") => Some(PathBuf::from("/usr/lib/system")),
-        None => None,
-    };
-    std::fs::create_dir_all(dir.join("hostlib")).map_err(ApiError::internal)?;
+    std::fs::create_dir_all(&dir).map_err(ApiError::internal)?;
     let mut missing = Vec::new();
-    for lib in HOST_LIBS {
-        match libs_src
-            .as_ref()
-            .map(|d| d.join(lib))
-            .filter(|p| p.is_file())
-        {
-            Some(p) => {
+    if let Some(src) = &o.host_libs {
+        std::fs::create_dir_all(dir.join("hostlib")).map_err(ApiError::internal)?;
+        for lib in HOST_LIBS {
+            let p = src.join(lib);
+            if p.is_file() {
                 std::fs::copy(&p, dir.join("hostlib").join(lib)).map_err(ApiError::internal)?;
+            } else {
+                missing.push(lib);
             }
-            None => missing.push(lib),
         }
     }
     let mut unreadable: Vec<PathBuf> = Vec::new();
@@ -262,7 +274,15 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         .set("source_form", form)
         .set("mode", if o.reference { "reference" } else { "copy" })
         .set("root", stored_root.display().to_string())
-        .set("host_libs", dir.join("hostlib").display().to_string())
+        .set(
+            "host_libs",
+            if o.host_libs.is_some() {
+                dir.join("hostlib").display().to_string()
+            } else {
+                String::new()
+            },
+        )
+        .set("libsystem", if o.host_libs.is_some() { "host_libs" } else { "sable" })
         .set("bytes_copied", bytes)
         .set("imported_at", store::now_unix())
         .set("license", "Apple software under the Xcode and Apple SDKs Agreement; local use only, never redistributed by Sable")
@@ -274,13 +294,14 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
                 .map(|p| p.strip_prefix(&root).unwrap_or(p).display().to_string())
                 .collect::<Vec<_>>(),
         );
+    let record = attach_agent_and_device(paths, &dir, record, o)?;
     store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
     let mut out = record.set("ready", missing.is_empty());
     if !missing.is_empty() {
         out = out.set(
             "problem",
             format!(
-                "host libraries {} were not found; copy them from a Mac's /usr/lib/system and re-import with --host-libs DIR",
+                "host libraries {} were not found in --host-libs DIR; re-import without --host-libs to use Sable's own",
                 missing.join(", ")
             ),
         );
@@ -327,4 +348,143 @@ pub fn remove(paths: &Paths, id: &str) -> Result<Json, ApiError> {
     }
     std::fs::remove_dir_all(&dir).map_err(ApiError::internal)?;
     Ok(Json::obj().set("removed", id))
+}
+
+/// Sable's agent source, for building it on a Mac with Xcode.
+fn agent_source() -> Option<PathBuf> {
+    let mut c = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../sable/agent/SableAgent.m")];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        c.push(dir.join("../share/sable/agent/SableAgent.m"));
+    }
+    c.into_iter().find(|p| p.is_file())
+}
+
+/// Build the agent with the iphonesimulator SDK (macOS with Xcode only).
+fn build_agent(out: &Path) -> Result<(), String> {
+    let src = agent_source().ok_or("Sable's agent source (SableAgent.m) was not found")?;
+    let status = std::process::Command::new("xcrun")
+        .args([
+            "--sdk",
+            "iphonesimulator",
+            "clang",
+            "-arch",
+            "arm64",
+            "-mios-simulator-version-min=17.0",
+            "-fobjc-arc",
+            "-O1",
+            "-dynamiclib",
+        ])
+        .args([
+            "-framework",
+            "Foundation",
+            "-framework",
+            "CoreGraphics",
+            "-framework",
+            "QuartzCore",
+            "-framework",
+            "UIKit",
+        ])
+        .args(["-install_name", "/sable/agent/libSableAgent.dylib"])
+        .arg(&src)
+        .arg("-o")
+        .arg(out)
+        .status()
+        .map_err(|e| format!("running xcrun: {e}"))?;
+    if !status.success() {
+        return Err(format!("building the agent failed ({status})"));
+    }
+    let _ = std::process::Command::new("codesign")
+        .args(["-s", "-", "-f"])
+        .arg(out)
+        .output();
+    Ok(())
+}
+
+/// Copy the agent and device type into the runtime's directory and record them.
+fn attach_agent_and_device(
+    paths: &Paths,
+    dir: &Path,
+    mut record: Json,
+    o: &ImportOptions,
+) -> Result<Json, ApiError> {
+    let agent_dir = dir.join("agent");
+    std::fs::create_dir_all(&agent_dir).map_err(ApiError::internal)?;
+    let agent_dst = agent_dir.join("libSableAgent.dylib");
+    let mut agent_note = None;
+    match &o.agent {
+        Some(src) => {
+            std::fs::copy(src, &agent_dst)
+                .map_err(|e| ApiError::invalid(format!("{}: {e}", src.display())))?;
+        }
+        None if record.str("agent").is_none() && cfg!(target_os = "macos") => {
+            if let Err(e) = build_agent(&agent_dst) {
+                agent_note = Some(e);
+            }
+        }
+        None => {}
+    }
+    if agent_dst.is_file() {
+        record = record.set("agent", agent_dst.display().to_string());
+    } else if record.str("agent").is_none() {
+        record = record.set(
+            "agent_problem",
+            agent_note.unwrap_or_else(|| {
+                "no agent: apps run headless (no frames or input). Build it on a Mac (scripts/build-sim-agent.sh) and re-import with --agent DYLIB".into()
+            }),
+        );
+    }
+    // Device types go to the shared registry (devicetype.rs). On a Mac every
+    // iPhone/iPad type CoreSimulator has comes along; --device-type adds one
+    // type or a directory of them. The runtime remembers a default type.
+    let src = o.device_type.clone().or_else(|| {
+        let mac = Path::new(crate::devicetype::MAC_DEVICE_TYPES);
+        (cfg!(target_os = "macos") && mac.is_dir()).then(|| mac.to_path_buf())
+    });
+    if let Some(src) = src {
+        let names = crate::devicetype::import(paths, &src)?;
+        let default = if names.len() == 1 {
+            names[0].clone()
+        } else if names.iter().any(|n| n == "iPhone 18 Pro") {
+            "iPhone 18 Pro".into()
+        } else {
+            names
+                .iter()
+                .filter(|n| n.starts_with("iPhone") && n.ends_with(" Pro"))
+                .max_by_key(|n| n.len())
+                .cloned()
+                .unwrap_or_else(|| names[0].clone())
+        };
+        record = record
+            .set("default_device_type", default)
+            .set("device_types_imported", names.len());
+    }
+    Ok(record)
+}
+
+/// A runtime by id ("ios-27.2-24b8117"), name ("iOS 27.2") or version ("27.2").
+pub fn resolve(paths: &Paths, sel: &str) -> Option<Json> {
+    let all = list(paths);
+    let version = sel
+        .trim()
+        .trim_start_matches("iOS")
+        .trim_start_matches("ios")
+        .trim();
+    all.iter()
+        .find(|r| r.str("id") == Some(sel))
+        .or_else(|| {
+            all.iter()
+                .filter(|r| r.str("version") == Some(version))
+                .max_by_key(|r| r.str("build").map(str::to_string))
+        })
+        .cloned()
+}
+
+/// A runtime's display name: "iOS 27.2", or the built-in profile's id.
+pub fn display_name(r: &Json) -> String {
+    match (r.str("kind"), r.str("version")) {
+        (Some("ios-simulator"), Some(v)) => format!("iOS {v}"),
+        _ => r.str("id").unwrap_or("").to_string(),
+    }
 }

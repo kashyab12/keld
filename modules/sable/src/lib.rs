@@ -3,6 +3,7 @@ mod chained;
 pub mod darwin;
 pub mod engine;
 pub mod fp;
+pub mod input;
 pub mod isa;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod jit;
@@ -14,5 +15,6 @@ pub mod native;
 pub mod objc;
 pub mod tls;
 pub mod ui;
+pub mod xjit;
 
 pub type Result<T> = std::result::Result<T, String>;
