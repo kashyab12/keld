@@ -740,6 +740,9 @@ fn service() {
         if let Some(d) = super::mach::fire_timers() {
             wait = wait.min(d);
         }
+        if let Some(d) = super::signal::tick() {
+            wait = wait.min(d);
+        }
         if super::thread::wq_tick() {
             wait = wait.min(std::time::Duration::from_millis(20));
         }

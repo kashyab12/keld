@@ -295,6 +295,36 @@ XNU's KEVENT_PANIC_ON_NON_ENQUEUED_PROCESS. `tests/kernel.rs` stresses all of
 this with `fixtures/sim/stress/wlstress.c` and `wqstress.c`, and soaks an
 animating app for flat memory (`SABLE_SOAK_SECS=600`).
 
+### Signals
+
+Darwin signals for guest code follow XNU (`signal.rs`).
+- Signal numbers are Darwin's wherever the guest sees them. kill to another
+  process sends the Linux number.
+- Dispositions carry the trampoline libsystem_platform registered with them.
+  Ignored signals are discarded when generated.
+- Each guest thread has a mask, a pending set and an alternate stack.
+  Process-directed signals (kill, ITIMER_REAL alarms) go to a thread that
+  does not block them.
+- A signal is delivered when a Darwin call returns to the guest, from either
+  a Linux signal frame or the direct-call context. The guest's general,
+  FP/SIMD and flag registers go into a Darwin `mcontext64` on its stack (the
+  alternate one with SA_ONSTACK), with a `ucontext` and `siginfo`. The thread
+  enters `_sigtramp` (x0 handler, x1 infostyle, x2 signal, x3 siginfo, x4
+  ucontext, x5 token), which calls the handler and `sigreturn`.
+- A call the signal interrupted restarts with SA_RESTART, or returns EINTR.
+  An interrupted mach_msg returns MACH_RCV_INTERRUPTED and libsystem retries
+  the receive.
+- Another thread is reached with host signal 42 (SIGRTMIN+8). In guest code
+  the handler runs at once. In a blocking call the wait returns (host calls
+  get EINTR, Sable's waits poll) and the call's exit delivers it.
+- sigsuspend, sigpending, sigaltstack and setitimer/getitimer (ITIMER_REAL,
+  fired by the kqueue service thread) are implemented. The default action
+  ends the process with exit status 128 + the Linux signal number.
+
+`fixtures/sim/signal_tool.m` prints what the real Simulator prints. Under
+xjit (x86_64) signals stay pending: delivery needs the translator's frame
+accessors.
+
 ulock (`os_unfair_lock`, `dispatch_once`) maps onto futexes. psynch mutexes
 and condition variables (recursive and error-checking mutexes,
 NSCondition/pthread_cond) use per-address wakeup tokens: libpthread rechecks

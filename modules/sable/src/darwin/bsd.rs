@@ -354,27 +354,14 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             lx(nr::FACCESSAT, [AT_FDCWD_LINUX, a[0], a[1], 0, 0, 0])
         }
         466 => lx(nr::FACCESSAT, [dirfd(a[0]), a[1], a[2], 0, 0, 0]),
-        46 => {
-            // __sigaction(sig, act, oact): accepted, never delivered
-            if a[2] != 0 {
-                wr_bytes(a[2], &[0u8; 16]);
-            }
-            ok(0)
-        }
-        48 | 329 => {
-            if a[2] != 0 {
-                wr32(a[2], 0);
-            }
-            ok(0)
-        }
-        53 => {
-            if a[1] != 0 {
-                wr64(a[1], 0);
-                wr64(a[1] + 8, 0);
-                wr32(a[1] + 16, 4); // SS_DISABLE
-            }
-            ok(0)
-        }
+        46 => super::signal::sigaction(a),
+        48 | 329 => super::signal::sigmask(a),
+        52 => super::signal::sigpending(a),
+        53 => super::signal::sigaltstack(a),
+        111 => super::signal::sigsuspend(a),
+        184 => super::signal::sigreturn(a, frame),
+        83 => super::signal::itimer(true, a),
+        86 => super::signal::itimer(false, a),
         54 => ioctl(a),
         58 => lx(nr::READLINKAT, [AT_FDCWD_LINUX, a[0], a[1], a[2], 0, 0]),
         473 => lx(nr::READLINKAT, [dirfd(a[0]), a[1], a[2], a[3], 0, 0]),
@@ -445,17 +432,7 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         274 => sysctl_by_name(&read_cstr(a[0]), a[2], a[3], a[4], a[5]),
         294 => Ret::Err(22),
         327 => ok(0),
-        328 => {
-            if a[1] == 0 {
-                ok(0)
-            } else {
-                super::log(&format!("__pthread_kill(port {:#x}, sig {})", a[0], a[1]));
-                if a[1] == 6 {
-                    super::exit(134);
-                }
-                ok(0)
-            }
-        }
+        328 => super::signal::pthread_kill(a[0] as u32, a[1] as u32),
         331..=333 => ok(0),
         334 | 423 => thread::semwait_signal(a),
         336 => proc_info(a),
@@ -520,14 +497,30 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             )
         }
         37 => {
-            if a[1] == 0 {
-                ok(0)
+            // kill(pid, sig): this process (or its group) takes Darwin
+            // signals; another gets the Linux number
+            let me = unsafe { sys::getpid() } as i64;
+            let pid = a[0] as i32 as i64;
+            if pid == me || pid == 0 {
+                super::signal::kill_self(a[1] as u32)
+            } else if a[1] == 0 {
+                lx(nr::KILL, [a[0], 0, 0, 0, 0, 0])
             } else {
-                lx(nr::KILL, [a[0], a[1], 0, 0, 0, 0])
+                lx(
+                    nr::KILL,
+                    [
+                        a[0],
+                        super::signal::to_linux(a[1] as u32) as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ],
+                )
             }
         }
         81 | 151 | 310 => ok(unsafe { sys::getpid() } as u64),
-        83 | 86 | 147 | 82 | 183 | 181 | 182 | 23 | 126 | 127 | 96 => ok(0),
+        147 | 82 | 183 | 181 | 182 | 23 | 126 | 127 | 96 => ok(0),
         100 => ok(0),
         500 => {
             if a[1] > 256 {

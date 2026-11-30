@@ -15,6 +15,7 @@ pub const KERN_INVALID_ADDRESS: u32 = 1;
 pub const KERN_NO_SPACE: u32 = 3;
 pub const KERN_INVALID_ARGUMENT: u32 = 4;
 pub const KERN_FAILURE: u32 = 5;
+pub const KERN_ABORTED: u32 = 14;
 pub const KERN_NOT_SUPPORTED: u32 = 46;
 pub const KERN_INVALID_NAME: u32 = 15;
 pub const KERN_INVALID_RIGHT: u32 = 17;
@@ -25,6 +26,7 @@ pub const MACH_SEND_TIMED_OUT: u32 = 0x1000_0004;
 pub const MACH_RCV_TIMED_OUT: u32 = 0x1000_4003;
 pub const MACH_RCV_INVALID_NAME: u32 = 0x1000_4002;
 pub const MACH_RCV_TOO_LARGE: u32 = 0x1000_4004;
+pub const MACH_RCV_INTERRUPTED: u32 = 0x1000_4005;
 pub const MIG_BAD_ID: i32 = -303;
 
 pub struct Sema {
@@ -723,8 +725,16 @@ pub fn sema_wait(name: u32, timeout_ns: Option<u64>) -> u32 {
     let deadline =
         timeout_ns.map(|t| std::time::Instant::now() + std::time::Duration::from_nanos(t));
     while *c <= 0 {
+        if super::signal::interrupted() {
+            return KERN_ABORTED; // libdispatch waits again
+        }
         match deadline {
-            None => c = s.cv.wait(c).unwrap(),
+            None => {
+                c =
+                    s.cv.wait_timeout(c, std::time::Duration::from_millis(100))
+                        .unwrap()
+                        .0
+            }
             Some(d) => {
                 let now = std::time::Instant::now();
                 if now >= d {
@@ -1233,8 +1243,16 @@ fn receive(buf: u64, rcv_size: u32, name: u32, timeout_ns: Option<u64>, opts: u6
             }
             Ok(None) => {}
         }
+        if super::signal::interrupted() {
+            return MACH_RCV_INTERRUPTED;
+        }
         match deadline {
-            None => g = MSG_CV.wait(g).unwrap(),
+            None => {
+                g = MSG_CV
+                    .wait_timeout(g, std::time::Duration::from_millis(100))
+                    .unwrap()
+                    .0
+            }
             Some(d) => {
                 let now = std::time::Instant::now();
                 if now >= d {

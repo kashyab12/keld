@@ -693,6 +693,7 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             // bsdthread_terminate(freeaddr, freesize, kport, joinsem)
             let port = super::cur(|t| t.port);
             super::kq::thread_exit(port);
+            super::signal::thread_exit(port);
             // the port no longer names a thread (task_threads leaves it out)
             set_thread_port_tid_to(port, 0);
             if a[3] != 0 {
@@ -833,6 +834,9 @@ fn psynch_take(addr: u64, timeout_ns: Option<u64>) -> bool {
             }
             None => std::time::Duration::from_millis(100),
         };
+        if super::signal::interrupted() {
+            return false;
+        }
         g = PSYNCH_CV.wait_timeout(g, wait).unwrap().0;
     }
 }
@@ -858,6 +862,8 @@ fn psynch_cvwait(a: &[u64; 8]) -> Ret {
     };
     if psynch_take(cv, timeout) {
         Ret::Ok(PTHRW_INC)
+    } else if super::signal::interrupted() {
+        Ret::Err(4) // EINTR: a spurious wakeup to libpthread
     } else {
         Ret::Err(60)
     }
