@@ -285,6 +285,32 @@ Not supported: width variations, `STRING_CATALOG_GENERATE_SYMBOLS` (generated
 Swift symbols for catalog keys) and extracting new keys from source
 (`SWIFT_EMIT_LOC_STRINGS` has no effect).
 
+### Core Data models (momc)
+
+An original compiler (`coredata.rs`) writes `<Model>.momd/<Version>.mom`, an
+NSKeyedArchiver of NSManagedObjectModel, NSEntityDescription,
+NSAttributeDescription and NSRelationshipDescription with the keys momc writes
+(read from Xcode 27.2's output; a binary plist writer with keyed-archiver UIDs
+does the encoding), plus `VersionInfo.plist` naming the current version
+(`.xccurrentversion`). Entity classes are generated as Xcode generates them
+for "Class Definition" (`<Entity>+CoreDataClass.swift` and
+`+CoreDataProperties.swift`, with to-many accessors and `Identifiable`) and
+"Category/Extension" codegen. Checked by loading both momc's and sable's
+model for a corpus app in a probe on the Simulator: the same entities,
+classes, attribute types, optionality, defaults, relationships and inverses,
+and the same validation behaviour in a store.
+
+Supported: entities (abstract, parent entities), attributes of every type
+(scalar or object, defaults, optional, transient, external binary storage,
+transformable with value transformer and custom class), relationships (to-one,
+to-many, ordered, delete rules, min/max counts, inverses), several model
+versions. Not supported: fetched properties and fetch request templates
+(error), configurations, user info dictionaries, indexes and uniqueness
+constraints, version hash modifiers, and the entity version hashes in
+`VersionInfo.plist` (Core Data computes them at run time; lightweight
+migration between versions is untested). Objective-C class generation is not
+done (Swift only).
+
 ### Code signing
 
 An original ad-hoc signer (`sign.rs`) writes what `codesign --force --sign -`
@@ -303,11 +329,13 @@ the simulator refuses ad-hoc signatures that claim entitlements.
 - **Metal shaders** (`.metal`): no open compiler produces a `.metallib`
   Apple's Metal accepts. The build warns and `default.metallib` is missing.
   (xtool runs Apple's Windows Metal tools under Wine; not adopted here.)
-- **Core Data models** (`.xcdatamodeld`): not compiled yet; the `.momd` is
-  missing and the build warns.
-- **Core ML models**, **Intent definitions**, **Reality Composer** projects,
-  **App Intents metadata** (`appintentsmetadataprocessor`): skipped with a
-  warning.
+- **Core ML models**, **Intent definitions** (and the Swift classes Xcode
+  generates from them), **Reality Composer** projects, **App Intents
+  metadata** (`appintentsmetadataprocessor`): skipped with a warning.
+- **App extensions that fail to build** (typically because they use classes
+  generated from an Intent definition) are left out of the app with a
+  warning naming the extension and its first error; the app is still built
+  and runs. A failure in the app target itself fails the build.
 - **Test targets** are skipped; **watchOS apps** and other non-iOS products
   are skipped with a warning.
 - **Run-script phases** run with the target's build settings in the

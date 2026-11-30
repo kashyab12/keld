@@ -12,8 +12,10 @@ RUN cargo build --release --bin sable && cp target/release/sable /sable
 
 FROM swift:6.4.3-bookworm AS tools
 # OpenAppleMacros (MIT): open SwiftUIMacros/PreviewsMacros/FoundationModelsMacros.
+COPY modules/sable-build/tools/patches /patches
 RUN git clone https://github.com/xtool-org/OpenAppleMacros /oam && cd /oam && \
     git checkout b29af51df1f1d6d4168c73955ad247ca1d1866ad && \
+    git apply /patches/openapplemacros-entry-optional.patch && \
     swift build -c release --product OpenAppleMacrosServer --static-swift-stdlib && \
     cp "$(swift build -c release --show-bin-path)/OpenAppleMacrosServer" /OpenAppleMacrosServer && \
     for m in $(ls -d Sources/*Macros | xargs -n1 basename); do echo $m >> /macro-modules; done

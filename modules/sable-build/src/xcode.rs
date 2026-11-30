@@ -188,7 +188,19 @@ impl Project {
                 ))
             })
             .collect();
-        let package_products = strs(o.get("packageProductDependencies"))
+        // Package products: packageProductDependencies, plus productRef build
+        // files in any phase (older projects list products only there).
+        let mut refs = strs(o.get("packageProductDependencies"));
+        for ph in strs(o.get("buildPhases")) {
+            for bf in strs(self.obj(&ph).and_then(|x| x.get("files"))) {
+                if let Some(pr) = self.obj(&bf).and_then(|b| b.str("productRef"))
+                    && !refs.iter().any(|r| r == pr)
+                {
+                    refs.push(pr.to_string());
+                }
+            }
+        }
+        let mut package_products: Vec<PackageProduct> = refs
             .iter()
             .filter_map(|p| {
                 let pd = self.obj(p)?;
@@ -200,6 +212,8 @@ impl Project {
                 })
             })
             .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        package_products.retain(|p| seen.insert((p.product.clone(), p.package.clone())));
         Some(Target {
             id: id.to_string(),
             name: o.str("name").unwrap_or("").to_string(),

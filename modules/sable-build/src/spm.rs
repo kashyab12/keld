@@ -417,7 +417,19 @@ pub fn build_for_xcode(
             ));
             continue;
         }
-        let (ident, line) = match pp.package.as_ref().and_then(|id| refs.get(id)) {
+        // A product may point at a package reference object that is not in the
+        // project's packageReferences list; Xcode still resolves it.
+        let orphan = pp
+            .package
+            .as_ref()
+            .filter(|id| !refs.contains_key(*id))
+            .and_then(|id| projects.iter().find_map(|p| p.package(id)));
+        let (ident, line) = match pp
+            .package
+            .as_ref()
+            .and_then(|id| refs.get(id))
+            .or(orphan.as_ref())
+        {
             Some(PackageRef::Remote {
                 url,
                 requirement: req,
@@ -490,7 +502,7 @@ pub fn build_for_xcode(
         }
     }
     env.log.step(format!(
-        "  swift build (native): {} package(s), products {}",
+        "  Swift packages: {} package(s), products {}",
         deps.len(),
         products
             .iter()
@@ -498,10 +510,36 @@ pub fn build_for_xcode(
             .collect::<Vec<_>>()
             .join(", ")
     ));
-    let mut args = swift_build_args(env, &scratch);
-    args.push("--target".into());
-    args.push("SableDeps".into());
-    swift_build(env, &wrapper, args)?;
+    // Up to date when the wrapper (packages, versions, flags) is unchanged and
+    // no local package file changed since the last successful package build.
+    let args = {
+        let mut a = swift_build_args(env, &scratch);
+        a.push("--target".into());
+        a.push("SableDeps".into());
+        a
+    };
+    let key = crate::sha::hex(&crate::sha::sha256(
+        format!(
+            "{}\n{}",
+            fsutil::read_text(&wrapper.join("Package.swift"))?,
+            args.join(" ")
+        )
+        .as_bytes(),
+    ));
+    let stamp = root.join(format!("sable-packages-{}.stamp", env.config));
+    let stamp_time = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok();
+    let fresh = std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str())
+        && stamp_time.is_some()
+        && locals
+            .iter()
+            .filter(|d| deps.values().any(|l| l.contains(&d.display().to_string())))
+            .all(|d| fsutil::newest_mtime(d).is_none_or(|t| Some(t) <= stamp_time));
+    if fresh {
+        env.log.step("  Swift packages are up to date");
+    } else {
+        swift_build(env, &wrapper, args)?;
+        fsutil::write(&stamp, &key)?;
+    }
     let config = if env.config.eq_ignore_ascii_case("debug") {
         "debug"
     } else {

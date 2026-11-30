@@ -59,7 +59,7 @@ into a signed iOS Simulator `.app` on Linux, with no Mac
    `--scheme` when a workspace has several runnable schemes.
 4. A failed build returns the compiler's own diagnostics. Fix the code and
    build again; builds are incremental. `warnings` name what was skipped
-   (Metal, Core Data models, run scripts that need macOS tools).
+   (Metal shaders, app extensions that could not be built, run scripts that need macOS tools).
 
 ## Working on Sable
 

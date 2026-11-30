@@ -63,6 +63,9 @@ pub fn process(c: &Context, items: &[FileItem]) -> Result<Outcome, ApiError> {
                 if c.verbose {
                     eprintln!("  storyboard {} -> {}", src.display(), target.display());
                 }
+                if fsutil::newest_mtime(&target).zip(fsutil::newest_mtime(src)).is_some_and(|(o, i)| o > i) {
+                    continue;
+                }
                 nib::compile_storyboard(src, &target, c.module)
                     .map_err(|e| ApiError::new(422, "build_failed", format!("{}: {e}", src.display())))?;
             }
@@ -70,6 +73,9 @@ pub fn process(c: &Context, items: &[FileItem]) -> Result<Outcome, ApiError> {
                 let target = dir.join(format!("{}.nib", fsutil::stem(src)));
                 if c.verbose {
                     eprintln!("  xib {} -> {}", src.display(), target.display());
+                }
+                if fsutil::newest_mtime(&target).zip(fsutil::newest_mtime(src)).is_some_and(|(o, i)| o > i) {
+                    continue;
                 }
                 nib::compile_xib(src, &target, c.module)
                     .map_err(|e| ApiError::new(422, "build_failed", format!("{}: {e}", src.display())))?;
@@ -124,6 +130,47 @@ pub fn process(c: &Context, items: &[FileItem]) -> Result<Outcome, ApiError> {
 /// Merge every catalog into one directory (Xcode compiles all of a target's
 /// catalogs into a single Assets.car) and run sable-actool on it.
 fn compile_catalogs(c: &Context, catalogs: &[PathBuf], out: &mut Outcome) -> Result<(), ApiError> {
+    // Reuse the last compile when no catalog file changed (names, sizes, times).
+    let mut fingerprint = format!(
+        "{:?}{:?}{}",
+        c.app_icon, c.accent_color, c.deployment_target
+    );
+    for cat in catalogs {
+        for f in fsutil::walk_files(cat) {
+            let m = std::fs::metadata(&f).ok();
+            fingerprint.push_str(&format!(
+                "{}|{}|{:?}\n",
+                f.display(),
+                m.as_ref().map(|m| m.len()).unwrap_or(0),
+                m.and_then(|m| m.modified().ok())
+            ));
+        }
+    }
+    let key = crate::sha::hex(&crate::sha::sha256(fingerprint.as_bytes()));
+    let stamp = c.work.join("actool.stamp");
+    let carout = c.work.join("actool-out");
+    let plist_json = c.work.join("assetcatalog_generated_info.json");
+    if std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str()) && carout.is_dir() {
+        if let Some(accent) = &c.accent_color
+            && catalog_has_named(catalogs, accent, "colorset")
+        {
+            out.partial_info_plist
+                .insert("NSAccentColorName", accent.as_str().into());
+        }
+        for e in std::fs::read_dir(&carout)
+            .map_err(fsutil::io(&carout))?
+            .flatten()
+        {
+            let p = e.path();
+            std::fs::copy(&p, c.bundle.join(fsutil::file_name(&p))).map_err(fsutil::io(&p))?;
+        }
+        if let Ok(text) = std::fs::read_to_string(&plist_json)
+            && let Ok(j) = sabled::json::Json::parse(&text)
+        {
+            crate::infoplist::merge(&mut out.partial_info_plist, &Plist::from_json(&j));
+        }
+        return Ok(());
+    }
     let merged = c.work.join("Assets.merged.xcassets");
     fsutil::remove(&merged)?;
     fsutil::mkdirs(&merged)?;
@@ -184,8 +231,6 @@ fn compile_catalogs(c: &Context, catalogs: &[PathBuf], out: &mut Outcome) -> Res
         );
         return Ok(());
     };
-    let plist_json = c.work.join("assetcatalog_generated_info.json");
-    let carout = c.work.join("actool-out");
     fsutil::remove(&carout)?;
     crate::fsutil::Tool::new(actool, "asset catalog compiler (sable-actool)")
         .arg(&merged)
@@ -208,6 +253,7 @@ fn compile_catalogs(c: &Context, catalogs: &[PathBuf], out: &mut Outcome) -> Res
     {
         crate::infoplist::merge(&mut out.partial_info_plist, &Plist::from_json(&j));
     }
+    fsutil::write(&stamp, &key)?;
     Ok(())
 }
 
