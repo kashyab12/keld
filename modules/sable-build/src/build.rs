@@ -937,6 +937,8 @@ fn build_xcode(
     let derived = derived_dir(paths, req, input.path());
     if req.clean {
         fsutil::remove(&derived.join("Build"))?;
+        // As Xcode's clean: Swift packages are rebuilt, their checkouts kept.
+        spm::clean(&derived)?;
     }
     log.step(format!(
         "scheme {} → target {} ({config}); {} target(s) to build",
