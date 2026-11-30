@@ -311,10 +311,19 @@ fn wq_submit(items: Vec<Item>) {
     }
 }
 
-fn wq_request(n: u64, pp: u64) {
-    let flags = wq_flags(pp);
+/// WQOPS_QUEUE_REQTHREADS(2): `n` threads at priority `pp`; for the
+/// cooperative pool (Swift concurrency) with WQ_FLAG_THREAD_COOPERATIVE, so
+/// the thread drains the cooperative root queue. libdispatch counts every
+/// requested thread (dgq_pending) and asks again only once all of them have
+/// arrived: bringing up fewer than asked starved that root queue for good.
+fn wq_request(n: u64, pp: u64, cooperative: bool) {
+    let mut flags = wq_flags(pp);
+    if cooperative {
+        // a thread request is never both overcommit and cooperative
+        flags = (flags & !0x0001_0000) | 0x0100_0000;
+    }
     wq_submit(
-        (0..n.max(1))
+        (0..n)
             .map(|_| Item {
                 flags,
                 events: vec![],
@@ -447,8 +456,12 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                 0x10 | 0x80 | 0x400 => Ret::Ok(0),
                 0x200 => Ret::Ok(0),
                 0x20 | 0x30 => {
-                    // WQOPS_QUEUE_REQTHREADS(2): reqcount threads at a priority
-                    wq_request(a[1], a[3]);
+                    // WQOPS_QUEUE_REQTHREADS(2)(options, item, reqcount, priority)
+                    let n = a[2] as u32 as u64;
+                    if n == 0 || n > u16::MAX as u64 {
+                        return Ret::Err(22);
+                    }
+                    wq_request(n, a[3], a[0] == 0x30);
                     Ret::Ok(0)
                 }
                 0x04 => wq_park(frame),
