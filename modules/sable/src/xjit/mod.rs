@@ -888,6 +888,17 @@ mod runtime {
                 let path = std::path::Path::new(&dir).join(format!("{at:08x}-{pc:x}.bin"));
                 let _ = std::fs::write(path, &code);
             }
+            if std::env::var_os("SABLE_XJIT_PERFMAP").is_some() {
+                // Debug: perf's /tmp/perf-PID.map, one line per block, named by guest PC.
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(format!("/tmp/perf-{}.map", std::process::id()))
+                {
+                    let _ = writeln!(f, "{base:x} {:x} g_{pc:x}", code.len());
+                }
+            }
             inner.blocks.insert(pc, (at, block.reads_flags));
             inner.by_pc.insert(pc, block.guest_len);
             STAT_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -1420,7 +1420,14 @@ fn two_misc(st: &mut State, w: u32, scalar: bool, fl: &mut u32, qc: &mut bool) -
 }
 
 /// `half`: the FP16 two-register-miscellaneous encoding (size field a:1).
-fn two_misc_h(st: &mut State, w: u32, scalar: bool, half: bool, fl: &mut u32, qc: &mut bool) -> R<()> {
+fn two_misc_h(
+    st: &mut State,
+    w: u32,
+    scalar: bool,
+    half: bool,
+    fl: &mut u32,
+    qc: &mut bool,
+) -> R<()> {
     let q = w & (1 << 30) != 0;
     let u = w & (1 << 29) != 0;
     let size = (w >> 22) & 3;

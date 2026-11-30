@@ -245,8 +245,8 @@ fn is_call(w: u32) -> bool {
 fn helper_class(w: u32) -> u32 {
     let op0 = (w >> 25) & 0xf;
     match op0 {
-        0b1000 | 0b1001 => 1,                          // data processing, immediate
-        0b0101 | 0b1101 => 2,                          // data processing, register
+        0b1000 | 0b1001 => 1, // data processing, immediate
+        0b0101 | 0b1101 => 2, // data processing, register
         0b0100 | 0b0110 | 0b1100 | 0b1110 => {
             if w & (1 << 26) != 0 {
                 8 // SIMD loads/stores
@@ -261,11 +261,12 @@ fn helper_class(w: u32) -> u32 {
                 if w >> 31 == 0 {
                     1 << 15
                 } else {
-                    256 << (if load { 0 } else { 3 } + match mode {
-                        1 => 0,
-                        3 => 2,
-                        _ => 1,
-                    })
+                    256 << (if load { 0 } else { 3 }
+                        + match mode {
+                            1 => 0,
+                            3 => 2,
+                            _ => 1,
+                        })
                 }
             } else if w & 0x3b00_0000 == 0x3900_0000 {
                 512 // unsigned immediate
@@ -277,8 +278,8 @@ fn helper_class(w: u32) -> u32 {
                 4096 // LSE atomics, LDRAA
             }
         }
-        0b1010 | 0b1011 => 16,                         // system (non-branch)
-        _ => 32,                                       // FP/AdvSIMD data processing
+        0b1010 | 0b1011 => 16, // system (non-branch)
+        _ => 32,               // FP/AdvSIMD data processing
     }
 }
 
