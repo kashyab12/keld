@@ -40,15 +40,23 @@ static void sable_log(NSString *s) {
 }
 
 // Sable agent calls: svc #0x80 with x16 = 0x0AB20000 + n (darwin/agent.rs).
-static long sable_call(long n, long a0, long a1, long a2, long a3) {
+static long sable_call8(long n, long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7) {
     register long x16 __asm__("x16") = 0x0AB20000 + n;
     register long x0 __asm__("x0") = a0;
     register long x1 __asm__("x1") = a1;
     register long x2 __asm__("x2") = a2;
     register long x3 __asm__("x3") = a3;
-    __asm__ volatile("svc #0x80" : "+r"(x0) : "r"(x16), "r"(x1), "r"(x2), "r"(x3) : "memory", "cc");
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    register long x6 __asm__("x6") = a6;
+    register long x7 __asm__("x7") = a7;
+    __asm__ volatile("svc #0x80"
+                     : "+r"(x0)
+                     : "r"(x16), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x7)
+                     : "memory", "cc");
     return x0;
 }
+static long sable_call(long n, long a0, long a1, long a2, long a3) { return sable_call8(n, a0, a1, a2, a3, 0, 0, 0, 0); }
 
 #include <sys/time.h>
 // milliseconds since `sable sim` started (SABLE_T0_US), for the launch timeline
@@ -471,6 +479,102 @@ static UIWindow *sable_key_window(void) {
     return nil;
 }
 
+
+// --- QuartzCore's own compositor on its CPU backend (SABLE_RENDERER=ca) ---
+// The render server's renderer (CA::OGL) has a software context
+// (CA::OGL::SWContext, kCARenderSoftwareCallbacks). A CARenderer made with
+// _initWithOptions: gets that context instead of a GL/Metal one, renders the
+// window's own CAContext (backdrops, filters and all), and reports the region
+// that changed since the last frame (updateBounds).
+static id sable_car;
+static void *sable_ogl;
+static id sable_display_context;
+static id sable_window_context(UIWindow *win) {
+    if ([win.layer respondsToSelector:sel_registerName("context")]) {
+        id c = MSG(id)(win.layer, sel_registerName("context"));
+        if (c) return c;
+    }
+    @synchronized(objc_getClass("CAContext")) {
+        for (id c in sable_contexts)
+            if (MSG(id)(c, sel_registerName("layer")) == win.layer) return c;
+    }
+    return nil;
+}
+static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, double scale) {
+    void *(*ogl_new)(const void *, void *, unsigned) = dlsym(RTLD_DEFAULT, "CARenderOGLNew");
+    const void *callbacks = dlsym(RTLD_DEFAULT, "kCARenderSoftwareCallbacks");
+    void (*set_dest)(void *, void *, long, unsigned long, void *, long, int, int, int, int) =
+        dlsym(RTLD_DEFAULT, "CARenderSoftwareSetDestination");
+    void (*set_flags)(void *, uint32_t) = dlsym(RTLD_DEFAULT, "CARenderOGLSetFeatureFlags");
+    void (*set_cs)(void *, CGColorSpaceRef) = dlsym(RTLD_DEFAULT, "CARenderOGLSetColorSpace");
+    id ctx = sable_window_context(win);
+    if (!ogl_new || !callbacks || !set_dest || !ctx) {
+        @synchronized(objc_getClass("CAContext")) {
+            for (id c in sable_contexts)
+                sable_log([NSString stringWithFormat:@"ca renderer: context %@ id %u layer %@ (window layer %@)", c,
+                           MSG(unsigned)(c, sel_registerName("contextId")), MSG(id)(c, sel_registerName("layer")), win.layer]);
+        }
+        sable_log([NSString stringWithFormat:@"ca renderer: missing pieces (ogl_new %p callbacks %p set_dest %p context %@)", ogl_new, callbacks, set_dest, ctx]);
+        return NO;
+    }
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    id r = INIT(id)([objc_getClass("CARenderer") alloc], sel_registerName("_initWithOptions:"),
+                    @{@"kCARendererColorSpace" : (__bridge id)srgb});
+    void *ogl = ogl_new(callbacks, NULL, 0);
+    if (!r || !ogl) return NO;
+    char *priv = *(char **)((char *)(__bridge void *)r + 8);
+    void *octx = *(void **)ogl;
+    *(void **)(priv + 24) = octx;
+    *(void **)(priv + 32) = ogl;
+    if (set_flags) set_flags(ogl, *(uint32_t *)(priv + 88));
+    if (set_cs) set_cs(ogl, *(CGColorSpaceRef *)(priv + 72) ?: srgb);
+    *(uint16_t *)((char *)octx + 1480) |= (uint16_t)env_double("SABLE_CA_F1480", 4);
+    if (set_flags) set_flags(ogl, *(uint32_t *)(priv + 88) | (uint32_t)env_double("SABLE_CA_FEATURES", 3)); // bit 0: top-down rows, bit 1: top-down textures
+    set_dest(ogl, pixels, (long)(w * 4), 32, NULL, 0, 0, 0, (int)w, (int)h);
+    // The display's side, as the system compositor does it: our own context
+    // whose root scales points to pixels and hosts the app window's context.
+    CALayer *root = [CALayer layer];
+    root.anchorPoint = CGPointZero;
+    root.position = CGPointZero;
+    root.bounds = CGRectMake(0, 0, w, h);
+    root.sublayerTransform = CATransform3DMakeScale(scale, scale, 1);
+    root.geometryFlipped = getenv("SABLE_CA_ROOTFLIP") != NULL;
+    CALayer *host = [objc_getClass("CALayerHost") layer];
+    MSG(void, unsigned)(host, sel_registerName("setContextId:"), MSG(unsigned)(ctx, sel_registerName("contextId")));
+    host.anchorPoint = CGPointZero;
+    host.position = CGPointZero;
+    host.bounds = CGRectMake(0, 0, w / scale, h / scale);
+    [root addSublayer:host];
+    id display = MSG(id)(objc_getClass("CAContext"), sel_registerName("localContext"));
+    MSG(void, id)(display, sel_registerName("setLayer:"), root);
+    [CATransaction flush];
+    MSG(void, id)(r, sel_registerName("setContext:"), display);
+    MSG(void, CGRect)(r, sel_registerName("setBounds:"), CGRectMake(0, 0, w, h));
+    sable_display_context = display;
+    sable_car = r;
+    sable_ogl = ogl;
+    sable_log([NSString stringWithFormat:@"ca renderer: software CARenderer on context %@", ctx]);
+    return YES;
+}
+// returns the changed rectangle in points (empty: nothing changed)
+static CGRect sable_car_render(void) {
+    MSG(void, double, void *)(sable_car, sel_registerName("beginFrameAtTime:timeStamp:"), CACurrentMediaTime(), NULL);
+    {
+        static void (*allow)(void *, bool);
+        if (!allow) allow = dlsym(RTLD_DEFAULT, "CARenderUpdateSetAllowsHostedContexts");
+        char *priv = *(char **)((char *)(__bridge void *)sable_car + 8);
+        void *update = *(void **)(priv + 80);
+        if (allow && update) allow(update, true);
+    }
+    CGRect dirty = MSG(CGRect)(sable_car, sel_registerName("updateBounds"));
+    if (!CGRectIsEmpty(dirty)) {
+        MSG(void, CGRect)(sable_car, sel_registerName("addUpdateRect:"), dirty);
+        MSG(void)(sable_car, sel_registerName("render"));
+    }
+    MSG(void)(sable_car, sel_registerName("endFrame"));
+    return dirty;
+}
+
 static void sable_dump_display(UIWindow *w);
 static void sable_render(void) {
     UIWindow *win = sable_key_window();
@@ -485,6 +589,31 @@ static void sable_render(void) {
         sable_ctx = CGBitmapContextCreate(sable_pixels, sable_w, sable_h, 8, sable_w * 4, cs,
                                           kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
         CGColorSpaceRelease(cs);
+    }
+    // QuartzCore's own compositor on the CPU, unless SABLE_RENDERER=cg asks
+    // for -[CALayer renderInContext:] (CoreGraphics; no backdrops or glass)
+    if (!getenv("SABLE_RENDERER") || strcmp(getenv("SABLE_RENDERER"), "cg")) {
+        static BOOL tried;
+        if (!sable_car && !tried) {
+            tried = YES;
+            sable_car_setup(win, sable_pixels, sable_w, sable_h, scale);
+        }
+        if (sable_car) {
+            double t0 = CACurrentMediaTime();
+            CGRect dirty = sable_car_render();
+            double ms = 1000 * (CACurrentMediaTime() - t0);
+            if (getenv("SABLE_AGENT_STATS") && !CGRectIsEmpty(dirty))
+                sable_log([NSString stringWithFormat:@"ca frame: dirty %@ in %.1f ms", NSStringFromCGRect(dirty), ms]);
+            if (CGRectIsEmpty(dirty) && sable_frames) return;
+            CGRect px = CGRectIntegral(dirty);
+            long n = sable_frames ? sable_call8(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)(sable_w * 4), (long)px.origin.x,
+                                                (long)px.origin.y, (long)px.size.width, (long)px.size.height)
+                                  : sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)(sable_w * 4));
+            sable_frames++;
+            if (sable_frames == 1)
+                sable_log([NSString stringWithFormat:@"first frame presented at %.0f ms (#%ld, %zux%zu, ca renderer)", sable_ms(), n, sable_w, sable_h]);
+            return;
+        }
     }
     // Render only when the window's CAContext committed since the last render:
     // display link ticks and other wakeups that change nothing cost nothing.
