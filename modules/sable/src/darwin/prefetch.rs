@@ -189,18 +189,8 @@ pub fn start(root: &str, build: &str, exe: &str) {
 }
 
 /// At the first frame of a launch with no list yet: record what is resident.
-pub fn record() {
-    let Some(Some(path)) = LIST.get().cloned() else {
-        return;
-    };
-    if std::path::Path::new(&path).exists()
-        || !RECORDING.swap(false, std::sync::atomic::Ordering::Relaxed)
-    {
-        return;
-    }
-    let mut opened = std::mem::take(&mut *OPENED.lock().unwrap());
-    opened.sort();
-    opened.dedup();
+/// File pages present in this process now: file -> page indices (4 KiB).
+fn scan() -> std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> {
     let regions: Vec<(u64, u64, String, u64)> = {
         let space = super::mem::SPACE.lock().unwrap();
         space
@@ -213,62 +203,96 @@ pub fn record() {
             })
             .collect()
     };
-    super::thread::spawn_host("prefetch-record", move || {
-        let page = 4096u64;
-        let Ok(pagemap) = std::fs::File::open("/proc/self/pagemap") else {
-            return;
-        };
-        let mut by_file: std::collections::BTreeMap<String, Vec<(u64, u64)>> = Default::default();
-        for (addr, len, file, off) in regions {
-            let n = len.div_ceil(page) as usize;
-            let mut raw = vec![0u8; n * 8];
-            if pagemap.read_exact_at(&mut raw, addr / page * 8).is_err() {
-                continue;
-            }
-            // bit 63 of each entry: the page is present in this process
-            let vec: Vec<u8> = raw
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|e| (u64::from_le_bytes(*e) >> 63) as u8)
-                .collect();
-            let ranges = by_file.entry(file).or_default();
-            let mut i = 0;
-            while i < n {
-                if vec[i] & 1 == 0 {
-                    i += 1;
-                    continue;
-                }
-                let s = i;
-                while i < n && vec[i] & 1 != 0 {
-                    i += 1;
-                }
-                ranges.push((off + s as u64 * page, (i - s) as u64 * page));
+    let page = 4096u64;
+    let mut by_file: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> =
+        Default::default();
+    let Ok(pagemap) = std::fs::File::open("/proc/self/pagemap") else {
+        return by_file;
+    };
+    for (addr, len, file, off) in regions {
+        let n = len.div_ceil(page) as usize;
+        let mut raw = vec![0u8; n * 8];
+        if pagemap.read_exact_at(&mut raw, addr / page * 8).is_err() {
+            continue;
+        }
+        // bit 63 of each entry: the page is present in this process
+        let set = by_file.entry(file).or_default();
+        for (i, e) in raw.as_chunks::<8>().0.iter().enumerate() {
+            if u64::from_le_bytes(*e) >> 63 != 0 {
+                set.insert(off / page + i as u64);
             }
         }
+    }
+    by_file
+}
+
+/// Snapshots taken so far while recording (one per launch phase).
+static PHASES: std::sync::Mutex<
+    Vec<std::collections::BTreeMap<String, std::collections::BTreeSet<u64>>>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// While recording: what this launch has touched by now (dyld about to run
+/// initializers, then main). Later launches read earlier phases first, so
+/// dyld's own pages do not wait behind pages only the first frame needs.
+pub fn checkpoint() {
+    if RECORDING.load(std::sync::atomic::Ordering::Relaxed) {
+        let s = scan();
+        PHASES.lock().unwrap().push(s);
+    }
+}
+
+/// At the first frame of a launch with no list yet: record what is resident.
+pub fn record() {
+    let Some(Some(path)) = LIST.get().cloned() else {
+        return;
+    };
+    if std::path::Path::new(&path).exists()
+        || !RECORDING.swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let mut opened = std::mem::take(&mut *OPENED.lock().unwrap());
+    opened.sort();
+    opened.dedup();
+    let mut phases = std::mem::take(&mut *PHASES.lock().unwrap());
+    phases.push(scan());
+    super::thread::spawn_host("prefetch-record", move || {
+        let page = 4096u64;
         let mut out = String::new();
         let mut total = 0u64;
         for p in &opened {
             out.push_str(&format!("open {p}\n"));
         }
-        for (file, mut ranges) in by_file {
-            ranges.sort();
-            let mut merged: Vec<(u64, u64)> = vec![];
-            for (o, l) in ranges {
-                match merged.last_mut() {
-                    Some(last) if o <= last.0 + last.1 + GAP => {
-                        last.1 = last.1.max(o + l - last.0);
+        let mut seen: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> =
+            Default::default();
+        for (k, snap) in phases.into_iter().enumerate() {
+            out.push_str(&format!("phase {k}\n"));
+            for (file, pages) in snap {
+                let before = seen.entry(file.clone()).or_default();
+                let new: Vec<u64> = pages
+                    .iter()
+                    .copied()
+                    .filter(|p| !before.contains(p))
+                    .collect();
+                before.extend(new.iter().copied());
+                let mut merged: Vec<(u64, u64)> = vec![];
+                for p in new {
+                    let (o, l) = (p * page, page);
+                    match merged.last_mut() {
+                        Some(last) if o <= last.0 + last.1 + GAP => {
+                            last.1 = last.1.max(o + l - last.0);
+                        }
+                        _ => merged.push((o, l)),
                     }
-                    _ => merged.push((o, l)),
                 }
-            }
-            if merged.is_empty() {
-                continue;
-            }
-            out.push_str(&format!("file {file}\n"));
-            for (o, l) in merged {
-                total += l;
-                out.push_str(&format!("{o} {l}\n"));
+                if merged.is_empty() {
+                    continue;
+                }
+                out.push_str(&format!("file {file}\n"));
+                for (o, l) in merged {
+                    total += l;
+                    out.push_str(&format!("{o} {l}\n"));
+                }
             }
         }
         let tmp = format!("{path}.{}", unsafe { sys::getpid() });
