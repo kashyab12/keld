@@ -152,6 +152,55 @@ fn idle_workqueue_threads_retire() {
     );
 }
 
+/// The runtime's own command-line tools (xmllint, tidy, truncate, defaults,
+/// df, ...) print under Sable what they print on the real Simulator:
+/// scripts/kernel-conformance.py against fixtures/conformance/sim.json
+/// (recorded with `kernel-conformance.py oracle`). Divergences owned
+/// elsewhere are listed as known: notifyd and cfprefsd are not run yet
+/// (libsystem's daemon host), and the host's /etc/xml/catalog exists on
+/// Linux but not on macOS (whether hidden host paths read as absent is a
+/// sandbox decision).
+#[test]
+fn runtime_tools_print_what_the_simulator_prints() {
+    let Some(root) = env_dir("SABLE_SIM_ROOT") else {
+        return skip("the simulator runtime");
+    };
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = repo.join("scripts/kernel-conformance.py");
+    let out = std::env::temp_dir().join(format!("kc-sable-{}.json", std::process::id()));
+    let run = Command::new("python3")
+        .arg(&script)
+        .args(["sable", "--sable", env!("CARGO_BIN_EXE_sable"), "--root"])
+        .arg(&root)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("python3");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let diff = Command::new("python3")
+        .arg(&script)
+        .arg("diff")
+        .arg(repo.join("modules/sable/fixtures/conformance/sim.json"))
+        .arg(&out)
+        .args([
+            "--show",
+            "--known",
+            "xmllint-missing,defaults-write-file,notifyutil-get,notifyutil-post",
+        ])
+        .output()
+        .expect("python3");
+    let _ = std::fs::remove_file(&out);
+    assert!(
+        diff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
 /// Anonymous private memory (kB) of a process: what grows when the guest or
 /// Sable leaks. File pages are left out: the runtime's are shared between
 /// phones on a real host, but private to the only process on a test box.
