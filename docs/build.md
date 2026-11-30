@@ -286,10 +286,13 @@ the loose app icon PNGs SpringBoard reads and the Info.plist additions
 Supported: image sets (PNG at 1x/2x/3x, sRGB and Display P3, dark and light
 appearances; SVG rasterised with `rsvg-convert` plus the preserved vector;
 JPEG; PDF, rasterised to @1x/@2x/@3x PNGs at the PDF's page size with
-poppler's `pdftocairo`, as actool does for iOS), colour sets (sRGB and Display P3, hex or float components, appearances),
+poppler's `pdftocairo`, as actool does for iOS), colour sets (sRGB, Display P3 and gamma 2.2 gray,
+hex or float components, light and dark appearances),
 app icon sets (per-size, or single-size as above), data sets, symbol sets
 (custom SF Symbols, below), and folders with
-"provides namespace". Images are stored LZFSE-compressed instead of actool's
+"provides namespace". Each marked folder contributes a component to the
+lookup name. For example, Mastodon loads `Theme/system/navigation.bar.background`
+from its package bundle. Images are stored LZFSE-compressed instead of actool's
 deepmap2, which UIKit decodes the same way; a corpus image differs from
 actool's in 0.05% of the screen along anti-aliased edges.
 
