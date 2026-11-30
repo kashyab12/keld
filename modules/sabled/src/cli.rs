@@ -38,7 +38,7 @@ Devices and apps:
 
 Runtimes (Apple's runtime is never shipped by Sable; you import your own):
   sable runtime ls
-  sable runtime import PATH [--reference] [--host-libs DIR] [--agent DYLIB] [--device-type DIR] [--with-apps] --accept-apple-license
+  sable runtime import PATH [--reference] [--host-libs DIR] [--dyld-cache DIR] [--agent DYLIB] [--device-type DIR] [--with-apps] --accept-apple-license
   sable runtime rm ID
 
 Daemon and agents:
@@ -139,6 +139,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--scale",
     "--type",
     "--host-libs",
+    "--dyld-cache",
     "--quality",
     "--name",
     "--duration",
@@ -1041,6 +1042,7 @@ fn run(o: &Opts) -> Result<(), Fail> {
                     path: PathBuf::from(path),
                     reference: o.switches.iter().any(|s| s == "reference"),
                     host_libs: o.flags.get("host-libs").map(PathBuf::from),
+                    dyld_cache: o.flags.get("dyld-cache").map(PathBuf::from),
                     accept_license: o.switches.iter().any(|s| s == "accept-apple-license"),
                     with_apps: o.switches.iter().any(|s| s == "with-apps"),
                     agent: o.flags.get("agent").map(PathBuf::from),

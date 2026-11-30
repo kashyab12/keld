@@ -9,3 +9,4 @@ default-run = "sable"
 
 [dependencies]
 sabled = { path = "../sabled" }
+sable-build = { path = "../sable-build" }

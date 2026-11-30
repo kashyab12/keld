@@ -146,6 +146,8 @@ pub struct SimLaunch<'a> {
     pub engine_bin: &'a Path,
     pub root: &'a Path,
     pub host_libs: &'a Path,
+    /// the Mac-built dyld shared cache (runtimes that ship none)
+    pub dyld_cache: Option<&'a Path>,
     pub cache: &'a Path,
     pub home: &'a Path,
     pub executable: &'a Path,
@@ -354,6 +356,9 @@ impl Instance {
             cmd.env("SABLE_SIM_HOST_LIBS", s.host_libs);
         } else {
             cmd.env_remove("SABLE_SIM_HOST_LIBS");
+        }
+        if let Some(d) = s.dyld_cache {
+            cmd.env("SABLE_SIM_DYLD_CACHE", d);
         }
         for (k, v) in &s.env {
             cmd.env(k, v);

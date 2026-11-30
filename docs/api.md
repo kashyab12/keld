@@ -48,7 +48,7 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `GET /v1/health` | | `{"ok": true}` |
 | `GET /v1/info` | | host, engines, backends and their capabilities |
 | `GET /v1/runtimes` | | built-in `sable-profile` plus imported runtimes, each with `ready` |
-| `POST /v1/runtimes/import` | `{"path", "reference"?, "host_libs"?, "agent"?, "device_type"?, "with_apps"?, "accept_apple_license": true}`; for an imported runtime, `agent`/`device_type` alone update it; `host_libs` is only for comparisons: other host libraries than Sable's own | the runtime record |
+| `POST /v1/runtimes/import` | `{"path", "reference"?, "host_libs"?, "dyld_cache"?, "agent"?, "device_type"?, "with_apps"?, "accept_apple_license": true}`; for an imported runtime, `agent`/`device_type` alone update it; `host_libs` is only for comparisons: other host libraries than Sable's own | the runtime record |
 | `DELETE /v1/runtimes/{id}` | | |
 | `GET /v1/devices` | | devices with `state`, `screen`, `capabilities`, `app` |
 | `GET /v1/devicetypes` | | every imported device type: `name`, `idiom`, `width`, `height` (points), `scale`, `corner_radius`, `home_button`, `cutout` (`dynamic_island`, `notch`, `none`), `min_runtime`, `max_runtime` |

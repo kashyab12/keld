@@ -85,6 +85,16 @@ for ds in d["devices"].values():
             raise SystemExit' "$DEVICE")
 echo "device $DEVICE, runtime root $ROOT"
 
+# iOS 26 and earlier runtimes ship no dyld shared cache: CoreSimulator builds
+# it on this Mac when a device boots. Mount it when the runtime root has none.
+CACHE_ARGS=""
+if [ ! -f "$ROOT/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64" ]; then
+  RT_BUILD=$(plutil -extract ProductBuildVersion raw "$ROOT/System/Library/CoreServices/SystemVersion.plist")
+  CACHE_DIR=$(ls -d /Library/Developer/CoreSimulator/Caches/dyld/*/*."$RT_BUILD" 2>/dev/null | tail -1)
+  [ -n "$CACHE_DIR" ] || { echo "no dyld shared cache for $RT_BUILD (boot a device on this runtime once)" >&2; exit 1; }
+  CACHE_ARGS="-v $CACHE_DIR:/sim/dyldcache:ro -e SABLE_SIM_DYLD_CACHE=/sim/dyldcache"
+fi
+
 # 1. build
 for src in modules/sable/fixtures/sim/*.m; do
   name=$(basename "$src" .m)
@@ -129,7 +139,8 @@ cp "$WORK"/zbin/* "$WORK/bin/"
 
 sim_docker() {
   # shellcheck disable=SC2086
-  docker run --rm --platform linux/arm64 $APP_ENV \
+  docker run --rm --platform linux/arm64 $APP_ENV $CACHE_ARGS \
+    ${SABLE_ALLOW_UNTESTED_RUNTIME:+-e SABLE_ALLOW_UNTESTED_RUNTIME=1} \
     -v "$REPO":/src -w /src \
     -v "$WORK/target":/target -e CARGO_TARGET_DIR=/target \
     -v "$ROOT":/sim/root:ro \

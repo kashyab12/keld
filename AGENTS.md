@@ -103,8 +103,32 @@ References: [docs/api.md](docs/api.md) (HTTP routes, MCP tools, errors),
 [docs/support-matrix.md](docs/support-matrix.md) (what works where),
 [docs/quickstart.md](docs/quickstart.md).
 
+## Building apps
+
+To go from source to a running app, build first. `sable build PATH` builds a
+SwiftPM package, `.xcodeproj`, `.xcworkspace` or a folder of Swift sources
+into a signed iOS Simulator `.app` on Linux, with no Mac
+([docs/build.md](docs/build.md)).
+
+1. Once per host, the user imports the SDK from their own Xcode:
+   `sable sdk import /path/to/Xcode.app --accept-apple-license`. If a build
+   fails with `no_sdk`, ask the user; never import Apple files yourself unless
+   they asked and accepted Apple's licence.
+2. `build_and_run {path, scheme?}` (MCP) builds, installs, launches and returns
+   a screenshot. `build {path}` only builds. CLI: `sable build PATH --run`, or
+   `sable build PATH --json` for the `.app` path and warnings.
+3. `sable build PATH --list` shows schemes, targets and configurations; pass
+   `--scheme` when a workspace has several runnable schemes.
+4. A failed build returns the compiler's own diagnostics. Fix the code and
+   build again; builds are incremental. `warnings` name what was skipped
+   (Metal shaders, app extensions that could not be built, run scripts that need macOS tools).
+
 ## Working on Sable
 
+- `sable build` lives in `modules/sable-build` (an extension crate):
+  [docs/build.md](docs/build.md) covers its pipeline and the open
+  replacements for Xcode's closed tools. Check it end to end with
+  `scripts/build-corpus.py` on a Mac with Xcode and Docker.
 - Read [docs/cli.md](docs/cli.md) before adding a command, MCP tool, route or
   Apple import. It covers the one `sable` binary, the extension crates and the
   shared `$SABLE_HOME/apple` store.
