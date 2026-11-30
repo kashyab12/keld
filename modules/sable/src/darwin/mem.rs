@@ -6,7 +6,7 @@
 use super::sys;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const PAGE: u64 = 0x4000; // Darwin arm64 page size
 pub const ARENA_START: u64 = 0x10_0000_0000; // above the shared region (0x1_8000_0000..0x2_8000_0000) and the commpage
@@ -16,6 +16,7 @@ pub const ARENA_END: u64 = 0x7f00_0000_0000;
 pub struct Region {
     pub len: u64,
     pub prot: i32,
+    pub max_prot: i32,
     pub path: Option<String>,
     pub file_off: u64,
     pub tag: u32,
@@ -31,13 +32,10 @@ pub static SPACE: Mutex<Space> = Mutex::new(Space {
     regions: BTreeMap::new(),
 });
 
-/// Read a small guest buffer that may be unmapped: `write` from it into a pipe fails with
+/// Read a guest buffer that may be unmapped: `write` from it into a pipe fails with
 /// EFAULT instead of faulting. (Not process_vm_readv: the sandbox's seccomp
 /// filter refuses it, since it could name another process.)
 pub fn safe_read(addr: u64, buf: &mut [u8]) -> bool {
-    if buf.len() > 4096 {
-        return false; // keep the write atomic and below the pipe capacity
-    }
     let mut p = [0i32; 2];
     if unsafe {
         sys::raw(
@@ -48,14 +46,20 @@ pub fn safe_read(addr: u64, buf: &mut [u8]) -> bool {
     {
         return false;
     }
-    let len = buf.len() as u64;
-    let ok = unsafe { sys::raw(sys::nr::WRITE, [p[1] as u64, addr, len, 0, 0, 0]) } == len as i64
-        && unsafe {
-            sys::raw(
-                sys::nr::READ,
-                [p[0] as u64, buf.as_mut_ptr() as u64, len, 0, 0, 0],
-            )
-        } == len as i64;
+    // PIPE_BUF keeps each write atomic and below pipe capacity.
+    let mut at = addr;
+    let ok = buf.chunks_mut(4096).all(|chunk| {
+        let len = chunk.len() as u64;
+        let wrote = unsafe { sys::raw(sys::nr::WRITE, [p[1] as u64, at, len, 0, 0, 0]) };
+        at = at.wrapping_add(len);
+        wrote == len as i64
+            && unsafe {
+                sys::raw(
+                    sys::nr::READ,
+                    [p[0] as u64, chunk.as_mut_ptr() as u64, len, 0, 0, 0],
+                )
+            } == len as i64
+    });
     unsafe {
         sys::raw(sys::nr::CLOSE, [p[0] as u64, 0, 0, 0, 0, 0]);
         sys::raw(sys::nr::CLOSE, [p[1] as u64, 0, 0, 0, 0, 0]);
@@ -231,6 +235,7 @@ pub fn map_anon(addr: Option<u64>, len: u64, prot: i32, align: u64, tag: u32) ->
         Region {
             len,
             prot,
+            max_prot: 7,
             path: None,
             file_off: 0,
             tag,
@@ -251,6 +256,21 @@ static SHARED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// same bytes; then `mremap` with an old size of 0 duplicates that mapping.
 pub fn alias(src: u64, dst: Option<u64>, len: u64, align: u64, prot: i32) -> Result<u64, i32> {
     let len = round_up(len, PAGE);
+    let end = src.checked_add(len).ok_or(22)?;
+    let max_prot = {
+        let space = SPACE.lock().unwrap();
+        space
+            .overlapping(src, end)
+            .iter()
+            .filter_map(|k| {
+                let r = &space.regions[k];
+                (*k + r.len > src).then_some(r.max_prot)
+            })
+            .fold(7, |a, b| a & b)
+    };
+    if prot & !max_prot != 0 {
+        return Err(13);
+    }
     let already = SHARED
         .lock()
         .unwrap()
@@ -289,6 +309,7 @@ pub fn alias(src: u64, dst: Option<u64>, len: u64, align: u64, prot: i32) -> Res
         Region {
             len,
             prot,
+            max_prot,
             path: None,
             file_off: 0,
             tag: super::kstats::TAG_REMAP,
@@ -406,6 +427,7 @@ pub fn map_file(
         Region {
             len,
             prot,
+            max_prot: 7,
             path,
             file_off: off,
             tag: 0,
@@ -414,9 +436,183 @@ pub fn map_file(
     Ok(addr)
 }
 
+/// MAP_MEM_VM_COPY captures the source at creation. The port can travel
+/// independently of that mapping or its task. Read-only mappings and private
+/// copies can therefore use the same immutable bytes across the bridge.
+#[derive(Clone)]
+pub struct MemoryEntry {
+    pub bytes: Arc<[u8]>,
+    pub protection: u32,
+}
+
+// Leave space for the Mach message in the bridge's 256 MiB frame.
+pub const MAX_ENTRY_SIZE: usize = 128 << 20;
+
+impl MemoryEntry {
+    pub fn snapshot(addr: u64, size: u64, permission: u32) -> Result<Self, u32> {
+        use super::mach::{
+            KERN_INVALID_ADDRESS, KERN_INVALID_ARGUMENT, KERN_NOT_SUPPORTED,
+            KERN_PROTECTION_FAILURE,
+        };
+        const VM_COPY: u32 = 0x20_0000;
+        const PROT_MASK: u32 = 0x40;
+        if permission & VM_COPY == 0 || permission & !(VM_COPY | PROT_MASK | 3) != 0 {
+            return Err(KERN_NOT_SUPPORTED);
+        }
+        let start = addr & !(PAGE - 1);
+        let end = addr
+            .checked_add(size)
+            .and_then(|n| n.checked_add(PAGE - 1))
+            .ok_or(KERN_INVALID_ARGUMENT)?
+            & !(PAGE - 1);
+        if size == 0 || end - start > MAX_ENTRY_SIZE as u64 {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        let space = SPACE.lock().unwrap();
+        let mut a = start;
+        let mut prot = permission & 3;
+        while a < end {
+            let (k, r) = space.find(a).ok_or(KERN_INVALID_ADDRESS)?;
+            if r.prot & 1 == 0 {
+                return Err(KERN_PROTECTION_FAILURE);
+            }
+            if permission & PROT_MASK != 0 {
+                prot &= r.prot as u32;
+            } else if prot & !(r.prot as u32) != 0 {
+                return Err(KERN_PROTECTION_FAILURE);
+            }
+            a = k + r.len;
+        }
+        let mut bytes = vec![0; (end - start) as usize];
+        if !safe_read(start, &mut bytes) {
+            return Err(KERN_INVALID_ADDRESS);
+        }
+        Ok(Self {
+            bytes: bytes.into(),
+            protection: prot,
+        })
+    }
+
+    pub fn map(
+        &self,
+        off: u64,
+        size: u64,
+        mask: u64,
+        copy: bool,
+        cur: u32,
+        max: u32,
+    ) -> Result<u64, u32> {
+        use super::mach::{
+            KERN_INVALID_ARGUMENT, KERN_INVALID_RIGHT, KERN_NO_SPACE, KERN_NOT_SUPPORTED,
+            KERN_PROTECTION_FAILURE,
+        };
+        if (cur | max) & !(7 | 0x40) != 0 {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        // VM_PROT_IS_MASK asks for the subset granted by the entry.
+        let max = if max & 0x40 != 0 {
+            max & self.protection
+        } else {
+            max
+        };
+        let cur = if cur & 0x40 != 0 {
+            cur & max & self.protection
+        } else {
+            cur
+        };
+        if cur & !max != 0 || max & !self.protection != 0 {
+            return Err(KERN_INVALID_RIGHT);
+        }
+        if !copy && max & 2 != 0 {
+            // Writable shared views need a common backing across processes.
+            return Err(KERN_NOT_SUPPORTED);
+        }
+        let len = size.checked_add(PAGE - 1).ok_or(KERN_INVALID_ARGUMENT)? & !(PAGE - 1);
+        let align = mask
+            .checked_add(1)
+            .filter(|a| a.is_power_of_two() && *a <= ARENA_END)
+            .ok_or(KERN_INVALID_ARGUMENT)?;
+        if len == 0
+            || !off.is_multiple_of(PAGE)
+            || off
+                .checked_add(len)
+                .is_none_or(|e| e > self.bytes.len() as u64)
+        {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        let mut space = SPACE.lock().unwrap();
+        let addr = space.reserve(len, align).ok_or(KERN_NO_SPACE)?;
+        let ptr = addr as *mut c_void;
+        if unsafe { sys::mprotect(ptr, len as usize, 3) } != 0 {
+            unsafe { sys::munmap(ptr, len as usize) };
+            return Err(KERN_NO_SPACE);
+        }
+        super::wr_bytes(addr, &self.bytes[off as usize..(off + len) as usize]);
+        if unsafe { sys::mprotect(ptr, len as usize, cur as i32) } != 0 {
+            unsafe { sys::munmap(ptr, len as usize) };
+            return Err(KERN_PROTECTION_FAILURE);
+        }
+        space.record(
+            addr,
+            len,
+            Region {
+                len,
+                prot: cur as i32,
+                max_prot: max as i32,
+                path: None,
+                file_off: 0,
+                tag: 0,
+            },
+        );
+        Ok(addr)
+    }
+}
+
 pub fn protect(addr: u64, len: u64, prot: i32) -> Result<(), i32> {
-    let len = round_up(len, 0x1000);
+    update_protection(addr, len, prot, false)
+}
+
+pub fn update_protection(addr: u64, len: u64, prot: i32, set_max: bool) -> Result<(), i32> {
+    let len = len.checked_add(0xfff).ok_or(22)? & !0xfff;
+    if len == 0 {
+        return Ok(());
+    }
     let mut space = SPACE.lock().unwrap();
+    let end = addr.checked_add(len).ok_or(22)?;
+    if space.overlapping(addr, end).iter().any(|k| {
+        let r = &space.regions[k];
+        *k + r.len > addr && prot & !r.max_prot != 0
+    }) {
+        return Err(13);
+    }
+    if set_max {
+        // Named-entry views carry a protection ceiling. Lowering it also
+        // removes any current access it no longer permits.
+        for k in space.overlapping(addr, end) {
+            let r = space.regions[&k].clone();
+            if r.max_prot == 7 || k + r.len <= addr {
+                continue;
+            }
+            let start = k.max(addr);
+            let len = (k + r.len).min(end) - start;
+            let current = r.prot & prot;
+            if unsafe { sys::mprotect(start as *mut c_void, len as usize, current) } != 0 {
+                return Err(sys::errno());
+            }
+            space.record(
+                start,
+                len,
+                Region {
+                    len,
+                    prot: current,
+                    max_prot: prot,
+                    file_off: r.file_off + (start - k),
+                    ..r
+                },
+            );
+        }
+        return Ok(());
+    }
     if prot & sys::PROT_EXEC != 0 {
         // Becoming executable: patch whatever was not executable before.
         let mut need = false;

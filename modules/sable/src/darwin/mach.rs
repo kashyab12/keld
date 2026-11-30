@@ -12,6 +12,7 @@ pub const HOST: u32 = 0x203;
 pub const BOOTSTRAP: u32 = 0x303_0000 | 0x3;
 pub const KERN_SUCCESS: u32 = 0;
 pub const KERN_INVALID_ADDRESS: u32 = 1;
+pub const KERN_PROTECTION_FAILURE: u32 = 2;
 pub const KERN_NO_SPACE: u32 = 3;
 pub const KERN_INVALID_ARGUMENT: u32 = 4;
 pub const KERN_FAILURE: u32 = 5;
@@ -61,6 +62,7 @@ pub enum Kind {
     Semaphore(Arc<Sema>),
     Timer,
     Voucher,
+    MemoryEntry,
     Clock,
     /// The task's bootstrap port, served by Sable's launchd (launchd.rs).
     Bootstrap,
@@ -90,6 +92,8 @@ pub enum Kind {
 
 pub struct Port {
     pub kind: Kind,
+    /// A local or bridged MAP_MEM_VM_COPY right owns the captured bytes.
+    pub entry: Option<mem::MemoryEntry>,
     pub queue: VecDeque<QueuedMessage>,
     pub context: u64,
     /// Port sets this port belongs to (a port may be in several).
@@ -178,6 +182,7 @@ impl Port {
     pub fn new(kind: Kind) -> Port {
         Port {
             kind,
+            entry: None,
             queue: VecDeque::new(),
             context: 0,
             sets: Vec::new(),
@@ -202,6 +207,7 @@ pub fn port_kinds() -> String {
         let mut by: std::collections::BTreeMap<&'static str, (u64, u64, u64)> = Default::default();
         for p in s.ports.values() {
             let k = match &p.kind {
+                Kind::MemoryEntry => "memory-entry",
                 Kind::Task => "task",
                 Kind::Host => "host",
                 Kind::Thread(_) => "thread",
@@ -313,13 +319,7 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         14 => {
             // mach_vm_protect(target, addr, size, set_max, prot)
-            if a[3] != 0 || a[2] == 0 {
-                return kr(KERN_SUCCESS);
-            }
-            match mem::protect(a[1] & !0xfff, a[2] + (a[1] & 0xfff), a[4] as i32 & 7) {
-                Ok(()) => kr(KERN_SUCCESS),
-                Err(_) => kr(KERN_INVALID_ADDRESS),
-            }
+            kr(vm_protect(a[1], a[2], a[3] != 0, a[4] as i32))
         }
         15 => {
             // mach_vm_map(target, *addr, size, mask, flags, cur_prot)
@@ -609,6 +609,20 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
 pub fn abs_to_ns(t: u64) -> u64 {
     let (n, d) = super::commpage::timebase();
     (t as u128 * n as u128 / d as u128) as u64
+}
+
+fn vm_protect(addr: u64, size: u64, set_max: bool, prot: i32) -> u32 {
+    if size == 0 {
+        return KERN_SUCCESS;
+    }
+    let Some(len) = size.checked_add(addr & 0xfff) else {
+        return KERN_INVALID_ARGUMENT;
+    };
+    match mem::update_protection(addr & !0xfff, len, prot & 7, set_max) {
+        Ok(()) => KERN_SUCCESS,
+        Err(13) => KERN_PROTECTION_FAILURE,
+        Err(_) => KERN_INVALID_ADDRESS,
+    }
 }
 
 fn vm_allocate(addrp: u64, size: u64, flags: u32, mask: u64) -> u32 {
@@ -1182,13 +1196,18 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
                             p.queue.push_back(r.into());
                             Some(p.sets.clone())
                         }
-                        None => None,
+                        None => {
+                            super::ports::discard_message(s, &r);
+                            None
+                        }
                     });
                     match &sets {
                         Some(sets) => super::kq::message_for(local, sets),
                         None => crate::trace!("mig reply port {local:#x} gone"),
                     }
                     MSG_CV.notify_all();
+                } else {
+                    super::ports::drop_message(&r);
                 }
             }
             0
@@ -1305,6 +1324,7 @@ fn receive(buf: u64, rcv_size: u32, name: u32, timeout_ns: Option<u64>, opts: u6
                         wr32(buf + 4, need);
                         return MACH_RCV_TOO_LARGE;
                     }
+                    super::ports::discard_message(s, m);
                     return MACH_RCV_TOO_LARGE;
                 }
                 for name in super::ports::carried_send_rights(m) {
@@ -1407,6 +1427,9 @@ fn u64_at(m: &[u8], o: usize) -> u64 {
 }
 
 fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
+    if matches!(_kind, Kind::MemoryEntry) {
+        return Some(reply_simple(MIG_BAD_ID as u32));
+    }
     if let Kind::Service(name) = _kind {
         super::note("service-mig", id as i64, true);
         return match super::services::mig(name, id, m) {
@@ -1714,7 +1737,36 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
                 _ => reply_simple(KERN_INVALID_ARGUMENT),
             }
         }
-        4810 | 4802 => reply_simple(0),
+        3816 | 3825 | 4817 if matches!(_kind, Kind::Task) => {
+            if m.len() != 68 || u32_at(m, 24) != 1 || m[39] != 0 || u32_at(m, 28) != 0 {
+                return Some(reply_simple(KERN_INVALID_ARGUMENT));
+            }
+            match mem::MemoryEntry::snapshot(u64_at(m, 56), u64_at(m, 48), u32_at(m, 64)) {
+                Ok(entry) => {
+                    let size = entry.bytes.len() as u64;
+                    let name = with(|s| {
+                        let n = s.alloc(Kind::MemoryEntry);
+                        let p = s.ports.get_mut(&n).unwrap();
+                        p.entry = Some(entry);
+                        p.tracked = true;
+                        p.transit = 1; // the send right in this MIG reply
+                        n
+                    });
+                    let mut r = reply_port(name, 17);
+                    r.extend(NDR);
+                    r.extend(size.to_le_bytes());
+                    r
+                }
+                Err(kr) => reply_simple(kr),
+            }
+        }
+        3803 | 4802 if matches!(_kind, Kind::Task) => reply_simple(vm_protect(
+            u64_at(m, b),
+            u64_at(m, b + 8),
+            u32_at(m, b + 16) != 0,
+            u32_at(m, b + 20) as i32,
+        )),
+        4810 => reply_simple(0),
         4801 => {
             let (addr, size) = (u64_at(m, b), u64_at(m, b + 8));
             if size > 0 {
@@ -1728,7 +1780,7 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             let r = vm_allocate(&mut addr as *mut u64 as u64, size, flags, 0);
             reply_with(r, &addr.to_le_bytes())
         }
-        4811 => {
+        3812 | 3826 | 4811 if matches!(_kind, Kind::Task) => {
             // mach_vm_map(target, address, size, mask, flags, object(port desc), offset, copy, cur, max, inherit)
             // complex request: header 24 + body count 4 + port desc 12 + NDR 8 + address...
             let o = 24 + 4 + 12 + 8;
@@ -1740,10 +1792,30 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
                 u32_at(m, o + 48)
             );
             if object != 0 {
-                super::log(&format!(
-                    "mach_vm_map with memory object {object:#x} unimplemented"
-                ));
-                reply_with(KERN_FAILURE, &0u64.to_le_bytes())
+                if m.len() != 100 || u32_at(m, 24) != 1 || m[39] != 0 {
+                    return Some(reply_simple(KERN_INVALID_ARGUMENT));
+                }
+                let entry = with(|s| {
+                    s.ports
+                        .get(&object)
+                        .filter(|p| p.srefs > 0)
+                        .and_then(|p| p.entry.clone())
+                });
+                match entry {
+                    None => reply_simple(KERN_INVALID_RIGHT),
+                    Some(_) if flags & 0x00ff_ffff != 1 => reply_simple(KERN_NOT_SUPPORTED),
+                    Some(e) => match e.map(
+                        u64_at(m, 76),
+                        size,
+                        mask,
+                        u32_at(m, 84) != 0,
+                        u32_at(m, 88),
+                        u32_at(m, 92),
+                    ) {
+                        Ok(a) => reply_with(0, &a.to_le_bytes()),
+                        Err(kr) => reply_simple(kr),
+                    },
+                }
             } else {
                 let r = vm_allocate(&mut addr as *mut u64 as u64, size, flags, mask);
                 reply_with(r, &addr.to_le_bytes())
@@ -1835,7 +1907,12 @@ fn vm_remap(m: &[u8]) -> Vec<u8> {
             Ok(dst) => {
                 let mut body = dst.to_le_bytes().to_vec();
                 body.extend((prot as u32).to_le_bytes());
-                body.extend(7u32.to_le_bytes());
+                let max = mem::SPACE
+                    .lock()
+                    .unwrap()
+                    .find(dst)
+                    .map_or(7, |(_, r)| r.max_prot);
+                body.extend(max.to_le_bytes());
                 reply_with(0, &body)
             }
             Err(_) => reply_with(KERN_NO_SPACE, &[0u8; 16]),
@@ -1898,7 +1975,7 @@ fn vm_region(id: u32, m: &[u8]) -> Vec<u8> {
     out.extend(cnt.to_le_bytes());
     let mut info = vec![0u8; cnt as usize * 4];
     info[0..4].copy_from_slice(&(r.prot as u32).to_le_bytes());
-    info[4..8].copy_from_slice(&7u32.to_le_bytes());
+    info[4..8].copy_from_slice(&r.max_prot.to_le_bytes());
     out.extend(info);
     out
 }

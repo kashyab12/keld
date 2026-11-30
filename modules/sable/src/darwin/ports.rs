@@ -110,6 +110,10 @@ fn maybe_no_senders(s: &mut Space, name: u32) {
     if !p.tracked || p.srefs > 0 || p.transit > 0 {
         return;
     }
+    if matches!(p.kind, Kind::MemoryEntry) {
+        s.ports.remove(&name);
+        return;
+    }
     if let Kind::Remote { .. } = p.kind {
         let p = s.ports.remove(&name).unwrap();
         RELEASED.lock().unwrap().push((name, p.kind));
@@ -592,6 +596,11 @@ pub fn proxy_out(name: u32, disp: u32, taken: &mut Option<Kind>) -> bool {
 /// mach_port_destroy on a tracked proxy: all its send rights go.
 pub fn proxy_destroy(name: u32) -> bool {
     let r = with(|s| match s.ports.get_mut(&name) {
+        Some(p) if matches!(p.kind, Kind::MemoryEntry) => {
+            p.srefs = 0;
+            maybe_no_senders(s, name);
+            true
+        }
         Some(p) if p.tracked && matches!(p.kind, Kind::Remote { .. }) => {
             p.srefs = 0;
             p.transit = 0;
@@ -657,7 +666,7 @@ pub fn moved_in(name: u32, count: u32) {
 /// A message that came from the peer could not be queued: the send rights
 /// it carries go as if it was destroyed unreceived.
 pub fn drop_message(m: &[u8]) {
-    with(|s| release_queue(s, vec![m.to_vec()]));
+    with(|s| discard_message(s, m));
     wake();
 }
 
@@ -794,13 +803,18 @@ fn port_descriptors(m: &[u8]) -> Vec<(u32, u32)> {
 /// Messages destroyed unreceived (their port died): their send rights go.
 fn release_queue(s: &mut Space, msgs: Vec<Vec<u8>>) {
     for m in msgs {
-        for name in carried_send_rights(&m) {
-            if let Some(p) = s.ports.get_mut(&name) {
-                if p.tracked && p.transit > 0 {
-                    p.transit -= 1;
-                    maybe_no_senders(s, name);
-                }
-            }
+        discard_message(s, &m);
+    }
+}
+
+pub fn discard_message(s: &mut Space, m: &[u8]) {
+    for name in carried_send_rights(m) {
+        if let Some(p) = s.ports.get_mut(&name)
+            && p.tracked
+            && p.transit > 0
+        {
+            p.transit -= 1;
+            maybe_no_senders(s, name);
         }
     }
 }

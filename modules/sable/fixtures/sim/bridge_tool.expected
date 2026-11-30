@@ -53,4 +53,14 @@
 9 one left here: peer none
 9 deallocated twice: type kr=15
 9 after: peer no-senders mscount=1
+entry 1 create kr=0 pages=25
+entry 1 returned same name=1
+entry 1 map kr=0
+entry 1 value=41 upgrade=2
+entry 1 after release first=41 second=41
+entry 3 create kr=0 pages=25
+entry 3 map kr=0
+entry 3 value=41 upgrade=0
+entry 3 lower max=0 upgrade=2
+entry 3 after release first=61 second=41
 done

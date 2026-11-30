@@ -38,6 +38,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+const MAX_FRAME: usize = 256 << 20;
 const F_HELLO: u8 = 1;
 const F_PORT: u8 = 2;
 const F_MSG: u8 = 3;
@@ -51,6 +52,9 @@ const R_YOURS: u8 = 2;
 const R_YOURS_MOVED: u8 = 3;
 const R_MOVED: u8 = 4;
 const R_DEAD: u8 = 5;
+// A send right to a MAP_MEM_VM_COPY object, with its allowed protections
+// and captured pages. Every recipient can map it after the creator exits.
+const R_MEMORY_ENTRY: u8 = 6;
 
 const NOTIFY_DEAD_NAME: u32 = 72;
 
@@ -149,7 +153,7 @@ pub fn read_frame(fd: u64) -> Option<(u8, Vec<u8>)> {
         return None;
     }
     let len = u32::from_le_bytes(l) as usize;
-    if len == 0 || len > 256 << 20 {
+    if len == 0 || len > MAX_FRAME {
         return None;
     }
     let mut b = vec![0u8; len];
@@ -179,7 +183,7 @@ struct Rd<'a> {
     o: usize,
 }
 
-impl Rd<'_> {
+impl<'a> Rd<'a> {
     fn u8(&mut self) -> Option<u8> {
         let v = *self.b.get(self.o)?;
         self.o += 1;
@@ -190,7 +194,7 @@ impl Rd<'_> {
         self.o += 4;
         Some(v)
     }
-    fn bytes(&mut self) -> Option<&[u8]> {
+    fn bytes(&mut self) -> Option<&'a [u8]> {
         let n = self.u32()? as usize;
         let v = self.b.get(self.o..self.o + n)?;
         self.o += n;
@@ -204,7 +208,13 @@ impl Rd<'_> {
 /// gave (MOVE_RECEIVE 16, MOVE_SEND 17, MOVE_SEND_ONCE 18, COPY_SEND 19,
 /// MAKE_SEND 20, MAKE_SEND_ONCE 21); on the wire with the one the receiver
 /// holds. Moving a receive right turns our port into a proxy.
-fn encode_right(out: &mut Vec<u8>, conn: u32, name: u32, sdisp: u32) {
+fn encode_right(
+    out: &mut Vec<u8>,
+    conn: u32,
+    name: u32,
+    sdisp: u32,
+    entry: Option<&super::mem::MemoryEntry>,
+) {
     let disp = mach::received_disposition_pub(sdisp);
     let push = |out: &mut Vec<u8>, tag: u8, n: u32| {
         out.push(tag);
@@ -218,7 +228,7 @@ fn encode_right(out: &mut Vec<u8>, conn: u32, name: u32, sdisp: u32) {
     }
     // a send-once name stands for its port, and is used up
     if let Some(t) = mach::with(|s| super::ports::take_send_once(s, name)) {
-        return encode_right(out, conn, t, 18);
+        return encode_right(out, conn, t, 18, None);
     }
     match mach::kind_of(name) {
         None | Some(Kind::DeadName) => push(out, R_DEAD, name),
@@ -309,7 +319,14 @@ fn encode_right(out: &mut Vec<u8>, conn: u32, name: u32, sdisp: u32) {
                             h.push(conn);
                         }
                     });
-                    push(out, R_MINE, name)
+                    if let Some(entry) = entry {
+                        push(out, R_MEMORY_ENTRY, name);
+                        out.extend(entry.protection.to_le_bytes());
+                        out.extend((entry.bytes.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&entry.bytes);
+                    } else {
+                        push(out, R_MINE, name)
+                    }
                 }
             }
         }
@@ -328,7 +345,8 @@ thread_local! {
 static PENDING: Mutex<Vec<(u32, u32, Vec<Vec<u8>>)>> = Mutex::new(Vec::new());
 
 /// One right as the peer named it, read off the wire.
-struct WireRight {
+struct WireRight<'a> {
+    entry: Option<(u32, &'a [u8])>,
     tag: u8,
     n: u32,
     /// the disposition the receiver holds
@@ -339,10 +357,30 @@ struct WireRight {
     moved: u32,
 }
 
-fn read_right(r: &mut Rd) -> Option<WireRight> {
+fn read_right<'a>(r: &mut Rd<'a>) -> Option<WireRight<'a>> {
     let (tag, n, disp, sdisp) = (r.u8()?, r.u32()?, r.u8()?, r.u8()?);
+    if tag == R_NULL && n != 0 && n != u32::MAX {
+        return None;
+    }
     let moved = if tag == R_MOVED { r.u32()? } else { 0 };
+    let entry = if tag == R_MEMORY_ENTRY {
+        let prot = r.u32()?;
+        let bytes = r.bytes()?;
+        if disp != 17
+            || !matches!(sdisp, 17 | 19)
+            || prot & !3 != 0
+            || bytes.is_empty()
+            || bytes.len() > super::mem::MAX_ENTRY_SIZE
+            || !bytes.len().is_multiple_of(super::mem::PAGE as usize)
+        {
+            return None;
+        }
+        Some((prot, bytes))
+    } else {
+        None
+    };
     Some(WireRight {
+        entry,
         tag,
         n,
         disp,
@@ -381,7 +419,7 @@ fn take_back(conn: u32, name: u32, n: u32) -> u32 {
 }
 
 /// Our name for a right the peer sent.
-fn decode_right(conn: u32, w: &WireRight) -> u32 {
+fn decode_right<'a>(conn: u32, w: &WireRight<'a>, entries: &mut Vec<(u32, u32, &'a [u8])>) -> u32 {
     let n = w.n;
     let send = matches!(w.sdisp, 17 | 19 | 20);
     match w.tag {
@@ -396,7 +434,14 @@ fn decode_right(conn: u32, w: &WireRight) -> u32 {
                     None => return 0,
                 }
             };
-            if matches!(mach::kind_of(name), Some(Kind::Remote { .. })) {
+            let memory = mach::with(|s| s.ports.get(&name).is_some_and(|p| p.entry.is_some()));
+            if memory
+                && (!matches!(w.sdisp, 17 | 19)
+                    || !with(|s| s.exported.get(&name).is_some_and(|e| e.contains_key(&conn))))
+            {
+                return 0;
+            }
+            if !memory && matches!(mach::kind_of(name), Some(Kind::Remote { .. })) {
                 // our proxy for a port whose receive right we moved there:
                 // a send right to it arrives, as for Mine
                 if send {
@@ -415,7 +460,7 @@ fn decode_right(conn: u32, w: &WireRight) -> u32 {
             }
             name
         }
-        R_MINE => {
+        R_MINE | R_MEMORY_ENTRY => {
             let known = with(|s| {
                 s.conns
                     .get(&conn)
@@ -428,6 +473,9 @@ fn decode_right(conn: u32, w: &WireRight) -> u32 {
                     peer: n,
                     moved: false,
                 });
+                if let Some((protection, bytes)) = w.entry {
+                    entries.push((p, protection, bytes));
+                }
                 with(|s| {
                     if let Some(c) = s.conns.get_mut(&conn) {
                         c.proxy_for.insert(n, p);
@@ -536,12 +584,38 @@ fn encode_msg(conn: u32, peer: u32, moved: bool, m: &[u8]) -> Option<Vec<u8>> {
     let id = u32::from_le_bytes(m[20..24].try_into().ok()?);
     let rbits = mach::received_disposition_pub(bits & 0x1f);
     let lbits = (bits >> 8) & 0x1f;
-    let mut out = Vec::with_capacity(m.len() + 64);
+    // Account for the complete frame before moving rights or deallocating
+    // OOL pages. A small port descriptor can carry a large VM snapshot.
+    let mut rights = Vec::new();
+    let mut right_bytes = 0usize;
+    let mut add_right = |at: usize, name: u32, disp: u32| -> Option<()> {
+        let entry = mach::with(|s| {
+            let Some(p) = s.ports.get(&name) else {
+                return Some(None);
+            };
+            if p.entry.is_some() && !matches!(disp, 17 | 19) {
+                return None;
+            }
+            if matches!(p.kind, Kind::Remote {conn: c, ..} if c == conn) {
+                Some(None) // going back to its owner
+            } else {
+                Some(p.entry.clone())
+            }
+        })?;
+        right_bytes += 11 + entry.as_ref().map_or(0, |e| 8 + e.bytes.len());
+        if at + right_bytes >= MAX_FRAME {
+            return None;
+        }
+        rights.push((at, name, disp, entry));
+        Some(())
+    };
+    let mut deallocate = Vec::new();
+    let mut out = Vec::with_capacity(m.len().min(MAX_FRAME));
     out.push(moved as u8);
     out.extend(peer.to_le_bytes());
     out.extend(rbits.to_le_bytes());
     out.extend(id.to_le_bytes());
-    encode_right(&mut out, conn, if lbits == 0 { 0 } else { local }, lbits);
+    add_right(out.len(), if lbits == 0 { 0 } else { local }, lbits)?;
     let complex = bits & 0x8000_0000 != 0 && m.len() >= 28;
     let count = if complex {
         u32::from_le_bytes(m[24..28].try_into().ok()?) as usize
@@ -557,7 +631,7 @@ fn encode_msg(conn: u32, peer: u32, moved: bool, m: &[u8]) -> Option<Vec<u8>> {
         match ty {
             0 => {
                 let name = u32::from_le_bytes(d[0..4].try_into().ok()?);
-                encode_right(&mut out, conn, name, d[10] as u32);
+                add_right(out.len(), name, d[10] as u32)?;
                 o += 12;
             }
             1 | 3 => {
@@ -566,13 +640,13 @@ fn encode_msg(conn: u32, peer: u32, moved: bool, m: &[u8]) -> Option<Vec<u8>> {
                 let dealloc = d[8] != 0;
                 let size = u32::from_le_bytes(d[12..16].try_into().ok()?) as usize;
                 out.extend((size as u32).to_le_bytes());
+                if out.len() + size >= MAX_FRAME {
+                    return None;
+                }
                 if size > 0 {
                     out.extend_from_slice(super::rd_bytes(addr, size));
                     if dealloc {
-                        let _ = super::mem::unmap(
-                            addr & !0xfff,
-                            super::mem::round_up(size as u64 + (addr & 0xfff), 0x1000),
-                        );
+                        deallocate.push((addr, size));
                     }
                 }
                 o += 16;
@@ -585,7 +659,7 @@ fn encode_msg(conn: u32, peer: u32, moved: bool, m: &[u8]) -> Option<Vec<u8>> {
                 out.extend((n as u32).to_le_bytes());
                 for k in 0..n {
                     let name = super::rd32(addr + 4 * k as u64);
-                    encode_right(&mut out, conn, name, disp);
+                    add_right(out.len(), name, disp)?;
                 }
                 o += 16;
             }
@@ -594,8 +668,25 @@ fn encode_msg(conn: u32, peer: u32, moved: bool, m: &[u8]) -> Option<Vec<u8>> {
     }
     let body = m.get(o..).unwrap_or(&[]);
     out.extend((body.len() as u32).to_le_bytes());
-    out.extend_from_slice(body);
-    Some(out)
+    if out.len() + body.len() + right_bytes >= MAX_FRAME {
+        return None;
+    }
+    let mut wire = Vec::with_capacity(out.len() + body.len() + right_bytes);
+    let mut last = 0;
+    for (at, name, disp, entry) in rights {
+        wire.extend_from_slice(&out[last..at]);
+        encode_right(&mut wire, conn, name, disp, entry.as_ref());
+        last = at;
+    }
+    wire.extend_from_slice(&out[last..]);
+    wire.extend_from_slice(body);
+    for (addr, size) in deallocate {
+        let _ = super::mem::unmap(
+            addr & !0xfff,
+            super::mem::round_up(size as u64 + (addr & 0xfff), 0x1000),
+        );
+    }
+    Some(wire)
 }
 
 /// Build the received form of a message that came from the peer: (our
@@ -606,19 +697,23 @@ fn decode_msg(conn: u32, p: &[u8]) -> Option<(u32, Vec<u8>)> {
     let peer = r.u32()?;
     let rbits = r.u32()?;
     let id = r.u32()?;
+    // Install the captured pages only once the entire frame is decoded.
+    let mut entries = Vec::new();
     let dest = decode_right(
         conn,
         &WireRight {
+            entry: None,
             tag: if moved { R_YOURS_MOVED } else { R_YOURS },
             n: peer,
             disp: 0,
             sdisp: 0,
             moved: 0,
         },
+        &mut entries,
     );
     let lw = read_right(&mut r)?;
     let ldisp = lw.disp;
-    let reply = decode_right(conn, &lw);
+    let reply = decode_right(conn, &lw, &mut entries);
     let count = r.u32()? as usize;
     let mut descs = Vec::new();
     for _ in 0..count {
@@ -626,7 +721,7 @@ fn decode_msg(conn: u32, p: &[u8]) -> Option<(u32, Vec<u8>)> {
         match ty {
             0 => {
                 let w = read_right(&mut r)?;
-                let name = decode_right(conn, &w);
+                let name = decode_right(conn, &w, &mut entries);
                 let mut d = vec![0u8; 12];
                 d[0..4].copy_from_slice(&name.to_le_bytes());
                 d[10] = w.disp;
@@ -660,7 +755,7 @@ fn decode_msg(conn: u32, p: &[u8]) -> Option<(u32, Vec<u8>)> {
                 for _ in 0..n {
                     let w = read_right(&mut r)?;
                     disp = w.disp;
-                    names.push(decode_right(conn, &w));
+                    names.push(decode_right(conn, &w, &mut entries));
                 }
                 let mut d = vec![0u8; 16];
                 if n > 0 {
@@ -687,6 +782,17 @@ fn decode_msg(conn: u32, p: &[u8]) -> Option<(u32, Vec<u8>)> {
         }
     }
     let body = r.bytes()?;
+    for (name, protection, bytes) in entries {
+        let entry = super::mem::MemoryEntry {
+            protection,
+            bytes: bytes.into(),
+        };
+        mach::with(|s| {
+            if let Some(p) = s.ports.get_mut(&name) {
+                p.entry = Some(entry);
+            }
+        });
+    }
     let mut m = vec![0u8; 24];
     let lbits = if reply == 0 { 0 } else { ldisp as u32 };
     let mut bits = lbits | (rbits << 8);
@@ -796,8 +902,8 @@ pub fn serve(conn: u32, sender: Option<[u32; 8]>, on_hello: impl Fn(&str) -> Opt
                 let port = on_hello(&name);
                 let mut out = Vec::new();
                 match port {
-                    Some(port) => encode_right(&mut out, conn, port, 20),
-                    None => encode_right(&mut out, conn, 0, 20),
+                    Some(port) => encode_right(&mut out, conn, port, 20, None),
+                    None => encode_right(&mut out, conn, 0, 20, None),
                 }
                 crate::trace!("bridge: connection {conn} asks for {name}: port {port:?}");
                 conn_send(conn, F_PORT, &out);
@@ -835,7 +941,7 @@ pub fn serve(conn: u32, sender: Option<[u32; 8]>, on_hello: impl Fn(&str) -> Opt
 
 fn deliver(dest: u32, m: Vec<u8>, sender: Option<std::sync::Arc<[u32; 8]>>) {
     match mach::kind_of(dest) {
-        Some(Kind::Remote { .. }) | Some(Kind::DeadName) | None => {
+        Some(Kind::Remote { .. } | Kind::MemoryEntry | Kind::DeadName) | None => {
             crate::trace!("bridge: message for {dest:#x} has nowhere to go");
             super::ports::drop_message(&m);
         }
@@ -849,7 +955,18 @@ fn deliver(dest: u32, m: Vec<u8>, sender: Option<std::sync::Arc<[u32; 8]>>) {
 
 /// A proxy's port is gone: it becomes a dead name.
 fn died(px: u32) {
-    if super::ports::proxy_died(px) {
+    // A named VM object's receive right belongs to the kernel. Losing the
+    // connection to its creator leaves this task's entry and send refs alive.
+    let retained = mach::with(|s| {
+        if let Some(p) = s.ports.get_mut(&px)
+            && p.entry.is_some()
+        {
+            p.kind = Kind::MemoryEntry;
+            return true;
+        }
+        false
+    });
+    if retained || super::ports::proxy_died(px) {
         return;
     }
     mach::rekind(px, Kind::DeadName);
