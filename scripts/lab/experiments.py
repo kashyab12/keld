@@ -51,9 +51,14 @@ def main():
     st = lab.up_linux(TARGET, type('O', (), {'type': o.type, 'hours': o.hours})())
     results = []
     try:
-        if lab.TARGETS[TARGET].get('clean'):
+        if lab.TARGETS[TARGET].get('clean') and not lab.remote(st, 'cat /lab/apple/runtime/BUILD 2>/dev/null', check=False).strip():
             import mac
             mac.main(type('O', (), {'ref': 'main', 'target': TARGET, 'no_build': True})(), lab)
+        if lab.TARGETS[TARGET].get('clean'):
+            import mac
+            for sub in ('agent', 'apps'):  # SDK-built on the Mac host; tiny
+                if not lab.remote(st, f'ls /lab/apple/{sub} 2>/dev/null', check=False).strip():
+                    mac.to_linux(lab, lab.load('mac'), TARGET, f'/Users/ec2-user/lab/built/{sub}', '/lab/apple')
         lab.sync(TARGET, type('O', (), {'ref': o.ref, 'apple': False})())
         st = lab.load(TARGET)
         push(st, [HERE / 'bar_remote.py', HERE / 'sizes_remote.py'] + sorted(f for f in (HERE / 'microvm').glob('*') if f.is_file()))

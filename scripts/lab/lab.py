@@ -63,7 +63,7 @@ TARGETS = {
     'graviton-clean': {'arch': 'arm64', 'type': 'c8g.4xlarge', 'volume': 'data-arm64-clean', 'clean': True},
     'x86-clean': {'arch': 'x86_64', 'type': 'c7i.4xlarge', 'volume': 'data-x86_64-clean', 'clean': True},
     # the smallest arm64 bare metal (KVM) for microVM runs, clean like the others
-    'metal-clean': {'arch': 'arm64', 'type': 'c7g.metal', 'volume': 'data-arm64-metal-clean', 'clean': True},
+    'metal-clean': {'arch': 'arm64', 'type': 'c7g.metal', 'volume': 'data-arm64-metal-clean', 'clean': True, 'snapshot_from': 'data-arm64-clean'},
 }
 LINUX = list(TARGETS)
 # Mac types in order of preference. The person accepted about $16-37/day;
@@ -227,8 +227,8 @@ def data_volume(target):
     for r in [role] + ([TARGETS[target]['snapshot_from']] if TARGETS[target].get('snapshot_from') else []):
         snaps = snaps or aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
                              'Name=tag:KeldLab,Values=' + r, 'Name=status,Values=completed')['Snapshots']
-    if TARGETS[target].get('clean'):
-        snaps = []  # a clean volume starts empty, whatever was snapshotted
+    if TARGETS[target].get('clean') and not TARGETS.get(next((t for t, v in TARGETS.items() if v['volume'] == TARGETS[target].get('snapshot_from')), ''), {}).get('clean'):
+        snaps = []  # a clean volume starts empty, or from a clean volume's snapshot, never from one that held macOS files
     args = ['ec2', 'create-volume', '--availability-zone', AZ, '--volume-type', 'gp3', '--iops', '6000', '--throughput', '500',
             '--encrypted', '--tag-specifications', tagspec(['volume'], role)]
     if snaps:
