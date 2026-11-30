@@ -57,7 +57,7 @@ The launch log has one line saying what was applied and what was not:
 | **seccomp, by number and argument** (`policy.rs`) | Every Linux call outside the list below, from any code: execve, ptrace, process_vm_*, mount, namespaces, bpf, io_uring, perf, userfaultfd, keyrings, memfd, raw and netlink sockets, fork outside a zygote template, new namespaces through clone flags, ioctls other than six tty/FIONREAD/FIOCLEX ones, fcntl locks, leases and seals, rlimit changes, prctl other than names and no_new_privs. No mapping is ever writable and executable at once. A refused call fails with EPERM and a log line (`[sable] sandbox refused Linux syscall 221 (execve) ...`). | The calls on the list, with any arguments it does not check. Pointer arguments (paths, socket addresses) are invisible to seccomp; Landlock and the network namespace cover those. A kernel bug reachable through an allowed call. |
 | **Instruction-pointer routing** (sim only) | Guest `svc` instructions never reach Linux: from outside the host's code they trap to Sable as Darwin calls. | Guest code branching into host code. That is why the allowlist above applies to host code too. |
 | **mseal of the host's code** (`seal.rs`, Linux 6.10+) | Rewriting, unmapping or remapping Sable's, glibc's, ld.so's and the vDSO's code, so the routing above cannot be fooled by writing guest code into a host range. | Guest code making new executable memory of its own: that is allowed, as the real runtime needs it (JIT), and its `svc`s still trap. |
-| **Landlock** (`landlock.rs`) | Opening, creating, renaming or deleting anything outside: the runtime, the app bundle, the host libraries, the agent and the device type (read-only); the data container, patch cache, frames directory, and the frame ring and FIFOs themselves (read-write); /dev/null, /dev/zero, /dev/urandom; /proc/self and the CPU and cgroup files in /sys (read-only). TCP bind and connect when the network policy is `off`. Signals to processes outside the app (ABI 6), and connecting to abstract Unix sockets outside it. execve of anything. | stat, access and readlink of any path (Landlock does not cover them), so an app can learn which paths exist. Connecting to pathname Unix sockets anywhere it can resolve (ABI 9, Linux 7.1, adds that; not used yet). Files already open when Sable confines itself (only its own logs and stdio). |
+| **Landlock** (`landlock.rs`) | Opening, creating, renaming or deleting anything outside: the runtime and a separate dyld cache (SABLE_SIM_DYLD_CACHE), the app bundle, the host libraries when SABLE_SIM_HOST_LIBS names them, the agent and the device type (read-only; Sable's own libsystem images are sealed memfds made before confinement); the data container, patch cache, frames directory, and the frame ring and FIFOs themselves (read-write); /dev/null, /dev/zero, /dev/urandom; /proc/self and the CPU and cgroup files in /sys (read-only). TCP bind and connect when the network policy is `off`. Signals to processes outside the app (ABI 6), and connecting to abstract Unix sockets outside it. execve of anything. | stat, access and readlink of any path (Landlock does not cover them), so an app can learn which paths exist. Connecting to pathname Unix sockets anywhere it can resolve (ABI 9, Linux 7.1, adds that; not used yet). Files already open when Sable confines itself (only its own logs and stdio). |
 | **User and network namespace** (`ns.rs`) | With the default `SABLE_NETWORK=loopback`: any network traffic in or out. The app has a loopback interface of its own and nothing else, so it cannot reach services on the host's 127.0.0.1. Abstract Unix sockets of other processes. SysV IPC. | Nothing when it cannot be made. Docker's default profile and Ubuntu 24.04's AppArmor restriction refuse unprivileged user namespaces; Sable probes in a child, says so in the log, and goes on (SABLE_SANDBOX=strict refuses to run). In that case `loopback` allows IP sockets on the host's network. Use `SABLE_NETWORK=off`, or allow user namespaces for the sable binary (an AppArmor profile with `userns,`). |
 | **cgroup v2** (`ns.rs`, with `SABLE_CGROUP`) | More than `memory.max` (default 4G), `pids.max` (1024) or `cpu.max` for one launch. | Anything when SABLE_CGROUP is unset or not delegated: the operator has to give Sable a cgroup it may write. Launches forked from one zygote template share the template's cgroup. |
 | **rlimits** | Core dumps, real-time priority, files over 16 GiB. | |
@@ -121,6 +121,20 @@ for frames, memory, futex, signals, its CPU-time timer, getrandom and exit.
 No sockets, directories or threads. A refused call there ends the process
 with status 159.
 
+**x86_64.** The policy is written by syscall name (`confine/nr.rs` has both
+tables), so x86_64 hosts get the same lists in their own numbers, plus the
+older calls glibc makes there instead of the `*at` forms (open, stat, lstat,
+access, rename, mkdir, rmdir, unlink, readlink, symlink, chmod, poll, select,
+pipe, dup2, time). The x32 ABI is refused outright. `sable run` with
+`interp`, `jit` or `xjit` confines itself once its translator's code cache
+exists (jit at `Compiled::new`, xjit at `Jit::new`; xjit maps its cache twice
+from one memfd, RW and RX). After that, no mapping may become executable at
+all, which is stricter than arm64's W^X. On x86 the guest's ARM code is
+interpreted or translated, never run directly, so branching into glibc
+executes nothing; the confinement bounds what a translator bug could reach.
+`sable xjit FILE.elf` (the qemu-user-style runner for aarch64 Linux test
+programs) is not confined yet.
+
 ### Exploit tests
 
 `tests/sandbox.rs` runs `fixtures/escape.c` under `sable run` interp and
@@ -144,6 +158,11 @@ attack goes through glibc's `syscall()`:
 | unshare, mount, bpf, io_uring_setup, memfd_create | ″ | seccomp | seccomp |
 | fork | ″ | seccomp | seccomp (the template may; its launches may not) |
 | process_vm_readv of the parent | ″ | seccomp | seccomp |
+
+`x86_engines_are_confined` checks interp, jit and xjit on x86_64: each
+prints its sandbox line, a call off the list ends the run with 159, and the
+escape fixture gets nowhere. (xjit's entry gets no environment, so the
+fixture stops before attacking; interp attacks and fails to reach host code.)
 
 They pass as root in privileged Docker (every layer) and as uid 10001 in
 plain Docker (no user namespace), both on the M3 Max, and as an ordinary

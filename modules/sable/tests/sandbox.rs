@@ -19,7 +19,14 @@
 //! Besides each attack's own result, the test checks the side effects: the
 //! marker file and directory outside the sandbox are never created and the
 //! victim process lives.
-#![cfg(all(target_os = "linux", target_arch = "aarch64"))]
+//!
+//! On x86_64 the guest's ARM code is interpreted or translated (interp, jit,
+//! xjit), so it never runs host code; there the tests check that each engine
+//! confines itself and that the escape fixture still gets nowhere.
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -136,11 +143,13 @@ fn interp_guest_cannot_reach_linux() {
     profile("interp");
 }
 
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn native_guest_cannot_leave_the_sandbox() {
     profile("native");
 }
 
+#[cfg(target_arch = "aarch64")]
 fn sim_inputs() -> Option<(PathBuf, PathBuf)> {
     let get = |k: &str| {
         std::env::var_os(k)
@@ -163,6 +172,7 @@ fn sim_inputs() -> Option<(PathBuf, PathBuf)> {
     r
 }
 
+#[cfg(target_arch = "aarch64")]
 /// One `sable sim` launch of the escape tool: (status, stdout, stderr).
 fn sim_run(
     root: &Path,
@@ -208,6 +218,7 @@ fn sim_run(
     )
 }
 
+#[cfg(target_arch = "aarch64")]
 fn sim_suite(zygote: bool) {
     let Some((root, tool)) = sim_inputs() else {
         return;
@@ -276,6 +287,7 @@ fn sim_suite(zygote: bool) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_arch = "aarch64")]
 fn stop_templates(zdir: &Path) {
     let z = zdir.to_string_lossy().into_owned();
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -288,16 +300,19 @@ fn stop_templates(zdir: &Path) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn real_runtime_guest_cannot_leave_the_sandbox() {
     sim_suite(false);
 }
 
+#[cfg(target_arch = "aarch64")]
 #[test]
 fn zygote_launches_cannot_leave_the_sandbox() {
     sim_suite(true);
 }
 
+#[cfg(target_arch = "aarch64")]
 /// Sable's own work must fit the allowlist: a refused host call becomes
 /// EPERM, which a fallback can hide (a kqueue without its eventfd still
 /// worked, 60% slower). The Simulator fixtures and both apps must run with
@@ -389,4 +404,67 @@ fn real_workloads_make_no_refused_calls() {
         assert!(!err.contains("sandbox refused"), "{app}:\n{err}");
         let _ = std::fs::remove_dir_all(&work);
     }
+}
+
+/// x86_64: every engine confines itself (the sandbox line, and a call off
+/// the list ends the run with 159), and the escape fixture gets nowhere.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_engines_are_confined() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/bin");
+    let hello = fixtures.join("hello.macho");
+    for engine in ["interp", "jit", "xjit"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sable"))
+            .args(["run", hello.to_str().unwrap(), engine])
+            .env("SABLE_SANDBOX_VERBOSE", "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{engine}: {err}");
+        assert_eq!(out.stdout, b"SABLE_ARM64_DARWIN_OK\n", "{engine}");
+        assert!(
+            err.contains("sandbox: ") && err.contains("seccomp"),
+            "{engine}: {err}"
+        );
+        assert!(err.contains("landlock ABI"), "{engine}: {err}");
+    }
+    for engine in ["interp", "jit"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sable"))
+            .args(["run", hello.to_str().unwrap(), engine])
+            .env("SABLE_SECCOMP", "selftest")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(159), "{engine}: {err}");
+        assert!(err.contains("seccomp denied syscall"), "{engine}: {err}");
+    }
+    let dir = outside("x86");
+    let marker = dir.join("marker");
+    let mut victim = Victim::new();
+    for engine in ["interp", "xjit"] {
+        for attack in ATTACKS {
+            let out = Command::new(env!("CARGO_BIN_EXE_sable"))
+                .args([
+                    "run",
+                    fixtures.join("escape.macho").to_str().unwrap(),
+                    engine,
+                ])
+                .env("SABLE_SECURITY_TEST_LEAK", "1")
+                .env("SABLE_GUEST_SABLE_ESCAPE_ATTACK", attack)
+                .env("SABLE_GUEST_SABLE_ESCAPE_MARKER", &marker)
+                .env("SABLE_GUEST_SABLE_ESCAPE_DIR", marker.with_extension("dir"))
+                .env("SABLE_GUEST_SABLE_ESCAPE_SIBLING", sibling(&dir))
+                .env("SABLE_GUEST_SABLE_ESCAPE_VICTIM", victim.0.id().to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !stdout.contains("ESCAPED"),
+                "{engine} {attack}: escaped\n{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            check_side_effects(&marker, &mut victim);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

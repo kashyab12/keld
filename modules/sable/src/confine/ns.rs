@@ -35,8 +35,9 @@ unsafe extern "C" {
 const CLONE_NEWUSER: u64 = 0x1000_0000;
 const CLONE_NEWNET: u64 = 0x4000_0000;
 const CLONE_NEWIPC: u64 = 0x0800_0000;
-const UNSHARE: i64 = 97;
-const CAPSET: i64 = 91;
+fn nr(name: &str) -> i64 {
+    super::nr::num(name).map_or(-1, i64::from)
+}
 
 fn write_file(path: &str, data: &str) -> std::io::Result<()> {
     std::fs::OpenOptions::new()
@@ -49,7 +50,7 @@ fn write_file(path: &str, data: &str) -> std::io::Result<()> {
 fn enter(net: bool) -> Result<(), String> {
     let (uid, gid) = unsafe { (getuid(), getgid()) };
     let flags = CLONE_NEWUSER | CLONE_NEWIPC | if net { CLONE_NEWNET } else { 0 };
-    if unsafe { syscall(UNSHARE, flags) } != 0 {
+    if unsafe { syscall(nr("unshare"), flags) } != 0 {
         return Err(format!("unshare: {}", std::io::Error::last_os_error()));
     }
     write_file("/proc/self/setgroups", "deny").map_err(|e| format!("setgroups: {e}"))?;
@@ -98,7 +99,7 @@ fn drop_caps() -> Result<(), String> {
         pid: 0,
     };
     let data = [0u32; 6];
-    if unsafe { syscall(CAPSET, &h as *const Header, data.as_ptr()) } != 0 {
+    if unsafe { syscall(nr("capset"), &h as *const Header, data.as_ptr()) } != 0 {
         return Err(format!("capset: {}", std::io::Error::last_os_error()));
     }
     Ok(())
@@ -137,46 +138,21 @@ pub fn isolate(net: bool) -> Result<String, String> {
 }
 
 fn probe_reason(net: bool) -> Option<String> {
-    use crate::darwin::sys::{nr, raw};
-    let mut p = [0i32; 2];
-    if unsafe { raw(nr::PIPE2, [p.as_mut_ptr() as u64, 0, 0, 0, 0, 0]) } != 0 {
-        return None;
-    }
+    use std::io::{Read, Write};
+    let (mut r, mut w) = std::io::pipe().ok()?;
     let pid = unsafe { fork() };
     if pid == 0 {
-        let msg = match enter(net) {
-            Ok(()) => String::new(),
-            Err(e) => e,
-        };
-        unsafe {
-            raw(
-                nr::WRITE,
-                [p[1] as u64, msg.as_ptr() as u64, msg.len() as u64, 0, 0, 0],
-            );
-            _exit(0)
-        };
+        drop(r);
+        let msg = enter(net).err().unwrap_or_default();
+        let _ = w.write_all(msg.as_bytes());
+        unsafe { _exit(0) };
     }
-    unsafe { close(p[1]) };
-    let mut buf = [0u8; 256];
-    let n = unsafe {
-        raw(
-            nr::READ,
-            [
-                p[0] as u64,
-                buf.as_mut_ptr() as u64,
-                buf.len() as u64,
-                0,
-                0,
-                0,
-            ],
-        )
-    };
-    unsafe {
-        close(p[0]);
-        let mut st = 0;
-        waitpid(pid, &mut st, 0);
-    }
-    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+    drop(w);
+    let mut buf = String::new();
+    let _ = r.read_to_string(&mut buf);
+    let mut st = 0;
+    unsafe { waitpid(pid, &mut st, 0) };
+    (!buf.is_empty()).then_some(buf)
 }
 
 pub fn rlimits() {

@@ -16,6 +16,13 @@
 use super::bpf::{self, Asm, Label};
 
 const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+/// This host's audit architecture.
+const AUDIT_ARCH: u32 = if cfg!(target_arch = "x86_64") {
+    AUDIT_ARCH_X86_64
+} else {
+    AUDIT_ARCH_AARCH64
+};
 
 /// One argument test on the low 32 bits: `(arg & mask) == value`, and
 /// optionally the high 32 bits zero.
@@ -108,9 +115,17 @@ pub fn program(p: &Policy, deny: u32) -> Result<Vec<bpf::Insn>, String> {
     let mut a = Asm::new();
     let arch_ok = a.label();
     a.ld(bpf::ARCH);
-    a.jeq(AUDIT_ARCH_AARCH64, Some(arch_ok), None);
+    a.jeq(AUDIT_ARCH, Some(arch_ok), None);
     a.ret(bpf::RET_KILL_PROCESS);
     a.bind(arch_ok);
+    if cfg!(target_arch = "x86_64") {
+        // the x32 ABI shares the architecture value; its numbers have bit 30
+        let native = a.label();
+        a.ld(bpf::NR);
+        a.jge(0x4000_0000, None, Some(native));
+        a.ret(bpf::RET_KILL_PROCESS);
+        a.bind(native);
+    }
     if let Some(ranges) = &p.host_ranges {
         let host = a.label();
         for (s, e) in split(ranges) {
@@ -223,7 +238,8 @@ pub fn install(prog: &[bpf::Insn]) -> Result<(), String> {
             return Err("PR_SET_NO_NEW_PRIVS failed".into());
         }
         // SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC
-        let r = syscall(277, 1u64, 1u64, &p as *const Prog);
+        let nr = super::nr::num("seccomp").unwrap_or(277) as i64;
+        let r = syscall(nr, 1u64, 1u64, &p as *const Prog);
         if r != 0 {
             return Err(format!(
                 "seccomp: {} (thread {r} could not be synchronised)",
@@ -234,7 +250,7 @@ pub fn install(prog: &[bpf::Insn]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::super::policy::{self, CLONE_FORK_FLAGS, CLONE_THREAD_FLAGS, Network, Role};
     use super::*;
@@ -242,7 +258,7 @@ mod tests {
     fn data(nr: u32, ip: u64, args: [u64; 6]) -> [u8; 64] {
         let mut d = [0u8; 64];
         d[0..4].copy_from_slice(&nr.to_le_bytes());
-        d[4..8].copy_from_slice(&AUDIT_ARCH_AARCH64.to_le_bytes());
+        d[4..8].copy_from_slice(&AUDIT_ARCH.to_le_bytes());
         d[8..16].copy_from_slice(&ip.to_le_bytes());
         for (i, a) in args.iter().enumerate() {
             d[16 + 8 * i..24 + 8 * i].copy_from_slice(&a.to_le_bytes());
@@ -330,7 +346,7 @@ mod tests {
             assert_eq!(run(nr, [0; 6]), bpf::RET_TRAP, "syscall {nr}");
         }
         let mut d = data(64, HOST, [0; 6]);
-        d[4..8].copy_from_slice(&0xc000_003eu32.to_le_bytes()); // x86_64
+        d[4..8].copy_from_slice(&AUDIT_ARCH_X86_64.to_le_bytes());
         assert_eq!(bpf::run(&p, &d), bpf::RET_KILL_PROCESS);
     }
 

@@ -25,10 +25,13 @@
 
 pub mod bpf;
 pub mod landlock;
+pub mod nr;
 pub mod ns;
 pub mod policy;
+pub mod profile;
 pub mod seal;
 pub mod seccomp;
+#[cfg(target_arch = "aarch64")]
 pub mod sim;
 
 pub use policy::{Network, Role};
@@ -258,6 +261,7 @@ pub fn apply(spec: &Spec) -> Result<Report, String> {
     }
     let mut p = match spec.role {
         Role::Profile => policy::profile(),
+        Role::Runner => policy::runner(),
         _ => policy::policy(spec.role, spec.network),
     };
     p.host_ranges = spec.host_ranges.clone();
@@ -294,6 +298,7 @@ fn route_only(spec: &Spec, r: &mut Report) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_arch = "aarch64")]
 /// A narrowing layer for a forked zygote child: no more fork, and Landlock
 /// limited to its own launch's files.
 pub fn narrow_child(rw: &[PathBuf], rw_files: &[PathBuf]) -> Result<String, String> {
@@ -391,6 +396,7 @@ pub fn host_code_ranges() -> Vec<(u64, u64)> {
     out
 }
 
+#[cfg(target_arch = "aarch64")]
 /// SIGSYS from host code means the allowlist refused a call: log it and
 /// make the call fail with EPERM. Returns false for a guest call (or when no
 /// host-split filter is installed). Async-signal-safe: no allocation, no

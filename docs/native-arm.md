@@ -85,8 +85,9 @@ Guest code that branches into glibc's `syscall()` meets the same list. Any
 other syscall raises SIGSYS and the process exits with status 159
 (`SABLE_SECCOMP=selftest` checks this; `tests/sandbox.rs` runs an exploit
 fixture). `SABLE_SECCOMP=off` disables the filter for debugging. `interp` runs
-get the same confinement; x86-64 `jit` runs do not yet (the allowlist is in
-aarch64 numbers). Inside an arm64 microVM,
+get the same confinement, and so do x86-64 `interp`, `jit` and `xjit` runs
+(x86-64 numbers; nothing may become executable after the translators' code
+caches exist). Inside an arm64 microVM,
 the guest kernel needs `CONFIG_SECCOMP_FILTER`. If it is missing, the run fails
 closed.
 

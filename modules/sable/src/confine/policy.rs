@@ -46,9 +46,16 @@ pub enum Role {
     Template,
     /// `sable run` interp/native: the FirstFrame profile engines.
     Profile,
+    /// `sable xjit FILE.elf`: a static aarch64 Linux program whose syscalls
+    /// are forwarded (x86_64).
+    Runner,
 }
 
-fn allow(v: &mut Vec<Entry>, nr: u32, name: &'static str) {
+/// Entries are by name; a name this architecture does not have is skipped.
+fn allow(v: &mut Vec<Entry>, name: &'static str) {
+    let Some(nr) = super::nr::num(name) else {
+        return;
+    };
     v.push(Entry {
         nr,
         name,
@@ -56,7 +63,10 @@ fn allow(v: &mut Vec<Entry>, nr: u32, name: &'static str) {
     });
 }
 
-fn any(v: &mut Vec<Entry>, nr: u32, name: &'static str, alts: Vec<Vec<Check>>) {
+fn any(v: &mut Vec<Entry>, name: &'static str, alts: Vec<Vec<Check>>) {
+    let Some(nr) = super::nr::num(name) else {
+        return;
+    };
     v.push(Entry {
         nr,
         name,
@@ -84,62 +94,61 @@ fn families(network: Network) -> Vec<Vec<Check>> {
 pub fn policy(role: Role, network: Network) -> Policy {
     let mut v = Vec::new();
     // Hot calls first: the filter is a linear chain.
-    allow(&mut v, 98, "futex"); // locks, condvars, Darwin ulock/psynch
-    allow(&mut v, 139, "rt_sigreturn"); // every Darwin trap returns through it
-    allow(&mut v, 113, "clock_gettime"); // vDSO fallback, mach_absolute_time
-    allow(&mut v, 63, "read");
-    allow(&mut v, 64, "write");
-    allow(&mut v, 67, "pread64"); // dyld_sim, Mach-O headers
-    allow(&mut v, 68, "pwrite64"); // frame ring
-    allow(&mut v, 65, "readv");
-    allow(&mut v, 66, "writev");
-    allow(&mut v, 62, "lseek");
-    allow(&mut v, 57, "close");
-    allow(&mut v, 172, "getpid");
-    allow(&mut v, 178, "gettid");
-    allow(&mut v, 124, "sched_yield");
+    allow(&mut v, "futex"); // locks, condvars, Darwin ulock/psynch
+    allow(&mut v, "rt_sigreturn"); // every Darwin trap returns through it
+    allow(&mut v, "clock_gettime"); // vDSO fallback, mach_absolute_time
+    allow(&mut v, "read");
+    allow(&mut v, "write");
+    allow(&mut v, "pread64"); // dyld_sim, Mach-O headers
+    allow(&mut v, "pwrite64"); // frame ring
+    allow(&mut v, "readv");
+    allow(&mut v, "writev");
+    allow(&mut v, "lseek");
+    allow(&mut v, "close");
+    allow(&mut v, "getpid");
+    allow(&mut v, "gettid");
+    allow(&mut v, "sched_yield");
     // Memory: W^X always holds (see not_wx).
-    any(&mut v, 222, "mmap", not_wx(2));
-    any(&mut v, 226, "mprotect", not_wx(2));
-    allow(&mut v, 215, "munmap");
-    allow(&mut v, 216, "mremap"); // realloc of large buffers; keeps protection
-    allow(&mut v, 233, "madvise"); // thread stacks, Darwin madvise
-    allow(&mut v, 214, "brk"); // malloc
+    any(&mut v, "mmap", not_wx(2));
+    any(&mut v, "mprotect", not_wx(2));
+    allow(&mut v, "munmap");
+    allow(&mut v, "mremap"); // realloc of large buffers; keeps protection
+    allow(&mut v, "madvise"); // thread stacks, Darwin madvise
+    allow(&mut v, "brk"); // malloc
     // Files: Landlock decides which paths.
-    allow(&mut v, 56, "openat");
-    allow(&mut v, 79, "newfstatat");
-    allow(&mut v, 80, "fstat");
-    allow(&mut v, 291, "statx"); // std::fs::metadata
-    allow(&mut v, 43, "statfs"); // Darwin statfs (CoreFoundation)
-    allow(&mut v, 44, "fstatfs");
-    allow(&mut v, 61, "getdents64"); // directory listing
-    allow(&mut v, 78, "readlinkat"); // /proc/self/fd/N for mapped image paths
-    allow(&mut v, 48, "faccessat"); // Darwin access()
-    allow(&mut v, 439, "faccessat2");
-    allow(&mut v, 34, "mkdirat"); // data container, frames
-    allow(&mut v, 35, "unlinkat");
-    allow(&mut v, 38, "renameat"); // atomic writes (patch cache, frames)
-    allow(&mut v, 276, "renameat2");
-    allow(&mut v, 36, "symlinkat"); // Darwin symlink inside the data container
-    allow(&mut v, 46, "ftruncate"); // frame ring, Darwin ftruncate
-    allow(&mut v, 82, "fsync");
-    allow(&mut v, 83, "fdatasync");
-    allow(&mut v, 52, "fchmod");
-    allow(&mut v, 53, "fchmodat");
-    allow(&mut v, 88, "utimensat");
-    allow(&mut v, 17, "getcwd");
-    allow(&mut v, 49, "chdir");
-    allow(&mut v, 50, "fchdir");
-    allow(&mut v, 23, "dup");
-    allow(&mut v, 24, "dup3");
-    allow(&mut v, 59, "pipe2"); // Darwin pipe
-    allow(&mut v, 19, "eventfd2"); // a kqueue's descriptor number (darwin/kq.rs)
-    allow(&mut v, 32, "flock"); // zygote template lock
-    allow(&mut v, 73, "ppoll"); // Darwin poll/select, kqueue
-    allow(&mut v, 72, "pselect6");
+    allow(&mut v, "openat");
+    allow(&mut v, "newfstatat");
+    allow(&mut v, "fstat");
+    allow(&mut v, "statx"); // std::fs::metadata
+    allow(&mut v, "statfs"); // Darwin statfs (CoreFoundation)
+    allow(&mut v, "fstatfs");
+    allow(&mut v, "getdents64"); // directory listing
+    allow(&mut v, "readlinkat"); // /proc/self/fd/N for mapped image paths
+    allow(&mut v, "faccessat"); // Darwin access()
+    allow(&mut v, "faccessat2");
+    allow(&mut v, "mkdirat"); // data container, frames
+    allow(&mut v, "unlinkat");
+    allow(&mut v, "renameat"); // atomic writes (patch cache, frames)
+    allow(&mut v, "renameat2");
+    allow(&mut v, "symlinkat"); // Darwin symlink inside the data container
+    allow(&mut v, "ftruncate"); // frame ring, Darwin ftruncate
+    allow(&mut v, "fsync");
+    allow(&mut v, "fdatasync");
+    allow(&mut v, "fchmod");
+    allow(&mut v, "fchmodat");
+    allow(&mut v, "utimensat");
+    allow(&mut v, "getcwd");
+    allow(&mut v, "chdir");
+    allow(&mut v, "fchdir");
+    allow(&mut v, "dup");
+    allow(&mut v, "dup3");
+    allow(&mut v, "pipe2"); // Darwin pipe
+    allow(&mut v, "eventfd2"); // a kqueue's descriptor number (darwin/kq.rs)
+    allow(&mut v, "flock"); // zygote template lock
+    allow(&mut v, "ppoll"); // Darwin poll/select, kqueue
+    allow(&mut v, "pselect6");
     any(
         &mut v,
-        25,
         "fcntl",
         // dup (0, 1030), fd flags (1, 2), status flags (3, 4); no locks
         // beyond what Darwin forwards, no F_SETOWN/F_SETSIG/leases/seals.
@@ -150,7 +159,6 @@ pub fn policy(role: Role, network: Network) -> Policy {
     );
     any(
         &mut v,
-        29,
         "ioctl",
         // TCGETS (isatty), TIOCGWINSZ, FIONREAD, FIONCLEX, FIOCLEX, FIONBIO
         [0x5401, 0x5413, 0x541b, 0x5450, 0x5451, 0x5421]
@@ -159,39 +167,38 @@ pub fn policy(role: Role, network: Network) -> Policy {
             .collect(),
     );
     // Signals: Landlock's signal scope (ABI 6) keeps them inside the app.
-    allow(&mut v, 134, "rt_sigaction");
-    allow(&mut v, 135, "rt_sigprocmask");
-    allow(&mut v, 132, "sigaltstack");
-    allow(&mut v, 131, "tgkill"); // thread_get_state samples, abort()
-    allow(&mut v, 129, "kill"); // Darwin kill (scoped)
+    allow(&mut v, "rt_sigaction");
+    allow(&mut v, "rt_sigprocmask");
+    allow(&mut v, "sigaltstack");
+    allow(&mut v, "tgkill"); // thread_get_state samples, abort()
+    allow(&mut v, "kill"); // Darwin kill (scoped)
     // Time.
-    allow(&mut v, 114, "clock_getres");
-    allow(&mut v, 115, "clock_nanosleep");
-    allow(&mut v, 101, "nanosleep");
-    allow(&mut v, 128, "restart_syscall"); // resumes a sleep a signal interrupted
-    allow(&mut v, 169, "gettimeofday");
-    allow(&mut v, 107, "timer_create"); // profiling and CPU-time timers
-    allow(&mut v, 108, "timer_gettime");
-    allow(&mut v, 110, "timer_settime");
-    allow(&mut v, 111, "timer_delete");
+    allow(&mut v, "clock_getres");
+    allow(&mut v, "clock_nanosleep");
+    allow(&mut v, "nanosleep");
+    allow(&mut v, "restart_syscall"); // resumes a sleep a signal interrupted
+    allow(&mut v, "gettimeofday");
+    allow(&mut v, "timer_create"); // profiling and CPU-time timers
+    allow(&mut v, "timer_gettime");
+    allow(&mut v, "timer_settime");
+    allow(&mut v, "timer_delete");
     // Identity and limits (read only).
-    allow(&mut v, 173, "getppid");
-    allow(&mut v, 174, "getuid");
-    allow(&mut v, 175, "geteuid");
-    allow(&mut v, 176, "getgid");
-    allow(&mut v, 177, "getegid");
-    allow(&mut v, 160, "uname");
-    allow(&mut v, 179, "sysinfo"); // Darwin host statistics
-    allow(&mut v, 163, "getrlimit");
-    allow(&mut v, 165, "getrusage");
+    allow(&mut v, "getppid");
+    allow(&mut v, "getuid");
+    allow(&mut v, "geteuid");
+    allow(&mut v, "getgid");
+    allow(&mut v, "getegid");
+    allow(&mut v, "uname");
+    allow(&mut v, "sysinfo"); // Darwin host statistics
+    allow(&mut v, "getrlimit");
+    allow(&mut v, "getrusage");
     // prlimit64 only to read (new limit NULL)
-    any(&mut v, 261, "prlimit64", vec![vec![eq64(2, 0)]]);
-    allow(&mut v, 278, "getrandom");
-    allow(&mut v, 123, "sched_getaffinity"); // available_parallelism
+    any(&mut v, "prlimit64", vec![vec![eq64(2, 0)]]);
+    allow(&mut v, "getrandom");
+    allow(&mut v, "sched_getaffinity"); // available_parallelism
     // Threads.
     any(
         &mut v,
-        220,
         "clone",
         if role == Role::Template {
             vec![
@@ -204,19 +211,20 @@ pub fn policy(role: Role, network: Network) -> Policy {
     );
     // clone3's flags are in memory, where seccomp cannot look: ENOSYS makes
     // glibc fall back to clone, whose flags it can.
-    v.push(Entry {
-        nr: 435,
-        name: "clone3",
-        rule: Rule::Errno(ENOSYS),
-    });
-    allow(&mut v, 99, "set_robust_list");
-    allow(&mut v, 293, "rseq");
-    allow(&mut v, 96, "set_tid_address");
-    allow(&mut v, 93, "exit");
-    allow(&mut v, 94, "exit_group");
+    if let Some(nr) = super::nr::num("clone3") {
+        v.push(Entry {
+            nr,
+            name: "clone3",
+            rule: Rule::Errno(ENOSYS),
+        });
+    }
+    allow(&mut v, "set_robust_list");
+    allow(&mut v, "rseq");
+    allow(&mut v, "set_tid_address");
+    allow(&mut v, "exit");
+    allow(&mut v, "exit_group");
     any(
         &mut v,
-        167,
         "prctl",
         // PR_SET_NAME, PR_GET_NAME, PR_SET_VMA (glibc names stacks)
         vec![
@@ -230,32 +238,40 @@ pub fn policy(role: Role, network: Network) -> Policy {
     if role == Role::Template {
         // A forked launch narrows itself (confine::narrow_child): a new
         // filter and a Landlock layer can only take privileges away.
-        any(&mut v, 277, "seccomp", vec![vec![eq(0, 1)]]); // SET_MODE_FILTER
-        allow(&mut v, 444, "landlock_create_ruleset");
-        allow(&mut v, 445, "landlock_add_rule");
-        allow(&mut v, 446, "landlock_restrict_self");
+        any(&mut v, "seccomp", vec![vec![eq(0, 1)]]); // SET_MODE_FILTER
+        allow(&mut v, "landlock_create_ruleset");
+        allow(&mut v, "landlock_add_rule");
+        allow(&mut v, "landlock_restrict_self");
     }
-    allow(&mut v, 283, "membarrier"); // Swift and libdispatch barriers
-    // Sockets: Darwin BSD sockets. AF_UNIX always, IP per network policy.
-    any(&mut v, 198, "socket", families(network));
-    any(&mut v, 199, "socketpair", vec![vec![eq(0, AF_UNIX)]]);
-    for (nr, name) in [
-        (203, "connect"),
-        (200, "bind"),
-        (201, "listen"),
-        (202, "accept"),
-        (242, "accept4"),
-        (204, "getsockname"),
-        (205, "getpeername"),
-        (206, "sendto"),
-        (207, "recvfrom"),
-        (211, "sendmsg"),
-        (212, "recvmsg"),
-        (208, "setsockopt"),
-        (209, "getsockopt"),
-        (210, "shutdown"),
+    allow(&mut v, "membarrier"); // Swift and libdispatch barriers
+    // x86_64 only: the older calls glibc and std make there instead of the
+    // *at forms (absent from the aarch64 table, so skipped there)
+    for name in [
+        "open", "stat", "lstat", "access", "rename", "mkdir", "rmdir", "unlink", "readlink",
+        "symlink", "chmod", "poll", "select", "pipe", "dup2", "time",
     ] {
-        allow(&mut v, nr, name);
+        allow(&mut v, name);
+    }
+    // Sockets: Darwin BSD sockets. AF_UNIX always, IP per network policy.
+    any(&mut v, "socket", families(network));
+    any(&mut v, "socketpair", vec![vec![eq(0, AF_UNIX)]]);
+    for name in [
+        "connect",
+        "bind",
+        "listen",
+        "accept",
+        "accept4",
+        "getsockname",
+        "getpeername",
+        "sendto",
+        "recvfrom",
+        "sendmsg",
+        "recvmsg",
+        "setsockopt",
+        "getsockopt",
+        "shutdown",
+    ] {
+        allow(&mut v, name);
     }
     Policy {
         entries: v,
@@ -306,45 +322,36 @@ pub fn profile() -> Policy {
         "exit",
         "exit_group",
     ];
+    // x86_64: the older forms glibc uses there for the same file calls
+    const KEEP_X86: &[&str] = &["open", "stat", "lstat", "rename", "access"];
     let mut p = policy(Role::Profile, Network::Off);
-    p.entries.retain(|e| KEEP.contains(&e.name));
+    p.entries
+        .retain(|e| KEEP.contains(&e.name) || KEEP_X86.contains(&e.name));
+    if cfg!(target_arch = "x86_64") {
+        // The x86 engines translate guest code into a cache made before the
+        // sandbox (jit, xjit): nothing may become executable afterwards.
+        for e in p.entries.iter_mut() {
+            if e.name == "mmap" || e.name == "mprotect" {
+                e.rule = Rule::Any(vec![vec![bits_clear(2, PROT_EXEC)]]);
+            }
+        }
+    }
+    p
+}
+
+/// `sable xjit FILE.elf`: the general list without IP sockets and, as for
+/// the profile engines on x86, nothing executable after the code cache.
+pub fn runner() -> Policy {
+    let mut p = policy(Role::Runner, Network::Off);
+    for e in p.entries.iter_mut() {
+        if e.name == "mmap" || e.name == "mprotect" {
+            e.rule = Rule::Any(vec![vec![bits_clear(2, PROT_EXEC)]]);
+        }
+    }
     p
 }
 
 /// Name of a syscall for log lines, including the ones never allowed.
 pub fn name(nr: u32) -> &'static str {
-    match nr {
-        221 => "execve",
-        281 => "execveat",
-        117 => "ptrace",
-        270 => "process_vm_readv",
-        271 => "process_vm_writev",
-        40 => "mount",
-        39 => "umount2",
-        97 => "unshare",
-        268 => "setns",
-        280 => "bpf",
-        425 => "io_uring_setup",
-        241 => "perf_event_open",
-        282 => "userfaultfd",
-        219 => "keyctl",
-        217 => "add_key",
-        279 => "memfd_create",
-        277 => "seccomp",
-        444..=446 => "landlock",
-        462 => "mseal",
-        288 => "pkey_mprotect",
-        33 => "mknodat",
-        146 | 144 | 147 | 143 => "setuid/setgid",
-        91 => "capset",
-        222 => "mmap",
-        226 => "mprotect",
-        220 => "clone",
-        198 => "socket",
-        25 => "fcntl",
-        29 => "ioctl",
-        167 => "prctl",
-        261 => "prlimit64",
-        _ => "",
-    }
+    super::nr::name(nr)
 }

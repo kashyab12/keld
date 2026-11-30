@@ -231,9 +231,16 @@ fn execute() -> Result<u8> {
 /// the image is mapped (one guest per process): see native/sandbox.rs.
 /// SABLE_SANDBOX=off (or SABLE_SECCOMP=off) disables it for debugging.
 fn sandbox(engine: Engine, frames: Option<&std::path::Path>) -> Result<()> {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if engine != Engine::Jit && std::env::var("SABLE_SECCOMP").as_deref() != Ok("off") {
-        sable::native::sandbox::install(frames)?;
+    // arm64: interp and native; x86_64: interp and jit (xjit confines itself
+    // once its code cache exists, xjit/macho.rs)
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if (cfg!(target_arch = "x86_64") || engine != Engine::Jit)
+        && std::env::var("SABLE_SECCOMP").as_deref() != Ok("off")
+    {
+        sable::confine::profile::install(frames)?;
         if std::env::var("SABLE_SECCOMP").as_deref() == Ok("selftest") {
             // A syscall outside the allowlist: the filter must kill us (exit 159).
             std::fs::create_dir("/tmp/sable-seccomp-selftest").map_err(|e| e.to_string())?;
