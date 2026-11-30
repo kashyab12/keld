@@ -177,14 +177,14 @@ def sable_row(lst, rt, cache):
     lab.log(lab.remote(lst, cmd, check=False).decode())
 
 
-def fetch_rows(lst, dest):
-    """The rows' text files (summaries, logs, row.env), never frames or Apple files."""
-    data = lab.remote(lst, 'cd /lab/nightly && tar -cf - --exclude="*.png" --exclude="*.bgra" --exclude="frames" '
-                           '--exclude="bin" --exclude="cache" --exclude="home" --exclude="*.profile" rows', check=False)
+def fetch_row(lst, b, dest):
+    """One row's text files (summary, logs, row.env), never frames, FIFOs or Apple files."""
+    data = lab.remote(lst, f'cd /lab/nightly && tar -cf - --exclude="*.png" --exclude="*.bgra" --exclude="frames" '
+                           f'--exclude="bin" --exclude="cache" --exclude="home" --exclude="*.profile" --exclude="input" '
+                           f'rows/{b}', check=False)
     dest.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(data)) as t:
-        t.extractall(dest, filter='data')
-    return dest / 'rows'
+        t.extractall(dest, members=[m for m in t.getmembers() if m.isfile() or m.isdir()], filter='data')
 
 
 def ci_ingress(open_):
@@ -248,14 +248,15 @@ def night(o, st, date):
         labcli('sync', 'graviton', '--clean', '--name', NAME, '--ref', o.ref)
         lst = lab.load(BOX)
         ship_common(st, lst)
+        work = Path(o.work) / f'nightly-{date}'
         for rt in have:
             cache = oracle(st, rt)
             ship_row(st, lst, rt, cache)
             sable_row(lst, rt, cache)
+            fetch_row(lst, rt['build'], work)
         e2e = lab.remote(lst, 'sh /lab/src/scripts/lab/versions_remote.sh /lab/nightly/e2e 2>&1 | tail -30', check=False).decode()
         lab.log(e2e)
-        work = Path(o.work) / f'nightly-{date}'
-        rows = fetch_rows(lst, work)
+        rows = work / 'rows'
         (work / 'e2e.txt').write_bytes(lab.remote(lst, 'cat /lab/nightly/e2e/summary.txt', check=False))
         sha = lab.remote(lst, 'cat /lab/src/.lab-sha', check=False).decode().strip()
     finally:
