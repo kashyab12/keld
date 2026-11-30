@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const USAGE: &str = "\
-sable: run iOS simulator apps on this host
+sable: run iOS simulator apps on this host. Today apps written against Sable's
+own UIKit subset render and take taps (`sable demo`); with Apple's runtime
+imported, real apps launch on Linux arm64 but do not render yet
+(`sable docs support-matrix`).
 
 Quick start:
   sable demo                          run the bundled example app (FirstFrame)
@@ -22,10 +25,10 @@ Quick start:
 Devices and apps:
   sable device ls | create [NAME] [--runtime ID] [--engine E] | boot D | shutdown D | rm D
   sable app install PATH | ls | launch BUNDLE_ID | terminate [BUNDLE_ID] | uninstall BUNDLE_ID
-  sable tap X Y | long-press X Y [MS] | swipe X1 Y1 X2 Y2 | type TEXT | key KEY | button NAME
-  sable screenshot [FILE|-] [--format png|jpeg]
+  sable tap X Y [--output shot.png] | long-press X Y [MS] | swipe X1 Y1 X2 Y2 | type TEXT | key KEY | button NAME | open-url URL
+  sable screenshot [FILE|-] [--format png|jpeg|raw]
   sable stream [--output FILE|-] [--frames N]   MJPEG; without --output, prints the URLs
-  sable logs [-f] [--tail N]
+  sable logs [-f] [--tail N] [--all]          since the latest launch (--all: every launch)
 
 Runtimes (Apple's runtime is never shipped by Sable; you import your own):
   sable runtime ls
@@ -37,14 +40,17 @@ Daemon and agents:
   sable daemon stop | status
   sable mcp                                   MCP server on stdio (for agent clients)
   sable info                                  host, engines, backends, capabilities
+  sable docs [NAME]                           the docs, offline (AGENTS, llms, quickstart, api, support-matrix, ...)
+  sable help COMMAND | COMMAND --help         usage for one command
 
 Options: -d/--device NAME_OR_ID (or SABLE_DEVICE), --json, SABLE_ADDR (default 127.0.0.1:7480),
 SABLE_HOME (default ~/.sable), SABLE_TOKEN.
-Engine commands (inspect, run FILE ENGINE, bench, sim) are unchanged: see the Sable README.
+Docs: https://github.com/kashyab12/keld (AGENTS.md, llms.txt, docs/). Engine commands: inspect, run FILE ENGINE, bench, sim.
 Exit status: 0 ok, 1 error, 2 usage, 3 not supported by this runtime yet.";
 
 const PRODUCT: &[&str] = &[
     "demo",
+    "docs",
     "runtime",
     "runtimes",
     "device",
@@ -53,6 +59,7 @@ const PRODUCT: &[&str] = &[
     "apps",
     "tap",
     "long-press",
+    "open-url",
     "swipe",
     "type",
     "key",
@@ -78,6 +85,11 @@ pub fn is_product(args: &[String]) -> bool {
     if PRODUCT.contains(&cmd.as_str()) || crate::ext::for_command(cmd).is_some() {
         return true;
     }
+    // Only the engine's own commands go to the engine; anything else gets the
+    // product usage (exit 2), never the engine's parser.
+    if matches!(cmd.as_str(), "inspect" | "bench" | "sim") {
+        return false;
+    }
     if cmd == "run" {
         // `sable run FILE ENGINE ...` stays the engine; `sable run My.app` is ours.
         return match args.get(2) {
@@ -90,7 +102,7 @@ pub fn is_product(args: &[String]) -> bool {
             }
         };
     }
-    false
+    true
 }
 
 struct Opts {
@@ -117,6 +129,61 @@ const VALUE_FLAGS: &[&str] = &[
     "--duration",
 ];
 
+const SWITCHES: &[&str] = &[
+    "reference",
+    "accept-apple-license",
+    "with-apps",
+    "f",
+    "follow",
+    "all",
+    "help",
+    "h",
+];
+
+/// The usage lines that mention `command` (for `sable help CMD`, `CMD --help`).
+fn command_usage(command: &str) -> Option<String> {
+    let all = usage();
+    let needle = format!("sable {command}");
+    let lines: Vec<&str> = all
+        .lines()
+        .filter(|l| {
+            l.contains(&needle)
+                || l.split(['|', ' ']).any(|w| w == command) && l.trim_start().starts_with("sable")
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur.push(
+                (prev[j] + (ca != *cb) as usize)
+                    .min(prev[j + 1] + 1)
+                    .min(cur[j] + 1),
+            );
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The closest known command, for "did you mean".
+fn suggest(word: &str) -> Option<&'static str> {
+    let distance = edit_distance;
+    PRODUCT
+        .iter()
+        .copied()
+        .chain(["run", "inspect", "bench", "sim"])
+        .map(|c| (distance(word, c), c))
+        .filter(|(d, _)| *d <= 2)
+        .min()
+        .map(|(_, c)| c)
+}
+
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         pos: Vec::new(),
@@ -138,7 +205,25 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     .insert(f.trim_start_matches('-').to_string(), v.clone());
             }
             f if f.starts_with('-') && f.len() > 1 && f.parse::<f64>().is_err() => {
-                o.switches.push(f.trim_start_matches('-').to_string())
+                let name = f.trim_start_matches('-');
+                if !SWITCHES.contains(&name) {
+                    let known = SWITCHES
+                        .iter()
+                        .map(|s| format!("--{s}"))
+                        .chain(VALUE_FLAGS.iter().map(|s| s.to_string()))
+                        .chain(["--json".to_string(), "--device".to_string()]);
+                    return Err(
+                        match known
+                            .map(|k| (edit_distance(f, &k), k))
+                            .filter(|(d, _)| *d <= 2)
+                            .min()
+                        {
+                            Some((_, k)) => format!("unknown option {f}: did you mean {k}?"),
+                            None => format!("unknown option {f}"),
+                        },
+                    );
+                }
+                o.switches.push(name.to_string())
             }
             _ => o.pos.push(a.clone()),
         }
@@ -269,24 +354,7 @@ impl Client {
             ApiError::internal(format!("bad reply from sabled ({status}): {e}: {text}"))
         })?;
         if status >= 400 {
-            let e = v.get("error").cloned().unwrap_or_else(Json::obj);
-            let code = match e.str("code").unwrap_or("error") {
-                "not_supported" => "not_supported",
-                "not_found" => "not_found",
-                "invalid_argument" => "invalid_argument",
-                "conflict" => "conflict",
-                "app_failed" => "app_failed",
-                "unauthorized" => "unauthorized",
-                "no_app" => "no_app",
-                "runtime_not_ready" => "runtime_not_ready",
-                "license_not_accepted" => "license_not_accepted",
-                _ => "error",
-            };
-            let mut err =
-                ApiError::new(status, code, e.str("message").unwrap_or(&text).to_string());
-            if let Some(h) = e.str("hint") {
-                err = err.hint(h);
-            }
+            let err = ApiError::from_reply(status, &bytes);
             return Err(err);
         }
         Ok(v)
@@ -344,15 +412,16 @@ fn device_line(d: &Json) -> String {
     let app = d
         .get("app")
         .map(|a| {
+            let n = a.num("frames").unwrap_or(0.0);
             format!(
-                "{} ({}, {} frames)",
+                "{} ({}, {n} frame{})",
                 a.str("bundle_id").unwrap_or("?"),
                 if a.bool("running") == Some(true) {
                     "running".to_string()
                 } else {
                     a.str("exit").unwrap_or("exited").to_string()
                 },
-                a.num("frames").unwrap_or(0.0)
+                if n == 1.0 { "" } else { "s" }
             )
         })
         .unwrap_or_else(|| "-".into());
@@ -464,23 +533,58 @@ pub fn usage() -> String {
     u
 }
 
+unsafe extern "C" {
+    fn signal(sig: i32, handler: usize) -> usize;
+}
+
+/// CLI commands die quietly on a closed pipe (`sable docs | head`), like any
+/// Unix tool. The daemon keeps Rust's default (ignore) so that a client that
+/// disconnects cannot kill it.
+fn default_sigpipe() {
+    const SIGPIPE: i32 = 13;
+    // SAFETY: restores the default disposition; no handler code runs.
+    unsafe { signal(SIGPIPE, 0) };
+}
+
 pub fn dispatch(args: &[String]) -> i32 {
+    if args.get(1).map(String::as_str) != Some("daemon") {
+        default_sigpipe();
+    }
     if let Some(e) = args.get(1).and_then(|c| crate::ext::for_command(c)) {
         return e.run(args);
     }
+    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
+        println!("sable {}", store::VERSION);
+        return 0;
+    }
+    let json = args.iter().any(|a| a == "--json");
+    let command = args.get(1).cloned().unwrap_or_default();
+    let usage_error = |m: String| {
+        let help = command_usage(&command)
+            .map(|u| format!("usage:\n{u}"))
+            .unwrap_or_else(|| "`sable help` lists every command".into());
+        let e = ApiError::new(2, "usage", m).hint(help);
+        if json {
+            println!("{}", e.json().pretty());
+        } else {
+            eprintln!("sable: {e}");
+        }
+        2
+    };
     let o = match parse(args) {
         Ok(o) => o,
-        Err(e) => {
-            eprintln!("sable: {e}\n\n{}", usage());
-            return 2;
-        }
+        Err(e) => return usage_error(e),
     };
+    if o.switches.iter().any(|s| s == "help" || s == "h") {
+        match o.pos.first().and_then(|c| command_usage(c)) {
+            Some(u) => println!("{u}"),
+            None => println!("{}", usage()),
+        }
+        return 0;
+    }
     match run(&o) {
         Ok(()) => 0,
-        Err(Fail::Usage(m)) => {
-            eprintln!("sable: {m}\n(run `sable help` for usage)");
-            2
-        }
+        Err(Fail::Usage(m)) => usage_error(m),
         Err(Fail::Api(e)) => {
             if o.json {
                 println!("{}", e.json().pretty());
@@ -516,7 +620,50 @@ fn run(o: &Opts) -> Result<(), Fail> {
     let client = || Client::connect(&paths, true);
     match cmd {
         "help" | "--help" | "-h" => {
-            println!("{}", usage());
+            match sub.and_then(command_usage) {
+                Some(u) => println!("{u}"),
+                None => println!("{}", usage()),
+            }
+            Ok(())
+        }
+        "docs" => {
+            let Some(dir) = store::docs_dir() else {
+                return Err(Fail::Api(ApiError::not_found("the docs are not installed with this sable")
+                    .hint("read them online: https://github.com/kashyab12/keld (AGENTS.md, llms.txt, docs/)")));
+            };
+            match sub {
+                None => {
+                    const START: &[&str] = &[
+                        "AGENTS",
+                        "llms",
+                        "quickstart",
+                        "api",
+                        "support-matrix",
+                        "cli",
+                        "deploy",
+                        "security",
+                        "real-runtime",
+                        "firstframe",
+                    ];
+                    println!("Docs in {} (`sable docs NAME` prints one).", dir.display());
+                    println!("Start here:\n  {}", START.join("  "));
+                    let rest: Vec<String> = store::doc_names(&dir)
+                        .into_iter()
+                        .filter(|n| !START.contains(&n.as_str()))
+                        .collect();
+                    println!("Engine internals:\n  {}", rest.join("  "));
+                }
+                Some(name) => {
+                    let path = store::doc_path(&dir, name).ok_or_else(|| {
+                        ApiError::not_found(format!("no doc named {name}"))
+                            .hint("`sable docs` lists them")
+                    })?;
+                    print!(
+                        "{}",
+                        std::fs::read_to_string(&path).map_err(ApiError::internal)?
+                    );
+                }
+            }
             Ok(())
         }
         "version" | "--version" => {
@@ -727,12 +874,15 @@ fn run(o: &Opts) -> Result<(), Fail> {
                     });
                 }
                 verb @ ("boot" | "shutdown" | "rm" | "delete") => {
-                    let d = o
-                        .pos
-                        .get(2)
-                        .cloned()
-                        .or(o.device.clone())
-                        .ok_or_else(|| Fail::Usage("which device?".into()))?;
+                    let d = match o.pos.get(2).cloned().or(o.device.clone()) {
+                        Some(d) => d,
+                        None if matches!(verb, "rm" | "delete") => {
+                            return Err(Fail::Usage(
+                                "name the device to delete: `sable device rm NAME`".into(),
+                            ));
+                        }
+                        None => device_id(&c, o)?,
+                    };
                     let path = format!("/v1/devices/{}", http::percent_encode(&d));
                     let v = match verb {
                         "boot" => c.call("POST", &format!("{path}/boot"), None)?,
@@ -791,6 +941,13 @@ fn run(o: &Opts) -> Result<(), Fail> {
                         &format!("{base}/apps"),
                         Some(Json::obj().set("path", p)),
                     )?;
+                    for w in v
+                        .get("warnings")
+                        .map(|w| w.as_array().to_vec())
+                        .unwrap_or_default()
+                    {
+                        eprintln!("warning: {}", w.as_str().unwrap_or(""));
+                    }
                     out(o, &v, |v| {
                         format!("installed {}", v.str("bundle_id").unwrap_or(""))
                     });
@@ -925,7 +1082,7 @@ fn run(o: &Opts) -> Result<(), Fail> {
             });
             Ok(())
         }
-        "swipe" | "type" | "key" | "button" => {
+        "swipe" | "type" | "key" | "button" | "open-url" => {
             let c = client()?;
             let o2 = Opts {
                 pos: vec![],
@@ -942,13 +1099,22 @@ fn run(o: &Opts) -> Result<(), Fail> {
                     .set("end_y", number(o, 4, "y2")?),
                 "type" => Json::obj().set("text", arg(o, 1, "text")?),
                 "key" => Json::obj().set("key", arg(o, 1, "key")?),
+                "open-url" => Json::obj().set("url", arg(o, 1, "url")?),
                 _ => Json::obj().set("button", arg(o, 1, "button name")?),
             };
-            let v = c.call("POST", &format!("{}/{cmd}", dev_path(&o2)), Some(body))?;
+            let route = if cmd == "open-url" { "open_url" } else { cmd };
+            let v = c.call("POST", &format!("{}/{route}", dev_path(&o2)), Some(body))?;
             out(o, &v, |v| v.pretty());
             Ok(())
         }
         "screenshot" => {
+            if let Some(f) = o.flags.get("format")
+                && !matches!(f.as_str(), "png" | "jpeg" | "jpg" | "raw")
+            {
+                return Err(Fail::Usage(format!(
+                    "--format must be png, jpeg or raw, not {f}"
+                )));
+            }
             let c = client()?;
             let o2 = Opts {
                 pos: vec![],
@@ -994,19 +1160,7 @@ fn run(o: &Opts) -> Result<(), Fail> {
             );
             let bytes = resp.body().map_err(ApiError::internal)?;
             if status >= 400 {
-                let v =
-                    Json::parse(&String::from_utf8_lossy(&bytes)).unwrap_or_else(|_| Json::obj());
-                let e = v.get("error").cloned().unwrap_or_else(Json::obj);
-                let code = if e.str("code") == Some("not_supported") {
-                    "not_supported"
-                } else {
-                    "error"
-                };
-                return Err(Fail::Api(ApiError::new(
-                    status,
-                    code,
-                    e.str("message").unwrap_or("screenshot failed").to_string(),
-                )));
+                return Err(Fail::Api(ApiError::from_reply(status, &bytes)));
             }
             if file == "-" {
                 std::io::stdout()
@@ -1063,20 +1217,9 @@ fn run(o: &Opts) -> Result<(), Fail> {
                     };
                     let resp = c.raw("GET", &format!("{base}/stream{q}"), "", &[], None)?;
                     if resp.status >= 400 {
-                        let text =
-                            String::from_utf8_lossy(&resp.body().unwrap_or_default()).into_owned();
-                        let v = Json::parse(&text).unwrap_or_else(|_| Json::obj());
-                        let e = v.get("error").cloned().unwrap_or_else(Json::obj);
-                        let code = if e.str("code") == Some("not_supported") {
-                            "not_supported"
-                        } else {
-                            "error"
-                        };
-                        return Err(Fail::Api(ApiError::new(
-                            400,
-                            code,
-                            e.str("message").unwrap_or(&text).to_string(),
-                        )));
+                        let status = resp.status;
+                        let body = resp.body().unwrap_or_default();
+                        return Err(Fail::Api(ApiError::from_reply(status, &body)));
                     }
                     let mut reader = resp.reader;
                     let mut sink: Box<dyn Write> = if file == "-" {
@@ -1103,9 +1246,14 @@ fn run(o: &Opts) -> Result<(), Fail> {
             let resp = c.raw(
                 "GET",
                 &format!(
-                    "{}/logs?tail={tail}{}",
+                    "{}/logs?tail={tail}{}{}",
                     dev_path(&o2),
-                    if follow { "&follow=1" } else { "" }
+                    if follow { "&follow=1" } else { "" },
+                    if o.switches.iter().any(|s| s == "all") {
+                        "&all=1"
+                    } else {
+                        ""
+                    }
                 ),
                 "",
                 &[],
@@ -1123,7 +1271,10 @@ fn run(o: &Opts) -> Result<(), Fail> {
             }
             Ok(())
         }
-        other => Err(Fail::Usage(format!("unknown command {other}"))),
+        other => Err(Fail::Usage(match suggest(other) {
+            Some(s) => format!("unknown command {other}: did you mean `sable {s}`?"),
+            None => format!("unknown command {other}"),
+        })),
     }
 }
 

@@ -485,7 +485,12 @@ fn firstframe_end_to_end_over_http_mcp_and_websocket() {
         &format!("/v1/devices/{dev}/apps/dev.sable.FirstFrame/terminate"),
         None,
     );
-    assert_eq!(t.str("exit"), Some("exit 0"), "{}", t.pretty());
+    let exit = t.str("exit").unwrap_or("");
+    assert!(
+        exit.contains("stopped by sabled") && exit.ends_with("exit 0"),
+        "{}",
+        t.pretty()
+    );
     let (s, _) = call(&d, "GET", &format!("/v1/devices/{dev}/screenshot"), None);
     assert_eq!(s, 409);
     ok(
@@ -972,4 +977,78 @@ fn demo_and_bind_policy() {
     let v = Json::parse(&String::from_utf8_lossy(&r.stdout)).unwrap();
     let dev = v.get("device").unwrap().str("id").unwrap().to_string();
     screen_is(&d, &dev, RED);
+}
+
+#[test]
+fn cli_usage_errors_help_docs_and_refused_launch_logs() {
+    let d = start("usage");
+    let sable = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .env("SABLE_HOME", &d.home)
+            .env("SABLE_ADDR", &d.addr)
+            .output()
+            .unwrap()
+    };
+    let r = sable(&["screenshoot"]);
+    assert_eq!(r.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("did you mean `sable screenshot`"));
+    let r = sable(&["screenshot", "--foo"]);
+    assert_eq!(r.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("unknown option --foo"));
+    let r = sable(&["tap", "--help"]);
+    assert!(r.status.success());
+    assert!(String::from_utf8_lossy(&r.stdout).contains("sable tap X Y"));
+    let r = sable(&["--version"]);
+    assert!(String::from_utf8_lossy(&r.stdout).starts_with("sable "));
+    let r = sable(&["docs", "agents"]);
+    assert!(String::from_utf8_lossy(&r.stdout).starts_with("# AGENTS.md"));
+
+    // MCP: unknown tools are JSON-RPC errors; unknown arguments are refused.
+    let rpc = |msg: &str| {
+        let r = http::request(
+            &d.addr,
+            "POST",
+            "/mcp",
+            "application/json",
+            msg.as_bytes(),
+            None,
+            None,
+        )
+        .unwrap();
+        String::from_utf8_lossy(&r.body().unwrap()).into_owned()
+    };
+    assert!(rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tapp","arguments":{}}}"#).contains("-32602"));
+    let r = rpc(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tap","arguments":{"x":1,"y":1,"bogus":1}}}"#,
+    );
+    assert!(
+        r.contains("unknown argument") && r.contains("\"isError\":true"),
+        "{r}"
+    );
+
+    // A launch refused before the engine runs is still in the logs.
+    let xml = br#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.example.Broken</string><key>CFBundleExecutable</key><string>FirstFrame</string></dict></plist>"#;
+    let broken = make_app(
+        &d.home.join("b"),
+        "Broken",
+        &fixtures().join("bin/hello.macho"),
+        xml,
+    );
+    let r = sable(&["run", broken.to_str().unwrap()]);
+    assert_eq!(r.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&r.stderr);
+    // The most basic problem comes first: this executable is not a UI app.
+    assert!(
+        err.contains("links neither UIKit nor SwiftUI") && err.contains("not an iOS UI app"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("runtime import"),
+        "no runtime detour for a non-UI binary: {err}"
+    );
+    let r = sable(&["logs"]);
+    assert!(
+        String::from_utf8_lossy(&r.stdout).contains("[sabled] launch dev.example.Broken refused")
+    );
 }

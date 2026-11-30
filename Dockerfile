@@ -11,8 +11,9 @@
 ARG RUST_VERSION=1.93.1
 FROM rust:${RUST_VERSION}-bookworm AS build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock AGENTS.md llms.txt ./
 COPY modules ./modules
+COPY docs ./docs
 RUN cargo build --release --locked -p sable \
  && mkdir -p /out/bin /out/share/sable/profile /out/share/sable/examples/FirstFrame.app \
  && cp target/release/sable target/release/sabled /out/bin/ \
@@ -20,7 +21,8 @@ RUN cargo build --release --locked -p sable \
        modules/sable/fixtures/bin/firstframe/libobjc.dylib modules/sable/fixtures/bin/firstframe/libSystem.dylib \
        /out/share/sable/profile/ \
  && cp modules/sable/fixtures/apps/FirstFrame/Info.bplist /out/share/sable/examples/FirstFrame.app/Info.plist \
- && cp modules/sable/fixtures/bin/firstframe/FirstFrame-Os-llvm /out/share/sable/examples/FirstFrame.app/FirstFrame
+ && cp modules/sable/fixtures/bin/firstframe/FirstFrame-Os-llvm /out/share/sable/examples/FirstFrame.app/FirstFrame \
+ && mkdir -p /out/share/sable/docs/docs && cp AGENTS.md llms.txt /out/share/sable/docs/ && cp docs/*.md /out/share/sable/docs/docs/
 
 FROM debian:bookworm-slim
 # xz is the one tool a .xip import needs (Sable reads xar, pbzx and cpio itself).

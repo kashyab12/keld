@@ -2,4 +2,7 @@
 !Cargo.toml
 !Cargo.lock
 !modules/
+!docs/
+!AGENTS.md
+!llms.txt
 modules/**/target

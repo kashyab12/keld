@@ -22,7 +22,7 @@ fn tools() -> Json {
  {{"name": "list_phones", "description": "Phones (device instances) on this host: id, name, state, runtime, screen in points, the running app and its frame count, and per-action capabilities.", "inputSchema": {{"type": "object", "properties": {{}}}}}},
  {{"name": "start_phone", "description": "Turn a phone on and wait until it is ready, creating it if needed. Without arguments: the only phone, or a new one on the built-in sable-profile runtime.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "runtime": {{"type": "string", "description": "Runtime id from list_devices (default sable-profile)."}}, "engine": {{"type": "string", "enum": ["interp", "jit", "native"], "description": "CPU engine (default: the fastest this host supports)."}}}}}}}},
  {{"name": "stop_phone", "description": "Turn a phone off (its running app is terminated).", "inputSchema": {{"type": "object", "properties": {{{PHONE}}}}}}},
- {{"name": "delete_phone", "description": "Delete a phone and everything installed on it.", "inputSchema": {{"type": "object", "properties": {{{PHONE}}}, "required": ["phone"]}}}},
+ {{"name": "delete_phone", "description": "Delete a phone and everything installed on it.", "inputSchema": {{"type": "object", "properties": {{"phone": {{"type": "string", "description": "Device id or name (required: deleting is never implicit)."}}}}, "required": ["phone"]}}}},
  {{"name": "install_app", "description": "Install a simulator build: a path on the Sable host to an .app directory, or a .zip/.ipa containing one. Returns its bundle_id.", "inputSchema": {{"type": "object", "properties": {{"path": {{"type": "string"}}, {PHONE}}}, "required": ["path"]}}}},
  {{"name": "list_apps", "description": "Apps installed on a phone.", "inputSchema": {{"type": "object", "properties": {{{PHONE}}}}}}},
  {{"name": "launch_app", "description": "Launch an installed app (replacing the running one) and wait for its first frame.", "inputSchema": {{"type": "object", "properties": {{"bundle_id": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["bundle_id"]}}}},
@@ -31,12 +31,12 @@ fn tools() -> Json {
  {{"name": "screenshot", "description": "The screen as an image, in iOS points: the coordinates the touch tools take. Origin top-left.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "format": {{"type": "string", "enum": ["png", "jpeg"]}}}}}}}},
  {{"name": "tap", "description": "Tap at (x, y) in points. Returns a fresh screenshot unless screenshot is false.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y"]}}}},
  {{"name": "long_press", "description": "Touch down at (x, y) in points, hold for duration_ms (default 800), release.", "inputSchema": {{"type": "object", "properties": {{"x": {{"type": "number"}}, "y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["x", "y"]}}}},
- {{"name": "swipe", "description": "Swipe from (start_x, start_y) to (end_x, end_y) in points.", "inputSchema": {{"type": "object", "properties": {{"start_x": {{"type": "number"}}, "start_y": {{"type": "number"}}, "end_x": {{"type": "number"}}, "end_y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["start_x", "start_y", "end_x", "end_y"]}}}},
- {{"name": "type_text", "description": "Type text into the focused field.", "inputSchema": {{"type": "object", "properties": {{"text": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["text"]}}}},
- {{"name": "press_key", "description": "Press a key (return, delete, escape, tab, arrows...).", "inputSchema": {{"type": "object", "properties": {{"key": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["key"]}}}},
- {{"name": "press_button", "description": "Press a hardware button: home, lock, volume_up, volume_down.", "inputSchema": {{"type": "object", "properties": {{"button": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["button"]}}}},
- {{"name": "open_url", "description": "Open a URL on the phone.", "inputSchema": {{"type": "object", "properties": {{"url": {{"type": "string"}}, {PHONE}}}, "required": ["url"]}}}},
- {{"name": "get_logs", "description": "The running app's stdout/stderr and Sable's launch and exit lines, newest last.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "tail": {{"type": "number", "description": "Lines (default 100)."}}}}}}}}
+ {{"name": "swipe", "description": "Swipe from (start_x, start_y) to (end_x, end_y) in points. Not supported by any runtime yet: returns not_supported (list_phones shows capabilities).", "inputSchema": {{"type": "object", "properties": {{"start_x": {{"type": "number"}}, "start_y": {{"type": "number"}}, "end_x": {{"type": "number"}}, "end_y": {{"type": "number"}}, "duration_ms": {{"type": "number"}}, {PHONE}, {SHOT}}}, "required": ["start_x", "start_y", "end_x", "end_y"]}}}},
+ {{"name": "type_text", "description": "Type text into the focused field. Not supported by any runtime yet: returns not_supported (list_phones shows capabilities).", "inputSchema": {{"type": "object", "properties": {{"text": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["text"]}}}},
+ {{"name": "press_key", "description": "Press a key (return, delete, escape, tab, arrows...). Not supported by any runtime yet: returns not_supported (list_phones shows capabilities).", "inputSchema": {{"type": "object", "properties": {{"key": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["key"]}}}},
+ {{"name": "press_button", "description": "Press a hardware button: home, lock, volume_up, volume_down. Not supported by any runtime yet: returns not_supported (list_phones shows capabilities).", "inputSchema": {{"type": "object", "properties": {{"button": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["button"]}}}},
+ {{"name": "open_url", "description": "Open a URL on the phone. Not supported by any runtime yet: returns not_supported (list_phones shows capabilities).", "inputSchema": {{"type": "object", "properties": {{"url": {{"type": "string"}}, {PHONE}}}, "required": ["url"]}}}},
+ {{"name": "get_logs", "description": "The phone's log since the most recent launch: the app's stdout/stderr, the engine's errors, and Sable's [sabled] launch/exit lines, newest last.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "tail": {{"type": "number", "description": "Lines (default 100)."}}, "all": {{"type": "boolean", "description": "Every launch on this phone, not just the latest."}}}}}}}}
 ]"#
     );
     Json::parse(&text).expect("tool table is valid JSON")
@@ -107,10 +107,74 @@ fn handle_one(d: &Arc<Daemon>, msg: &Json) -> Option<Json> {
         "tools/call" => {
             let name = params.str("name").unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(Json::obj);
+            if !matches!(args, Json::Obj(_)) {
+                return Some(rpc_error(
+                    &id,
+                    -32602,
+                    "arguments must be a JSON object, e.g. {\"x\": 100, \"y\": 400}",
+                ));
+            }
+            let known = tools()
+                .as_array()
+                .iter()
+                .any(|t| t.str("name") == Some(name))
+                || crate::ext::all()
+                    .iter()
+                    .any(|e| e.mcp_tools().iter().any(|t| t.str("name") == Some(name)));
+            if !known {
+                return Some(rpc_error(
+                    &id,
+                    -32602,
+                    &format!("unknown tool {name:?}: tools/list shows the available tools"),
+                ));
+            }
+            let schema = tools()
+                .as_array()
+                .iter()
+                .chain(
+                    crate::ext::all()
+                        .iter()
+                        .flat_map(|e| e.mcp_tools())
+                        .collect::<Vec<_>>()
+                        .iter(),
+                )
+                .find(|t| t.str("name") == Some(name))
+                .and_then(|t| {
+                    t.get("inputSchema")
+                        .and_then(|s| s.get("properties"))
+                        .cloned()
+                });
+            if let (Some(Json::Obj(props)), Json::Obj(given)) = (&schema, &args)
+                && let Some(bad) = given.keys().find(|k| !props.contains_key(*k))
+            {
+                let allowed: Vec<&str> = props.keys().map(String::as_str).collect();
+                let e = ApiError::invalid(format!("unknown argument {bad:?} for {name}"))
+                    .hint(format!("{name} takes: {}", allowed.join(", ")));
+                return Some(
+                    Json::obj().set("jsonrpc", "2.0").set("id", id).set(
+                        "result",
+                        Json::obj()
+                            .set("content", Json::Arr(vec![text_item(&e.to_string())]))
+                            .set("isError", true),
+                    ),
+                );
+            }
             match call(d, name, &args) {
-                Ok(content) => Json::obj()
-                    .set("content", Json::Arr(content))
-                    .set("isError", false),
+                Ok(content) => {
+                    // The text result is JSON: also give it as structuredContent.
+                    let structured = content
+                        .first()
+                        .and_then(|c| c.str("text"))
+                        .and_then(|t| Json::parse(t).ok())
+                        .filter(|v| matches!(v, Json::Obj(_)));
+                    let mut r = Json::obj()
+                        .set("content", Json::Arr(content))
+                        .set("isError", false);
+                    if let Some(v) = structured {
+                        r = r.set("structuredContent", v);
+                    }
+                    r
+                }
                 Err(e) => Json::obj()
                     .set("content", Json::Arr(vec![text_item(&e.to_string())]))
                     .set("isError", true),
@@ -161,8 +225,21 @@ pub fn with_shot(d: &Daemon, id: &str, args: &Json, out: Json) -> Result<Vec<Jso
 }
 
 fn num(args: &Json, key: &str) -> Result<f64, ApiError> {
-    args.num(key)
-        .ok_or_else(|| ApiError::invalid(format!("{key} (number, points) is required")))
+    match args.get(key) {
+        Some(Json::Num(n)) => Ok(*n),
+        Some(other) => Err(ApiError::invalid(format!(
+            "{key} must be a number (points), not {}",
+            match other {
+                Json::Str(_) => "a string",
+                Json::Bool(_) => "a boolean",
+                Json::Arr(_) => "an array",
+                _ => "an object",
+            }
+        ))),
+        None => Err(ApiError::invalid(format!(
+            "{key} (a number, in points) is required"
+        ))),
+    }
 }
 fn string<'a>(args: &'a Json, key: &str) -> Result<&'a str, ApiError> {
     args.str(key)
@@ -249,7 +326,8 @@ fn call(d: &Arc<Daemon>, name: &str, args: &Json) -> Result<Vec<Json>, ApiError>
         "get_logs" => {
             let id = d.resolve(phone)?;
             let tail = args.num("tail").unwrap_or(100.0).max(1.0) as usize;
-            Ok(vec![text_item(&d.logs(&id, tail)?)])
+            let all = args.bool("all").unwrap_or(false);
+            Ok(vec![text_item(&d.logs(&id, tail, all)?)])
         }
         _ => crate::ext::all()
             .iter()

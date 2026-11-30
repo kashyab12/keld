@@ -90,10 +90,10 @@ pub fn default_hint(code: &str) -> Option<&'static str> {
             "the app has not drawn yet: retry in a moment; if it persists, read `sable logs` (MCP: get_logs)"
         }
         "app_failed" => {
-            "read `sable logs` (MCP: get_logs). The built-in sable-profile runtime implements only Sable's UIKit subset (FirstFrame); other apps need an imported iOS runtime on Linux arm64, see docs/support-matrix.md"
+            "read `sable logs` (MCP: get_logs). The built-in sable-profile runtime implements only Sable's UIKit subset (FirstFrame); other apps need an imported iOS runtime on Linux arm64, see `sable docs support-matrix`"
         }
         "not_supported" => {
-            "this runtime cannot do it yet, and retrying will not help: `sable device ls --json` (MCP: list_phones) shows each phone's capabilities; docs/support-matrix.md has the full table"
+            "this runtime cannot do it yet, and retrying will not help: `sable device ls --json` (MCP: list_phones) shows each phone's capabilities; `sable docs support-matrix` has the full table"
         }
         "runtime_not_ready" => "`sable runtime ls` says what is missing",
         "license_not_accepted" => {
@@ -103,7 +103,55 @@ pub fn default_hint(code: &str) -> Option<&'static str> {
             "the CLI starts sabled itself for local addresses; run `sable daemon` in a terminal to see why it does not start (its log: $SABLE_HOME/sabled.log). For a remote daemon check SABLE_ADDR and SABLE_TOKEN"
         }
         "missing_tool" => "install the tool named above, then retry",
-        "too_large" | "bad_request" => "see docs/api.md for the request limits",
+        "invalid_argument" => {
+            "check the arguments: coordinates are numbers in points inside the screen (list_phones shows its size); `sable help` and MCP tools/list describe every parameter"
+        }
+        "too_large" | "bad_request" => "`sable docs security` lists the request limits",
         _ => return None,
     })
+}
+
+/// Every code the API uses, so a client can rebuild an error from a reply.
+pub const CODES: &[&str] = &[
+    "not_found",
+    "invalid_argument",
+    "bad_request",
+    "conflict",
+    "not_supported",
+    "app_failed",
+    "internal",
+    "unauthorized",
+    "forbidden",
+    "no_app",
+    "no_frame",
+    "runtime_not_ready",
+    "license_not_accepted",
+    "too_large",
+    "missing_tool",
+    "copy_failed",
+    "busy",
+    "daemon_unavailable",
+    "daemon_not_started",
+];
+
+impl ApiError {
+    /// Rebuild an error from an HTTP error reply (`{"error": {...}}`).
+    pub fn from_reply(status: u16, body: &[u8]) -> ApiError {
+        let text = String::from_utf8_lossy(body);
+        let v = Json::parse(&text).unwrap_or_else(|_| Json::obj());
+        let e = v.get("error").cloned().unwrap_or_else(Json::obj);
+        let code = e
+            .str("code")
+            .and_then(|c| CODES.iter().find(|k| **k == c).copied())
+            .unwrap_or("error");
+        let mut err = ApiError::new(
+            status,
+            code,
+            e.str("message").unwrap_or(text.trim()).to_string(),
+        );
+        if let Some(h) = e.str("hint") {
+            err = err.hint(h);
+        }
+        err
+    }
 }

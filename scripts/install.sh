@@ -7,6 +7,7 @@
 #   $PREFIX/bin/sable, $PREFIX/bin/sabled
 #   $PREFIX/share/sable/profile/   Sable's original UIKit-profile providers
 #   $PREFIX/share/sable/examples/  FirstFrame.app (`sable demo`)
+#   $PREFIX/share/sable/docs/      AGENTS.md, llms.txt, docs/ (`sable docs`)
 # with PREFIX=/usr/local for root, else $HOME/.local. No Apple files are downloaded.
 #
 # Settings (environment):
@@ -97,6 +98,9 @@ for lib in UIKit Foundation libobjc libSystem; do
 done
 install -m 644 "$F/apps/FirstFrame/Info.bplist" "$PREFIX/share/sable/examples/FirstFrame.app/Info.plist"
 install -m 755 "$F/bin/firstframe/FirstFrame-Os-llvm" "$PREFIX/share/sable/examples/FirstFrame.app/FirstFrame"
+mkdir -p "$PREFIX/share/sable/docs/docs"
+install -m 644 "$SRC/AGENTS.md" "$SRC/llms.txt" "$PREFIX/share/sable/docs/"
+install -m 644 "$SRC"/docs/*.md "$PREFIX/share/sable/docs/docs/"
 
 say "installed in $(( $(now) - T0 ))s (build $(( T2 - T1 ))s): $PREFIX/bin/sable"
 case ":$PATH:" in

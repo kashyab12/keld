@@ -253,3 +253,48 @@ fn copy_tree_with(
     }
     Ok(bytes)
 }
+
+/// Sable's docs: installed under share/sable/docs, else this source tree.
+pub fn docs_dir() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir() {
+        candidates.push(dir.join("../share/sable/docs"));
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    candidates
+        .into_iter()
+        .find(|d| d.join("AGENTS.md").is_file())
+        .map(|d| d.canonicalize().unwrap_or(d))
+}
+
+/// Doc names: AGENTS, llms, and every docs/*.md stem.
+pub fn doc_names(dir: &Path) -> Vec<String> {
+    let mut names = vec!["AGENTS".to_string(), "llms".to_string()];
+    if let Ok(entries) = std::fs::read_dir(dir.join("docs")) {
+        let mut more: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(".md"))
+                    .map(str::to_string)
+            })
+            .collect();
+        more.sort();
+        names.extend(more);
+    }
+    names
+}
+
+pub fn doc_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    let name = name.trim_end_matches(".md").trim_end_matches(".txt");
+    let candidates = match name.to_ascii_lowercase().as_str() {
+        "agents" => vec![dir.join("AGENTS.md")],
+        "llms" => vec![dir.join("llms.txt")],
+        lower => vec![
+            dir.join("docs").join(format!("{lower}.md")),
+            dir.join("docs").join(format!("{name}.md")),
+        ],
+    };
+    candidates.into_iter().find(|p| p.is_file())
+}

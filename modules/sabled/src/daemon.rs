@@ -17,7 +17,7 @@ use std::time::Duration;
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub const RENDER_GAP: &str = "the real iOS runtime backend runs your app through UIApplicationMain, but does not render frames or accept input yet (FrontBoard scene handoff is in progress: docs/real-runtime.md, Milestone 2)";
+pub const RENDER_GAP: &str = "the real iOS runtime backend runs your app through UIApplicationMain, but does not render frames or accept input yet (the FrontBoard scene handoff is in progress: Milestone 2 in `sable docs real-runtime`)";
 
 struct Device {
     record: Json,
@@ -56,7 +56,7 @@ pub fn capabilities(kind: &str) -> Json {
     let yes = || Json::obj().set("supported", true);
     let no = |why: &str| Json::obj().set("supported", false).set("reason", why);
     if kind == "profile" {
-        let touch_only = "the sable-profile runtime delivers touch began/ended only; touch moves need the real iOS runtime backend, which does not render yet";
+        let touch_only = "the sable-profile runtime delivers touch began and ended only, with no touch moves; tap and long_press work. Neither runtime supports swipes yet";
         Json::obj()
             .set("launch", yes())
             .set("terminate", yes())
@@ -232,6 +232,111 @@ pub fn read_app(bundle: &Path) -> Result<AppInfo, ApiError> {
         path: bundle.to_path_buf(),
         info,
     })
+}
+
+/// What the sable-profile runtime needs from Info.plist: a scene manifest naming
+/// the scene delegate (the only launch path its UIKit subset implements).
+pub fn profile_problem(info: &Json) -> Option<String> {
+    let delegate = info
+        .get("UIApplicationSceneManifest")
+        .and_then(|m| m.get("UISceneConfigurations"))
+        .and_then(|c| c.get("UIWindowSceneSessionRoleApplication"))
+        .and_then(|r| r.as_array().first().cloned())
+        .and_then(|first| first.str("UISceneDelegateClassName").map(str::to_string));
+    match delegate {
+        Some(_) => None,
+        None => Some(
+            "Info.plist has no UIApplicationSceneManifest naming a UISceneDelegateClassName; the sable-profile runtime launches only scene-based apps written against Sable's UIKit subset".into(),
+        ),
+    }
+}
+
+/// Install names of the dylibs a thin arm64 Mach-O links (LC_LOAD_DYLIB,
+/// LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB). Empty when it cannot be read.
+pub fn linked_libraries(executable: &Path) -> Vec<String> {
+    let Ok(data) = std::fs::read(executable) else {
+        return Vec::new();
+    };
+    let u32at = |at: usize| {
+        data.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    if u32at(0) != Some(0xfeed_facf) {
+        return Vec::new();
+    }
+    let (Some(ncmds), Some(size)) = (u32at(16), u32at(20)) else {
+        return Vec::new();
+    };
+    let end = (32 + size as usize).min(data.len());
+    let mut at = 32;
+    let mut out = Vec::new();
+    for _ in 0..ncmds.min(4096) {
+        let (Some(cmd), Some(len)) = (u32at(at), u32at(at + 4)) else {
+            break;
+        };
+        let len = len as usize;
+        if len < 8 || at + len > end {
+            break;
+        }
+        if matches!(cmd, 0xc | 0x8000_0018 | 0x8000_001f)
+            && let Some(off) = u32at(at + 8)
+            && let Some(bytes) = data.get(at + off as usize..at + len)
+        {
+            let name = bytes.split(|b| *b == 0).next().unwrap_or(&[]);
+            out.push(String::from_utf8_lossy(name).into_owned());
+        }
+        at += len;
+    }
+    out
+}
+
+fn real_runtime_advice() -> &'static str {
+    if crate::store::sim_backend_available() {
+        "This host (Linux arm64) can run Apple's runtime: copy the iOS .simruntime and /usr/lib/system/libsystem_{kernel,platform,pthread}.dylib from a Mac, then `sable runtime import RUNTIME --host-libs DIR --accept-apple-license`, `sable device create ios --runtime ID` and `sable run APP -d ios`. Apps reach their run loop there but do not render yet."
+    } else {
+        "Apple's runtime runs only on Linux arm64 hosts, so on this host only Sable's UIKit subset is available."
+    }
+}
+
+/// Why the sable-profile runtime cannot launch `app`, and what to do: the
+/// most basic problem first (not a UI app at all, then no scene manifest).
+pub fn profile_diagnosis(app: &AppInfo) -> Option<(String, String)> {
+    let libs = linked_libraries(&app.executable);
+    let links = |needle: &str| libs.iter().any(|l| l.contains(needle));
+    let exe = app
+        .executable
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("?");
+    if !links("UIKit") && !links("SwiftUI") {
+        let linked = if libs.is_empty() {
+            "nothing".to_string()
+        } else {
+            libs.join(", ")
+        };
+        return Some((
+            format!(
+                "its executable {exe} (CFBundleExecutable) links neither UIKit nor SwiftUI (it links {linked}), so it is not an iOS UI app"
+            ),
+            format!(
+                "check that this bundle is your app's simulator build and that CFBundleExecutable names the app's executable; `sable inspect {}` shows what the file is",
+                app.executable.display()
+            ),
+        ));
+    }
+    let problem = profile_problem(&app.info)?;
+    let hint = if links("SwiftUI") || links("libswift") {
+        format!(
+            "It is a Swift app, which Sable's UIKit subset cannot run. {}",
+            real_runtime_advice()
+        )
+    } else {
+        format!(
+            "If it was written against Sable's UIKit subset, add a scene manifest (`sable docs firstframe`). Otherwise it needs Apple's iOS runtime. {}",
+            real_runtime_advice()
+        )
+    };
+    Some((problem, hint))
 }
 
 fn app_json(a: &AppInfo) -> Json {
@@ -535,7 +640,18 @@ impl Daemon {
         let _ = std::fs::remove_dir_all(&dest);
         store::copy_tree(&bundle, &dest, &|_| false).map_err(ApiError::internal)?;
         let installed = read_app(&dest)?;
-        Ok(app_json(&installed).set("installed", true))
+        let mut out = app_json(&installed).set("installed", true);
+        if self.device_kind(id)?.0 == "profile"
+            && let Some((problem, hint)) = profile_diagnosis(&installed)
+        {
+            out = out.set(
+                "warnings",
+                vec![format!(
+                    "launching it on this device will fail: {problem}. {hint}"
+                )],
+            );
+        }
+        Ok(out)
     }
 
     pub fn install_bytes(&self, id: &str, data: &[u8]) -> Result<Json, ApiError> {
@@ -562,6 +678,18 @@ impl Daemon {
         }
         out.sort_by(|a, b| a.bundle_id.cmp(&b.bundle_id));
         out
+    }
+
+    /// Append a line to the device log (what `sable logs` shows).
+    fn log_line(&self, id: &str, line: &str) {
+        let path = self.paths.device(id).join("logs/app.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
     }
 
     pub fn list_apps(&self, id: &str) -> Result<Json, ApiError> {
@@ -611,6 +739,19 @@ impl Daemon {
         let (kind, record) = self.device_kind(id)?;
         require(&capabilities(&kind), "launch")?;
         let app = self.find_installed(id, bundle)?;
+        if kind == "profile"
+            && let Some((problem, hint)) = profile_diagnosis(&app)
+        {
+            let message = format!(
+                "{} cannot launch on the sable-profile runtime: {problem}. Nothing was started, and the app stays installed (remove it with `sable app uninstall {}`, MCP uninstall_app)",
+                app.bundle_id, app.bundle_id
+            );
+            self.log_line(
+                id,
+                &format!("[sabled] launch {} refused: {problem}", app.bundle_id),
+            );
+            return Err(ApiError::app_failed(message).hint(hint));
+        }
         if !self
             .devices
             .lock()
@@ -717,11 +858,19 @@ impl Daemon {
             0
         };
         if let Some(status) = inst.exited() {
-            return Err(ApiError::app_failed(format!(
+            let mut err = ApiError::app_failed(format!(
                 "{} exited during launch ({status}). Last log lines:\n{}",
                 app.bundle_id,
                 instance::log_tail(&log, 6)
-            )));
+            ));
+            if kind == "profile" {
+                err = err.hint(format!(
+                    "the lines above are the engine's reason: usually the app uses UIKit beyond Sable's subset. {} (The app stays installed: `sable app uninstall {}`, MCP uninstall_app.)",
+                    real_runtime_advice(),
+                    app.bundle_id
+                ));
+            }
+            return Err(err);
         }
         let mut out = Json::obj()
             .set("bundle_id", app.bundle_id.as_str())
@@ -776,14 +925,17 @@ impl Daemon {
             )
         })?;
         if let Some(status) = app.exited() {
+            let hint = if status.contains("stopped") {
+                "launch it again: `sable app launch BUNDLE_ID` (MCP: launch_app)"
+            } else {
+                "it exited on its own: read `sable logs` (MCP: get_logs) first, because relaunching an app that failed fails the same way"
+            };
             return Err(ApiError::new(
                 409,
                 "no_app",
-                format!(
-                    "{} is not running ({status}); launch it again",
-                    app.bundle_id
-                ),
-            ));
+                format!("{} is not running ({status})", app.bundle_id),
+            )
+            .hint(hint));
         }
         Ok(app)
     }
@@ -883,12 +1035,31 @@ impl Daemon {
         )))
     }
 
-    pub fn logs(&self, id: &str, tail: usize) -> Result<String, ApiError> {
+    /// The device log: from the most recent launch (or all of it), newest
+    /// `tail` lines. The engine's exit counters are labelled.
+    pub fn logs(&self, id: &str, tail: usize, all: bool) -> Result<String, ApiError> {
         self.device_kind(id)?;
         let path = self.paths.device(id).join("logs/app.log");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().collect();
-        Ok(lines[lines.len().saturating_sub(tail)..].join("\n"))
+        let mut lines: Vec<&str> = text.lines().collect();
+        if !all
+            && let Some(start) = lines
+                .iter()
+                .rposition(|l| l.starts_with("[sabled] launch "))
+        {
+            lines.drain(..start);
+        }
+        let shown: Vec<String> = lines[lines.len().saturating_sub(tail)..]
+            .iter()
+            .map(|l| {
+                if l.starts_with("instructions=") && l.contains(" syscalls=") {
+                    format!("[engine] guest finished: {l}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        Ok(shown.join("\n"))
     }
 
     /// `sable run`: make sure a device exists and is booted, install, launch.
@@ -979,7 +1150,10 @@ pub fn encode(
         "png" => Ok((codec::png_from_bgra(&points, w, h), "image/png")),
         "jpeg" | "jpg" => Ok((codec::jpeg_from_bgra(&points, w, h, quality), "image/jpeg")),
         "raw" | "bgra" => Ok((points, "application/octet-stream")),
-        _ => Err(ApiError::invalid("format must be png, jpeg or raw")),
+        _ => Err(
+            ApiError::invalid(format!("format must be png, jpeg or raw, not {format:?}"))
+                .hint("png is exact; jpeg is smaller; raw is BGRA8 bytes, 4 per pixel, row by row"),
+        ),
     }
 }
 
@@ -1437,7 +1611,8 @@ fn route(
                 }
                 ("GET", ["logs"]) => {
                     let tail = req.q("tail").and_then(|t| t.parse().ok()).unwrap_or(200);
-                    let text = d.logs(id, tail)?;
+                    let all = matches!(req.q("all"), Some("1" | "true"));
+                    let text = d.logs(id, tail, all)?;
                     if matches!(req.q("follow"), Some("1" | "true")) {
                         follow_logs(&d.paths.device(id).join("logs/app.log"), &text, stream);
                         return Ok(None);

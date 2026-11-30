@@ -15,7 +15,7 @@ in through `sabled::ext`. See [cli.md](cli.md).
   Screenshots come at 1 pixel per point, so a pixel in the image is the point
   you pass to `tap`.
 - **Devices** are addressed by id or name: `/v1/devices/phone-1/...`.
-- **Errors** look like `{"error": {"code", "message", "status"}}`. Codes:
+- **Errors** look like `{"error": {"code", "message", "hint", "status"}}`. Codes:
   `invalid_argument` / `bad_request` (400), `unauthorized` (401),
   `forbidden` (403), `not_found` (404), `too_large` (413), `missing_tool` (412),
   `conflict` / `no_app` / `no_frame` / `runtime_not_ready` (409),
@@ -71,7 +71,7 @@ in through `sabled::ext`. See [cli.md](cli.md).
 
 ## Input and frames
 
-A `tap` sends touch began and touch ended. Under the profile runtime the app
+A `tap` sends touch began and touch ended (`events: 2`). Under the profile runtime the app
 presents one frame per event it handles, so a tap waits until both frames have
 arrived (`settled: true`), or 10 s. `frames_presented` counts them. A screenshot
 taken after the call shows the app's reaction. Pass `"screenshot": true` to get
@@ -86,6 +86,11 @@ use the HTTP endpoint directly. Tools:
 `stop_phone`, `delete_phone`, `install_app`, `list_apps`, `launch_app`,
 `terminate_app`, `uninstall_app`, `screenshot`, `tap`, `long_press`, `swipe`,
 `type_text`, `press_key`, `press_button`, `open_url`, `get_logs`.
+
+Tool results put their JSON in the text item and also in
+`structuredContent`. Screenshot metadata gives `width` and `height` in points,
+`scale: 1` (the image's pixels per point, always 1) and `pixel_scale` (the
+device's own pixels per point, before Sable scaled the image to points).
 
 `phone` is optional when exactly one phone exists or is booted. `tap`,
 `long_press` and `launch_app` return a fresh screenshot as an image content item

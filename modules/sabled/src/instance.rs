@@ -78,6 +78,8 @@ pub struct Instance {
     progress: Mutex<Progress>,
     changed: Condvar,
     events: Mutex<u64>,
+    /// Set when sabled stops the app (terminate, relaunch, shutdown).
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 pub struct ProfileLaunch<'a> {
@@ -178,6 +180,7 @@ impl Instance {
             progress: Mutex::new(Progress::default()),
             changed: Condvar::new(),
             events: Mutex::new(0),
+            stopping: std::sync::atomic::AtomicBool::new(false),
         });
         let notify_writer = notify.try_clone().map_err(|e| e.to_string())?;
         Self::spawn_waiter(&instance, Some(notify_writer));
@@ -252,6 +255,7 @@ impl Instance {
             progress: Mutex::new(Progress::default()),
             changed: Condvar::new(),
             events: Mutex::new(0),
+            stopping: std::sync::atomic::AtomicBool::new(false),
         });
         Self::spawn_waiter(&instance, None);
         Ok(instance)
@@ -277,6 +281,11 @@ impl Instance {
             if let Some(s) = sentinel.as_mut() {
                 let _ = s.write_all(b"exit\n");
             }
+            let status = if me.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                format!("stopped by sabled (terminate or a new launch), {status}")
+            } else {
+                status
+            };
             if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(&me.log) {
                 let _ = writeln!(log, "[sabled] {} exited: {status}", me.bundle_id);
             }
@@ -364,6 +373,8 @@ impl Instance {
     /// Ask the app to quit (profile: the quit event; otherwise SIGTERM), then
     /// SIGKILL after `grace`.
     pub fn terminate(&self, grace: Duration) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if self.exited().is_none() {
             if let Some(input) = &self.input {
                 let _ = input.lock().unwrap().write_all(b"{\"type\":\"quit\"}\n");
@@ -399,7 +410,7 @@ fn describe_status(status: std::process::ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
         (Some(0), _) => "exit 0".into(),
-        (Some(125), _) => "exit 125 (Sable rejected the app: see logs)".into(),
+        (Some(125), _) => "exit 125: Sable rejected the app".into(),
         (Some(c), _) => format!("exit {c}"),
         (None, Some(s)) => format!("killed by signal {s}"),
         _ => "unknown".into(),
