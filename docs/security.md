@@ -103,7 +103,7 @@ those workloads has a call refused: a refusal can hide behind a fallback
 | Calls | Why |
 |---|---|
 | futex, rt_sigreturn, clock_gettime, read, write, pread64, pwrite64, readv, writev, lseek, close, getpid, gettid, sched_yield | the hot path: locks, every Darwin trap's return, mach_absolute_time, file I/O, the frame ring |
-| mmap, mprotect (not W+X), munmap, mremap, madvise, mincore, brk | guest and host memory; mremap keeps a mapping's protection; mincore for the runtime prefetch |
+| mmap, mprotect (not W+X), munmap, mremap, madvise, mincore, brk | guest and host memory; mremap keeps a mapping's protection; mincore lets the prefetch see which of its own file pages are resident |
 | openat, newfstatat, fstat, statx, statfs, fstatfs, getdents64, readlinkat, faccessat, faccessat2, mkdirat, unlinkat, renameat, renameat2, symlinkat, ftruncate, fsync, fdatasync, fchmod, fchmodat, utimensat, getcwd, chdir, fchdir, dup, dup3, flock | Darwin file calls and Sable's own files; Landlock decides the paths |
 | pipe2, eventfd2, ppoll, pselect6 | Darwin pipe and poll/select, kqueue |
 | fcntl: dup, CLOEXEC, status flags | Darwin fcntl, std |
@@ -133,7 +133,20 @@ all, which is stricter than arm64's W^X. On x86 the guest's ARM code is
 interpreted or translated, never run directly, so branching into glibc
 executes nothing; the confinement bounds what a translator bug could reach.
 `sable xjit FILE.elf` (the qemu-user-style runner for aarch64 Linux test
-programs) is not confined yet.
+programs) may read its ELF and use the working directory and TMPDIR; its
+mmap forwarding drops PROT_EXEC.
+
+`sable sim` on x86_64 runs the guest under xjit, so guest calls come back
+from translated code and never reach the kernel: the filter has no
+instruction-pointer test, and every syscall the process makes meets the
+same allowlist in x86_64 numbers. A refused call fails with EPERM (through
+`rax`) and a log line, as on arm64. Guest images are still mapped
+executable (identity addresses) but never W+X. xjit's code cache is created
+before the sandbox. A zygote template may also `memfd_create`, for the
+private copy of the code cache a forked launch makes (`Jit::after_fork`:
+one memfd mapped RW and RX); the launch's own filter drops it again. Host
+code is sealed from a snapshot taken before any guest image was mapped,
+leaving out memfds (Sable's libsystem images, the code cache).
 
 ### Exploit tests
 
