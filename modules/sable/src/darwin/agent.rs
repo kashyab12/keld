@@ -1,0 +1,170 @@
+//! Host side of Sable's in-process agent (modules/sable/agent): the agent
+//! renders the app's key window on the CPU and hands the pixels over, and
+//! asks for input events, with `svc #0x80` and x16 = BASE + call.
+//!
+//!   BASE+0 present(pixels, width, height, stride) -> frame number
+//!   BASE+1 wait_event(record32*) -> kind (1 began, 2 ended, 3 quit, 0 no input)
+//!   BASE+2 log(cstring)
+//!
+//! Frames go to the shared-memory frame ring (`--frame-ring`/`--frame-notify`,
+//! ui::FrameRing, sized to the app's real screen) or, without a ring, to
+//! `--frames DIR` as NNNN.bgra files. Pixels are BGRA8, premultiplied,
+//! sRGB, rows tightly packed. Sable copies them unchanged.
+
+use super::trap::Frame;
+use super::{Ret, log, rd_bytes, read_cstr, wr_bytes};
+use crate::ui::{Event, FrameRing};
+use std::io::BufRead;
+use std::sync::Mutex;
+
+pub const BASE: u64 = 0x0AB2_0000;
+
+#[derive(Default)]
+pub struct Options {
+    pub ring: Option<String>,
+    pub notify: Option<String>,
+    pub slots: u32,
+    pub frames: Option<String>,
+    pub input: Option<String>,
+}
+
+pub static OPTIONS: Mutex<Option<Options>> = Mutex::new(None);
+
+struct State {
+    ring: Option<FrameRing>,
+    presented: u32,
+    input: Option<std::io::BufReader<std::fs::File>>,
+    sequence: u32,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    ring: None,
+    presented: 0,
+    input: None,
+    sequence: 0,
+});
+
+fn present(ptr: u64, w: u64, h: u64, stride: u64) -> Ret {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || stride < w * 4 {
+        return Ret::Raw(u64::MAX);
+    }
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for row in 0..h {
+        pixels.extend_from_slice(rd_bytes(ptr + row * stride, (w * 4) as usize));
+    }
+    let opts = OPTIONS.lock().unwrap();
+    let opts = opts.as_ref();
+    let mut st = STATE.lock().unwrap();
+    st.presented += 1;
+    let n = st.presented;
+    if let (Some(path), Some(notify)) = (
+        opts.and_then(|o| o.ring.clone()),
+        opts.and_then(|o| o.notify.clone()),
+    ) {
+        if st.ring.is_none() {
+            let f = match std::fs::OpenOptions::new().write(true).open(&notify) {
+                Ok(f) => f,
+                Err(e) => {
+                    log(&format!("agent: cannot open frame notify {notify}: {e}"));
+                    return Ret::Raw(u64::MAX);
+                }
+            };
+            match FrameRing::create_sized(&path, f, opts.map_or(4, |o| o.slots.max(1)), 0, w, h) {
+                Ok(r) => st.ring = Some(r),
+                Err(e) => {
+                    log(&format!("agent: frame ring: {e}"));
+                    return Ret::Raw(u64::MAX);
+                }
+            }
+        }
+        let ring = st.ring.as_mut().unwrap();
+        if ring.width != w || ring.height != h {
+            log(&format!(
+                "agent: frame size {w}x{h} differs from the ring's"
+            ));
+            return Ret::Raw(u64::MAX);
+        }
+        if let Err(e) = ring.present(n, &pixels) {
+            log(&format!("agent: present: {e}"));
+            return Ret::Raw(u64::MAX);
+        }
+    } else if let Some(dir) = opts.and_then(|o| o.frames.clone()) {
+        let _ = std::fs::create_dir_all(&dir);
+        let stem = format!("{dir}/{n:04}");
+        let ok = std::fs::write(format!("{stem}.bgra"), &pixels).is_ok()
+            && std::fs::write(format!("{stem}.txt"), format!("{w} {h}\n")).is_ok();
+        if !ok {
+            return Ret::Raw(u64::MAX);
+        }
+    }
+    crate::trace!("agent: presented frame {n} ({w}x{h})");
+    Ret::Raw(n as u64)
+}
+
+fn wait_event(rec: u64, frame: &Frame) -> Ret {
+    let path = OPTIONS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|o| o.input.clone());
+    let Some(path) = path else { return Ret::Raw(0) };
+    // screen bounds in points, for validation
+    let w = std::env::var("SABLE_SCREEN_WIDTH")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1206.0);
+    let h = std::env::var("SABLE_SCREEN_HEIGHT")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(2622.0);
+    let s = std::env::var("SABLE_SCREEN_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(3.0);
+    let _ = frame;
+    loop {
+        let mut st = STATE.lock().unwrap();
+        if st.input.is_none() {
+            match std::fs::File::open(&path) {
+                Ok(f) => st.input = Some(std::io::BufReader::new(f)),
+                Err(e) => {
+                    log(&format!("agent: cannot open input {path}: {e}"));
+                    return Ret::Raw(0);
+                }
+            }
+        }
+        let mut line = String::new();
+        let n = st.input.as_mut().unwrap().read_line(&mut line).unwrap_or(0);
+        if n == 0 {
+            // writer closed: no more input
+            return Ret::Raw(3);
+        }
+        match crate::ui::parse_event_within(&line, w / s, h / s) {
+            Ok(ev) => {
+                st.sequence += 1;
+                wr_bytes(rec, &ev.record(st.sequence));
+                crate::trace!("agent: input {ev:?}");
+                return Ret::Raw(match ev {
+                    Event::TouchBegan { .. } => 1,
+                    Event::TouchEnded { .. } => 2,
+                    Event::Quit => 3,
+                });
+            }
+            Err(e) => log(&format!("agent: {e}")),
+        }
+    }
+}
+
+pub fn call(n: u64, frame: &mut Frame) -> Ret {
+    let a: [u64; 4] = std::array::from_fn(|i| frame.x(i));
+    super::note("agent", n as i64, true);
+    match n {
+        0 => present(a[0], a[1], a[2], a[3]),
+        1 => wait_event(a[0], frame),
+        2 => {
+            log(&format!("agent: {}", read_cstr(a[0])));
+            Ret::Raw(0)
+        }
+        _ => Ret::Raw(u64::MAX),
+    }
+}

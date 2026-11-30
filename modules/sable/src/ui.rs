@@ -76,6 +76,11 @@ pub trait Host {
 /// Strict JSON-lines event: `{"type":"touch","phase":"began"|"ended","x":N,"y":N}`
 /// or `{"type":"quit"}`. Keys may appear in any order; nothing else is accepted.
 pub fn parse_event(line: &str) -> Result<Event> {
+    parse_event_within(line, WIDTH as f64, HEIGHT as f64)
+}
+
+/// `parse_event` with coordinates bounded by a `width` x `height` (points) screen.
+pub fn parse_event_within(line: &str, width: f64, height: f64) -> Result<Event> {
     let bad = || format!("malformed input event: {line:?}");
     let body = line
         .trim_end_matches(['\r', '\n'])
@@ -119,11 +124,11 @@ pub fn parse_event(line: &str) -> Result<Event> {
         Some("touch") if fields.len() == 4 => {
             let x = fields
                 .get("x")
-                .and_then(|v| number(v, WIDTH as f64))
+                .and_then(|v| number(v, width))
                 .ok_or_else(bad)?;
             let y = fields
                 .get("y")
-                .and_then(|v| number(v, HEIGHT as f64))
+                .and_then(|v| number(v, height))
                 .ok_or_else(bad)?;
             match fields.get("phase").and_then(|v| string(v)) {
                 Some("began") => Ok(Event::TouchBegan { x, y }),
@@ -340,10 +345,23 @@ pub struct FrameRing {
     pub notify: std::fs::File,
     pub slots: u32,
     pub sha_every: u32,
+    pub width: u64,
+    pub height: u64,
 }
 pub const RING_HEADER: u64 = 4096;
 impl FrameRing {
     pub fn create(path: &str, notify: std::fs::File, slots: u32, sha_every: u32) -> Result<Self> {
+        Self::create_sized(path, notify, slots, sha_every, WIDTH, HEIGHT)
+    }
+    /// A ring for frames of `width` x `height` BGRA8 pixels (stride = width * 4).
+    pub fn create_sized(
+        path: &str,
+        notify: std::fs::File,
+        slots: u32,
+        sha_every: u32,
+        width: u64,
+        height: u64,
+    ) -> Result<Self> {
         if !(1..=64).contains(&slots) {
             return Err("frame ring slots must be 1..64".into());
         }
@@ -354,10 +372,10 @@ impl FrameRing {
             .truncate(true)
             .open(path)
             .map_err(|e| e.to_string())?;
-        file.set_len(RING_HEADER + slots as u64 * STRIDE * HEIGHT)
+        file.set_len(RING_HEADER + slots as u64 * width * 4 * height)
             .map_err(|e| e.to_string())?;
         let mut header = b"SABLRING".to_vec();
-        for v in [1, WIDTH as u32, HEIGHT as u32, STRIDE as u32, slots] {
+        for v in [1, width as u32, height as u32, width as u32 * 4, slots] {
             header.extend_from_slice(&v.to_le_bytes());
         }
         std::os::unix::fs::FileExt::write_all_at(&file, &header, 0).map_err(|e| e.to_string())?;
@@ -366,12 +384,15 @@ impl FrameRing {
             notify,
             slots,
             sha_every,
+            width,
+            height,
         })
     }
-    fn present(&mut self, n: u32, pixels: &[u8]) -> Result<()> {
+    /// Publish frame `n` (1-based); `pixels` is exactly width * 4 * height bytes.
+    pub fn present(&mut self, n: u32, pixels: &[u8]) -> Result<()> {
         use std::os::unix::fs::FileExt;
         let slot = (n - 1) % self.slots;
-        let at = RING_HEADER + slot as u64 * STRIDE * HEIGHT;
+        let at = RING_HEADER + slot as u64 * self.width * 4 * self.height;
         let err = |e: std::io::Error| e.to_string();
         self.file.write_all_at(pixels, at).map_err(err)?;
         self.file

@@ -212,7 +212,8 @@ pub fn printable(b: &[u8]) -> String {
         .collect()
 }
 
-const ESRCH: i64 = 3;
+/// launchd's "Could not find specified service".
+const ENOSERVICE: i64 = 113;
 const ENOTSUP: i64 = 45;
 
 /// Handle one message sent to the bootstrap port. Returns the reply (the
@@ -257,7 +258,7 @@ pub fn handle(m: &[u8]) -> Option<Vec<u8>> {
                                     "launchd: lookup of service \"{name}\": not provided"
                                 );
                             }
-                            reply_err(ESRCH)
+                            reply_err(ENOSERVICE)
                         }
                     }
                 }

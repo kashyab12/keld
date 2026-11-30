@@ -146,6 +146,8 @@ struct Kq {
     /// servicer thread currently owns the workloop, and sync waiters.
     workloop: bool,
     request: Option<Kev>,
+    /// The thread request is EV_CLEAR: delivered once per attach/touch.
+    request_active: bool,
     servicer: bool,
     sync: HashMap<u64, Sync>,
 }
@@ -245,8 +247,10 @@ fn apply_workloop(kq: &mut Kq, c: &Kev) -> (i32, Option<u64>) {
     if c.fflags & NOTE_WL_THREAD_REQUEST != 0 {
         if del {
             kq.request = None;
+            kq.request_active = false;
         } else {
             kq.request = Some(*c);
+            kq.request_active = true;
         }
         return (0, None);
     }
@@ -525,10 +529,11 @@ fn service() {
                 continue;
             }
             let mut evs: Vec<Kev> = Vec::new();
-            if let Some(r) = kq.request {
+            if let (Some(r), true) = (kq.request, kq.request_active) {
                 let mut e = r;
                 e.flags &= !(EV_ADD | EV_ENABLE | EV_DELETE | EV_DISABLE | EV_RECEIPT);
                 evs.push(e);
+                kq.request_active = false;
             }
             evs.extend(collect(kq, 16 - evs.len(), 0, |_| true));
             if !evs.is_empty() {
