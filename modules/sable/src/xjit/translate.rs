@@ -343,7 +343,7 @@ impl Tr<'_> {
             && end == self.a.len()
             && !self.a.labels.contains(&end)
             && reg == r
-            && !(r == 31 && !sp)
+            && (r != 31 || sp)
             && self.host(r, sp).is_none()
         {
             // The value was just stored from `src`: reuse it instead of reloading.
