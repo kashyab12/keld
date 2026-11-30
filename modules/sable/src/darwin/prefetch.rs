@@ -83,6 +83,28 @@ fn resident_pages(f: &std::fs::File, off: u64, len: u64) -> Option<Vec<u8>> {
 static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OPENED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// Directories the launch looked something up in (stat, access, open, found
+/// or not): a cold lookup reads the directory and inode blocks from disk,
+/// one at a time; later launches read them first, from 8 threads.
+static DIRS: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// A lookup of an absolute path by the guest, while recording.
+pub fn note_lookup(path: u64) {
+    if !RECORDING.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let p = super::read_cstr(path);
+    if let Some((dir, _)) = p.rsplit_once('/')
+        && dir.starts_with('/')
+    {
+        DIRS.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(dir.to_string());
+    }
+}
+
 /// A successful open by the guest (absolute paths only, recorded while no
 /// list exists yet).
 pub fn note_open(path: u64) {
@@ -91,6 +113,14 @@ pub fn note_open(path: u64) {
     }
     let p = super::read_cstr(path);
     if p.starts_with('/') {
+        if let Some((dir, _)) = p.rsplit_once('/')
+            && dir.starts_with('/')
+        {
+            DIRS.lock()
+                .unwrap()
+                .get_or_insert_with(Default::default)
+                .insert(dir.to_string());
+        }
         OPENED.lock().unwrap().push(p);
     }
 }
@@ -139,6 +169,8 @@ pub fn start(root: &str, build: &str, exe: &str) {
         }
         if let Some(f) = line.strip_prefix("file ") {
             cur = Some(f.into());
+        } else if let Some(d) = line.strip_prefix("dir ") {
+            jobs.push((d.into(), u64::MAX, 0));
         } else if let Some(f) = line.strip_prefix("open ") {
             jobs.push((f.into(), 0, 2 << 20));
         } else if let (Some(f), Some((o, l))) = (&cur, line.split_once(' ')) {
@@ -174,6 +206,18 @@ pub fn start(root: &str, build: &str, exe: &str) {
                 let Some((path, off, len)) = jobs.get(i) else {
                     break;
                 };
+                if *off == u64::MAX {
+                    // a directory: its blocks, and the inodes of its entries
+                    if let Ok(rd) = std::fs::read_dir(&**path) {
+                        for e in rd.flatten() {
+                            let _ = e.metadata();
+                        }
+                    }
+                    if i < phase0 {
+                        p0_done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
+                    continue;
+                }
                 if open.as_ref().is_none_or(|(p, _)| p != path) {
                     open = std::fs::File::open(&**path).ok().map(|f| (path.clone(), f));
                 }
@@ -316,12 +360,16 @@ pub fn record() {
     let mut opened = std::mem::take(&mut *OPENED.lock().unwrap());
     opened.sort();
     opened.dedup();
+    let dirs = DIRS.lock().unwrap().take().unwrap_or_default();
     let mut phases = std::mem::take(&mut *PHASES.lock().unwrap());
     phases.push(scan());
     super::thread::spawn_host("prefetch-record", move || {
         let page = 4096u64;
         let mut out = String::new();
         let mut total = 0u64;
+        for d in &dirs {
+            out.push_str(&format!("dir {d}\n"));
+        }
         for p in &opened {
             out.push_str(&format!("open {p}\n"));
         }
@@ -366,9 +414,10 @@ pub fn record() {
             let _ = std::fs::rename(&tmp, &path);
         }
         super::prof::mark(&format!(
-            "prefetch: recorded {} MB of mappings and {} opened files",
+            "prefetch: recorded {} MB of mappings, {} opened files and {} directories",
             total >> 20,
-            opened.len()
+            opened.len(),
+            dirs.len()
         ));
     });
 }

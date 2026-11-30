@@ -158,6 +158,9 @@ fn put_stat(dst: u64, s: &[u8; 128]) {
 }
 
 fn do_stat(dfd: u64, path: u64, buf: u64, flags: u64) -> Ret {
+    if path != 0 {
+        super::prefetch::note_lookup(path);
+    }
     let mut st = [0u8; 128];
     let p = if path == 0 { c"".as_ptr() as u64 } else { path };
     match sys::call(
@@ -307,7 +310,10 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         25 => lx(nr::GETEUID, [0; 6]),
         43 => lx(nr::GETEGID, [0; 6]),
         47 => lx(nr::GETGID, [0; 6]),
-        33 => lx(nr::FACCESSAT, [AT_FDCWD_LINUX, a[0], a[1], 0, 0, 0]),
+        33 => {
+            super::prefetch::note_lookup(a[0]);
+            lx(nr::FACCESSAT, [AT_FDCWD_LINUX, a[0], a[1], 0, 0, 0])
+        }
         466 => lx(nr::FACCESSAT, [dirfd(a[0]), a[1], a[2], 0, 0, 0]),
         46 => {
             // __sigaction(sig, act, oact): accepted, never delivered
