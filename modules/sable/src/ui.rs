@@ -467,8 +467,8 @@ impl FrameRing {
     /// Publish frame `n` (1-based) of which only the pixels in columns
     /// [x0, x1) of rows [y0, y1) changed since frame n-1. `frame` is the
     /// whole current frame (width * 4 * height bytes). The slot was last
-    /// written `slots` frames ago, so the bounding box of everything changed
-    /// since then is rewritten; the rest of the slot is already current.
+    /// written `slots` frames ago, so every rectangle changed since then is
+    /// rewritten; the rest of the slot is already current.
     /// Copying only the changed columns matters: an animation's dirty
     /// rectangle is often a small part of its rows (196 of 1206 pixels for
     /// the compositor test), and whole rows were 17% of a busy host's CPU.
@@ -488,21 +488,22 @@ impl FrameRing {
             self.recent.pop_front();
         }
         // until every slot has been written once, write whole frames
-        let (xl, xh, yl, yh) = if (n as u64) <= self.slots as u64 {
-            (0, self.width, 0, self.height)
+        let rects: Vec<(u64, u64, u64, u64)> = if (n as u64) <= self.slots as u64 {
+            vec![(0, self.width, 0, self.height)]
         } else {
+            // each rectangle on its own: their bounding box would also copy
+            // what lies between them (an animation and a button far apart)
             self.recent
                 .iter()
+                .copied()
                 .filter(|r| r.1 > r.0 && r.3 > r.2)
-                .fold((u64::MAX, 0, u64::MAX, 0), |a, r| {
-                    (a.0.min(r.0), a.1.max(r.1), a.2.min(r.2), a.3.max(r.3))
-                })
+                .collect()
         };
         let slot = (n - 1) % self.slots;
         let row = self.width * 4;
         let err = |e: std::io::Error| e.to_string();
         let base = RING_HEADER + slot as u64 * row * self.height;
-        if yh > yl && xh > xl {
+        for (xl, xh, yl, yh) in rects {
             if xl == 0 && xh == self.width {
                 self.put(
                     base + yl * row,
