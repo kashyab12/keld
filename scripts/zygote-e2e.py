@@ -7,8 +7,8 @@ the fork server (SABLE_ZYGOTE=0), on the machine that runs Sable:
       --device-type "/lab/apple/devicetypes/iPhone 18 Pro.simdevicetype" \\
       --apps /lab/apple/apps [--host-libs DIR] [--launches 7] [--phones 1,8,16]
 
-For each mode it starts its own daemon (own SABLE_HOME), imports the runtime,
-and for UIKitTemplate and SandboxDemo:
+For each mode it starts its own daemon (own SABLE_HOME), imports the runtime
+(timed: import indexes the shared cache for the rewrite), and for UIKitTemplate and SandboxDemo:
   - `sable run APP` once (create, boot, install, launch: the CLI path),
   - on a fresh phone: install_app, then launch_app over MCP N times (each
     launch replaces the last; the first follows install's template prewarm),
@@ -122,7 +122,10 @@ def run_mode(a, zygote):
                 "accept_apple_license": True}
         if a.host_libs:
             body["host_libs"] = a.host_libs
+        t = time.monotonic()
         rt = d.http("POST", "/v1/runtimes/import", body)
+        res["import_s"] = round(time.monotonic() - t, 3)
+        res["patch_index"] = rt.get("patch_index")
         rid = rt["id"]
         for app in ("UIKitTemplate", "SandboxDemo"):
             path = os.path.join(a.apps, app + ".app")
