@@ -245,7 +245,7 @@ pub fn record_sample(tid: i32, regs: (u64, u64, u64, u64)) {
 pub fn sample_pc(tid: i32) -> Option<(u64, u64, u64, u64)> {
     let me = super::cur(|t| t.linux_tid);
     if tid == me {
-        return super::CUR.with(|t| t.try_borrow().ok().map(|t| (t.call_pc, 0, t.call_fp, 0)));
+        return super::cur_try(|t| (t.call_pc, 0, t.call_fp, 0));
     }
     if let Some(m) = SAMPLES.lock().unwrap().as_mut() {
         m.remove(&tid);

@@ -91,7 +91,7 @@ Environment:
 |---|---|
 | `SABLE_SIM_HOST_LIBS` | use the `libsystem_{kernel,platform,pthread}.dylib` in this directory instead of Sable's own, e.g. copies of a Mac's `/usr/lib/system` to compare ([libsystem.md](libsystem.md)) |
 | `SABLE_SIM_DYLD_CACHE` | the runtime's dyld shared cache directory, for runtimes that ship none (iOS 26 and earlier): the one CoreSimulator built on the Mac ("Runtime versions") |
-| `SABLE_SIM_CACHE` | writable directory for the TPIDRRO rewrite index (the 2 GB cache text is scanned once, later launches reuse the list) |
+| `SABLE_SIM_CACHE` | writable directory for the TPIDRRO rewrite index and the prefetch lists. `sable runtime import` fills the index (`sable sim --index-patches DIR CACHE_FILE...`); without it the first launch scans the 2 GB cache text once and later launches reuse the list |
 | `SABLE_SIM_HOME` | the simulated device's home (`HOME`, `CFFIXED_USER_HOME`, `TMPDIR`); default `/tmp/sable-sim-home` |
 | `SIMCTL_CHILD_X=v` | passes `X=v` to the guest, as `simctl spawn` does |
 | `SABLE_TRACE=1` | every BSD call, Mach trap, MIG routine, helper call and kevent change, with results |
@@ -831,7 +831,11 @@ copy would otherwise get its own template. The bundle is read-only to the
 app, as on iOS. For the sandbox's template layer sabled sets
 `SABLE_SANDBOX_LAUNCH_ROOT` to `$SABLE_HOME/devices` and its own ring
 directory under /dev/shm, not all of SABLE_HOME (the token, the runtimes and
-the installed apps stay out of a template's reach).
+the installed apps stay out of a template's reach). A launch that replaces a
+running app ends it with SIGKILL, as iOS does when it relaunches an app, and
+sabled learns of the exit from `waitid`: the guest's own SIGTERM path and a
+25 ms exit poll had added about 8–20 ms to every relaunch. `terminate_app`
+still sends SIGTERM and waits up to 2 s.
 
 Why a template per app, and why before the initializers:
 
@@ -914,6 +918,18 @@ What made the difference after that, SandboxDemo cold on Graviton (none
   index (it read the whole cache text) records nothing; nor do children of a
   template that did, and children of a recording template stop recording,
   without freeing what they inherited, once the list exists.
+
+The other thing a cold first launch used to read whole is the cache text.
+Sable rewrites `mrs` of the thread registers (TPIDRRO_EL0, TPIDR_EL0) in
+every executable mapping and caches where they are per mapping. The first
+launch with a new cache directory had to read all 1.6 GB of text to find
+them: 8.5 s from EBS. `sable runtime import` now runs `sable sim
+--index-patches`, which reads only the cache's executable mappings (from the
+dyld cache header) in 64 MB pieces on all CPUs and writes one list of file
+offsets per cache file (`patch-KEY.idx`). From EBS that takes 3.2 s; with the
+files in the page cache, 0.2 s. A launch takes the offsets in its mapping's
+range from that list. The 2 GB iOS 27.2 cache holds exactly one such
+instruction.
 
 ### Launch fixes found on the lab
 
@@ -1010,10 +1026,31 @@ Through sabled, 16 phones launching SandboxDemo over MCP at once all came up
 (median 0.46 s with the fork server, 0.89 s without) at 42.3 MB USS per app
 (44.2 MB without), from one template holding 0.9 MB of private dirty memory.
 
-Against the bar: warm launch is met (0.099 s and 0.269 s). Cold start from a
-dropped page cache is met with margin (0.49 s and 0.71 s plain; 0.62 s and
-0.82 s when the launch also builds the template). Private memory per
-instance (< 100 MB) is met.
+On main after the merges (91e155c, so security's sandbox on, Sable's own
+libsystem) with the import-time index and the relaunch changes (ac1083d), on a
+clean c8g.4xlarge; `SABLE_TRAP=direct` is the direct entry of
+[sandboxing.md](sandboxing.md) 7.6
+([evidence/lab/2026-11-30-zygote-main-graviton.md](../evidence/lab/2026-11-30-zygote-main-graviton.md)):
+
+| launch to first frame | UIKitTemplate | SandboxDemo | bar |
+|---|---|---|---|
+| plain, page cache dropped (signal / direct) | 0.473 / 0.458 s | 0.701 / 0.670 s | < 1 s |
+| warm: forked from a parked template (signal / direct) | 0.091 / 0.075 s | 0.261 / 0.238 s | < 300 ms |
+| MCP `launch_app` through sabled, with its screenshot (signal / direct) | 0.098 / 0.086 s | 0.271 / 0.250 s | < 300 ms |
+| first `sable run` on a new SABLE_HOME (signal / direct) | 0.406 / 0.355 s | 0.606 / 0.579 s | |
+
+Density through sabled (every phone animating at 60 Hz and tapped twice a
+second; `scripts/lab/sabled_density.py`): a c8g.4xlarge holds 40 SandboxDemo
+phones at 60 fps (48 with the direct entry) and a c8g.16xlarge 128 (both
+entries), every phone up, at 39–40 MB USS each. The bigger box holds fewer
+phones per vCPU and is not CPU-bound at its limit (about 30% of its time in
+the kernel); details in the evidence file.
+
+Against the bar: warm launch is met (0.091 s and 0.261 s forked; 0.271 s for
+SandboxDemo through MCP with its screenshot, 0.250 s with the direct entry).
+Cold start from a dropped page cache is met with margin (0.47 s and 0.70 s
+plain; 0.60 s and 0.80 s when the launch also builds the template). Private
+memory per instance (< 100 MB) is met.
 
 Still slow: SwiftUI's launch after `main` (Swift's conformance scan, about a
 quarter of a warm launch's CPU, the same on the real Simulator;

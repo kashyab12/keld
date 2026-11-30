@@ -1124,7 +1124,7 @@ impl Daemon {
             .get_mut(id)
             .and_then(|d| d.app.take())
         {
-            old.terminate(Duration::from_secs(2));
+            old.replace();
         }
         let dir = self.paths.device(id);
         let seq = {
@@ -1185,7 +1185,8 @@ impl Daemon {
         let frames = if kind == "profile" {
             inst.wait_frames(1, LAUNCH_TIMEOUT)
         } else if inst.has_frames() {
-            // The real runtime: the first launch also indexes the shared cache.
+            // The real runtime. A runtime imported before the patch index
+            // existed has its first launch scan the shared cache instead.
             inst.wait_frames(1, Duration::from_secs(180))
         } else {
             std::thread::sleep(Duration::from_millis(500));

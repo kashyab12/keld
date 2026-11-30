@@ -45,6 +45,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// SABLE_TRAP=doorbell (Phase 2 step 2): calls are served on a paired server
+/// thread through the context's slot, not on the guest thread.
+static DOORBELL: AtomicBool = AtomicBool::new(false);
 pub static REWRITTEN: AtomicU64 = AtomicU64::new(0);
 pub static OUT_OF_REACH: AtomicU64 = AtomicU64::new(0);
 
@@ -55,6 +58,11 @@ const S30: u64 = 24;
 const FRAME: u64 = 0x100;
 const GTP: u64 = 48;
 const FLAG: u64 = 40;
+/// Doorbell slot: state word (0 idle, 1 request, 2 reply, 3 quit), whether a
+/// server exists, and the guest thread's record for the server to serve.
+const STATE: u64 = 56;
+const SERVER: u64 = 64;
+const REC: u64 = 72;
 /// Where the kernel's alternate stack starts, above the context.
 pub const STACK_FROM: u64 = 0x1000;
 
@@ -230,10 +238,26 @@ extern "C" fn sable_direct_rust(ctx: u64) {
     let wr = |off: u64, v: u64| unsafe { *((ctx + off) as *mut u64) = v };
     let rd = |off: u64| unsafe { *((ctx + off) as *const u64) };
     if slow(frame.x(16), frame.x(0)) {
+        if DOORBELL.load(Ordering::Relaxed) && rd(SERVER) != 0 {
+            let n = if frame.x(16) == 0 {
+                frame.x(0)
+            } else {
+                frame.x(16)
+            };
+            if n == 361 {
+                // the guest thread is about to exit: so does its server
+                ring(ctx, 3);
+                wr(SERVER, 0);
+            }
+        }
         wr(FLAG, 1);
         return;
     }
     wr(FLAG, 0);
+    if DOORBELL.load(Ordering::Relaxed) {
+        doorbell(ctx);
+        return;
+    }
     // a zeroed siginfo: no call address, so never a refused host call
     let mut info = [0u8; 128];
     let tp = super::dispatch(sys::SIGSYS, info.as_mut_ptr(), &mut frame, rd(GTP));
@@ -252,6 +276,14 @@ pub fn init() {
     };
     *WIN.lock().unwrap() = Window { start, next: start };
     ENABLED.store(true, Ordering::Relaxed);
+    if std::env::var("SABLE_TRAP").as_deref() == Ok("doorbell") {
+        if super::zygote::serving() {
+            // a template must be single-threaded at its fork point
+            super::log("SABLE_TRAP=doorbell: not in a zygote template; direct calls instead");
+        } else {
+            DOORBELL.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Rewrite the `svc #0x80` words of a freshly mapped (still writable)
@@ -349,4 +381,104 @@ pub fn report() {
             OUT_OF_REACH.load(Ordering::Relaxed)
         ));
     }
+}
+
+// ---- Phase 2 step 2: the doorbell (SABLE_TRAP=doorbell) ----------------
+//
+// The guest thread posts its call (already saved in the context's frame
+// image) by setting the slot's state word to 1, and waits for 2: it spins
+// for up to SPIN_US, then sleeps on the word with a futex. Its server, a
+// host thread made on the guest thread's first call and serving only it,
+// waits the same way for 1, runs `dispatch` with the guest's record as its
+// `cur()` (mod.rs SERVING), and answers with 2. Calls that rewrite the frame
+// or end the thread keep the trap, on the guest thread itself. In one
+// process for now; step 3 moves the servers into a supervisor process.
+
+const SPIN_US: u64 = 20;
+const FUTEX_WAIT_PRIVATE: u64 = 128;
+const FUTEX_WAKE_PRIVATE: u64 = 129;
+
+thread_local! {
+    /// On a guest thread: a call is with its server right now.
+    static SERVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn word(ctx: u64) -> &'static std::sync::atomic::AtomicU32 {
+    unsafe { &*((ctx + STATE) as *const std::sync::atomic::AtomicU32) }
+}
+
+fn ring(ctx: u64, v: u32) {
+    word(ctx).store(v, Ordering::Release);
+    unsafe {
+        sys::raw(
+            sys::nr::FUTEX,
+            [ctx + STATE, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0],
+        )
+    };
+}
+
+/// Wait until the slot holds `want` (or, for the server, 3).
+fn wait_for(ctx: u64, want: u32) -> u32 {
+    let w = word(ctx);
+    let ticks = sys::cntfrq() * SPIN_US / 1_000_000;
+    let t0 = sys::cntvct();
+    loop {
+        let v = w.load(Ordering::Acquire);
+        if v == want || v == 3 {
+            return v;
+        }
+        if sys::cntvct() - t0 < ticks {
+            std::hint::spin_loop();
+            continue;
+        }
+        unsafe {
+            sys::raw(
+                sys::nr::FUTEX,
+                [ctx + STATE, FUTEX_WAIT_PRIVATE, v as u64, 0, 0, 0],
+            )
+        };
+    }
+}
+
+fn doorbell(ctx: u64) {
+    let rd = |off: u64| unsafe { *((ctx + off) as *const u64) };
+    let wr = |off: u64, v: u64| unsafe { *((ctx + off) as *mut u64) = v };
+    if rd(SERVER) == 0 {
+        wr(REC, super::own_record() as u64);
+        wr(SERVER, 1);
+        word(ctx).store(0, Ordering::Relaxed);
+        super::thread::spawn_host("sable.serve", move || serve(ctx));
+    }
+    SERVED.with(|s| s.set(ctx));
+    ring(ctx, 1);
+    wait_for(ctx, 2);
+    word(ctx).store(0, Ordering::Relaxed);
+    SERVED.with(|s| s.set(0));
+}
+
+fn serve(ctx: u64) {
+    let rec = unsafe { *((ctx + REC) as *const u64) } as *const std::cell::RefCell<super::Thread>;
+    super::SERVING.with(|s| s.set(rec));
+    loop {
+        if wait_for(ctx, 1) == 3 {
+            return;
+        }
+        let mut frame = super::trap::Frame((ctx + FRAME) as *mut u8);
+        let mut info = [0u8; 128];
+        let gtp = unsafe { *((ctx + GTP) as *const u64) };
+        let tp = super::dispatch(sys::SIGSYS, info.as_mut_ptr(), &mut frame, gtp);
+        unsafe { *((ctx + GTP) as *mut u64) = tp };
+        ring(ctx, 2);
+    }
+}
+
+/// In a signal handler on a guest thread whose call a server is running:
+/// that call (x16, pc, fp), so the handler leaves the record alone.
+pub fn being_served() -> Option<(u64, u64, u64)> {
+    let ctx = SERVED.with(|s| s.get());
+    if ctx == 0 {
+        return None;
+    }
+    let f = super::trap::Frame((ctx + FRAME) as *mut u8);
+    Some((f.x(16), f.pc(), f.x(29)))
 }
