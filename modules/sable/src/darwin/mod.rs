@@ -37,6 +37,7 @@ pub mod loader;
 pub mod mach;
 pub mod mem;
 pub mod names;
+pub mod ports;
 pub mod prefetch;
 pub mod prof;
 pub mod services;
@@ -93,6 +94,12 @@ pub struct Thread {
     pub special_reply: u32,
     pub servicing: i64,
     pub in_call: bool,
+    /// a workqueue thread running constrained work: its THREAD_QOS (0: not)
+    pub wq_qos: u8,
+    /// ... and it is blocked in a call (not counted as active)
+    pub wq_blocked: bool,
+    /// told to exit (WORKQ_EXIT_THREAD_NKEVENT); parking again means it did not
+    pub wq_retiring: bool,
     pub manager: bool,
     pub call: u64,
     pub call_fp: u64,
@@ -100,7 +107,7 @@ pub struct Thread {
 }
 
 thread_local! {
-    pub static CUR: RefCell<Thread> = const { RefCell::new(Thread { port: 0, tsd: 0, pthread: 0, linux_tid: 0, workq: false, stack: (0, 0), special_reply: 0, servicing: 0, in_call: false, manager: false, call: 0, call_fp: 0, call_pc: 0 }) };
+    pub static CUR: RefCell<Thread> = const { RefCell::new(Thread { port: 0, tsd: 0, pthread: 0, linux_tid: 0, workq: false, stack: (0, 0), special_reply: 0, servicing: 0, in_call: false, wq_qos: 0, wq_blocked: false, wq_retiring: false, manager: false, call: 0, call_fp: 0, call_pc: 0 }) };
 }
 
 thread_local! {
@@ -408,6 +415,10 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
         t.call_pc = frame.pc();
     });
     let x16 = frame.x(16);
+    let blocking = thread::call_blocks(x16, frame.x(0));
+    if blocking {
+        thread::set_blocked(true);
+    }
     let ret = if (agent::BASE..agent::BASE + 0x100).contains(&x16) {
         agent::call(x16 - agent::BASE, frame)
     } else if (helpers::BASE..helpers::BASE + 0x100).contains(&x16) {
@@ -456,6 +467,9 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
         }
         Ret::Raw(v) => frame.set_x(0, v),
         Ret::Frame => {}
+    }
+    if blocking {
+        thread::set_blocked(false);
     }
     cur(|t| {
         t.in_call = false;
@@ -680,6 +694,7 @@ pub fn main(args: &[String]) -> i32 {
     }
     // namespaces and cgroup need a single-threaded process (confine/mod.rs)
     prof::mark("sandbox: early layers");
+    let _ = commpage::ncpus(); // reads the cgroup quota while /sys is still open
     if let Err(e) = crate::confine::early(crate::confine::network()) {
         eprintln!("sable sim: {e}");
         return 125;

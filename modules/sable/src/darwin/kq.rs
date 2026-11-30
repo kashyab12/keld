@@ -132,6 +132,9 @@ impl Kev {
 #[derive(Clone, Debug)]
 struct Knote {
     kev: Kev,
+    /// the flags every delivery reports: as registered (XNU's kn_flags, kept
+    /// across EV_ENABLE/EV_DISABLE touches), EV_CLEAR forced on timers
+    kflags: u16,
     disabled: bool,
     fired: bool,
     deadline_ns: Option<u64>,
@@ -514,6 +517,12 @@ fn apply(kq: &mut Kq, c: &Kev) -> i32 {
         None if c.flags & EV_ADD != 0 => {
             kq.notes.push(Knote {
                 kev: *c,
+                kflags: (c.flags & !0x200)
+                    | if c.filter == EVFILT_TIMER {
+                        EV_CLEAR
+                    } else {
+                        0
+                    },
                 disabled: false,
                 fired: false,
                 deadline_ns: None,
@@ -566,7 +575,10 @@ fn apply(kq: &mut Kq, c: &Kev) -> i32 {
     0
 }
 
-fn fd_ready(fd: u64, write: bool) -> Option<i64> {
+const EV_EOF: u16 = 0x8000;
+
+/// Readiness of a descriptor: (data, end of file).
+fn fd_ready(fd: u64, write: bool) -> Option<(i64, bool)> {
     let mut p = [fd as i32, if write { 4 } else { 1 }, 0i32];
     let ts = [0i64, 0];
     let r = unsafe {
@@ -582,30 +594,45 @@ fn fd_ready(fd: u64, write: bool) -> Option<i64> {
     if revents == 0 {
         return None;
     }
+    // POLLHUP: the other end is gone (EV_EOF); POLLERR on a writer too
+    let hup = revents & 0x10 != 0;
     if write {
-        return Some(65536);
+        return Some((if hup { 0 } else { 65536 }, hup || revents & 8 != 0));
     }
     let mut n = 0i32;
     let _ = sys::call(
         sys::nr::IOCTL,
         [fd, 0x541B, &mut n as *mut i32 as u64, 0, 0, 0],
     );
-    Some(n.max(if revents & 0x10 != 0 { 0 } else { 1 }) as i64)
+    Some((n.max(if hup { 0 } else { 1 }) as i64, hup))
 }
 
 /// If the knote is ready, the event to report.
+/// How many periods of a timer due at `d` have passed by `now` (1 for a
+/// one-shot).
+fn timer_count(n: &Knote, d: u64, now: u64) -> u64 {
+    if n.period_ns > 0 {
+        1 + (now - d) / n.period_ns
+    } else {
+        1
+    }
+}
+
 fn ready(n: &Knote, now: u64) -> Option<Kev> {
     if n.disabled || n.owner != 0 {
         return None;
     }
     let mut ev = n.kev;
-    // EV_VANISHED on input only asks to be told; it is reported only when a port really vanished
-    ev.flags &= !(EV_ADD | EV_ENABLE | EV_DELETE | EV_DISABLE | EV_RECEIPT | 0x200);
+    // XNU reports the knote's registered flags and the filter's own fflags
+    // (not the requested ones); EV_VANISHED on input only asks to be told
+    ev.flags = n.kflags;
     match n.kev.filter {
         EVFILT_USER => n.fired.then_some(ev),
         EVFILT_TIMER => match n.deadline_ns {
             Some(d) if now >= d => {
-                ev.data = 1;
+                // expirations since the last delivery
+                ev.data = timer_count(n, d, now) as i64;
+                ev.fflags = 0;
                 Some(ev)
             }
             _ => None,
@@ -625,8 +652,12 @@ fn ready(n: &Knote, now: u64) -> Option<Kev> {
             Some(ev)
         }
         EVFILT_READ | EVFILT_WRITE => {
-            let d = fd_ready(n.kev.ident, n.kev.filter == EVFILT_WRITE)?;
+            let (d, eof) = fd_ready(n.kev.ident, n.kev.filter == EVFILT_WRITE)?;
             ev.data = d;
+            ev.fflags = 0;
+            if eof {
+                ev.flags |= EV_EOF;
+            }
             Some(ev)
         }
         _ => None,
@@ -648,10 +679,14 @@ fn consumed(kq: &mut Kq, i: usize, owner: i64) -> bool {
         n.fired = false;
     }
     if n.kev.filter == EVFILT_TIMER {
-        n.deadline_ns = if n.period_ns > 0 {
-            Some(now_mono() + n.period_ns)
-        } else {
-            None
+        // the next expiration on the timer's own schedule (the count of
+        // missed ones went out with this delivery)
+        n.deadline_ns = match n.deadline_ns {
+            Some(d) if n.period_ns > 0 => {
+                let now = now_mono().max(d);
+                Some(d + timer_count(n, d, now) * n.period_ns)
+            }
+            _ => None,
         };
     }
     if owner != 0 && f & (EV_DISPATCH | EV_CLEAR) == 0 && n.kev.filter == EVFILT_MACHPORT {
@@ -702,6 +737,12 @@ fn service() {
     loop {
         let s = g.as_mut().unwrap();
         let mut wait = std::time::Duration::from_millis(500);
+        if let Some(d) = super::mach::fire_timers() {
+            wait = wait.min(d);
+        }
+        if super::thread::wq_tick() {
+            wait = wait.min(std::time::Duration::from_millis(20));
+        }
         let manager_busy = s.manager_active;
         if let Some(kq) = s.kqs.get_mut(&WORKQ_KQ) {
             // the event manager gets EVFILT_USER manager knotes; everything else goes to kevent threads
@@ -976,15 +1017,28 @@ pub fn kevent_id(a: &[u64; 8]) -> Ret {
     Ret::Ok(out.len() as u64)
 }
 
+static SERVICE_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The host service thread: kqueue knotes, workloops, mk_timers and the
+/// workqueue's stalled constrained requests. One per process (and one again
+/// in a forked child).
 fn ensure_service() {
+    let pid = unsafe { super::sys::getpid() };
     let start = with(|s| {
-        let was = s.service;
+        let fresh = SERVICE_PID.swap(pid, std::sync::atomic::Ordering::Relaxed) != pid;
+        let was = s.service && !fresh;
         s.service = true;
         !was
     });
     if start {
         super::thread::spawn_host("kqueue", service);
     }
+}
+
+/// An mk_timer was armed: the service thread recomputes its next deadline.
+pub fn timers_changed() {
+    ensure_service();
+    poke();
 }
 
 /// The event manager thread parked.

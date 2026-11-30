@@ -7,8 +7,29 @@ use std::ffi::c_void;
 pub const RW_BASE: u64 = 0x0000_000F_FFFF_C000;
 pub const RO_BASE: u64 = 0x0000_000F_FFFF_4000;
 
+/// The CPUs this phone may use: the process's affinity mask, capped by its
+/// cgroup CPU quota (Rust's available_parallelism reads both), as a VM or a
+/// container sees its CPUs. Unconstrained, every host CPU, as the real
+/// Simulator reports. The guest sizes its parallelism by it (hw.ncpu,
+/// hw.activecpu, QOS_MAX_PARALLELISM, the workqueue's constrained pool), so
+/// a deployment gives each phone a CPU budget with taskset, a cgroup or
+/// SABLE_CPUS=N.
+/// Computed once, before the sandbox closes /sys.
 pub fn ncpus() -> u8 {
-    (unsafe { sys::sysconf(84) }).clamp(1, 64) as u8 // _SC_NPROCESSORS_ONLN
+    static N: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if let Some(n) = std::env::var("SABLE_CPUS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+        {
+            return n.min(64) as u8;
+        }
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or_else(|_| (unsafe { sys::sysconf(84) }).max(1) as usize) // _SC_NPROCESSORS_ONLN
+            .clamp(1, 64) as u8
+    })
 }
 
 pub fn memsize() -> u64 {

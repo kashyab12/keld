@@ -1318,6 +1318,7 @@ EXPORT kern_return_t mach_port_extract_right(uint32_t task, uint32_t name, uint3
   if (kr) return kr;
   d = 0;
   sable_copy(poly, m.b + 28 + d, 4);
+  { uint32_t t = *(m.b + 28 + d + 10); sable_copy(polyPoly, &t, 4); }
   return KERN_SUCCESS;
 }
 
@@ -4955,6 +4956,7 @@ EXPORT kern_return_t _kernelrpc_mach_port_extract_right(uint32_t task, uint32_t 
   if (kr) return kr;
   d = 0;
   sable_copy(poly, m.b + 28 + d, 4);
+  { uint32_t t = *(m.b + 28 + d + 10); sable_copy(polyPoly, &t, 4); }
   return KERN_SUCCESS;
 }
 

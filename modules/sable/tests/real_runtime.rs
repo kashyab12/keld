@@ -28,6 +28,8 @@ const FIXTURES: &[&str] = &[
     "runloop_tool",
     "libsystem_probe",
     "store_tool",
+    "kevent_tool",
+    "mach_ports_tool",
 ];
 
 fn env_dir(name: &str) -> Option<PathBuf> {
