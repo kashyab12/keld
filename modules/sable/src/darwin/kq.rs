@@ -257,8 +257,11 @@ fn apply_workloop(kq: &mut Kq, c: &Kev) -> (i32, Option<u64>) {
     // Otherwise the change is stale: ESTALE, or silently dropped with
     // NOTE_WL_IGNORE_ESTALE. Arming a stale thread request makes libdispatch
     // service a workloop it no longer has enqueued ("Invalid wlh state").
+    // A wake is never refused: dropping one leaves its waiter blocked for
+    // good (dispatch_async_and_wait stuck in _dispatch_event_loop_wait_for_ownership).
+    // A refused thread request or wait is safe: libdispatch rereads its state.
     let addr = c.ext[EV_EXTIDX_WL_ADDR];
-    if addr != 0 {
+    if addr != 0 && c.fflags & NOTE_WL_SYNC_WAKE == 0 {
         let now = unsafe { std::ptr::read_volatile(addr as *const u64) };
         let mask = c.ext[EV_EXTIDX_WL_MASK];
         if now & mask != c.ext[EV_EXTIDX_WL_VALUE] & mask {
