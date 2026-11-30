@@ -103,8 +103,53 @@ thread_local! {
     pub static CUR: RefCell<Thread> = const { RefCell::new(Thread { port: 0, tsd: 0, pthread: 0, linux_tid: 0, workq: false, stack: (0, 0), special_reply: 0, servicing: 0, in_call: false, manager: false, call: 0, call_fp: 0, call_pc: 0 }) };
 }
 
+thread_local! {
+    /// The guest thread record this host thread is serving, when it is not
+    /// its own: a doorbell server thread serves its guest thread's calls
+    /// (direct.rs, SABLE_TRAP=doorbell). Null: this thread's own `CUR`.
+    pub static SERVING: std::cell::Cell<*const RefCell<Thread>> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// The record of the guest thread whose call this host thread is running.
 pub fn cur<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
-    CUR.with(|t| f(&mut t.borrow_mut()))
+    let p = SERVING.with(|s| s.get());
+    if p.is_null() {
+        CUR.with(|t| f(&mut t.borrow_mut()))
+    } else {
+        // SAFETY: a server serves one guest thread, which is blocked on the
+        // doorbell (and never reads its record meanwhile) while it does
+        f(&mut unsafe { &*p }.borrow_mut())
+    }
+}
+
+/// As `cur`, but None when the record is already borrowed.
+pub fn cur_try<R>(f: impl FnOnce(&Thread) -> R) -> Option<R> {
+    let p = SERVING.with(|s| s.get());
+    if p.is_null() {
+        CUR.with(|t| t.try_borrow().ok().map(|t| f(&t)))
+    } else {
+        unsafe { &*p }.try_borrow().ok().map(|t| f(&t))
+    }
+}
+
+/// This host thread's own record, for a server to serve.
+pub fn own_record() -> *const RefCell<Thread> {
+    CUR.with(|t| t as *const RefCell<Thread>)
+}
+
+/// In a signal handler on a guest thread: its record, unless a doorbell
+/// server owns it right now (then the call being served, from direct.rs).
+fn own_or_served<R>(
+    f: impl FnOnce(&Thread) -> R,
+    served: impl FnOnce((u64, u64, u64)) -> R,
+) -> Option<R> {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(s) = direct::being_served() {
+        return Some(served(s));
+    }
+    let _ = &served;
+    CUR.with(|t| t.try_borrow().ok().map(|t| f(&t)))
 }
 
 /// Inventory: (kind, number) -> (calls, implemented).
@@ -284,29 +329,29 @@ fn refused(info: *mut u8, frame: &mut trap::Frame) -> bool {
 /// thread pointer to restore for the guest.
 pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64) -> u64 {
     if sig == sys::SIGPROF {
-        let st = CUR.with(|t| {
-            t.try_borrow()
-                .map(|t| {
-                    (
-                        t.port != 0,
-                        t.in_call.then_some((t.call, t.call_pc)),
-                        if t.in_call { t.call_fp } else { frame.x(29) },
-                        t.stack,
-                    )
-                })
-                .unwrap_or((true, Some((0, 0)), 0, (0, 0)))
-        });
+        let st = own_or_served(
+            |t| {
+                (
+                    t.port != 0,
+                    t.in_call.then_some((t.call, t.call_pc)),
+                    if t.in_call { t.call_fp } else { frame.x(29) },
+                    t.stack,
+                )
+            },
+            |(call, pc, fp)| (true, Some((call, pc)), fp, (0, 0)),
+        )
+        .unwrap_or((true, Some((0, 0)), 0, (0, 0)));
         prof::sample(frame.pc(), st.1, st.0, st.2, st.3);
         return guest_tp;
     }
     if sig == sys::SIGUSR2 {
         // thread_get_state sample: guest registers, or the call this thread is blocked in
         let tid = unsafe { sys::gettid() };
-        let blocked = CUR.with(|t| {
-            t.try_borrow()
-                .map(|t| t.in_call.then_some((t.call_pc, t.call_fp)))
-                .unwrap_or(None)
-        });
+        let blocked = own_or_served(
+            |t| t.in_call.then_some((t.call_pc, t.call_fp)),
+            |(_, pc, fp)| Some((pc, fp)),
+        )
+        .unwrap_or(None);
         let regs = match blocked {
             Some((pc, fp)) => (pc, 0, fp, 0),
             None => (frame.pc(), frame.sp(), frame.x(29), frame.x(30)),
@@ -316,11 +361,11 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
     }
     if sig == sys::SIGUSR1 {
         // watchdog dump: guest state if interrupted in guest code, else the call it is blocked in
-        let (in_call, call, cfp, cpc) = CUR.with(|t| {
-            t.try_borrow()
-                .map(|t| (t.in_call, t.call, t.call_fp, t.call_pc))
-                .unwrap_or((true, 0, 0, 0))
-        });
+        let (in_call, call, cfp, cpc) = own_or_served(
+            |t| (t.in_call, t.call, t.call_fp, t.call_pc),
+            |(call, pc, fp)| (true, call, fp, pc),
+        )
+        .unwrap_or((true, 0, 0, 0));
         let s = if in_call {
             format!(
                 "blocked in call x16={:#x} at {}{}",

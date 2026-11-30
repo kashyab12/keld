@@ -1,8 +1,8 @@
 //! Direct guest calls (darwin/direct.rs, the default): guest `svc`s rewritten
 //! into branches to islands that call Sable without a signal. The Simulator
 //! fixtures must print exactly what the real Simulator printed both ways
-//! (direct, and SABLE_TRAP=signal), and with direct calls their sites must
-//! really take the direct path. Needs the
+//! (direct, SABLE_TRAP=signal, and SABLE_TRAP=doorbell: Phase 2 step 2's paired
+//! server threads), and with islands their sites must really take them. Needs the
 //! inputs of tests/real_runtime.rs (SABLE_SIM_ROOT, SABLE_SIM_FIXTURES); skips
 //! without them unless SABLE_REQUIRE_SIM=1.
 #![cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -28,7 +28,7 @@ fn fixtures_print_the_same_through_direct_calls() {
     let expected = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/sim");
     for (name, mode) in ["foundation_tool", "runloop_tool", "libsystem_probe"]
         .into_iter()
-        .flat_map(|n| [(n, "direct"), (n, "signal")])
+        .flat_map(|n| [(n, "direct"), (n, "signal"), (n, "doorbell")])
     {
         let exe = bins.join(name);
         let want = expected.join(format!("{name}.expected"));
