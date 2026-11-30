@@ -4,7 +4,7 @@
 //! The runtime and the SDK-built fixtures come from scripts/real-runtime.sh
 //! (or a lab box), as for tests/real_runtime.rs:
 //!   SABLE_SIM_ROOT      the simulator RuntimeRoot
-//!   SABLE_SIM_FIXTURES  directory with wlstress, wqstress and wqidle
+//!   SABLE_SIM_FIXTURES  directory with wlstress, wqstress, wqidle and vmfileshare
 //!                       (fixtures/sim/stress/*.c) and bridge_tool
 //!                       (fixtures/sim/bridge_tool.m)
 //!   SABLE_SIM_APPS, SABLE_SIM_AGENT, SABLE_SIM_DEVICE_TYPE
@@ -94,6 +94,16 @@ fn run_tool_env(
         String::from_utf8_lossy(&out.stdout).into_owned(),
         tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
     )
+}
+
+#[test]
+fn readonly_memory_entries_keep_live_views_of_files_and_purgable_buffers() {
+    let Some((root, exe)) = tool("vmfileshare") else {
+        return;
+    };
+    let (code, stdout, stderr) = run_tool(&root, &exe, &[], Duration::from_secs(60));
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("vmfileshare ok"), "{stdout}");
 }
 
 /// libdispatch's workloops under contention: async enqueues, contended

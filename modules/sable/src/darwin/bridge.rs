@@ -213,7 +213,7 @@ fn encode_right(
     conn: u32,
     name: u32,
     sdisp: u32,
-    entry: Option<&super::mem::MemoryEntry>,
+    entry: Option<&(u32, std::sync::Arc<[u8]>)>,
 ) {
     let disp = mach::received_disposition_pub(sdisp);
     let push = |out: &mut Vec<u8>, tag: u8, n: u32| {
@@ -319,11 +319,11 @@ fn encode_right(
                             h.push(conn);
                         }
                     });
-                    if let Some(entry) = entry {
+                    if let Some((protection, bytes)) = entry {
                         push(out, R_MEMORY_ENTRY, name);
-                        out.extend(entry.protection.to_le_bytes());
-                        out.extend((entry.bytes.len() as u32).to_le_bytes());
-                        out.extend_from_slice(&entry.bytes);
+                        out.extend(protection.to_le_bytes());
+                        out.extend((bytes.len() as u32).to_le_bytes());
+                        out.extend_from_slice(bytes);
                     } else {
                         push(out, R_MINE, name)
                     }
@@ -599,10 +599,15 @@ fn encode_msg(conn: u32, peer: u32, moved: bool, m: &[u8]) -> Option<Vec<u8>> {
             if matches!(p.kind, Kind::Remote {conn: c, ..} if c == conn) {
                 Some(None) // going back to its owner
             } else {
-                Some(p.entry.clone())
+                // A live alias requires transferring its backing object.
+                // Reject it before moving any rights over the byte transport.
+                match &p.entry {
+                    Some(entry) => Some(Some((entry.protection, entry.copy_bytes()?.clone()))),
+                    None => Some(None),
+                }
             }
         })?;
-        right_bytes += 11 + entry.as_ref().map_or(0, |e| 8 + e.bytes.len());
+        right_bytes += 11 + entry.as_ref().map_or(0, |(_, bytes)| 8 + bytes.len());
         if at + right_bytes >= MAX_FRAME {
             return None;
         }
@@ -783,10 +788,7 @@ fn decode_msg(conn: u32, p: &[u8]) -> Option<(u32, Vec<u8>)> {
     }
     let body = r.bytes()?;
     for (name, protection, bytes) in entries {
-        let entry = super::mem::MemoryEntry {
-            protection,
-            bytes: bytes.into(),
-        };
+        let entry = super::mem::MemoryEntry::from_copy(bytes.into(), protection);
         mach::with(|s| {
             if let Some(p) = s.ports.get_mut(&name) {
                 p.entry = Some(entry);

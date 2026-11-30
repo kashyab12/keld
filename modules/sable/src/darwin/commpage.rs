@@ -62,6 +62,7 @@ pub fn map() -> Result<(), String> {
                 max_prot: 7,
                 path: Some("[commpage]".into()),
                 file_off: 0,
+                backing: super::mem::PageBacking::Other,
                 tag: 0,
             },
         );

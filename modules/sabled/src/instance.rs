@@ -109,6 +109,9 @@ pub const VIEW_SERVICE_LIMITS: &[(&str, &str)] = &[
 struct Progress {
     input_receipts: bool,
     pending: std::collections::HashMap<u32, bool>,
+    // First visibility of the last benchmark marker (FIFO sequence, frame, arrival, last unread frame).
+    marker: Option<(u64, u64, Instant, u64)>,
+    last_unread: u64,
     refused: Option<(Instant, &'static str, &'static str)>,
     frames: u64,
     exited: Option<String>,
@@ -151,6 +154,7 @@ pub struct Instance {
     progress: Mutex<Progress>,
     changed: Condvar,
     events: Mutex<u64>,
+    pub bench_tap_response: bool,
     /// Set when sabled stops the app (terminate, relaunch, shutdown).
     stopping: std::sync::atomic::AtomicBool,
     touches: Mutex<Touches>,
@@ -196,6 +200,51 @@ impl Ring {
         };
         Ok((w, h, stride, orientation))
     }
+}
+
+// Read the benchmark mark from a particular published slot. If the writer
+// reuses it during the read, the first response frame cannot be certified.
+impl Ring {
+    fn tap_marker(&self, n: u64, scale: usize) -> Result<Option<u64>, ()> {
+        if !(1..=4).contains(&scale)
+            || self.width < 270 * scale
+            || self.height <= 425 * scale
+            || n == 0
+        {
+            return Err(());
+        }
+        let slot = (n - 1) % self.slots;
+        let check_slot = || {
+            let mut tag = [0; 8];
+            self.file
+                .read_exact_at(&mut tag, 64 + 8 * slot)
+                .map_err(|_| ())?;
+            (u64::from_le_bytes(tag) == n).then_some(()).ok_or(())
+        };
+        check_slot()?;
+        let mut row = [0; 640];
+        let at = RING_HEADER
+            + slot * (self.stride * self.height) as u64
+            + (425 * scale * self.stride + 230 * scale * 4) as u64;
+        let cells = &mut row[..40 * scale * 4];
+        self.file.read_exact_at(cells, at).map_err(|_| ())?;
+        check_slot()?;
+        Ok(decode_tap_marker(cells, scale))
+    }
+}
+
+fn decode_tap_marker(row: &[u8], scale: usize) -> Option<u64> {
+    let mut value = 0u64;
+    for cell in row.chunks_exact(scale * 4) {
+        let pixel = &cell[scale / 2 * 4..][..4];
+        let bit = match pixel {
+            [0..=23, 0..=23, 0..=23, 255] => 0,
+            [233..=255, 233..=255, 233..=255, 255] => 1,
+            _ => return None,
+        };
+        value = (value << 1) | bit;
+    }
+    (value >> 32 == 0xa7).then_some(value & 0xffff_ffff)
 }
 
 pub struct ProfileLaunch<'a> {
@@ -394,6 +443,8 @@ impl Instance {
             progress: Mutex::new(Progress::default()),
             changed: Condvar::new(),
             events: Mutex::new(0),
+            bench_tap_response: std::env::var_os("SABLE_BENCH_TAP_RESPONSE").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
             stopping: std::sync::atomic::AtomicBool::new(false),
             touches: Mutex::new(Touches::default()),
             warning: Mutex::new(None),
@@ -437,10 +488,26 @@ impl Instance {
                         continue;
                     }
                     if let Some(n) = line.split(' ').next().and_then(|n| n.parse::<u64>().ok()) {
-                        let _ = reader.open_ring();
+                        let ring = reader.open_ring();
+                        let arrived = Instant::now();
+                        let marker = if reader.bench_tap_response {
+                            ring.ok_or(()).and_then(|r| r.tap_marker(n, reader.scale))
+                        } else {
+                            Ok(None)
+                        };
                         let mut p = reader.progress.lock().unwrap();
                         if n > p.frames {
-                            p.arrived.push_back((n, Instant::now()));
+                            if n > p.frames + 1 {
+                                p.last_unread = n - 1;
+                            }
+                            match marker {
+                                Err(()) => p.last_unread = n,
+                                Ok(Some(id)) if p.marker.is_none_or(|m| m.0 != id) => {
+                                    p.marker = Some((id, n, arrived, p.last_unread));
+                                }
+                                _ => {}
+                            }
+                            p.arrived.push_back((n, arrived));
                             if p.arrived.len() > 64 {
                                 p.arrived.pop_front();
                             }
@@ -743,6 +810,48 @@ impl Instance {
         p.arrived.iter().find(|(m, _)| *m > n).map(|(_, t)| *t)
     }
 
+    /// The first published frame carrying this touch-down's visible token.
+    pub fn wait_tap_response(
+        &self,
+        seq: u64,
+        before: u64,
+        start: Instant,
+    ) -> Result<(u64, Duration), &'static str> {
+        let deadline = start + Duration::from_millis(250);
+        let mut p = self.progress.lock().unwrap();
+        loop {
+            if let Some((id, frame, at, unread)) = p.marker {
+                if id > seq {
+                    return Err("superseded");
+                }
+                if id == seq {
+                    if frame <= before || at < start {
+                        return Err("stale");
+                    }
+                    if unread > before {
+                        return Err("unread_frame");
+                    }
+                    if at > deadline {
+                        return Err("timeout");
+                    }
+                    return Ok((frame, at - start));
+                }
+            }
+            if p.exited.is_some() {
+                return Err("app_exited");
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(if p.last_unread > before {
+                    "unread_frame"
+                } else {
+                    "timeout"
+                });
+            }
+            p = self.changed.wait_timeout(p, remaining).unwrap().0;
+        }
+    }
+
     pub fn service_refused_since(&self, start: Instant) -> Option<(&'static str, &'static str)> {
         self.progress
             .lock()
@@ -959,7 +1068,7 @@ impl Instance {
     }
 
     /// Send JSON-lines input events.
-    pub fn send_event(&self, line: &str, confirm: bool) -> Result<Option<u32>, String> {
+    pub fn send_event(&self, line: &str, confirm: bool) -> Result<(u64, Option<u32>), String> {
         let input = self
             .input
             .as_ref()
@@ -970,8 +1079,9 @@ impl Instance {
         if let Some(status) = &p.exited {
             return Err(format!("the app is not running ({status})"));
         }
+        let sequence = *events + 1;
         let id = if confirm && p.input_receipts {
-            let id = u32::try_from(*events + 1).map_err(|_| "input sequence exhausted")?;
+            let id = u32::try_from(sequence).map_err(|_| "input sequence exhausted")?;
             p.pending.insert(id, false);
             Some(id)
         } else {
@@ -992,7 +1102,7 @@ impl Instance {
         drop(events);
         drop(fifo);
         self.note_touch(line);
-        Ok(id)
+        Ok((sequence, id))
     }
 
     pub fn wait_input_complete(&self, id: u32, timeout: Duration) -> bool {
@@ -1295,5 +1405,30 @@ mod diagnosis_tests {
              Last lines:\n[sabled] launch dev.x: /a/X (real iOS runtime)\n[sabled] dev.x exited: exit 133"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tap_marker_tests {
+    use super::decode_tap_marker;
+
+    #[test]
+    fn decodes_only_opaque_black_and_white_cells_with_the_guard() {
+        let code = 0xa7_8000_00d1_u64;
+        for scale in 1..=4 {
+            let mut row = Vec::new();
+            for shift in (0..40).rev() {
+                let value = if code & (1 << shift) != 0 { 255 } else { 0 };
+                for _ in 0..scale {
+                    row.extend([value, value, value, 255]);
+                }
+            }
+            assert_eq!(decode_tap_marker(&row, scale), Some(0x8000_00d1));
+            let center = 4 * (scale / 2);
+            row[center + 3] = 254;
+            assert_eq!(decode_tap_marker(&row, scale), None);
+            row[center..center + 4].copy_from_slice(&[0, 0, 0, 255]);
+            assert_eq!(decode_tap_marker(&row, scale), None);
+        }
     }
 }
