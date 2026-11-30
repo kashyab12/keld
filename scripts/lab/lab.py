@@ -358,7 +358,7 @@ def down_linux(target):
 def snapshot(target):
     """Snapshot the data volume (encrypted, tagged) so another AZ or a lost volume restores fast."""
     st = load(target)
-    role = TARGETS[target]['volume']
+    role = TARGETS[kind(target)]['volume']
     s = aws('ec2', 'create-snapshot', '--volume-id', st['volume'], '--description', 'keld lab ' + role,
             '--tag-specifications', tagspec(['snapshot'], role))
     log(f'snapshot {s["SnapshotId"]} of {st["volume"]} started')
@@ -630,7 +630,7 @@ def main():
     ap_.add_argument('--ref', default='main')
     ap_.add_argument('--target', choices=LINUX, help='copy to this box only (default: every Linux box that is up)')
     ap_.add_argument('--no-build', action='store_true', help='copy what the Mac host built last')
-    for sp in (u, s, b, x, d):
+    for sp in (u, s, b, x, d, sn):
         sp.add_argument('--name', help='Linux targets: a separate box TARGET-NAME with its own tags, state and cloned data volume')
     o = p.parse_args()
     # `lab ssh graviton --name N cmd`: the command is argparse.REMAINDER, which swallows --name

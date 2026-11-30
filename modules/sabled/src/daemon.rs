@@ -984,14 +984,7 @@ impl Daemon {
                 crate::plist::write_binary(&app.info)
             };
             std::fs::write(&plist, bin).map_err(ApiError::internal)?;
-            let ring_path = if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
-                PathBuf::from(format!(
-                    "/dev/shm/sable-{id}-{seq}-{}.ring",
-                    std::process::id()
-                ))
-            } else {
-                run_dir.join("frames.ring")
-            };
+            let ring_path = ring_path(id, seq, &run_dir);
             let budget = std::env::var("SABLE_BUDGET")
                 .ok()
                 .and_then(|b| b.parse().ok())
@@ -1035,14 +1028,7 @@ impl Daemon {
                         .collect()
                 })
                 .unwrap_or_default();
-            let ring_path = if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
-                PathBuf::from(format!(
-                    "/dev/shm/sable-{id}-{seq}-{}.ring",
-                    std::process::id()
-                ))
-            } else {
-                run_dir.join("frames.ring")
-            };
+            let ring_path = ring_path(id, seq, &run_dir);
             let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
                 agent: a,
                 device_type: device_type.as_deref(),
@@ -2930,4 +2916,24 @@ fn websocket(
 const REAL_APP_FAILED_HINT: &str = "a Swift \"Fatal error\", an uncaught exception or an assertion above is the app's own failure: fix the app (often a missing Info.plist key, resource or configuration), reinstall and relaunch. A signal inside a system framework, or `unimplemented` engine lines, means the runtime lacks something the app uses (`sable docs support-matrix`). The whole log: `sable logs` (MCP: get_logs).";
 
 const VIEWER: &str = include_str!("viewer.html");
+
+/// Where a launch's frame ring lives: shared memory when there is some, in a
+/// directory per device, so an engine's sandbox (Landlock) can allow its
+/// device's rings without allowing every other app's in /dev/shm.
+fn ring_path(id: &str, seq: impl std::fmt::Display, run_dir: &Path) -> PathBuf {
+    if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
+        let dir = PathBuf::from(format!("/dev/shm/sable-{id}-{}", std::process::id()));
+        use std::os::unix::fs::DirBuilderExt;
+        if std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .is_ok()
+        {
+            return dir.join(format!("{seq}.ring"));
+        }
+    }
+    run_dir.join("frames.ring")
+}
+
 const DASHBOARD: &str = include_str!("dashboard.html");

@@ -3,10 +3,11 @@
 //! Guest code runs natively on the host thread. It reaches the "kernel" only
 //! through `svc #0x80` (BSD syscalls with x16 > 0, Mach traps with x16 < 0,
 //! machdep calls with x16 = 0x80000000, and Sable's own host-dyld helper stubs).
-//! A seccomp filter traps every syscall whose instruction pointer lies outside
-//! the host's own executable mappings, so each guest `svc` arrives here as a
-//! SIGSYS with the guest registers in the signal frame; nothing in guest code
-//! has to be rewritten for that.
+//! The process's seccomp filter (confine/seccomp.rs) traps every syscall whose
+//! instruction pointer lies outside the host's own executable mappings, so
+//! each guest `svc` arrives here as a SIGSYS with the guest registers in the
+//! signal frame; nothing in guest code has to be rewritten for that. Host
+//! calls meet the allowlist (confine/policy.rs).
 //!
 //! The guest's TLS register is TPIDRRO_EL0, which Linux user space cannot set,
 //! so guest reads of it are rewritten at map time to TPIDR_EL0 (see `patch`).
@@ -204,10 +205,16 @@ pub fn install_handlers() {
         let act = SigAction {
             handler: sable_darwin_signal as *const () as usize,
             mask: [0; 16],
+            // SIGSYS is not deferred: most of Sable runs inside its handler,
+            // and a host call the sandbox refuses there raises a nested SIGSYS
+            // (on the same alternate stack) that must reach the handler to
+            // become EPERM, rather than kill the process.
             flags: (sys::SA_SIGINFO
                 | sys::SA_ONSTACK
                 | if sig == sys::SIGUSR1 || sig == sys::SIGUSR2 || sig == sys::SIGPROF {
                     sys::SA_RESTART
+                } else if sig == sys::SIGSYS {
+                    sys::SA_NODEFER
                 } else {
                     0
                 }) as i32,
@@ -249,172 +256,4 @@ extern "C" fn sable_darwin_signal_rust(sig: i32, info: *mut u8, uc: *mut u8, gue
 
 pub fn enter(regs: &GuestRegs) -> ! {
     unsafe { sable_darwin_enter(regs) }
-}
-
-/// Executable host ranges (Sable itself, glibc, ld.so, the vDSO): the only
-/// places allowed to make real Linux syscalls.
-fn host_exec_ranges() -> Vec<(u64, u64)> {
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-    let mut out: Vec<(u64, u64)> = Vec::new();
-    for line in maps.lines() {
-        let mut f = line.split_whitespace();
-        let (Some(range), Some(perms)) = (f.next(), f.next()) else {
-            continue;
-        };
-        if !perms.contains('x') {
-            continue;
-        }
-        let (a, b) = range.split_once('-').unwrap();
-        let (a, b) = (
-            u64::from_str_radix(a, 16).unwrap(),
-            u64::from_str_radix(b, 16).unwrap(),
-        );
-        match out.last_mut() {
-            Some(last) if last.1 == a => last.1 = b,
-            _ => out.push((a, b)),
-        }
-    }
-    out
-}
-
-#[repr(C)]
-struct Filter {
-    code: u16,
-    jt: u8,
-    jf: u8,
-    k: u32,
-}
-
-/// Trap every syscall made from outside the host's executable mappings.
-pub fn install_seccomp() -> Result<(), String> {
-    const LD_ABS: u16 = 0x20;
-    const JEQ: u16 = 0x15;
-    const JGE: u16 = 0x35;
-    const RET: u16 = 0x06;
-    const ALLOW: u32 = 0x7fff_0000;
-    const TRAP: u32 = 0x0003_0000;
-    const KILL: u32 = 0x8000_0000;
-    let mut ranges = Vec::new();
-    // split at 4 GiB boundaries so each piece shares its high word
-    for (a, b) in host_exec_ranges() {
-        let mut s = a;
-        while s < b {
-            let hi_end = ((s >> 32) + 1) << 32;
-            let e = b.min(hi_end);
-            ranges.push((s, e));
-            s = e;
-        }
-    }
-    let n = ranges.len();
-    // layout: [ld arch, jeq, ret kill] + 5 per range + [ret trap, ret allow]
-    let mut p = vec![
-        Filter {
-            code: LD_ABS,
-            jt: 0,
-            jf: 0,
-            k: 4,
-        },
-        Filter {
-            code: JEQ,
-            jt: 1,
-            jf: 0,
-            k: 0xC000_00B7,
-        },
-        Filter {
-            code: RET,
-            jt: 0,
-            jf: 0,
-            k: KILL,
-        },
-    ];
-    let allow_index = 3 + 5 * n + 1;
-    for (i, (s, e)) in ranges.iter().enumerate() {
-        let b = 3 + 5 * i;
-        let hi = (s >> 32) as u32;
-        let lo_s = *s as u32;
-        let lo_e = if (e >> 32) as u32 != hi {
-            u64::from(u32::MAX) + 1
-        } else {
-            u64::from(*e as u32)
-        };
-        p.push(Filter {
-            code: LD_ABS,
-            jt: 0,
-            jf: 0,
-            k: 12,
-        });
-        p.push(Filter {
-            code: JEQ,
-            jt: 0,
-            jf: 3,
-            k: hi,
-        });
-        p.push(Filter {
-            code: LD_ABS,
-            jt: 0,
-            jf: 0,
-            k: 8,
-        });
-        p.push(Filter {
-            code: JGE,
-            jt: 0,
-            jf: 1,
-            k: lo_s,
-        });
-        let to_allow = allow_index - (b + 4) - 1;
-        if to_allow > 255 {
-            return Err("too many host executable ranges for the seccomp filter".into());
-        }
-        if lo_e > u64::from(u32::MAX) {
-            // unconditional: JGE #0 is always true
-            p.push(Filter {
-                code: JGE,
-                jt: to_allow as u8,
-                jf: 0,
-                k: 0,
-            });
-        } else {
-            p.push(Filter {
-                code: JGE,
-                jt: 0,
-                jf: to_allow as u8,
-                k: lo_e as u32,
-            });
-        }
-    }
-    p.push(Filter {
-        code: RET,
-        jt: 0,
-        jf: 0,
-        k: TRAP,
-    });
-    p.push(Filter {
-        code: RET,
-        jt: 0,
-        jf: 0,
-        k: ALLOW,
-    });
-    #[repr(C)]
-    struct Prog {
-        len: u16,
-        filter: *const Filter,
-    }
-    let prog = Prog {
-        len: p.len() as u16,
-        filter: p.as_ptr(),
-    };
-    unsafe {
-        if sys::prctl(38, 1u64, 0u64, 0u64, 0u64) != 0 {
-            return Err("PR_SET_NO_NEW_PRIVS failed".into());
-        }
-        // SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC
-        if sys::raw(
-            sys::nr::SECCOMP,
-            [1, 1, &prog as *const Prog as u64, 0, 0, 0],
-        ) != 0
-        {
-            return Err(format!("seccomp failed: errno {}", sys::errno()));
-        }
-    }
-    Ok(())
 }

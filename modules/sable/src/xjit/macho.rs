@@ -47,6 +47,11 @@ pub fn run(image: &Image, budget: u64) -> Result<(u8, Vec<u8>, String), String> 
         identity: true,
         ..Options::from_env()
     })?;
+    // the code cache exists: confine the process before guest code runs
+    // (confine/profile.rs; nothing may become executable from here on)
+    if std::env::var("SABLE_SECCOMP").as_deref() != Ok("off") {
+        crate::confine::profile::install(None)?;
+    }
     let mut st = State {
         pc: image.entry,
         sp: STACK_BASE + STACK_SIZE as u64,
