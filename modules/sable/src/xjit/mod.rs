@@ -16,6 +16,10 @@
 //! (`interp`) are portable.
 
 pub mod interp;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod linux;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod macho;
 pub mod simd;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod translate;
@@ -210,6 +214,19 @@ mod runtime {
         fn syscall(n: i64, ...) -> i64;
     }
 
+    /// Anonymous RW mapping; returns the address or u64::MAX on failure.
+    pub(crate) fn map_anon(addr: u64, len: usize, flags: i32) -> u64 {
+        // SAFETY: anonymous mapping; callers pass MAP_FIXED_NOREPLACE or no
+        // address, so no existing mapping is replaced.
+        unsafe { mmap(addr as *mut c_void, len, 3, flags, -1, 0) as u64 }
+    }
+    pub(crate) fn unmap(addr: u64, len: usize) {
+        // SAFETY: the caller owns this mapping.
+        unsafe {
+            munmap(addr as *mut c_void, len);
+        }
+    }
+
     /// Exit reasons returned in EAX by generated code.
     pub(crate) mod reason {
         pub const NEXT: u32 = 1;
@@ -319,7 +336,7 @@ mod runtime {
         }
         /// Atomically retarget a 4-aligned rel32 field.
         fn patch_rel32(&mut self, field: usize, target: usize) {
-            assert!(field % 4 == 0);
+            assert!(field.is_multiple_of(4));
             let rel = (target as i64 - (field as i64 + 4)) as i32;
             // SAFETY: aligned in-bounds 32-bit store into the RW view; x86 makes
             // the aligned store atomic for concurrent instruction fetch.
@@ -369,7 +386,15 @@ mod runtime {
         pub blocks: u64,
         pub guest_instructions: u64,
         pub code_bytes: u64,
+        /// Returns to the Rust dispatcher by reason: next, link, indirect miss.
+        pub exits: [u64; 3],
     }
+
+    static EXITS: [std::sync::atomic::AtomicU64; 3] = [
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    ];
 
     impl Jit {
         pub fn new(opts: Options) -> Result<Arc<Self>, String> {
@@ -420,6 +445,7 @@ mod runtime {
                 blocks: inner.translated,
                 guest_instructions: inner.guest_insns,
                 code_bytes: inner.cache.used as u64,
+                exits: [0, 1, 2].map(|i| EXITS[i].load(std::sync::atomic::Ordering::Relaxed)),
             }
         }
 
@@ -481,6 +507,9 @@ mod runtime {
                 // SAFETY: `code` is a published block; generated code accesses
                 // `state` and guest memory at mem_base + address only.
                 let why = unsafe { (self.entry_fn)(state, code) };
+                if (reason::NEXT..=reason::INDIRECT).contains(&why) {
+                    EXITS[(why - 1) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 match why {
                     reason::NEXT => {
                         let mut inner = self.inner.lock().unwrap();

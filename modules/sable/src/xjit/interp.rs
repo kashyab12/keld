@@ -1170,7 +1170,7 @@ fn cas128(st: &State, addr: u64, expected: u128, new: u128) -> R<u128> {
             if old == expected {
                 q.write_volatile(new);
             }
-            return Ok(old);
+            Ok(old)
         }
     }
     #[cfg(target_arch = "x86_64")]

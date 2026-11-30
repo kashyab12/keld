@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Differential test of the xjit translator against Unicorn (CPU model 'max')
+for the instruction classes the real iOS frameworks use beyond scripts/oracle.py:
+AdvSIMD (every data-processing group), scalar FP, FP16, structure loads/stores,
+LSE atomics, CAS/CASP, exclusives, acquire/release, ADC/SBC, BFM, CRC32.
+
+Random encodings are drawn inside each group's encoding mask. An encoding
+Unicorn rejects as undefined is dropped; every remaining case must match
+Unicorn on all X/SP/NZCV/V/FPSR, data and stack bytes, PC and instruction count.
+
+  pip install unicorn==2.1.4
+  cargo build --release --example oracle_batch
+  python3 scripts/xjit-oracle.py --engine xjit --output artifacts/xjit-oracle.json
+"""
+import argparse
+import json
+import random
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oracle  # noqa: E402
+from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_INTR, UC_HOOK_CODE, UcError  # noqa: E402
+from unicorn import arm64_const as arm  # noqa: E402
+
+SVC = oracle.SVC
+DATA = oracle.DATA
+H_EDGES = [0, 0x8000, 0x7c00, 0xfc00, 0x7e00, 0x7e01, 0xfe02, 0x7c01, 0x3c00, 0xbc00, 0x0001, 0x03ff, 0x0400, 0x7bff, 0x3800, 0x3555, 0xc000]
+
+
+def fp_vreg(rng):
+    kind = rng.randrange(4)
+    if kind == 0:
+        lanes = [rng.choice(oracle.D_EDGES) if rng.randrange(3) else rng.getrandbits(64) for _ in range(2)]
+        return lanes[0] | lanes[1] << 64
+    if kind == 1:
+        v = 0
+        for i in range(4):
+            v |= (rng.choice(oracle.S_EDGES) if rng.randrange(3) else rng.getrandbits(32)) << (32 * i)
+        return v
+    if kind == 2:
+        v = 0
+        for i in range(8):
+            v |= (rng.choice(H_EDGES) if rng.randrange(3) else rng.getrandbits(16)) << (16 * i)
+        return v
+    v = 0
+    for i in range(16):
+        v |= rng.choice([0, 1, 0x7f, 0x80, 0xff, rng.getrandbits(8)]) << (8 * i)
+    return v
+
+
+def base_case(rng, words, kind):
+    edges = [0, 1, 0xffffffff, 0x80000000, 0x7fffffff, 0xffffffffffffffff, 0x8000000000000000, 0x7fffffffffffffff]
+    regs = [rng.choice(edges) if rng.randrange(2) else rng.getrandbits(64) for _ in range(31)]
+    c = dict(kind=kind, words=words + [SVC], x=regs, sp=oracle.STACK + 2048, nzcv=rng.randrange(16) << 28,
+             data=rng.randbytes(512), stack=rng.randbytes(4096), v=[fp_vreg(rng) for _ in range(32)], fpcr=0,
+             fpsr=rng.choice([0, 0x9f, 0x08000000]))
+    c['x'][20] = DATA + 128
+    c['x'][21] = rng.choice([0, 16, 32, 48])
+    return c
+
+
+def rand_in(rng, value, mask):
+    return (value & mask) | (rng.getrandbits(32) & ~mask & 0xffffffff)
+
+
+# (kind, fixed value, fixed mask, fixups) -- fixups force register fields.
+def fix_mem(w):
+    return (w & ~(31 << 5)) | (20 << 5)
+
+
+GROUPS = [
+    ('simd_copy', 0x0e000400, 0x9fe08400, None),
+    ('simd_permute', 0x0e000800, 0xbf208c00, None),
+    ('simd_ext', 0x2e000000, 0xbfe08400, None),
+    ('simd_tbl', 0x0e000000, 0xbfe08c00, None),
+    ('simd_modified_imm', 0x0f000400, 0x9ff80400, None),
+    ('simd_shift_imm', 0x0f000400, 0x9f800400, None),
+    ('simd_by_element', 0x0f000000, 0x9f000400, None),
+    ('simd_three_same', 0x0e200400, 0x9f200400, None),
+    ('simd_three_same_fp16', 0x0e400400, 0x9f60c400, None),
+    ('simd_three_diff', 0x0e200000, 0x9f200c00, None),
+    ('simd_two_misc', 0x0e200800, 0x9f3e0c00, None),
+    ('simd_across', 0x0e300800, 0x9f3e0c00, None),
+    ('simd_scalar_three_same', 0x5e200400, 0xdf200400, None),
+    ('simd_scalar_two_misc', 0x5e200800, 0xdf3e0c00, None),
+    ('simd_scalar_pairwise', 0x5e300800, 0xdf3e0c00, None),
+    ('simd_scalar_shift_imm', 0x5f000400, 0xdf800400, None),
+    ('simd_scalar_by_element', 0x5f000000, 0xdf000400, None),
+    ('simd_scalar_dup', 0x5e000400, 0xdfe08400, None),
+    ('simd_aes', 0x4e284800, 0xffffcc00, None),
+    ('fp_1src', 0x1e204000, 0x5f207c00, None),
+    ('fp_2src', 0x1e200800, 0x5f200c00, None),
+    ('fp_3src', 0x1f000000, 0x5f000000, None),
+    ('fp_compare', 0x1e202000, 0x5f203c00, None),
+    ('fp_ccmp', 0x1e200400, 0x5f200c00, None),
+    ('fp_csel', 0x1e200c00, 0x5f200c00, None),
+    ('fp_fmov_imm', 0x1e201000, 0x5f201fe0, None),
+    ('fp_int_conv', 0x1e200000, 0x5f20fc00, None),
+    ('fp_fixed_conv', 0x1e000000, 0x5f200000, None),
+    ('simd_ldst_multiple', 0x0c000000, 0xbfbf0000, fix_mem),
+    ('simd_ldst_multiple_post', 0x0c9f0000, 0xbfbf0000, fix_mem),
+    ('simd_ldst_single', 0x0d000000, 0xbf9f0000, fix_mem),
+    ('simd_ldst_single_post', 0x0d9f0000, 0xbf9f0000, fix_mem),
+    ('lse_atomic', 0x38200000, 0x3f200c00, fix_mem),
+    ('ldapr_stlur', 0x19000000, 0x3f200c00, fix_mem),
+    ('adc_sbc', 0x1a000000, 0x1fe0fc00, None),
+    ('ccmp_ccmn', 0x1a400000, 0x1fe00410, None),
+    ('csel', 0x1a800000, 0x1fe00800, None),
+    ('bitfield', 0x13000000, 0x1f800000, None),
+    ('dp1', 0x5ac00000, 0x7fff0000, None),
+    ('dp2', 0x1ac00000, 0x7fe00000, None),
+    ('dp3', 0x1b000000, 0x7f000000, None),
+    ('extract', 0x13800000, 0x7fa00000, None),
+]
+
+
+def special_cases(rng, out):
+    def add(words, kind, **over):
+        c = base_case(rng, words, kind)
+        c.update(over)
+        out.append(c)
+    # CAS / CASP / LDAR / STLR (aligned base)
+    for _ in range(300):
+        size = rng.randrange(4)
+        w = 0x08a07c00 | size << 30 | rng.randrange(2) << 22 | rng.randrange(32) << 16 | rng.randrange(2) << 15 | 20 << 5 | rng.randrange(32)
+        add([w], 'lse_cas')
+        if rng.randrange(2):  # make the compare succeed sometimes
+            c = out[-1]
+            rs = (w >> 16) & 31
+            if rs != 31:
+                c['x'][rs] = int.from_bytes(c['data'][128:136], 'little')
+    for _ in range(200):
+        sz = rng.randrange(2)
+        rs = rng.randrange(15) * 2
+        rt = rng.randrange(15) * 2
+        w = 0x08207c00 | sz << 30 | rng.randrange(2) << 22 | rs << 16 | rng.randrange(2) << 15 | 20 << 5 | rt
+        add([w], 'lse_casp')
+        if rng.randrange(2):
+            c = out[-1]
+            lo = int.from_bytes(c['data'][128:136], 'little')
+            if sz == 0:
+                c['x'][rs] = lo & 0xffffffff
+                c['x'][rs + 1] = lo >> 32
+            else:
+                c['x'][rs] = lo
+                c['x'][rs + 1] = int.from_bytes(c['data'][136:144], 'little')
+    for _ in range(200):
+        size = rng.randrange(4)
+        load = rng.randrange(2)
+        o0 = rng.randrange(2)
+        w = 0x08800000 | size << 30 | 1 << 23 | load << 22 | 31 << 16 | o0 << 15 | 31 << 10 | 20 << 5 | rng.randrange(31)
+        add([w], 'ldar_stlr')
+    # Exclusive pairs: LDXR then STXR to the same address (succeeds), and a
+    # STXR without a reservation (fails).
+    for _ in range(200):
+        size = rng.randrange(4)
+        t = rng.randrange(20)
+        s = rng.choice([22, 23, 24])
+        t2 = rng.choice([25, 26, 27])
+        acq = rng.randrange(2)
+        ld = 0x085f7c00 | size << 30 | acq << 15 | 20 << 5 | t
+        st = 0x08007c00 | size << 30 | s << 16 | acq << 15 | 20 << 5 | t2
+        add([ld, st], 'exclusive_pair_success')
+        add([st], 'exclusive_no_reservation')
+        add([ld, 0xd503305f, st], 'exclusive_clrex_fails')
+    for _ in range(100):
+        sz = rng.randrange(2)
+        ld = 0x887f0000 | sz << 30 | 25 << 10 | 20 << 5 | 3
+        st = 0x88200000 | sz << 30 | 22 << 16 | 26 << 10 | 20 << 5 | 27
+        add([ld, st], 'exclusive_pair_ldxp_stxp')
+    # CRC32 / CRC32C
+    for _ in range(200):
+        sf = rng.randrange(2)
+        sz = 3 if sf else rng.randrange(3)
+        w = 0x1ac04000 | sf << 31 | rng.randrange(32) << 16 | rng.randrange(2) << 12 | sz << 10 | rng.randrange(32) << 5 | rng.randrange(32)
+        add([w], 'crc32')
+    # TPIDR_EL0 round trip, NZCV mrs/msr
+    for _ in range(50):
+        t = rng.randrange(31)
+        add([0xd51bd040 | t, 0xd53bd040 | ((t + 1) % 31)], 'tpidr_roundtrip')
+        add([0xd53b4200 | t], 'mrs_nzcv')
+        add([0xd51b4200 | t], 'msr_nzcv')
+        out[-1]['x'][t] &= 0xf0000000
+    # Flag fusion sequences: setter followed by consumer, and setter, store, consumer.
+    for _ in range(400):
+        a, b = rng.randrange(31), rng.randrange(31)
+        setter = rng.choice([0xeb000000 | b << 16 | a << 5 | 31, 0x6b000000 | b << 16 | a << 5 | 31,
+                             0xea000000 | b << 16 | a << 5 | 31, 0xf1000000 | rng.randrange(4096) << 10 | a << 5 | 31,
+                             0xab000000 | b << 16 | a << 5 | 3, 0x2b000000 | b << 16 | a << 5 | 3])
+        cond = rng.randrange(14)
+        consumer = rng.choice([0x9a800000 | b << 16 | cond << 12 | a << 5 | 4, 0x1a9f07e0 | (cond ^ 1) << 12 | 5,
+                               0xba400000 | b << 16 | cond << 12 | a << 5 | rng.randrange(16), 0x9a1f0000 | b << 16 | a << 5 | 6,
+                               0xda1f0000 | b << 16 | a << 5 | 6])
+        mid = rng.choice([[], [0xf9000a83], [0xd2800000 | rng.randrange(65536) << 5 | 7], [0xaa0103e8]])
+        add([setter] + mid + [consumer, 0x54000040 | rng.randrange(14), 0x91000400 | 9 << 5 | 9], 'flag_fusion_sequences')
+
+
+def corpus(seed, per_group):
+    rng = random.Random(seed)
+    out = []
+    for kind, value, mask, fix in GROUPS:
+        for _ in range(per_group):
+            w = rand_in(rng, value, mask)
+            if fix:
+                w = fix(w)
+            if kind == 'lse_atomic' and w >> 30 != 3 and (w >> 15) & 1 == 0 and (w >> 12) & 7 in (4, 5):
+                # Unicorn 2.1.4 (QEMU 5.0) compares narrow LDSMAX/LDSMIN unsigned;
+                # make it a 64-bit op so the reference is right.
+                w |= 3 << 30
+            out.append(base_case(rng, [w], kind))
+    special_cases(rng, out)
+    return out
+
+
+def run_unicorn(c):
+    mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    mu.ctl_set_cpu_model(arm.UC_CPU_ARM64_MAX)
+    mu.mem_map(oracle.BASE, 0x10000)
+    mu.mem_map(DATA, 0x1000)
+    mu.mem_map(oracle.STACK, 1024 * 1024)
+    mu.mem_write(oracle.BASE, struct.pack('<' + 'I' * len(c['words']), *c['words']))
+    mu.mem_write(DATA, c['data'])
+    mu.mem_write(oracle.STACK, c['stack'])
+    for i, value in enumerate(c['x']):
+        mu.reg_write(getattr(arm, 'UC_ARM64_REG_X' + str(i)), value)
+    mu.reg_write(arm.UC_ARM64_REG_SP, c['sp'])
+    mu.reg_write(arm.UC_ARM64_REG_NZCV, c['nzcv'])
+    for i, value in enumerate(c['v']):
+        mu.reg_write(arm.UC_ARM64_REG_Q0 + i, value)
+    mu.reg_write(arm.UC_ARM64_REG_FPCR, c['fpcr'])
+    mu.reg_write(arm.UC_ARM64_REG_FPSR, c['fpsr'])
+    count = 0
+    stopped = False
+
+    def hook(uc, address, size, _):
+        nonlocal count
+        count += 1
+
+    def trap(uc, number, _):
+        nonlocal stopped
+        if number != 2:
+            raise RuntimeError('trap %d' % number)
+        stopped = True
+        uc.emu_stop()
+    mu.hook_add(UC_HOOK_CODE, hook)
+    mu.hook_add(UC_HOOK_INTR, trap)
+    try:
+        mu.emu_start(oracle.BASE, oracle.BASE + len(c['words']) * 4, count=1000)
+    except (UcError, RuntimeError):
+        return None
+    if not stopped:
+        return None
+    return dict(x=[mu.reg_read(getattr(arm, 'UC_ARM64_REG_X' + str(i))) for i in range(31)], sp=mu.reg_read(arm.UC_ARM64_REG_SP),
+                nzcv=mu.reg_read(arm.UC_ARM64_REG_NZCV),
+                v=b''.join(mu.reg_read(arm.UC_ARM64_REG_Q0 + i).to_bytes(16, 'little') for i in range(32)).hex(),
+                fpcr=mu.reg_read(arm.UC_ARM64_REG_FPCR), fpsr=mu.reg_read(arm.UC_ARM64_REG_FPSR), pc=mu.reg_read(arm.UC_ARM64_REG_PC),
+                instructions=count, data=bytes(mu.mem_read(DATA, 512)).hex(), stack=bytes(mu.mem_read(oracle.STACK, 4096)).hex())
+
+
+# Encodings xjit deliberately leaves unimplemented (see docs/xjit.md): FCMLA and
+# FCADD (FEAT_FCMA), FMLAL/FMLSL (FEAT_FHM); none were seen in the framework
+# profile's hot paths. They must fail as Undefined (never silently wrong).
+UNIMPLEMENTED = [
+    (0x2e00c400, 0xbf20e400), (0x2e00e400, 0xbf20ec00), (0x2f001000, 0xbf009400),
+    (0x0e20ec00, 0xbf60fc00), (0x0ea0ec00, 0xbfe0fc00), (0x2e20cc00, 0xbf60fc00),
+    (0x0f800000, 0xbfc0b400), (0x2f808000, 0xbfc0b400),
+]
+# Unallocated in the Arm ARM but accepted by Unicorn: modified immediate o2=1, op=1.
+UNALLOCATED = [(0x2f000c00, 0xbff80c00)]
+
+
+def worker():
+    """Evaluate cases from stdin (JSON lines) in Unicorn; one result per line."""
+    for line in sys.stdin:
+        c = json.loads(line)
+        c['data'] = bytes.fromhex(c['data'])
+        c['stack'] = bytes.fromhex(c['stack'])
+        print(json.dumps(run_unicorn(c)), flush=True)
+
+
+def evaluate(cases):
+    """Run Unicorn in child processes; a case that crashes Unicorn (QEMU
+    assertion) is isolated by bisection and dropped."""
+    def enc(c):
+        d = dict(c)
+        d['data'] = c['data'].hex()
+        d['stack'] = c['stack'].hex()
+        return json.dumps(d)
+
+    def chunk(cs):
+        if not cs:
+            return []
+        r = subprocess.run([sys.executable, __file__, '--worker'], input='\n'.join(enc(c) for c in cs) + '\n',
+                           capture_output=True, text=True)
+        lines = r.stdout.splitlines()
+        if r.returncode == 0 and len(lines) == len(cs):
+            return [json.loads(x) for x in lines]
+        if len(cs) == 1:
+            return ['crash']
+        done = [json.loads(x) for x in lines]
+        return done + chunk(cs[len(done):len(done) + 1]) + chunk(cs[len(done) + 1:])
+    out = []
+    for i in range(0, len(cases), 500):
+        out.extend(chunk(cases[i:i + 500]))
+    return out
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == '--worker':
+        return worker()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--binary', default='target/release/examples/oracle_batch')
+    p.add_argument('--engine', default='xjit')
+    p.add_argument('--per-group', type=int, default=400)
+    p.add_argument('--seed', type=int, default=0x5ab1e)
+    p.add_argument('--output', type=Path, default=Path('artifacts/xjit-oracle.json'))
+    p.add_argument('--only', default='')
+    o = p.parse_args()
+    started = time.monotonic()
+    cases = [c for c in corpus(o.seed, o.per_group) if not o.only or c['kind'].startswith(o.only)]
+    expected = []
+    kept = []
+    dropped = {}
+    def model_fixups(c, e):
+        """Known Unicorn 2.1.4 errors replaced by an independent Python model."""
+        w = c['words'][0]
+        if w & 0xbf3ffc00 == 0x0e20b800 and (w >> 22) & 3 < 3 and e:
+            # ABS (vector): Unicorn returns NOT(x) for some negative lanes.
+            q, size, d, n = (w >> 30) & 1, (w >> 22) & 3, w & 31, (w >> 5) & 31
+            es = 8 << size
+            src = c['v'][n]
+            out = 0
+            for i in range((128 if q else 64) // es):
+                x = (src >> (i * es)) & ((1 << es) - 1)
+                if x >> (es - 1):
+                    x = (1 << es) - x
+                out |= (x & ((1 << es) - 1)) << (i * es)
+            v = bytearray(bytes.fromhex(e['v']))
+            v[16 * d:16 * d + 16] = out.to_bytes(16, 'little')
+            e['v'] = v.hex()
+        return e
+    def classify(c):
+        w = c['words'][0]
+        if any(w & m == v for v, m in UNALLOCATED):
+            return 'unallocated'
+        if any(w & m == v for v, m in UNIMPLEMENTED):
+            return 'unimplemented'
+        return None
+    unimplemented = {}
+    cases = [c for c in cases if classify(c) != 'unallocated']
+    for c, e in zip(cases, [model_fixups(c, e) if isinstance(e, dict) else e for c, e in zip(cases, evaluate(cases))]):
+        if e is None or e == 'crash':
+            key = c['kind'] + (' (unicorn crash)' if e == 'crash' else '')
+            dropped[key] = dropped.get(key, 0) + 1
+            continue
+        kept.append(c)
+        expected.append(e)
+    payload = bytearray(b'SABLE002' + struct.pack('<I', len(kept)))
+    for c in kept:
+        payload.extend(struct.pack('<I33Q', len(c['words']), *c['x'], c['sp'], c['nzcv']) + oracle.vbytes(c) +
+                       struct.pack('<2Q', c['fpcr'], c['fpsr']) + struct.pack('<' + 'I' * len(c['words']), *c['words']) + c['data'] + c['stack'])
+    r = subprocess.run([o.binary, o.engine], input=bytes(payload), capture_output=True, timeout=3600)
+    if r.returncode:
+        done = len(r.stdout.splitlines())
+        bad = kept[done]
+        o.output.parent.mkdir(parents=True, exist_ok=True)
+        o.output.with_suffix('.crash.json').write_text(json.dumps(dict(case=done, kind=bad['kind'], words=[hex(w) for w in bad['words']], x=bad['x']), indent=1))
+        raise RuntimeError(f"engine crashed (rc {r.returncode}) at case {done} {bad['kind']} {[hex(w) for w in bad['words']]}: " + r.stderr.decode()[-1500:])
+    actual = [json.loads(line) for line in r.stdout.splitlines()]
+    assert len(actual) == len(kept)
+    passed, failed, failures = {}, {}, []
+    for c, e, a in zip(kept, expected, actual):
+        a.pop('id')
+        if a == e:
+            passed[c['kind']] = passed.get(c['kind'], 0) + 1
+            continue
+        if classify(c) == 'unimplemented' and 'error' in a and 'Undefined' in a['error']:
+            unimplemented[c['kind']] = unimplemented.get(c['kind'], 0) + 1
+            continue
+        failed[c['kind']] = failed.get(c['kind'], 0) + 1
+        diff = [k for k in e if a.get(k) != e[k]] if 'error' not in a else ['error: ' + a['error']]
+        detail = {}
+        if 'error' not in a:
+            for k in diff:
+                if k == 'x':
+                    detail['x'] = {i: [hex(c['x'][i]), hex(a['x'][i]), hex(e['x'][i])] for i in range(31) if a['x'][i] != e['x'][i]}
+                elif k in ('v', 'data', 'stack'):
+                    A, B = bytes.fromhex(a[k]), bytes.fromhex(e[k])
+                    init = b''.join(v.to_bytes(16, 'little') for v in c['v']) if k == 'v' else c[k]
+                    step = 16 if k == 'v' else 8
+                    detail[k] = {i // step: [init[i:i + step][::-1].hex(), A[i:i + step][::-1].hex(), B[i:i + step][::-1].hex()]
+                                 for i in range(0, len(A), step) if A[i:i + step] != B[i:i + step]}
+                else:
+                    detail[k] = [hex(a[k]), hex(e[k])]
+        failures.append(dict(kind=c['kind'], words=[hex(w) for w in c['words'][:-1]], fields=diff, detail=detail))
+    summary = dict(oracle='Unicorn (cpu max)', engine=o.engine, seed=o.seed, cases=len(kept), passed=sum(passed.values()),
+                   failed=sum(failed.values()), dropped_undefined_in_unicorn=dropped, passed_by_kind=passed,
+                   failed_by_kind=failed, unimplemented_undefined=unimplemented, elapsed_seconds=round(time.monotonic() - started, 1))
+    o.output.parent.mkdir(parents=True, exist_ok=True)
+    o.output.write_text(json.dumps(summary, indent=2) + '\n')
+    o.output.with_suffix('.failures.json').write_text(json.dumps(failures, indent=1) + '\n')
+    print(json.dumps({k: summary[k] for k in ('engine', 'cases', 'passed', 'failed', 'failed_by_kind', 'unimplemented_undefined')}))
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == '__main__':
+    main()

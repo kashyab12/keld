@@ -441,18 +441,6 @@ impl Tr<'_> {
         self.exit_if_nonzero_eax();
         self.flags_live = false;
     }
-    /// Call `f(state, a1, a2)` (a Rust helper that only touches State/memory).
-    fn call3(&mut self, f: u64, a1: u64, a2: u64) {
-        store_mapped(&mut self.a);
-        self.a.mov_rr(true, x86::RDI, RBP);
-        self.a.mov_ri(x86::RSI, a1);
-        self.a.mov_ri(RDX, a2);
-        self.a.mov_ri(RAX, f);
-        self.a.call_r(RAX);
-        load_mapped(&mut self.a);
-        self.flags_live = false;
-    }
-
     /// Guest memory operand for host register `addr` (+disp).
     fn gmem(&self, addr: u8, disp: i32) -> Mem {
         if self.identity {
@@ -936,13 +924,10 @@ impl Tr<'_> {
                 _ => {}
             }
             self.get(RDX, rn, false, sf);
-            match x86_cond(cond) {
-                Some(c) => {
-                    self.need_flags(live && !clobbered);
-                    self.a.cmov(c ^ 1, sf, RDX, RCX);
-                    self.flags_live = true;
-                }
-                None => {}
+            if let Some(c) = x86_cond(cond) {
+                self.need_flags(live && !clobbered);
+                self.a.cmov(c ^ 1, sf, RDX, RCX);
+                self.flags_live = true;
             }
             self.put(RDX, rd, false, sf);
             return;
@@ -1388,7 +1373,12 @@ impl Tr<'_> {
             let base = self.base_reg(rn, R11);
             let m = self.gmem(base, off);
             match opc {
-                0 => self.store_int(m, rt, size, true),
+                0 => {
+                    // STLUR may be unaligned (LSE2): a plain store plus a full
+                    // fence, never a split-locked XCHG.
+                    self.store_int(m, rt, size, false);
+                    self.a.mfence();
+                }
                 1 => self.load_int(m, rt, size, false, true),
                 2 if size < 3 => self.load_int(m, rt, size, true, true),
                 3 if size < 2 => self.load_int(m, rt, size, true, false),
@@ -1547,6 +1537,25 @@ impl Tr<'_> {
         let rt = (w & 31) as u8;
         let rn = ((w >> 5) & 31) as u8;
         let unsigned_imm = w & (1 << 24) != 0;
+        if !v && !unsigned_imm && w & (1 << 21) != 0 && (w >> 10) & 3 != 2 {
+            // Atomic memory operations (LSE) and LDRAA/LDRAB share this space;
+            // their opc bits are acquire/release or PAC flags, not a size.
+            if (w >> 10) & 3 == 0 {
+                self.atomic(w);
+            } else if size == 3 && w & (1 << 10) != 0 {
+                let imm = sext(u64::from(((w >> 22) & 1) << 9 | ((w >> 12) & 511)), 10) << 3;
+                let base = self.base_reg(rn, R11);
+                self.a.lea(true, R11, Mem::base(base, imm as i32));
+                let m = self.gmem(R11, 0);
+                if w & (1 << 11) != 0 {
+                    self.put(R11, rn, true, true);
+                }
+                self.load_int(m, rt, 3, false, true);
+            } else {
+                self.helper();
+            }
+            return;
+        }
         // (bytes, load, signed, wide) for integer; for V, bytes and load.
         let (bytes, load, signed, wide) = if v {
             let q = opc >= 2;
