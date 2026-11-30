@@ -5,6 +5,9 @@ MJPEG, WebSocket and MCP on one port, which defaults to `127.0.0.1:7480`. Set it
 with `SABLE_ADDR` or `sabled --listen`. The `sable` CLI is a client of this API.
 Code: `modules/sabled`.
 
+Commands, MCP tools and routes from other crates (such as `sable build`) plug
+in through `sabled::ext`. See [cli.md](cli.md).
+
 ## Conventions
 
 - **Points.** Coordinates and screenshots use iOS points with the origin at the
@@ -17,6 +20,9 @@ Code: `modules/sabled`.
   `conflict` / `no_app` / `no_frame` / `runtime_not_ready` (409),
   `license_not_accepted` (412), `app_failed` (422, with the engine's last log
   lines), `not_supported` (501), `internal` (500).
+- **Apple licence.** `--accept-apple-license` (`accept_apple_license: true`) is
+  needed once. It is recorded in `$SABLE_HOME/apple/LICENSE-ACCEPTED` and
+  covers every later import, of a runtime or an SDK.
 - **`not_supported`** means the operation is defined but this device's runtime
   cannot do it yet. Retrying will not help. See [support-matrix.md](support-matrix.md).
 - **Auth.** On loopback no token is needed. On any other address every route

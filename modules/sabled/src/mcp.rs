@@ -88,7 +88,15 @@ fn handle_one(d: &Arc<Daemon>, msg: &Json) -> Option<Json> {
                 )
         }
         "ping" => Json::obj(),
-        "tools/list" => Json::obj().set("tools", tools()),
+        "tools/list" => {
+            let mut all = tools();
+            if let Json::Arr(list) = &mut all {
+                for e in crate::ext::all() {
+                    list.extend(e.mcp_tools());
+                }
+            }
+            Json::obj().set("tools", all)
+        }
         "resources/list" => Json::obj().set("resources", Json::Arr(vec![])),
         "prompts/list" => Json::obj().set("prompts", Json::Arr(vec![])),
         "tools/call" => {
@@ -122,11 +130,13 @@ fn handle_one(d: &Arc<Daemon>, msg: &Json) -> Option<Json> {
     )
 }
 
-fn text_item(text: &str) -> Json {
+/// A text content item.
+pub fn text_item(text: &str) -> Json {
     Json::obj().set("type", "text").set("text", text)
 }
 
-fn shot(d: &Daemon, id: &str, args: &Json) -> Result<Vec<Json>, ApiError> {
+/// Frame metadata plus the screen as an image content item (`format`: png | jpeg).
+pub fn shot(d: &Daemon, id: &str, args: &Json) -> Result<Vec<Json>, ApiError> {
     let frame = d.screenshot(id)?;
     let format = args.str("format").unwrap_or("png");
     let (bytes, mime) = daemon::encode(&frame, format, 80)?;
@@ -139,7 +149,8 @@ fn shot(d: &Daemon, id: &str, args: &Json) -> Result<Vec<Json>, ApiError> {
     ])
 }
 
-fn with_shot(d: &Daemon, id: &str, args: &Json, out: Json) -> Result<Vec<Json>, ApiError> {
+/// `out` as text, then a fresh screenshot unless `screenshot: false`.
+pub fn with_shot(d: &Daemon, id: &str, args: &Json, out: Json) -> Result<Vec<Json>, ApiError> {
     let mut content = vec![text_item(&out.to_string())];
     if args.bool("screenshot").unwrap_or(true) {
         content.extend(shot(d, id, args)?.into_iter().skip(1));
@@ -238,6 +249,9 @@ fn call(d: &Arc<Daemon>, name: &str, args: &Json) -> Result<Vec<Json>, ApiError>
             let tail = args.num("tail").unwrap_or(100.0).max(1.0) as usize;
             Ok(vec![text_item(&d.logs(&id, tail)?)])
         }
-        _ => Err(ApiError::not_found(format!("no tool {name}"))),
+        _ => crate::ext::all()
+            .iter()
+            .find_map(|e| e.mcp_call(d, name, args))
+            .unwrap_or_else(|| Err(ApiError::not_found(format!("no tool {name}")))),
     }
 }

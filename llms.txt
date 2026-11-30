@@ -10,6 +10,7 @@ Today the built-in `sable-profile` runtime runs apps written against Sable's own
 - [AGENTS.md](AGENTS.md): the agent loop, conventions and error meanings
 - [API](docs/api.md): HTTP routes, MCP tools, errors, how the daemon drives the engine
 - [Support matrix](docs/support-matrix.md): what works per runtime and host
+- [CLI and crate layout](docs/cli.md): one `sable` binary, extension crates, the shared Apple asset store
 
 ## Deploy
 

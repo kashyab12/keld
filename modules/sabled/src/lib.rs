@@ -4,10 +4,12 @@
 //! It drives the engine only through its process interface (`sable run` with
 //! the frame ring and input FIFO, `sable sim`), one engine process per app.
 //! No external crates, like the engine.
+pub mod apple;
 pub mod cli;
 pub mod codec;
 pub mod daemon;
 pub mod error;
+pub mod ext;
 pub mod http;
 pub mod instance;
 pub mod json;

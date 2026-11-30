@@ -1,0 +1,158 @@
+//! The one local store for Apple assets the user imports from their own Xcode
+//! install, shared by every importer (`sable runtime import`, `sable sdk import`):
+//!
+//!   $SABLE_HOME/apple/
+//!     LICENSE-ACCEPTED        written once the user accepts the notice below
+//!     runtimes/<id>/          iOS Simulator runtimes: runtime.json, root/, hostlib/, cache/
+//!     sdks/<id>/              iPhoneSimulator SDKs and toolchain pieces: sdk.json, ...
+//!     tmp/                    scratch for .xip expansion, removed after each import
+//!
+//! Sable never ships, bakes into an image, or uploads anything under this
+//! directory. Each asset kind keeps a `<kind>.json` record with at least `id`,
+//! `kind`, `version`, `build`, `source`, `mode` ("copy" | "reference") and
+//! `imported_at`, so `sable runtime ls`, `sable sdk ls` and `/v1/info` can list
+//! them the same way.
+use crate::error::ApiError;
+use crate::json::Json;
+use crate::store::{self, Paths};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const LICENSE_NOTICE: &str = "\
+Apple's iOS Simulator runtime, iPhoneSimulator SDK, toolchain and the macOS host
+libraries are Apple software licensed to you under the Xcode and Apple SDKs
+Agreement. Sable does not include or redistribute any of it. Importing copies
+files you already have into a local store on this machine ($SABLE_HOME/apple) so
+that Sable can use them. You are responsible for using them only as your licence
+with Apple permits. Never bake imported Apple files into an image you distribute.
+Pass --accept-apple-license once (or set SABLE_ACCEPT_APPLE_LICENSE=1) to confirm
+you have read this; the acceptance is recorded in $SABLE_HOME/apple.";
+
+pub fn root(paths: &Paths) -> PathBuf {
+    paths.home.join("apple")
+}
+pub fn runtimes_dir(paths: &Paths) -> PathBuf {
+    root(paths).join("runtimes")
+}
+pub fn sdks_dir(paths: &Paths) -> PathBuf {
+    root(paths).join("sdks")
+}
+fn marker(paths: &Paths) -> PathBuf {
+    root(paths).join("LICENSE-ACCEPTED")
+}
+
+pub fn license_accepted(paths: &Paths) -> bool {
+    std::env::var("SABLE_ACCEPT_APPLE_LICENSE").as_deref() == Ok("1") || marker(paths).is_file()
+}
+
+/// Gate for every import. `accept` is the caller's --accept-apple-license; it
+/// records the acceptance so later imports (of any kind) need not repeat it.
+pub fn require_license(paths: &Paths, accept: bool) -> Result<(), ApiError> {
+    if accept && !marker(paths).is_file() {
+        std::fs::create_dir_all(root(paths)).map_err(ApiError::internal)?;
+        let text = format!("accepted_at={}\n\n{LICENSE_NOTICE}\n", store::now_unix());
+        std::fs::write(marker(paths), text).map_err(ApiError::internal)?;
+    }
+    if license_accepted(paths) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            412,
+            "license_not_accepted",
+            LICENSE_NOTICE.replace('\n', " "),
+        ))
+    }
+}
+
+/// A scratch directory under apple/tmp, removed when dropped.
+pub struct Scratch(pub PathBuf);
+impl Scratch {
+    pub fn new(paths: &Paths) -> Result<Scratch, ApiError> {
+        let dir = root(paths).join("tmp").join(store::random_hex(4));
+        std::fs::create_dir_all(&dir).map_err(ApiError::internal)?;
+        Ok(Scratch(dir))
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn which(tool: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
+        .unwrap_or(false)
+}
+
+/// Expand an Xcode .xip into `work`; returns the Xcode .app inside.
+/// macOS uses `xip`; Linux needs `xar`, `pbzx` and `cpio` on PATH.
+pub fn expand_xip(xip: &Path, work: &Path) -> Result<PathBuf, ApiError> {
+    std::fs::create_dir_all(work).map_err(ApiError::internal)?;
+    let status = if cfg!(target_os = "macos") {
+        Command::new("xip")
+            .arg("--expand")
+            .arg(xip)
+            .current_dir(work)
+            .status()
+    } else if which("xar") && which("pbzx") && which("cpio") {
+        Command::new("sh")
+            .arg("-c")
+            .arg("xar -xf \"$1\" -C \"$2\" && cd \"$2\" && pbzx -n Content | cpio -i --quiet && rm -f Content Metadata")
+            .arg("sh")
+            .arg(xip)
+            .arg(work)
+            .status()
+    } else {
+        return Err(ApiError::not_supported(
+            "expanding a .xip on Linux needs the xar, pbzx and cpio tools on PATH; or expand it on a Mac and import the Xcode.app",
+        ));
+    };
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => {
+            return Err(ApiError::invalid(format!(
+                "expanding {} failed: {s}",
+                xip.display()
+            )));
+        }
+        Err(e) => {
+            return Err(ApiError::internal(format!(
+                "running the .xip expander: {e}"
+            )));
+        }
+    }
+    std::fs::read_dir(work)
+        .map_err(ApiError::internal)?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+        .ok_or_else(|| ApiError::invalid("the .xip did not contain an Xcode .app"))
+}
+
+/// The Xcode.app a user pointed at: an Xcode .app directory, or a .xip
+/// (expanded into `work`). None when `path` is neither.
+pub fn xcode_app(path: &Path, work: &Path) -> Result<Option<PathBuf>, ApiError> {
+    if path.extension().is_some_and(|e| e == "xip") {
+        return expand_xip(path, work).map(Some);
+    }
+    if path.join("Contents/Developer").is_dir() {
+        return Ok(Some(path.to_path_buf()));
+    }
+    Ok(None)
+}
+
+/// Every `<kind>.json` record under `dir` (one subdirectory per asset).
+pub fn records(dir: &Path, kind_file: &str) -> Vec<Json> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for d in dirs {
+            if let Ok(r) = store::read_json(&d.join(kind_file)) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}

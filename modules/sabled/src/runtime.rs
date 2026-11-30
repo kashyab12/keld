@@ -11,17 +11,8 @@ use crate::error::ApiError;
 use crate::json::Json;
 use crate::store::{self, PROFILE_RUNTIME, Paths};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-pub const LICENSE_NOTICE: &str = "\
-Apple's iOS Simulator runtime, its dyld shared cache and the macOS host libraries
-are Apple software licensed to you under the Xcode and Apple SDKs Agreement.
-Sable does not include or redistribute any of it. `sable runtime import` copies
-files you already have into a local store on this machine ($SABLE_HOME/runtimes)
-so that Sable can load them. You are responsible for using them only as your
-licence with Apple permits. Never bake an imported runtime into an image you
-distribute. Pass --accept-apple-license (or SABLE_ACCEPT_APPLE_LICENSE=1) to
-confirm you have read this.";
+pub use crate::apple::LICENSE_NOTICE;
 
 pub const HOST_LIBS: [&str; 3] = [
     "libsystem_kernel.dylib",
@@ -110,62 +101,9 @@ fn find_simruntime(dir: &Path) -> Option<PathBuf> {
     found.pop()
 }
 
-fn which(tool: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
-        .unwrap_or(false)
-}
-
-/// Expand an Xcode .xip into `work`; returns the Xcode.app inside.
-fn expand_xip(xip: &Path, work: &Path) -> Result<PathBuf, ApiError> {
-    std::fs::create_dir_all(work).map_err(ApiError::internal)?;
-    let status = if cfg!(target_os = "macos") {
-        Command::new("xip")
-            .arg("--expand")
-            .arg(xip)
-            .current_dir(work)
-            .status()
-    } else if which("xar") && which("pbzx") && which("cpio") {
-        Command::new("sh")
-            .arg("-c")
-            .arg("xar -xf \"$1\" -C \"$2\" && cd \"$2\" && pbzx -n Content | cpio -i --quiet && rm -f Content Metadata")
-            .arg("sh")
-            .arg(xip)
-            .arg(work)
-            .status()
-    } else {
-        return Err(ApiError::not_supported(
-            "expanding a .xip on Linux needs the xar, pbzx and cpio tools on PATH; or expand it on a Mac and import the Xcode.app or .simruntime",
-        ));
-    };
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            return Err(ApiError::invalid(format!(
-                "expanding {} failed: {s}",
-                xip.display()
-            )));
-        }
-        Err(e) => {
-            return Err(ApiError::internal(format!(
-                "running the .xip expander: {e}"
-            )));
-        }
-    }
-    std::fs::read_dir(work)
-        .map_err(ApiError::internal)?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|e| e == "app"))
-        .ok_or_else(|| ApiError::invalid("the .xip did not contain an Xcode .app"))
-}
-
 /// Resolve what the user pointed at to a RuntimeRoot directory.
 fn resolve_root(path: &Path, work: &Path) -> Result<(PathBuf, String), ApiError> {
-    let mut path = path.to_path_buf();
-    if path.extension().is_some_and(|e| e == "xip") {
-        path = expand_xip(&path, work)?;
-    }
+    let path = crate::apple::xcode_app(path, work)?.unwrap_or_else(|| path.to_path_buf());
     if path.join("usr/lib/dyld_sim").is_file() {
         return Ok((path, "RuntimeRoot".into()));
     }
@@ -204,18 +142,10 @@ fn resolve_root(path: &Path, work: &Path) -> Result<(PathBuf, String), ApiError>
 }
 
 pub fn import(paths: &Paths, o: &ImportOptions) -> Result<Json, ApiError> {
-    if !o.accept_license && std::env::var("SABLE_ACCEPT_APPLE_LICENSE").as_deref() != Ok("1") {
-        return Err(ApiError::new(
-            412,
-            "license_not_accepted",
-            LICENSE_NOTICE.replace('\n', " "),
-        ));
-    }
+    crate::apple::require_license(paths, o.accept_license)?;
     paths.ensure().map_err(ApiError::internal)?;
-    let work = paths.home.join("tmp").join(store::random_hex(4));
-    let result = import_inner(paths, o, &work);
-    let _ = std::fs::remove_dir_all(&work);
-    result
+    let work = crate::apple::Scratch::new(paths)?;
+    import_inner(paths, o, &work.0)
 }
 
 fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, ApiError> {
