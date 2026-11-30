@@ -181,9 +181,8 @@ pub fn start(root: &str, build: &str, exe: &str) {
             }
         }
     }
-    // A warm page cache (the first recorded mapping ranges resident) means
-    // warm dentries too: skip listing directories and opening files, which
-    // would only cost CPU and memory; the ranges skip themselves (mincore).
+    // A warm page cache (the first recorded mapping ranges resident; with
+    // them, the directories and files) means there is nothing to read.
     let warm = jobs
         .iter()
         .filter(|(_, off, _)| *off != u64::MAX)
@@ -196,14 +195,10 @@ pub fn start(root: &str, build: &str, exe: &str) {
                 .is_some_and(|r| r.iter().all(|b| b & 1 != 0))
         });
     if warm {
-        let opens: std::collections::HashSet<&str> = text
-            .lines()
-            .filter_map(|l| l.strip_prefix("open "))
-            .collect();
-        let before = jobs.len();
-        jobs.retain(|(p, off, _)| *off != u64::MAX && !opens.contains(&**p));
-        let dropped = before - jobs.len();
-        phase0 = phase0.map(|n| n.saturating_sub(dropped));
+        // nothing to read: checking every range would only cost CPU, and
+        // with many launches at once it adds up
+        super::prof::mark("prefetch: page cache warm, nothing to read");
+        return;
     }
     let phase0 = phase0.unwrap_or(jobs.len());
     let jobs = std::sync::Arc::new(jobs);
@@ -345,8 +340,11 @@ pub fn start(root: &str, build: &str, exe: &str) {
 /// recording; once the list exists (the first child wrote it), later children
 /// must not record (snapshots and lookup notes cost time and memory).
 pub fn after_fork() {
+    // nor when the template read the whole cache text (building the rewrite
+    // index): its snapshots, inherited here, are useless; the next template records
+    let scanned = super::mem::SCANNED.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(Some(path)) = LIST.get()
-        && std::path::Path::new(path).exists()
+        && (scanned || std::path::Path::new(path).exists())
     {
         RECORDING.store(false, std::sync::atomic::Ordering::Relaxed);
         PHASES.lock().unwrap().clear();
