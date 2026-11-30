@@ -71,6 +71,69 @@ launched.
 | Linux x86_64 | interp, jit | jit |
 | macOS, others | interp | interp |
 
+## Runtime versions
+
+Every arm64 iOS Simulator runtime Apple serves to Xcode 27.2, run on 2026-11-29
+with `scripts/version-matrix.sh` (the Mac's real Simulator against Sable in
+linux/arm64 Docker, OrbStack, M3 Max; raw rows in
+[evidence/versions](../evidence/versions)). Each row ran:
+
+- milestone 1: `scripts/real-runtime.sh` (the Foundation tools print exactly
+  what the real Simulator prints)
+- UIKitTemplate and SandboxDemo with the agent: the first frame and the frame
+  after one tap on SandboxDemo's "+", each compared per pixel with a real
+  Simulator screenshot of the same device type, below the status bar (and,
+  for SandboxDemo, above its floating tab bar)
+
+| Runtime (build) | Device type | Milestone 1 | UIKitTemplate frame | SandboxDemo frame | SandboxDemo tap | Result |
+|---|---|---|---|---|---|---|
+| iOS 27.2 (24B8117) | iPhone 15 Pro | pass | 100% identical | 99.84% identical, 99.93% within 8 | counter 0 to 1 on both; after-tap frames 99.83% identical | pass |
+| iOS 27.2 (24B91016s, iPhone Duo runtime) | iPhone Duo | pass | 98.86% identical¹ | 95.48% identical¹ | counter 0 to 1 on both | pass |
+| iOS 27.1 (24A94425, iPhone Duo runtime) | iPhone Duo | pass | 98.86% identical¹ | 95.49% identical¹ | counter 0 to 1 on both | pass |
+| iOS 27.0 (24A434) | iPhone 15 Pro | pass | 100% identical | 99.84% identical, 99.93% within 8 | counter 0 to 1 on both | pass |
+| iOS 26.5 (23F73) | iPhone 15 Pro | pass | 100% identical | 96.91% identical, 99.93% within 8² | counter 0 to 1 on both | pass |
+| iOS 26.0–26.4.1, 27.3 betas | | | | | | not run: see below |
+| iOS 18.x, 17.x | | | | | | not run: see below |
+
+¹ The iPhone Duo puts the status bar and SandboxDemo's tab bar in a column
+on the right edge. All the differences are there: SpringBoard's status bar,
+which is not part of an app's frame, and the tab bar's glass, which Sable
+does not render. The app content matches.
+² The iOS 26 Simulator fades the bottom 35 pt above the tab bar to grey
+(250–254); Sable draws it white (glass/backdrop, not rendered).
+
+After merging Sable's own libsystem (main ae4a67d), `scripts/real-runtime.sh`
+passed again for all five runtimes, with its default app frames: the
+reference frames with Apple's host libraries, then `real_runtime` (3 tests)
+and `zygote` (2 tests) with Sable's libsystem and no macOS files
+(`SABLE_REQUIRE_NO_MACOS=1`).
+
+Launch times in these runs were 1.5–13 s to the first frame. The Mac was
+shared, with load averages of 150–1,000, so they say nothing about speed.
+
+Not run:
+
+- iOS 18 and 17: Xcode 27.2 no longer serves them. `xcodebuild
+  -downloadPlatform iOS -buildVersion 18.6` (and 17.5, arm64 or universal)
+  answers "not available", on this Mac and on the lab's EC2 Mac
+  (`mac-m4.metal`, macOS 26.7.3, which has only Xcode 27.2). Apple's iOS 17.5
+  `.dmg` and every older Xcode download need an Apple Developer sign-in, and
+  Apple's MobileAsset catalog for simulator runtimes refuses anonymous
+  requests (403). Running them needs a person signed in to fetch an older Xcode
+  (not tried: whether one still serves them) or the runtime images.
+- iOS 27.3 betas: the index lists 27.3 beta 2 (24C5049d), but Xcode 27.2
+  answers "not available"; it probably needs the matching beta Xcode.
+- iOS 26.0 to 26.4.1 and the 27.x betas were not downloaded. They are left
+  out of the tested set.
+
+`sable sim` refuses any runtime outside this table (by major.minor version:
+26.5, 27.0, 27.1, 27.2) unless `SABLE_ALLOW_UNTESTED_RUNTIME=1` is set.
+Selecting by version (`--runtime 'iOS 27.2'`, MCP `ios: "27.2"`) picks the
+general runtime; the iPhone Duo runtimes are chosen only for the iPhone Duo
+device type. iOS 26 runtimes need the dyld shared cache that CoreSimulator built on the Mac.
+`sable runtime import` finds it on a Mac, or takes `--dyld-cache DIR`. How each
+version difference is handled: [real-runtime.md](real-runtime.md#runtime-versions).
+
 ## Checked
 
 - `cargo test -p sable --test dx`: on macOS arm64 (interp) and on linux/arm64
@@ -79,6 +142,11 @@ launched.
   HTTP API, MCP, WebSocket, MJPEG, the CLI, bundle validation, launch failures,
   runtime import, device types (import, version checks, `--type`) and framed
   screenshots with touches.
+- Fresh agents on real apps, lab Graviton: two rounds of three agents each,
+  given only AGENTS.md, llms.txt and the tool. Each installed Sable, imported
+  the runtime, made an iPhone 17 Pro, drove SandboxDemo and InputLab and fixed
+  a broken app, in 225–401 s, with friction fixed between rounds
+  ([evidence](../evidence/lab/2026-11-30-agent-experience.md)).
 - Device frames and types against iOS 27.2 in linux/arm64 Docker, with all 89
   Xcode device types imported: iPhone 17 Pro (Dynamic Island), iPhone 11
   (notch) and iPhone SE 3rd generation (home button) running SandboxDemo and

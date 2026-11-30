@@ -78,7 +78,9 @@ for the HTTP API.
 `.zip`/`.ipa` holding one. The built-in runtime runs only apps written against
 Sable's UIKit subset, as FirstFrame is. Real UIKit and SwiftUI apps need
 Apple's iOS runtime, imported from your own Xcode, and run on Linux arm64.
-[support-matrix.md](support-matrix.md) lists exactly what works there.
+[support-matrix.md](support-matrix.md) lists exactly what works there, and
+[real-apps.md](real-apps.md) (`sable docs real-apps`) walks through it from
+an empty machine.
 
 ```sh
 # On a Mac: import the installed runtime. Sable builds its agent with Xcode and
@@ -90,8 +92,10 @@ sable runtime import "/path/to/iOS 27.2.simruntime" --reference --accept-apple-l
 # built on a Mac (scripts/build-sim-agent.sh) and a device type. Nothing from
 # macOS itself: the three host libraries a simulator process loads from a
 # Mac's /usr/lib/system are Sable's own (libsystem.md).
-sable runtime import "/sim/iOS 27.2.simruntime" \
-  --agent /sim/libSableAgent.dylib --device-type "/sim/iPhone 18 Pro.simdevicetype" --accept-apple-license
+# The runtime can be the .simruntime or its RuntimeRoot; --device-type takes
+# one NAME.simdevicetype or Xcode's whole DeviceTypes folder.
+sable runtime import "/sim/iOS 27.2.simruntime" --reference \
+  --agent /sim/libSableAgent.dylib --device-type /sim/DeviceTypes --accept-apple-license
 
 sable devicetype ls                                    # iPhones and iPads from your Xcode
 sable device create ios --type 'iPhone 17 Pro' --runtime 'iOS 27.2'   # --scale 1: much cheaper frames

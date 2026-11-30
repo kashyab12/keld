@@ -1,0 +1,18 @@
+iOS 27.2 (24B8117) on iPhone 15 Pro
+milestone1: pass
+test simulator_binaries_match_the_real_simulator ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.44s
+test tools_through_the_zygote_print_what_the_real_simulator_printed ... ok
+test forked_launches_are_their_own_processes ... ok
+test apps_render_the_same_first_frame_through_the_zygote ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.36s
+UIKitTemplate sable: {"first_frame_s": 13.311858177185059, "frames_before_tap": 1, "frames_after_tap": 0, "exit": -9, "running_until_quit": true}
+UIKitTemplate before: 1179x2556 rows 177..2454: identical 100.0000%, within 2 100.0000%, within 8 100.0000%, mean abs diff 0.0000/255, max 0
+UIKitTemplate after: 1179x2556 rows 177..2454: identical 100.0000%, within 2 100.0000%, within 8 100.0000%, mean abs diff 0.0000/255, max 0
+UIKitTemplate tap changed sable frame: no
+UIKitTemplate tap changed real frame (below status bar): identical 100.0000%, within 2 100.0000%, within 8 100.0000%, mean abs diff 0.0000/255, max 0
+SandboxDemo sable: {"first_frame_s": 5.2998316287994385, "frames_before_tap": 1, "frames_after_tap": 8, "exit": -9, "running_until_quit": true}
+SandboxDemo before: 1179x2556 rows 177..2304: identical 99.8350%, within 2 99.9247%, within 8 99.9343%, mean abs diff 0.0238/255, max 255
+SandboxDemo after: 1179x2556 rows 177..2304: identical 99.8338%, within 2 99.9247%, within 8 99.9343%, mean abs diff 0.0238/255, max 255
+SandboxDemo tap changed sable frame: yes
+SandboxDemo tap changed real frame (below status bar): identical 99.3067%, within 2 99.3082%, within 8 99.3113%, mean abs diff 1.6891/255, max 255

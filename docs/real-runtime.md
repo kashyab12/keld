@@ -62,11 +62,20 @@ scripts/density.sh --device UDID APP.app N   # N copies in linux/arm64 Docker: l
 | `--input FIFO` | JSON lines `{"type":"touch","phase":"began"\|"ended","x":X,"y":Y}` in points, or `{"type":"quit"}` |
 | `--zygote DIR` | launch through a fork server: fork this launch from a template of the app kept in `DIR` (built on first use). See "Launch and the fork server" |
 
-The agent reads `SABLE_SCREEN_WIDTH`/`HEIGHT`/`SCALE` (pixels, default
-1206×2622@3), `SABLE_SAFE_TOP`/`BOTTOM`, `SABLE_PERIPHERY_TOP`,
-`SABLE_STATUS_BAR_HEIGHT`, `SABLE_HOME_AFFORDANCE_ALLOWANCE`,
-`SABLE_CORNER_RADIUS`, `SABLE_REFRESH_RATE` (pass them with `SIMCTL_CHILD_`);
-the defaults are the iPhone 18 Pro values read from the real Simulator.
+The display comes from the device type given with `--device-type`:
+- Screen size, scale, corner radius, Dynamic Island, home button and artwork
+  subtype come from its `capabilities.plist`.
+- Safe areas, periphery and the home-affordance allowance come from
+  `+[UISApplicationSupportDisplayEdgeInfo defaultDisplayEdgeInfo]`, UIKit's
+  own computation for that device from its MobileGestalt answers.
+- The status bar height is the top inset (less 8 pt on island devices), and
+  the island is what bars avoid.
+
+`SABLE_SCREEN_WIDTH`/`HEIGHT`/`SCALE`, `SABLE_SAFE_TOP`/`BOTTOM`,
+`SABLE_PERIPHERY_TOP`, `SABLE_STATUS_BAR_HEIGHT`,
+`SABLE_HOME_AFFORDANCE_ALLOWANCE`, `SABLE_CORNER_RADIUS` and
+`SABLE_REFRESH_RATE` override them (pass them with `SIMCTL_CHILD_`). Without
+a device type the defaults are an iPhone 18 Pro.
 Debugging: `SABLE_AGENT_DUMP=1` (scene settings, screen, view hierarchy at
 the first frame), `SABLE_AGENT_STATS=1` (renders and render time every 10 s),
 `SABLE_AGENT_LOG_EVENTS=1` (touches as UIKit dispatches them). On the real
@@ -81,6 +90,7 @@ Environment:
 | variable | meaning |
 |---|---|
 | `SABLE_SIM_HOST_LIBS` | use the `libsystem_{kernel,platform,pthread}.dylib` in this directory instead of Sable's own, e.g. copies of a Mac's `/usr/lib/system` to compare ([libsystem.md](libsystem.md)) |
+| `SABLE_SIM_DYLD_CACHE` | the runtime's dyld shared cache directory, for runtimes that ship none (iOS 26 and earlier): the one CoreSimulator built on the Mac ("Runtime versions") |
 | `SABLE_SIM_CACHE` | writable directory for the TPIDRRO rewrite index (the 2 GB cache text is scanned once, later launches reuse the list) |
 | `SABLE_SIM_HOME` | the simulated device's home (`HOME`, `CFFIXED_USER_HOME`, `TMPDIR`); default `/tmp/sable-sim-home` |
 | `SIMCTL_CHILD_X=v` | passes `X=v` to the guest, as `simctl spawn` does |
@@ -92,6 +102,7 @@ Environment:
 | `SABLE_TIMING=1` | launch milestones on stderr, `[timing] +N ms NAME (cpu N ms)`: entering dyld_sim, before initializers, main, first frame |
 | `SABLE_PROFILE=FILE` | sample every thread's CPU at 1 kHz until the first frame (or exit) and write the samples with guest stacks; `scripts/sim-profile.py ROOT FILE [--callers FN]` summarizes them |
 | `SABLE_ZYGOTE_PIDFILE=F` | with `--zygote`: write the pid of the process running the app (the forked child) to F |
+| `SABLE_SIM_PREFETCH=0` | do not record or prefetch the runtime ranges a launch touches (see "Cold start from disk") |
 | `SABLE_ZYGOTE_FORK_AT=main` | park templates at `main` instead of before the initializers (measurement only: children then share one seeded RNG, see below) |
 | `SABLE_SECCOMP=off` | do not install the trap filter (guest syscalls then reach Linux: debugging only) |
 
@@ -684,7 +695,8 @@ Why a template per app, and why before the initializers:
   copies all of it. The template checks this and refuses to serve
   otherwise.
 - Forking at `main` instead (`SABLE_ZYGOTE_FORK_AT=main`) would also
-  share the initializers' work, about 20–130 ms and 1 MB per instance.
+  share the initializers' work: 21 ms on Graviton (20–130 ms on the loaded
+  developer Mac) and about 1 MB per instance.
   But every child then continued the template's seeded RNG: `arc4random`
   and `NSUUID` returned the same values in every launch. Darwin reseeds a
   forked child only through atfork handlers, which a guest that does not
@@ -717,73 +729,146 @@ their own arguments and exit status, and libdispatch works. UIKitTemplate
 and SandboxDemo render byte-identical first frames with and without the
 fork server.
 
-### Measured
+### Cold start from disk: prefetch
 
-`scripts/launch-bench.py` (launch to the first frame on the ring's FIFO, 9
-runs each) and `scripts/density-bench.py --zygote DIR --prewarm`, in
-linux/arm64 Docker on the shared Mac. Before is 155f9ad with its own agent;
-after is 12757c3 with the agent of that commit (before the compositor
-rendering in f8df780, which was not measured here).
-Plain is `sable sim` without the fork server. Cold builds the template and
-then forks. Warm forks from a parked template. The runtime's files are in
-the page cache in every mode. Two sessions: Mac load average about 30–80,
-and about 660 (the VM's own load was about 12 on 14 CPUs).
+With the page cache cold (`--drop-caches`), a launch faulted the shared
+cache and the runtime's files in one page at a time, each a disk round
+trip: 3.0 s (UIKitTemplate) and 4.05 s (SandboxDemo) on EBS gp3, though a
+launch touches only about 400 MB. Now the first launch of an app records,
+at its first frame, the file ranges present in its own page tables
+(`/proc/self/pagemap` over Sable's file mappings; not `mincore`, which also
+counts what other processes cached) and the files it opened, in
+`SABLE_SIM_CACHE/prefetch-*.txt`. Later launches read the parts of those
+ranges that are not already cached, with `pread` from 8 host threads, as
+soon as `sable sim` starts (darwin/prefetch.rs). Parallel reads run at the
+disk's rate: 416 MB in 0.29 s, against 2.1 s from one thread;
+`POSIX_FADV_WILLNEED` was no faster than one thread. A template waits for
+these threads before it forks. `SABLE_SIM_PREFETCH=0` turns it off.
 
-| launch to first frame, median (min–max) | bar | UIKitTemplate | SandboxDemo |
+### Launch fixes found on the lab
+
+- QuartzCore's 5 s render-server poll (above), and libsystem_trace: with no
+  logd or diagnosticd, it built an XPC pipe and looked up diagnosticd on
+  every log message (about 430 failed lookups per launch). `csops`
+  (`CS_OPS_ENTITLEMENTS_BLOB`) now returns one entitlement,
+  `com.apple.private.disable-log-mach-ports`, which describes Sable as it
+  is. NSLog still writes to stderr.
+- Every protection change walked every region below its end address in
+  Sable's map; it now walks only the regions it overlaps.
+
+### Density fixes found on the lab
+
+Under load on Graviton, 1–3 of 32 copies crashed or hung, and private memory
+grew to about 198 MB per copy. Neither came from the fork server; plain
+launches did the same.
+
+- libdispatch's "Invalid wlh state" trap
+  (`_dispatch_root_queue_drain_deferred_wlh`): Sable applied every workloop
+  change. XNU (`filt_wlupdate`) first rereads the queue state word at
+  `ext[ADDR]` and refuses the change if `(state & ext[MASK]) !=
+  (ext[VALUE] & ext[MASK])` (ESTALE, or silently with
+  `NOTE_WL_IGNORE_ESTALE`). Sable does the same now, except for wakes: a
+  wake is never dropped.
+- Hangs before the scene, with the main thread in `dispatch_async_and_wait`
+  or `dispatch_sync`: a wake that arrived before its wait was dropped, and
+  a workloop's servicer that blocked in a sync wait on one of its own
+  queues kept the workloop from being serviced by anyone else. Wakes are
+  now kept until their wait consumes them, and servicing is tracked per
+  thread and handed on when the servicer waits.
+- Memory: glibc's sliding mmap threshold moved the 12.6 MB per-frame copies
+  into per-thread arenas, where each render thread kept one. `sable sim`
+  now sets a fixed 4 MB threshold. And every mk_timer arm runs on a new host
+  thread (60 a second while a display link ticks), each of which left its
+  2 MiB alternate signal stack mapped; the stack is now unmapped when its
+  thread ends.
+
+### Measured on the lab (Graviton)
+
+`scripts/launch-bench.py` and `scripts/density-bench.py` on a quiet
+c8g.4xlarge (Graviton4, 16 vCPU, 32 GB, EBS gp3), iPhone 18 Pro, agent
+from main (compositor renderer). The raw numbers and method are in
+[evidence/lab/2026-11-30-zygote-graviton.md](../evidence/lab/2026-11-30-zygote-graviton.md).
+Before is main at c7f9b60, from lab's report on the same instance type.
+
+| launch to first frame, median of 7 | UIKitTemplate | SandboxDemo | bar |
 |---|---|---|---|
-| before, plain (load ~30) | | 5.92 s | 5.68 s |
-| after, plain (load ~30) | | 0.84 s | 0.56 s |
-| after, cold through the fork server (load ~30) | < 1 s | 0.73 s | 0.55 s |
-| after, warm (load ~30; SandboxDemo: 20 runs, load 25–50) | < 300 ms | 0.13 s | 0.35 s |
-| after, plain (load ~660) | | 0.75 s (0.49–1.64) | 1.25 s (0.95–2.68) |
-| after, cold (load ~660) | < 1 s | 0.71 s (0.60–1.31) | 1.04 s (0.63–4.45) |
-| after, warm (load ~660) | < 300 ms | 0.23 s (0.20–0.35) | 0.48 s (0.36–0.59) |
+| before: cold (page cache dropped) | 3.145 s | 4.292 s | < 1 s |
+| before: warm (runtime in the page cache) | 0.427 s | 0.73 s | < 300 ms |
+| plain, page cache dropped | 0.747 s | 1.010 s | < 1 s |
+| through the fork server, no template, page cache dropped | 0.754 s | 1.014 s | < 1 s |
+| plain, runtime in the page cache | 0.369 s | 0.592 s | |
+| warm: forked from a parked template | 0.097 s | 0.273 s | < 300 ms |
 
-App CPU time to the first frame at load ~660, plain/cold/warm: UIKitTemplate
-745/307/304 ms, SandboxDemo 1372/451/557 ms. A warm child spends 2–10 ms in
-`fork` and about 10 ms in the proxy. The rest is the app's own
-initializers and launch.
+Runs were steady: every row's spread is within ±2%. `fork` itself takes
+about 1 ms for a SandboxDemo template.
 
-Memory, SandboxDemo, after the idle period (`smaps_rollup`, MB per
-instance; fork-server totals include the template, which is 3–5 MB USS):
+SandboxDemo, N copies launched together, memory after 10 s idle:
 
-| N | before PSS / USS | after (fork server) PSS / USS | before total PSS | after total PSS |
-|---|---|---|---|---|
-| 1 | 352.7 / 352.3 | 319.8 / 305.0 (+ template 18.6 PSS) | 353 | 338 |
-| 8 | 85.2 / 47.0 | 78.6 / 42.2 | 682 | 637 |
-| 32 | 56.5 / 47.8 | 50.1 / 41.3 | 1815 | 1609 |
+| N | launched | launch median, plain / fork server | USS per copy, plain / fork server | PSS per copy, plain / fork server | PSS total, plain / fork server |
+|---|---|---|---|---|---|
+| 1 | 1 / 1 | 0.83 / 0.28 s | 392.3 / 342.4 MB | 392.4 / 364.8 MB | 392 / 392 MB |
+| 2 | 2 / 2 | 0.59 / 0.28 s | 45.2 / 44.7 MB | 218.7 / 207.2 MB | 438 / 434 MB |
+| 8 | 8 / 8 | 0.63 / 0.30 s | 44.4 / 42.1 MB | 88.0 / 84.9 MB | 705 / 690 MB |
+| 32 | 32 / 32 | 1.29 / 0.78 s | 44.4 / 42.1 MB | 55.3 / 52.9 MB | 1772 / 1700 MB |
 
-At N=1 the framework pages count as private because nothing else maps
-them. What the 41 MB private to a forked SandboxDemo holds: the agent's two
-full-screen 3× bitmaps, 12.1 MB each (`sable_pixels` and `sable_last`,
-the previous frame kept to skip unchanged ones), about 10 MB of malloc
-regions written after launch, and 4.3 MB of the shared cache's `__DATA`
-that the app dirties after `main`.
+The fork-server totals include the template (5 MB USS). At N=1 every
+framework page the copy maps counts as private: that is what lab's Mac
+report showed as 376 MB "per instance" when only one of two copies had
+launched. Before the density fixes the same box measured 198 MB USS per copy
+at N=8 and N=32.
 
-Against the bar: warm launch is met for UIKitTemplate at both loads. For
-SandboxDemo it is met only at low load (0.35 s at load 25–50 is not under
-0.3 s). Cold start is under 1 s for both at low load, and for
-UIKitTemplate at high load. Private memory per instance is met (< 100 MB).
+Of the ~42 MB private to a forked SandboxDemo copy, 24 MB is the agent's
+two full-screen 3× buffers (`sable_pixels`, and `sable_last`, the previous
+frame kept to skip unchanged ones; a hash would do and would save 12 MB).
+The rest is the app's own heap after launch and 4.5 MB of the shared
+cache's `__DATA` that it dirties.
 
-Still slow, in order: SwiftUI's launch after `main` (Swift conformance
-scans, AttributeGraph layout); the agent's second full-screen buffer (a hash
-of the last frame would save 12 MB per instance); dyld_sim's O(N²) loader
-lookups on a cold start, which only the template amortises; and on this
-Mac, file-system round trips to the virtio-fs runtime mount.
+Against the bar: warm launch is met (0.097 s and 0.273 s). Cold start from a
+dropped page cache is met for UIKitTemplate (0.75 s) and on the line for
+SandboxDemo (1.01 s). Private memory per instance (< 100 MB) is met.
 
-Seen during this work and not fixed: under heavy load, about 3 in 180
-launches through the fork server (and none of about 160 plain ones)
-stopped in libdispatch's "Invalid wlh state" check
-(`_dispatch_root_queue_drain_deferred_wlh`). A workloop was serviced
-while libdispatch did not consider it enqueued, which points at the
-workloop thread-request handling in `kq.rs`. The fork happens before any
-dispatch state exists, so it is probably a timing-dependent race that
-faster launches expose. A larger sample of 40 + 40 launches reproduced it
-in neither mode.
+Still slow: SwiftUI's launch after `main` (Swift's conformance scan, about a
+quarter of a warm launch's CPU, the same on the real Simulator;
+AttributeGraph layout; QuartzCore's CPU rasterizer), and on a cold start
+dyld_sim's own O(N²) loader lookups, which only a template amortises.
+
+The earlier numbers from the shared developer Mac (load average 30–660)
+are superseded by these.
+
+## Runtime versions
+
+Tested: iOS 26.5, 27.0, 27.1 and 27.2, including the two device-specific
+iPhone Duo runtimes ([support-matrix.md](support-matrix.md#runtime-versions)).
+Behaviour that differs between them is chosen by detection or probes, never
+by build ID:
+
+| Difference | iOS 27 | iOS 26 | How Sable handles it |
+|---|---|---|---|
+| dyld shared cache | in the runtime root, `System/Library/Caches/com.apple.dyld` | none shipped; CoreSimulator builds it on the Mac at first boot, under `/Library/Developer/CoreSimulator/Caches/dyld/<macOS build>/<runtime id>.<build>/` | `loader::shared_cache_dir` uses the runtime's own cache, else `SABLE_SIM_DYLD_CACHE`, else refuses with that path. `sable runtime import` finds the Mac's cache or takes `--dyld-cache DIR`, and launches pass it on |
+| cache image records | mtime and inode are 0 | each dylib's mtime and inode; dyld_sim uses the cached copy only if `stat` matches | `dyldcache.rs` reads the records, and the host-dyld `stat` helper reports the recorded identity for runtime dylibs. A bind-mounted or copied runtime keeps mtimes but not inodes; without this, dyld_sim loads CoreFoundation from disk, and Foundation then recurses until the stack overflows |
+| BKSDisplay `GetMainScreenInfo` MIG routine | 6001013 | 6001012 | the agent reads the number from the app's own client stub (the reply-id check `request + 100`) and hands it to Sable (agent call 4) |
+| `FBSDisplayIdentity` initializer | `...secure:alwaysConnected:root:` | `...secure:root:` | the agent uses whichever the class responds to |
+| `FBSDisplayConfiguration` initializer | has `pixelDensity:` | no `pixelDensity:` | same |
+| `+[CADisplayLink _displayLinkWithDisplay:target:selector:skipsOverrides:]` | present | absent | already optional |
+| async XPC replies | | libdispatch finds the reply bookkeeping in the receive trailer's context (`MACH_RCV_TRAILER_CTX`) | Sable's trailers now carry the receiving port's context (correct for every version) |
+| `host_statistics` (MIG 216) | not called | called once | unimplemented; the app carries on |
+
+No difference showed up in these runs in the dyld_sim `SyscallHelpers`
+table (version 18 serves all of them), BSD and Mach trap numbers, the
+commpage, kqueue and workloops, libxpc's launchd pipe protocol, or the scene
+and QuartzCore APIs the agent uses: no new unimplemented call appeared except
+`host_statistics`. A one-off check of every selector the agent names against
+each runtime's classes (run inside each real Simulator) found only the three
+missing on iOS 26 listed above.
+
+Tools: `scripts/version-matrix.sh --device UDID OUT` runs one row (milestone 1,
+both apps on the real Simulator and under Sable, per-pixel diffs);
+`scripts/sim-app-run.py` runs one app under `sable sim` with a tap and keeps
+the frames; `scripts/sim-symbolize.py` finds a Mac-built cache by itself.
 
 ## Not verified
 
-- Only the iOS 27.2 (24B8117) runtime, only OrbStack's Linux 7.0 arm64 VM on
+- Runtimes iOS 26.5 to 27.2 only ("Runtime versions"); only OrbStack's Linux 7.0 arm64 VM on
   an M3 Max. Nothing ran on Graviton or any non-Apple host. Whether to run
   Apple's runtime on non-Apple servers is a licensing decision, not made here.
 - The real-Simulator side of the input comparison injects the touch inside
@@ -796,7 +881,8 @@ in neither mode.
 - Launch and CPU numbers come from a heavily loaded shared Mac; they were
   not repeated on a quiet machine or on Graviton.
 - Runtime versions: `sable sim` reads `SystemVersion.plist` and refuses
-  runtimes other than iOS 27 unless `SABLE_ALLOW_UNTESTED_RUNTIME=1` is set.
-  Only 27.2 (24B8117) was run.
+  versions outside the tested set (26.5, 27.0, 27.1, 27.2) unless
+  `SABLE_ALLOW_UNTESTED_RUNTIME=1` is set. iOS 17, 18, 26.0–26.4 and the 27.3
+  betas were not run.
 - The interpreter and JIT engines do not run simulator binaries; `sable sim`
   is native only.

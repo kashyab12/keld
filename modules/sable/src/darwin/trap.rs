@@ -126,6 +126,33 @@ impl Frame {
     }
 }
 
+/// The calling thread's alternate signal stack mapping, unmapped when the
+/// thread ends. Sable starts a host thread per mk_timer arm (display links
+/// arm one 60 times a second), so a stack kept per thread is a leak: 2 MiB of
+/// address space and its touched pages each, about 140 MB per instance after
+/// a few minutes. Guest threads that end in bsdthread_terminate exit from the
+/// signal handler on this stack and never run thread-local destructors.
+struct AltStack(usize);
+
+impl Drop for AltStack {
+    fn drop(&mut self) {
+        let off = StackT {
+            sp: std::ptr::null_mut(),
+            flags: 2, // SS_DISABLE
+            size: 0,
+        };
+        unsafe {
+            if sys::sigaltstack(&off, std::ptr::null_mut()) == 0 {
+                sys::munmap(self.0 as *mut c_void, ALT_SIZE * 2);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static ALTSTACK: std::cell::RefCell<Option<AltStack>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Give the calling host thread an aligned alternate signal stack whose first
 /// word is its host thread pointer.
 pub fn install_altstack() {
@@ -152,6 +179,12 @@ pub fn install_altstack() {
             sys::sigaltstack(&ss, std::ptr::null_mut()) == 0,
             "sigaltstack failed"
         );
+        // a second install replaces the first: unmap the old one without
+        // disabling the stack just installed
+        if let Some(old) = ALTSTACK.with(|a| a.borrow_mut().replace(AltStack(raw as usize))) {
+            sys::munmap(old.0 as *mut c_void, ALT_SIZE * 2);
+            std::mem::forget(old);
+        }
         super::prof::arm_thread();
     }
 }

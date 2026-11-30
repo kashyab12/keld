@@ -225,7 +225,16 @@ pub fn fork_point(at: ForkAt) {
         return;
     };
     super::prof::mark(&format!("zygote: template ready (at {at:?})"));
-    let tasks = std::fs::read_dir("/proc/self/task").map_or(0, |d| d.count());
+    // the runtime prefetch threads end first; then let the kernel reap them
+    super::prefetch::wait();
+    let mut tasks = 0;
+    for _ in 0..200 {
+        tasks = std::fs::read_dir("/proc/self/task").map_or(0, |d| d.count());
+        if tasks == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     if tasks != 1 {
         // a thread that does not survive fork may hold a lock or own state
         log(&format!(
