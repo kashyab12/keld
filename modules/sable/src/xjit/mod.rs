@@ -452,7 +452,7 @@ mod runtime {
 
     struct Inner {
         cache: CodeCache,
-        blocks: HashMap<u64, usize>,
+        blocks: HashMap<u64, (usize, bool)>,
         entry: usize,
         exit: usize,
         tramp_end: usize,
@@ -545,7 +545,7 @@ mod runtime {
 
         /// Host code address for the block at `pc`, translating it if needed.
         fn block(&self, inner: &mut Inner, pc: u64, mem_base: u64) -> Result<usize, String> {
-            if let Some(&at) = inner.blocks.get(&pc) {
+            if let Some(&(at, _)) = inner.blocks.get(&pc) {
                 return Ok(at);
             }
             let block = translate::translate(pc, mem_base, &self.opts)?;
@@ -571,7 +571,7 @@ mod runtime {
                 let path = std::path::Path::new(&dir).join(format!("{at:08x}-{pc:x}.bin"));
                 let _ = std::fs::write(path, &code);
             }
-            inner.blocks.insert(pc, at);
+            inner.blocks.insert(pc, (at, block.reads_flags));
             inner.translated += 1;
             inner.guest_insns += block.guest_len as u64;
             let _ = self.exit_addr;
@@ -622,7 +622,17 @@ mod runtime {
                         let mut inner = self.inner.lock().unwrap();
                         let at = self.block(&mut inner, state.pc, state.mem_base)?;
                         let site = inner.cache.offset_of(state.exit_info);
-                        inner.cache.patch_rel32(site, at);
+                        let reads_flags = inner.blocks[&state.pc].1;
+                        if state.scratch[0] != 0 && reads_flags {
+                            // Deferred-flags exit into a block that reads NZCV:
+                            // route through the exit's save stub.
+                            let jump = inner.cache.offset_of(state.scratch[0]);
+                            let save = inner.cache.offset_of(state.scratch[1]);
+                            inner.cache.patch_rel32(jump, at);
+                            inner.cache.patch_rel32(site, save);
+                        } else {
+                            inner.cache.patch_rel32(site, at);
+                        }
                         code = inner.cache.rx_addr(at);
                     }
                     reason::INDIRECT => {

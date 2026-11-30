@@ -185,6 +185,21 @@ def special_cases(rng, out):
         add([0xd53b4200 | t], 'mrs_nzcv')
         add([0xd51b4200 | t], 'msr_nzcv')
         out[-1]['x'][t] &= 0xf0000000
+    # Deferred flag stores: `cmp; b.cond` ends a block and the successors read
+    # NZCV first (b.cond / csel / adc), sometimes in a loop.
+    for _ in range(300):
+        a, b = rng.randrange(31), rng.randrange(31)
+        setter = rng.choice([0xeb000000 | b << 16 | a << 5 | 31, 0x6b000000 | b << 16 | a << 5 | 31,
+                             0xf1000000 | rng.randrange(4096) << 10 | a << 5 | 31, 0xea000000 | b << 16 | a << 5 | 31,
+                             0xab000000 | b << 16 | a << 5 | 3])
+        c1, c2 = rng.randrange(14), rng.randrange(14)
+        reader = rng.choice([0x54000040 | c2, 0x9a800000 | b << 16 | c2 << 12 | a << 5 | 4, 0x9a1f0000 | b << 16 | a << 5 | 6,
+                             0xba400000 | b << 16 | c2 << 12 | a << 5 | rng.randrange(16)])
+        # cmp; b.c1 +8; add x9; reader; [b.cond +8]; add x10
+        add(([setter, 0x54000040 | c1, 0x91000529, reader, 0x54000040 | c2, 0x9100054a]), 'deferred_flags_successor')
+        # countdown loop: subs x11, x11, #1; b.ne loop (self loop), then a flag reader
+        add([0xd2800000 | rng.randrange(1, 40) << 5 | 11, 0xf100056b, 0x54ffffe1, reader, 0x9100054a], 'deferred_flags_loop')
+
     # Flag fusion sequences: setter followed by consumer, and setter, store, consumer.
     for _ in range(400):
         a, b = rng.randrange(31), rng.randrange(31)

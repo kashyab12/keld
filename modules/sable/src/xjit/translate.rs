@@ -1,8 +1,8 @@
 //! Block translation: A64 words -> x86-64 code for one basic block.
 use super::{
     OFF_EXCL_ADDR, OFF_EXCL_SIZE, OFF_EXCL_VAL, OFF_EXIT_INFO, OFF_FLAGS, OFF_FPCR, OFF_FPSR,
-    OFF_IBTC, OFF_MEM_BASE, OFF_PC, OFF_REMAINING, OFF_SP, OFF_TPIDR, OFF_TPIDRRO, OFF_V, Options,
-    State, interp, reason,
+    OFF_IBTC, OFF_MEM_BASE, OFF_PC, OFF_REMAINING, OFF_SCRATCH, OFF_SP, OFF_TPIDR, OFF_TPIDRRO,
+    OFF_V, Options, State, interp, reason,
     x86::{self, Alu, Asm, Mem, RAX, RBP, RCX, RDX, RSP, Rm, Shift, cc},
 };
 
@@ -54,6 +54,9 @@ pub(crate) struct Block {
     /// imm64 fields holding a block-relative offset to be made absolute.
     pub self_addrs: Vec<usize>,
     pub guest_len: usize,
+    /// The block may read NZCV before writing it (predecessors that defer
+    /// their flag store must save it before entering).
+    pub reads_flags: bool,
 }
 
 /// Entry and exit trampolines. Returns (code, exit offset).
@@ -224,7 +227,7 @@ struct Tr<'o> {
     identity: bool,
     abs_jumps: Vec<(usize, Target)>,
     self_addrs: Vec<usize>,
-    stubs: Vec<(usize, u64)>,
+    stubs: Vec<(usize, u64, bool)>,
     pc: u64,
     word: u32,
     /// Host EFLAGS hold the guest NZCV image right now.
@@ -248,6 +251,12 @@ struct Tr<'o> {
     block_pc: u64,
     /// A direct branch back to this block's start was emitted.
     self_loop: bool,
+    /// Index of the flag setter whose store is deferred to the exit stubs.
+    defer_at: Option<usize>,
+    cur: usize,
+    deferred: bool,
+    put_gen: u32,
+    flushed: Option<(u32, usize)>,
     flushed_at: Option<usize>,
     /// The current instruction's flag result must be stored to State.
     store_flags: bool,
@@ -283,6 +292,27 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             overwritten = true;
         }
     }
+    let reads_flags = uses
+        .iter()
+        .find(|u| u.reads || u.writes)
+        .is_some_and(|u| u.reads);
+    // `cmp; b.cond` at the block end: the setter's store moves into the exit
+    // stubs, where chaining skips it for successors that don't read NZCV.
+    let n = words.len();
+    let defer_at = (n >= 2 && opts.chain && {
+        let last = words[n - 1];
+        let prev = words[n - 2];
+        let bcond = last & 0xff00_0010 == 0x5400_0000 && last & 15 < 14;
+        let simple_setter = (prev & 0x1f00_0000 == 0x1100_0000
+            || prev & 0x1f00_0000 == 0x0b00_0000)
+            && prev & (1 << 29) != 0
+            || (prev & 0x1f80_0000 == 0x1200_0000 || prev & 0x1f00_0000 == 0x0a00_0000)
+                && (prev >> 29) & 3 == 3;
+        let target = (pc + 4 * (n as u64 - 1))
+            .wrapping_add((sext(u64::from((last >> 5) & 0x7ffff), 19) << 2) as u64);
+        bcond && simple_setter && !(target == pc && reads_flags)
+    })
+    .then_some(n - 2);
     let pass = |local: [u8; 32], local_written: u32, local_load: u32, looping: bool| {
         let mut t = Tr {
             a: Asm::default(),
@@ -305,6 +335,11 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             loop_head: None,
             block_pc: pc,
             self_loop: false,
+            defer_at,
+            cur: 0,
+            deferred: false,
+            put_gen: 0,
+            flushed: None,
             flushed_at: None,
             store_flags: true,
         };
@@ -325,6 +360,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         let mut ended = false;
         for (i, &w) in words.iter().enumerate() {
             t.pc = pc + 4 * i as u64;
+            t.cur = i;
             t.word = w;
             t.store_flags = store[i];
             ended = t.insn(w);
@@ -365,6 +401,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         abs_jumps: t.abs_jumps,
         self_addrs: t.self_addrs,
         guest_len: words.len(),
+        reads_flags,
     })
 }
 
@@ -386,6 +423,7 @@ impl Tr<'_> {
         (l != 0xff).then_some(l)
     }
     fn mark_dirty(&mut self, r: u8) {
+        self.put_gen += 1;
         if r < 31 && self.local[r as usize] != 0xff {
             self.dirty |= 1 << r;
         }
@@ -414,9 +452,12 @@ impl Tr<'_> {
     }
     /// Write block-local registers the block modifies back to State.
     fn flush_locals(&mut self) {
-        if self.flushed_at == Some(self.a.len()) {
+        if self.flushed_at == Some(self.a.len())
+            || self.flushed == Some((self.put_gen, self.a.labels.len()))
+        {
             return;
         }
+        self.flushed = Some((self.put_gen, self.a.labels.len()));
         for g in 0..31u8 {
             let h = self.local[g as usize];
             if h != 0xff && self.local_written & self.dirty & (1 << g) != 0 {
@@ -509,7 +550,9 @@ impl Tr<'_> {
     }
     /// After a flag-producing x86 op: store if live-out, and mark EFLAGS live.
     fn flags_done(&mut self) {
-        if self.store_flags {
+        if self.defer_at == Some(self.cur) {
+            self.deferred = true;
+        } else if self.store_flags {
             self.save_flags();
         }
         self.flags_live = true;
@@ -536,7 +579,7 @@ impl Tr<'_> {
         self.flush_locals();
         self.a.align(4, 3);
         let field = self.a.jmp32();
-        self.stubs.push((field, target));
+        self.stubs.push((field, target, self.deferred));
     }
     fn direct_cond(&mut self, c: u8, target: u64) {
         if target == self.pc_block()
@@ -550,15 +593,31 @@ impl Tr<'_> {
         self.flush_locals();
         self.a.align(4, 2);
         let field = self.a.jcc32(c);
-        self.stubs.push((field, target));
+        self.stubs.push((field, target, self.deferred));
     }
     fn pc_block(&self) -> u64 {
         self.block_pc
     }
     fn emit_stubs(&mut self) {
-        for (field, target) in std::mem::take(&mut self.stubs) {
+        for (field, target, deferred) in std::mem::take(&mut self.stubs) {
+            let mut save_jump = None;
+            if deferred && self.opts.chain {
+                // Save stub: store the deferred NZCV, then (once linked) jump
+                // to a successor that reads flags at entry.
+                self.a.align(4, 0); // save_flags is 11 bytes: the JMP rel32 field lands 4-aligned
+                let save = self.a.len();
+                self.save_flags();
+                let j = self.a.jmp32();
+                save_jump = Some((save, j));
+            }
             let here = self.a.len();
             self.a.patch32(field, here);
+            if let Some((_, j)) = save_jump {
+                self.a.patch32(j, here);
+            }
+            if deferred {
+                self.save_flags();
+            }
             self.set_pc(target);
             if self.opts.chain {
                 // MOV RAX, imm64 (patched to the RX address of `field`).
@@ -566,6 +625,18 @@ impl Tr<'_> {
                 self.self_addrs.push(self.a.len());
                 self.a.u64(field as u64);
                 self.a.mov_mr(true, Mem::base(RBP, OFF_EXIT_INFO), RAX);
+                match save_jump {
+                    Some((save, j)) => {
+                        for (slot, v) in [(0, j), (1, save)] {
+                            self.a.bytes(&[0x48, 0xb8]);
+                            self.self_addrs.push(self.a.len());
+                            self.a.u64(v as u64);
+                            self.a
+                                .mov_mr(true, Mem::base(RBP, OFF_SCRATCH + 8 * slot), RAX);
+                        }
+                    }
+                    None => self.a.mov_mi32(true, Mem::base(RBP, OFF_SCRATCH), 0),
+                }
                 self.exit(reason::LINK);
             } else {
                 self.exit(reason::NEXT);
