@@ -230,7 +230,7 @@ runtime anyway.
 |---|---|---|---|
 | Mlem (Lemmy) | SwiftUI, async/await, networking | no: local Swift package references are not resolved ("package product Theming is not provided by any package reference") | The Xcode build loads lemmy.world’s Local feed as a guest, including post text and images, on both Sable and the Simulator. |
 | IceCubes (Mastodon), `98098b9c4b59` | SwiftUI, SwiftData, async/await, networking | yes, with its example xcconfig | Add Account loads suggested servers on Sable and the Simulator. On Graviton, entering `mastodon.social` loads its instance details. Dismissing the sheet opens Trending, where tapping a post opens the conversation and its replies. [Instance details](../evidence/app-readiness/icecubes-instance.png) |
-| NetNewsWire | UIKit, SQLite, networking | no: local Swift package references | Xcode's package resolution hung (Sparkle); not run |
+| NetNewsWire, `43964754dcab` | UIKit, SQLite, WebKit | yes, arm64 Linux builder `b6791bd` | On Graviton, the offline app opened Feeds and a tap on All Unread opened its timeline. The same bundle completed this interaction on Apple’s iOS 27.2 Simulator. [Run details](../evidence/build/COMPAT.md#netnewswire-offline-launch) |
 | Swiftfin (Jellyfin) | SwiftUI, Combine, networking | no: local Swift package references | pending |
 | Pocket Casts | UIKit and SwiftUI, Core Data, networking | no: local Swift package references | pending |
 | Wikipedia | UIKit, Core Data, compositional layouts | no: a binary package needs `unzip`, which the build image lacks | not run |
