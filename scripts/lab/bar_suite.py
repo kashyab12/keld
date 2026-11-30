@@ -19,7 +19,7 @@ def linux(lab, target, o, st=None, prefix=''):
     st = st or lab.load(target)
     push_runner(lab, st)
     args = f'--n {shlex.quote(o.n)}' + (' --cold-runs 1 --warm-runs 2 --taps 20 --fps-seconds 5' if o.quick else '')
-    cmd = f'{prefix}python3 /lab/bin/bar_remote.py {args} > /lab/out/bar.json 2> /lab/out/bar.log; echo $?'
+    cmd = f'{prefix}{lab.phone_cpu_env()}python3 /lab/bin/bar_remote.py {args} > /lab/out/bar.json 2> /lab/out/bar.log; echo $?'
     rc = lab.remote(st, cmd, check=False).decode().strip()
     out = lab.remote(st, 'cat /lab/out/bar.json', check=False).decode()
     logt = lab.remote(st, 'tail -c 3000 /lab/out/bar.log', check=False).decode()
@@ -73,7 +73,10 @@ def report(lab, target, st, res, extra=None):
              f'- Machine: {st.get("type")} ({h.get("cpu", "?")}, {h.get("cpus")} vCPUs, {h.get("mem_gb")} GB, kernel {h.get("uname")}, {h.get("page_size")}-byte pages), '
              f'{lab.REGION}, ${st.get("usd_per_hour")}/h on demand',
              f'- Load average: start {" ".join(h.get("loadavg_start", []))}, end {" ".join(h.get("loadavg_end", []))}',
-             f'- Sable commit {str(meta["commit"])[:12]}, iOS runtime {h.get("runtime")}, device {res.get("device")}', '']
+             f'- Sable commit {str(meta["commit"])[:12]}, iOS runtime {h.get("runtime")}, device {res.get("device")}']
+    if 'sable_cpus' in res:
+        lines.append(f'- Per-phone engine setting `SABLE_CPUS={res["sable_cpus"]}`')
+    lines.append('')
     if 'error' in res:
         lines += ['**The suite did not run:** ' + res['error'], '', '```', res.get('log_tail', '')[-2000:], '```', '']
     d = res.get('density') or {}

@@ -2572,6 +2572,13 @@ __attribute__((constructor)) static void sable_agent_init(void) {
         sable_trace_links();
         if (getenv("SABLE_AGENT_PROBE")) sable_probe();
         sable_start_input();
+        // SABLE_AGENT_TEST_ANIMATION on the real Simulator too: the same compositor animation
+        // Sable's density runs use, so a Simulator density sweep drives the same workload.
+        if (getenv("SABLE_AGENT_TEST_ANIMATION"))
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                UIWindow *w = sable_key_window();
+                if (w) sable_test_animation(w);
+            });
         return;
     }
     // Under Sable the app's stdout is a log file, so stdio would buffer it

@@ -66,7 +66,7 @@ def main():
         meta = {'instance_type': o.type, 'usd_per_hour': lab.PRICE.get(o.type), 'commit': st['synced']['sha'], 'region': lab.REGION}
         if o.kind == 'sizes':
             for numa in o.numa.split(','):
-                r = lab.remote(st, f'cd /lab/bin && python3 sizes_remote.py --apps-per-vcpu {o.apps_per_vcpu} --numa {numa} {o.extra} 2>/lab/out/sizes.log', check=False).decode()
+                r = lab.remote(st, f'cd /lab/bin && {lab.phone_cpu_env()}python3 sizes_remote.py --apps-per-vcpu {o.apps_per_vcpu} --numa {numa} {o.extra} 2>/lab/out/sizes.log', check=False).decode()
                 try:
                     r = json.loads(r)
                 except json.JSONDecodeError:
@@ -81,7 +81,7 @@ def main():
             lab.remote(st, 'bash /lab/bin/setup.sh >/lab/out/setup.log 2>&1 || tail -5 /lab/out/setup.log', stream=True)
             for mode in o.modes.split(','):
                 if mode == 'process':
-                    cmd = f'cd /lab/bin && python3 sizes_remote.py --n {o.n} 2>/lab/out/iso.log'
+                    cmd = f'cd /lab/bin && {lab.phone_cpu_env()}python3 sizes_remote.py --n {o.n} 2>/lab/out/iso.log'
                 else:
                     cmd = f'cd /lab/bin && python3 isolation_remote.py --mode {mode} --n {o.n} 2>/lab/out/iso.log'
                 r = lab.remote(st, cmd, check=False).decode()
