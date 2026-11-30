@@ -68,8 +68,15 @@ The display comes from the device type given with `--device-type`:
 - Safe areas, periphery and the home-affordance allowance come from
   `+[UISApplicationSupportDisplayEdgeInfo defaultDisplayEdgeInfo]`, UIKit's
   own computation for that device from its MobileGestalt answers.
-- The status bar height is the top inset (less 8 pt on island devices), and
-  the island is what bars avoid.
+- The display's exclusion area (the sensor housing under the Dynamic Island)
+  comes from SpringBoard's own system-aperture metrics
+  (`SBUISystemApertureLayoutMetrics` in SpringBoardUIServices, which know
+  each device, the Simulator's included): it makes UIKit lay the status bar
+  out split around the island, as on the device.
+- The status bar height is UIKit's own for the screen
+  (`+[_UIStatusBar intrinsicContentSizeForTargetScreen:...]`), except 32 pt on
+  home-indicator iPads (SpringBoard's iPadOS 27.2 value; UIKit's layout says
+  24), and the island is what bars avoid.
 
 `SABLE_SCREEN_WIDTH`/`HEIGHT`/`SCALE`, `SABLE_SAFE_TOP`/`BOTTOM`,
 `SABLE_PERIPHERY_TOP`, `SABLE_STATUS_BAR_HEIGHT`,
@@ -625,9 +632,101 @@ Two bugs found while measuring, both fixed:
 Still to do for density: render only damaged regions, cap the frame rate, and
 choose the output scale per client.
 
+### The status bar
+
+On the device and in the Simulator SpringBoard draws the status bar. The agent
+draws UIKit's own status bar view (`_UIStatusBar`, the class SpringBoard's is
+built on) in the app process, on top of the key window's layers:
+
+- UIKit picks the layout for the screen: `DynamicSplit` around the island,
+  `LegacyPhone` on home-button phones, `RoundedPad` on iPads.
+- The data is what the Simulator shows by default: the clock, a full battery,
+  three Wi-Fi bars, four "no service" dots beside the island and "Carrier" on
+  home-button phones, and the date on iPads. `SABLE_STATUS_TIME` fixes the
+  clock; `SABLE_STATUS_BATTERY`, `SABLE_STATUS_CHARGING`, `SABLE_STATUS_WIFI`,
+  `SABLE_STATUS_CELLULAR=0` and `SABLE_STATUS_DATE` change the rest;
+  `SABLE_STATUS_BAR=0` turns it off.
+- SpringBoard's iOS 27 battery is the solid body UIKit draws in percentage
+  mode, without the number: the agent asks for percentage mode and hides the
+  number.
+- It follows the app: hidden when the app hides it and on phones in landscape,
+  light or dark content as the app asks, and the clock moves on each minute.
+- It sits in the app's context, not beside the app's `CALayerHost` in the
+  display context: any sibling of the host made QuartzCore render the whole
+  app as an offscreen group, in every band (a full frame went from 7.7 to
+  12.2 ms). Its items' idle gaussian blurs (radius 0, for UIKit's
+  transitions) are dropped: the CPU renderer runs them as offscreen passes.
+
+Screenshots of the Simulator, like screenshots of a device, show neither the
+home indicator nor the Dynamic Island in portrait (both are SpringBoard
+windows the screenshot leaves out), so Sable's frames don't draw them either.
+
+Against the Simulator (iOS 27.2, SandboxDemo, clock pinned to 9:41, cellular
+off, measured on Graviton with the Simulator's screenshots from this Mac).
+"Ink" is the share of the Simulator's non-white status bar pixels Sable
+matches within 8/255; before this work it was 0% (no status bar).
+
+| Device | Status bar ink matched | Status bar rows identical | Below the bar identical / within 8 |
+|---|---|---|---|
+| iPhone 18 Pro | 76.8% | 98.35% | 90.87% / 99.62% |
+| iPhone 17 Pro | 72.6% | 97.99% | 90.87% / 99.62% |
+| iPhone SE (3rd generation) | 71.9% | 96.97% | 88.65% / 99.44% |
+| iPad Pro 11-inch (M5) | 6.2% | 91.75% | 98.12% / 99.86% (93.44% / 96.73% before: the app ran with the phone idiom) |
+
+What differs: on island phones SpringBoard's clock sits 2 px left and 1 px
+lower and its Wi-Fi and battery glyphs are slightly larger (SpringBoard's own
+style attributes; the clock's pixels are identical once shifted). The SE's
+battery is the outlined one (the legacy layout has no solid style). SpringBoard's
+iPadOS 27 status bar has another layout: "9:41 AM", the date and the app's name
+in larger type. Below the bar the differences are the ones listed above
+(the tab bar's glass, the capsule edges).
+
+The device context now sends the idiom key as SpringBoard does (0 on iPhones
+and iPads alike, measured in the Simulator): 1 made UIKit run iPad apps with
+the phone idiom. Home-indicator iPads get SpringBoard's 20 pt bottom safe
+area and home-affordance allowance.
+
 ### Rendering cost (QuartzCore's compositor on the CPU)
 
-SandboxDemo at 1206×2622 on this Mac, frame ring, timed under
+On a quiet c8g.4xlarge (Graviton4, 16 vCPU; `lab up graviton --clean`),
+SandboxDemo at 1206×2622 (iPhone 18 Pro), `scripts/lab/render_bench.py`
+([evidence/lab/2026-11-30-render-graviton.md](../evidence/lab/2026-11-30-render-graviton.md)):
+
+| | Before (b4a5bd8) | After | Bar |
+|---|---|---|---|
+| Full-screen 3× frame, median / p99 | 15.3 / 15.5 ms | 7.8 / 8.0 ms | under 8 ms |
+| Full-screen animation | 60.7 fps, 100% of a core | 60.1 fps, interval p99 17.1 ms, 3.5 cores | ≥ 60 fps |
+| Small animation | 59.7 fps, 0.5 ms a frame, 4.4% | 60.0 fps, 0.2 ms, 3.2% | ≥ 60 fps |
+| Tap → changed frame, N=1, p50 / p99 | 12.9 / 18.8 ms | 4.3 / 5.3 ms | p99 < 16 ms |
+| Same, N=16 at once | 11.2 / 18.9 ms | 4.5 / 9.5 ms | p99 < 16 ms |
+| First tap after launch (cold UIKit paths) | 18–22 ms | 19–24 ms | |
+
+Taps hit an idle app at a random phase of the frame grid. Frames are
+byte-identical to the old renderer (first frame and after a tap, both apps).
+
+What changed:
+- **Bands.** Sable answers `BSDTHREAD_CTL_QOS_MAX_PARALLELISM` with 1 (see
+  darwin/thread.rs), so the `dispatch_apply` in CA's software rasterizer
+  (`scan_convert`) runs serially. Band 0's CARenderer builds the frame's
+  `CA::Render::Update`; only one may exist at a time, since it threads the
+  render tree's shared layer nodes into a list through the nodes. Up to
+  `SABLE_RENDER_BANDS` (default 8, at most `hw.activecpu`) software
+  renderers render that update, which `CA::OGL::Renderer::render` takes as
+  const, into their own rows of the changed region on their own threads.
+  Each band's OGL context bounds (`+0x288`) are its rows, which is what makes
+  the rasterizer clip. There is a band per 256K changed pixels, so small
+  changes stay on one thread.
+- **Cost.** Offscreen passes (SandboxDemo's shadow masks and blurs) are built
+  whole in every band, so a full frame takes 3.5 cores and the time levels
+  off near 7 ms (t ≈ 6.7 ms + 8.5 ms / bands). Letting CA's own
+  `dispatch_apply` fan out (the workqueue) would be the cheaper fix.
+- **Frame grid.** Frames are scheduled on vsync slots instead of one period
+  after the last frame. Input that arrived after the last frame is answered
+  at once when that frame is 4 ms old, as a variable-refresh display would.
+
+The earlier numbers from the shared Mac:
+
+SandboxDemo at 1206×2622 on the shared Mac, frame ring, timed under
 `~/.sable-bench.lock` (load average 25–100 during these runs). Commit
 6659763.
 
@@ -648,8 +747,8 @@ Pixels against the Simulator, with this renderer:
 | SandboxDemo | tab bar rows 2373..2622 | 24.8% (within 8: 90.8%) | 17.4/255 (`renderInContext:`: 37.6/255) |
 
 In the tab bar, the selected-item glass lens is drawn but the glass platter
-and the tab items are not yet. The status bar is SpringBoard's and isn't
-drawn.
+and the tab items are not yet. (The status bar is drawn since; see "The
+status bar".)
 
 Known issue found while measuring: tapping a tab in SandboxDemo under Sable
 sends UIKit's update sequence into a layout loop on the main thread. It never
@@ -992,8 +1091,9 @@ the frames; `scripts/sim-symbolize.py` finds a Mac-built cache by itself.
   window: there is no `simctl` tap.
 - Only touches (began/ended at one point); no moves, multi-touch, keyboard
   or scrolling yet.
-- System UI (status bar, home indicator, alerts from SpringBoard) is not
-  drawn; glass and backdrop materials are not rendered.
+- System UI from SpringBoard other than the status bar (alerts, the home
+  indicator in the live view) is not drawn; glass and backdrop materials are
+  not rendered fully.
 - Launch and CPU numbers come from a heavily loaded shared Mac; they were
   not repeated on a quiet machine or on Graviton.
 - Runtime versions: `sable sim` reads `SystemVersion.plist` and refuses

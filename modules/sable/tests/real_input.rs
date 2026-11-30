@@ -491,6 +491,20 @@ fn real_runtime_rotates_end_to_end() {
     );
     let (pw, ph) = screen_size(&d, &dev);
     assert!(pw < ph, "a phone starts in portrait: {pw}x{ph}");
+    // the status bar (UIKit's, drawn by the agent as SpringBoard would): the
+    // clock left of the island is dark text on SandboxDemo's white
+    let (w, _, raw) = shot(&d, &dev, "format=raw");
+    let dark = |raw: &[u8], w: i64, (x0, y0, x1, y1): (i64, i64, i64, i64)| {
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let i = ((y * w + x) * 4) as usize;
+                raw[i] < 100 && raw[i + 1] < 100 && raw[i + 2] < 100
+            })
+            .count()
+    };
+    let clock = (pw / 8, 14, pw * 3 / 8, 42);
+    assert!(dark(&raw, w, clock) > 30, "no status bar clock in portrait");
     for side in ["landscape_left", "landscape_right"] {
         ok(
             &d,
@@ -501,6 +515,12 @@ fn real_runtime_rotates_end_to_end() {
         // the frame turns with the app: wider than tall, the same points
         let (w, h, before) = shot(&d, &dev, "format=raw");
         assert_eq!((w, h), (ph, pw), "{side}: the screenshot is {w}x{h}");
+        // phones hide the status bar in landscape, as UIKit does
+        assert_eq!(
+            dark(&before, w, (0, 0, w, 20)),
+            0,
+            "{side}: a status bar in landscape"
+        );
         // SandboxDemo's "+" in landscape: 50 pt right of the middle, 191/402 down
         let tap = ok(
             &d,

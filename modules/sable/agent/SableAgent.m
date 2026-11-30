@@ -296,6 +296,9 @@ static id sable_edge_info(void) {
 }
 static Insets sable_portrait_insets(void) {
     Insets i = sable_insets_of(MSG(id)(sable_edge_info(), sel_registerName("safeAreaInsetsPortrait")));
+    // UIKit has no edge info for iPads; on home-indicator iPads SpringBoard's
+    // gives apps a 20 pt bottom safe area (the Simulator, iPadOS 27.2)
+    if (!i.top && !i.bottom && sable_device().pad && !sable_device().home_button) i.bottom = 20;
     i.top = env_double("SABLE_SAFE_TOP", i.top);
     i.bottom = env_double("SABLE_SAFE_BOTTOM", i.bottom);
     return i;
@@ -308,17 +311,72 @@ static Insets sable_landscape_right_insets(void) {
 }
 static double sable_home_affordance_allowance(void) {
     id v = MSG(id)(sable_edge_info(), sel_registerName("homeAffordanceOverlayAllowance"));
-    return env_double("SABLE_HOME_AFFORDANCE_ALLOWANCE", [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 0);
+    // UIKit has no edge info for iPads; SpringBoard gives home-indicator iPads 20 pt
+    double dflt = [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : sable_device().pad && !sable_device().home_button ? 20 : 0;
+    return env_double("SABLE_HOME_AFFORDANCE_ALLOWANCE", dflt);
 }
 static double sable_periphery_top(void) {
     return env_double("SABLE_PERIPHERY_TOP", sable_insets_of(MSG(id)(sable_edge_info(), sel_registerName("peripheryInsets"))).top);
 }
 // Status bar: SpringBoard's height is the top inset, less the gap below the
 // Dynamic Island on island devices; the island is what bars avoid.
+// UIKit's own height for the status bar of this screen (from the layout it
+// picks for it) once the main screen exists; before that the top inset rule.
 static double sable_status_bar_height(void) {
+    if (getenv("SABLE_STATUS_BAR_HEIGHT")) return env_double("SABLE_STATUS_BAR_HEIGHT", 20);
+    static double h;
+    if (h > 0) return h;
+    // SpringBoard's status bar on home-indicator iPads is 32 pt (iPadOS 27.2
+    // in the Simulator), taller than UIKit's own layout for them (24 pt)
+    if (sable_device().pad && !sable_device().home_button) return h = 32;
+    Class c = objc_getClass("_UIStatusBar");
+    SEL sel = sel_registerName("intrinsicContentSizeForTargetScreen:orientation:onLockScreen:");
+    UIScreen *screen = objc_getClass("UIScreen") ? MSG(id)(objc_getClass("UIScreen"), sel_registerName("mainScreen")) : nil;
+    if (c && screen && [c respondsToSelector:sel]) {
+        CGSize sz = MSG(CGSize, id, long, BOOL)(c, sel, screen, 1, NO);
+        if (sz.height > 0) {
+            h = sz.height;
+            sable_log([NSString stringWithFormat:@"status bar height %g (UIKit's for this screen)", h]);
+            return h;
+        }
+    }
     double top = sable_portrait_insets().top;
     // home-button devices have no top inset; their status bar is 20 pt
-    return env_double("SABLE_STATUS_BAR_HEIGHT", sable_device().island ? top - 8 : fmax(top, 20));
+    return sable_device().island ? top - 8 : fmax(top, 20);
+}
+// The display's exclusion area (the sensor housing the Dynamic Island sits
+// over), in portrait points, as SpringBoard sends it: SpringBoard's own
+// system-aperture metrics (SpringBoardUIServices, which know each device,
+// the Simulator's included) give the sensor region's size and its inset from
+// the top edge; it is centred. UIKit picks the status bar's layout from it
+// (a split status bar around the island) and the status bar avoids it.
+// SABLE_EXCLUSION_AREA="x,y,w,h" overrides; empty on devices without one.
+static CGRect sable_exclusion_area(void) {
+    static CGRect r;
+    static BOOL done;
+    if (done) return r;
+    done = YES;
+    const char *o = getenv("SABLE_EXCLUSION_AREA");
+    if (o) {
+        double x, y, w, h;
+        if (sscanf(o, "%lf,%lf,%lf,%lf", &x, &y, &w, &h) == 4) r = CGRectMake(x, y, w, h);
+        return r;
+    }
+    SableDevice d = sable_device();
+    if (!d.island) return r;
+    dlopen("/System/Library/PrivateFrameworks/SpringBoardUIServices.framework/SpringBoardUIServices", RTLD_LAZY);
+    Class c = objc_getClass("SBUISystemApertureLayoutMetrics");
+    id m = c ? MSG(id)(c, sel_registerName("sharedInstanceForEmbeddedDisplay")) : nil;
+    if (!m) {
+        sable_log(@"exclusion area: no system aperture metrics");
+        return r;
+    }
+    CGSize sz = MSG(CGSize)(m, sel_registerName("sensorRegionSize"));
+    NSDirectionalEdgeInsets in = MSG(NSDirectionalEdgeInsets)(m, sel_registerName("minimumScreenEdgeInsets"));
+    double w = d.pw / d.scale;
+    if (sz.width > 0 && sz.height > 0) r = CGRectMake((w - sz.width) / 2, in.top, sz.width, sz.height);
+    sable_log([NSString stringWithFormat:@"exclusion area %@ (sensor region %@, top %g)", NSStringFromCGRect(r), NSStringFromCGSize(sz), in.top]);
+    return r;
 }
 static CGRect sable_status_bar_avoidance(void) {
     SableDevice d = sable_device();
@@ -335,8 +393,10 @@ static id sable_device_context_imp(id self, SEL _cmd) {
     static id ctx;
     if (!ctx) {
         SableDevice d = sable_device();
-        // UIKit reads the class as idiom + 1 (1 phone, 2 pad); idiom as UIUserInterfaceIdiom
-        NSDictionary *values = @{@"UISDeviceContextDeviceClassKey" : @(d.pad ? 2 : 1), @"UISDeviceContextDeviceIdiomKey" : @(d.pad ? 1 : 0),
+        // UIKit reads the class as idiom + 1 (1 phone, 2 pad). SpringBoard sends
+        // the idiom key as 0 on iPhones and iPads alike (measured in the
+        // Simulator); 1 made UIKit run iPad apps with the phone idiom.
+        NSDictionary *values = @{@"UISDeviceContextDeviceClassKey" : @(d.pad ? 2 : 1), @"UISDeviceContextDeviceIdiomKey" : @0,
                                  @"UISDeviceContextDeviceCornerRadiusKey" : @(d.corner),
                                  @"UISDeviceContextHomeButtonTypeKey" : @(d.home_button_type)};
         ctx = INIT(id)([objc_getClass("UISDeviceContext") alloc], sel_registerName("initWithDeviceInfoValues:"), values);
@@ -379,6 +439,10 @@ static id sable_launch_display_context(void) {
     MSG(void, id)(edge, sel_registerName("setHomeAffordanceOverlayAllowance:"), @(sable_home_affordance_allowance()));
     id m = INIT(id)([objc_getClass("UISMutableDisplayContext") alloc], sel_registerName("initWithDisplayConfiguration:"), display);
     MSG(void, id)(m, sel_registerName("setDisplayEdgeInfo:"), edge);
+    CGRect ex = sable_exclusion_area();
+    if (!CGRectIsEmpty(ex) && objc_getClass("UISDisplaySingleRectShape"))
+        MSG(void, id)(m, sel_registerName("setExclusionArea:"),
+                      INIT(CGRect)([objc_getClass("UISDisplaySingleRectShape") alloc], sel_registerName("initWithRect:"), ex));
     MSG(void, unsigned long)(m, sel_registerName("setArtworkSubtype:"), (unsigned long)env_double("SABLE_ARTWORK_SUBTYPE", dev.artwork));
     MSG(void, unsigned long)(m, sel_registerName("setUserInterfaceStyle:"), 1);
     ctx = [m copy];
@@ -1192,6 +1256,179 @@ static BOOL sable_band_setup(struct sable_band *b, size_t w, size_t h) {
     b->ogl = ogl;
     return YES;
 }
+// --- The status bar ---
+// On the device and in the Simulator SpringBoard draws the status bar over the
+// app (its own window, composited by the render server). Here it is UIKit's
+// own status bar view (_UIStatusBar, the class SpringBoard's bar is built
+// on), made in the app process and composited by the agent's display context
+// above the app's window, as the render server does. UIKit picks its layout
+// for the screen (a split bar around the Dynamic Island, the classic one on
+// home-button phones, the iPad's) from the display's exclusion area; the
+// data (time, battery, Wi-Fi, cellular) is what the Simulator shows by
+// default. SABLE_STATUS_BAR=0 turns it off. SABLE_STATUS_TIME fixes the
+// clock ("9:41"); SABLE_STATUS_BATTERY (percent), SABLE_STATUS_CHARGING=1,
+// SABLE_STATUS_WIFI (bars, 0 none) and SABLE_STATUS_CELLULAR=0 (no
+// "no service" dots) change the rest.
+// It follows the app: hidden when the app hides it (and on phones in
+// landscape, as UIKit does), dark or light content as the app asks.
+static UIView *sable_status_bar;
+static NSString *sable_status_time;
+static long sable_drawn_orientation; // the orientation frames are drawn for (below)
+static id sable_entry(const char *cls, NSDictionary *values) {
+    id e = [objc_getClass(cls) new];
+    [e setValue:@YES forKey:@"enabled"];
+    for (NSString *k in values) [e setValue:values[k] forKey:k];
+    return e;
+}
+// The clock, as the status bar's long time ("9:41 AM": home-button phones,
+// iPads) and short time ("9:41": the split bar beside the island). AM/PM
+// follow a narrow no-break space (U+202F), as Apple's formatters write it.
+static NSString *sable_clock(void) {
+    NSString *t;
+    if (getenv("SABLE_STATUS_TIME")) {
+        t = @(getenv("SABLE_STATUS_TIME"));
+        if ([t rangeOfString:@"M"].location == NSNotFound) t = [t stringByAppendingString:@" AM"];
+    } else {
+        static NSDateFormatter *f;
+        if (!f) {
+            f = [NSDateFormatter new];
+            f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+            f.dateFormat = @"h:mm a";
+        }
+        t = [f stringFromDate:NSDate.date];
+    }
+    return [t stringByReplacingOccurrencesOfString:@" " withString:@"\u202F"];
+}
+static NSString *sable_short_clock(NSString *t) {
+    NSRange r = [t rangeOfString:@"\u202F"];
+    return r.location == NSNotFound ? t : [t substringToIndex:r.location];
+}
+static id sable_status_data(void) {
+    id d = [objc_getClass("_UIStatusBarData") new];
+    NSString *time = sable_clock();
+    sable_status_time = time;
+    [d setValue:sable_entry("_UIStatusBarDataStringEntry", @{@"stringValue" : time}) forKey:@"timeEntry"];
+    [d setValue:sable_entry("_UIStatusBarDataStringEntry", @{@"stringValue" : sable_short_clock(time)}) forKey:@"shortTimeEntry"];
+    if (sable_device().pad) {
+        // iPads show the date beside the time
+        NSString *date = getenv("SABLE_STATUS_DATE") ? @(getenv("SABLE_STATUS_DATE")) : nil;
+        if (!date) {
+            NSDateFormatter *f = [NSDateFormatter new];
+            f.dateFormat = @"EEE MMM d";
+            date = [f stringFromDate:NSDate.date];
+        }
+        [d setValue:sable_entry("_UIStatusBarDataStringEntry", @{@"stringValue" : date}) forKey:@"dateEntry"];
+    }
+    // SpringBoard's battery is the solid body UIKit draws in percentage
+    // mode, without the number (hidden below)
+    [d setValue:sable_entry("_UIStatusBarDataBatteryEntry", @{@"capacity" : @(env_double("SABLE_STATUS_BATTERY", 100)),
+                                                              @"state" : @(getenv("SABLE_STATUS_CHARGING") && atoi(getenv("SABLE_STATUS_CHARGING")) ? 1 : 0),
+                                                              @"prominentlyShowsDetailString" : @YES})
+         forKey:@"mainBatteryEntry"];
+    double bars = env_double("SABLE_STATUS_WIFI", 3);
+    if (bars > 0)
+        [d setValue:sable_entry("_UIStatusBarDataWifiEntry", @{@"status" : @5, @"displayValue" : @(bars), @"rawValue" : @(bars)}) forKey:@"wifiEntry"];
+    // the Simulator has no cellular radio: four dots ("no service") beside
+    // the island, "Carrier" on home-button phones
+    if (sable_device().home_button && !sable_device().pad)
+        [d setValue:sable_entry("_UIStatusBarDataCellularEntry", @{@"status" : @0, @"string" : @"Carrier"}) forKey:@"cellularEntry"];
+    else if (env_double("SABLE_STATUS_CELLULAR", 1) != 0)
+        [d setValue:sable_entry("_UIStatusBarDataCellularEntry", @{@"status" : @1}) forKey:@"cellularEntry"];
+    return d;
+}
+// After each update: hide the battery's number (above), and drop the
+// status bar items' idle gaussian blurs (radius 0, kept for UIKit's item
+// transitions): they draw nothing, but QuartzCore's CPU renderer runs each as
+// an offscreen pass, in every render band, about 4 ms a frame.
+static void sable_status_bar_tidy(UIView *v) {
+    if ([v respondsToSelector:sel_registerName("percentageLabel")]) ((UIView *)MSG(id)(v, sel_registerName("percentageLabel"))).hidden = YES;
+    NSArray *fs = v.layer.filters;
+    if (fs.count) {
+        BOOL idle = YES;
+        for (id f in fs) {
+            id type = [f respondsToSelector:sel_registerName("type")] ? MSG(id)(f, sel_registerName("type")) : nil;
+            id radius = [f valueForKey:@"inputRadius"];
+            if (![type isEqual:@"gaussianBlur"] || [radius doubleValue] > 0) idle = NO;
+        }
+        if (idle) v.layer.filters = nil;
+    }
+    for (UIView *s in v.subviews) sable_status_bar_tidy(s);
+}
+static void sable_status_bar_setup(UIWindow *win) {
+    if (getenv("SABLE_STATUS_BAR") && !strcmp(getenv("SABLE_STATUS_BAR"), "0")) return;
+    Class c = objc_getClass("_UIStatusBar");
+    if (!c) return;
+    UIView *sb = INIT(long)([c alloc], sel_registerName("initWithStyle:"), 0);
+    MSG(void, id)(sb, sel_registerName("setTargetScreen:"), win.screen);
+    MSG(void, long)(sb, sel_registerName("setOrientation:"), 1);
+    double w = sable_device().pw / sable_device().scale;
+    sb.frame = CGRectMake(0, 0, w, sable_status_bar_height());
+    MSG(void, CGRect)(sb, sel_registerName("setAvoidanceFrame:"), sable_status_bar_avoidance());
+    MSG(void, id)(sb, sel_registerName("updateWithData:"), sable_status_data());
+    [sb layoutIfNeeded];
+    sable_status_bar_tidy(sb); // after layout, which sets the items up
+    // On top of the app window's own layers, in the app's context: a sibling
+    // of the app's CALayerHost in the display context would make QuartzCore
+    // render the whole app as an offscreen group, in every band (about 4.5 ms
+    // a full frame). It is kept on top before each frame (below).
+    [win.layer addSublayer:sb.layer];
+    [CATransaction flush];
+    sable_status_bar = sb;
+    sable_log([NSString stringWithFormat:@"status bar: %@ %@", NSStringFromCGRect(sb.frame), MSG(id)(sb, sel_registerName("visualProvider"))]);
+    if (!getenv("SABLE_STATUS_TIME")) {
+        // a frame when the minute changes, for the clock
+        double now = CFAbsoluteTimeGetCurrent();
+        CFRunLoopTimerRef t = CFRunLoopTimerCreateWithHandler(NULL, (floor(now / 60) + 1) * 60 + 0.05, 60, 0, 0, ^(CFRunLoopTimerRef timer) {
+            sable_request_frame();
+        });
+        CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
+    }
+}
+// Before each frame: follow the app's status bar state, the orientation and
+// the clock. Changes go in their own transaction.
+static void sable_status_bar_update(UIWindow *win) {
+    UIView *sb = sable_status_bar;
+    if (!sb) return;
+    UIStatusBarManager *m = win.windowScene.statusBarManager;
+    long o = sable_drawn_orientation;
+    BOOL land = o == 3 || o == 4;
+    BOOL hidden = m.statusBarHidden || (land && !sable_device().pad);
+    // the topmost layer of the key window (views the app added since are above it)
+    if (sb.layer.superlayer != win.layer || win.layer.sublayers.lastObject != sb.layer) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [sb.layer removeFromSuperlayer];
+        [win.layer addSublayer:sb.layer];
+        [CATransaction commit];
+    }
+    // UIStatusBarStyle: light content is white; the default follows the interface style
+    long style = m.statusBarStyle == UIStatusBarStyleLightContent ||
+                         (m.statusBarStyle == UIStatusBarStyleDefault && win.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark)
+                     ? 1
+                     : 0;
+    static long last_style, last_o = 1;
+    static BOOL last_hidden;
+    NSString *time = hidden ? sable_status_time : sable_clock();
+    if (hidden == last_hidden && style == last_style && o == last_o && [time isEqual:sable_status_time]) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    sb.hidden = hidden;
+    if (style != last_style) MSG(void, long)(sb, sel_registerName("setStyle:"), style);
+    if (o != last_o) {
+        MSG(void, long)(sb, sel_registerName("setOrientation:"), o);
+        double scale = sable_device().scale;
+        sb.frame = CGRectMake(0, 0, sable_w / scale, sable_status_bar_height());
+    }
+    if (![time isEqual:sable_status_time]) MSG(void, id)(sb, sel_registerName("updateWithData:"), sable_status_data());
+    [sb layoutIfNeeded];
+    sable_status_bar_tidy(sb);
+    [CATransaction commit];
+    [CATransaction flush];
+    last_hidden = hidden;
+    last_style = style;
+    last_o = o;
+}
+static void sable_status_bar_setup(UIWindow *win);
 static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, double scale) {
     void *(*ogl_new)(const void *, void *, unsigned) = dlsym(RTLD_DEFAULT, "CARenderOGLNew");
     const void *callbacks = dlsym(RTLD_DEFAULT, "kCARenderSoftwareCallbacks");
@@ -1214,6 +1451,7 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     root.bounds = CGRectMake(0, 0, w, h);
     root.sublayerTransform = CATransform3DMakeScale(scale, scale, 1);
     root.geometryFlipped = getenv("SABLE_CA_ROOTFLIP") != NULL;
+
     CALayer *host = [objc_getClass("CALayerHost") layer];
     MSG(void, unsigned)(host, sel_registerName("setContextId:"), MSG(unsigned)(ctx, sel_registerName("contextId")));
     host.anchorPoint = CGPointZero;
@@ -1226,6 +1464,8 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     sable_display_context = display;
     sable_display_root = root;
     sable_display_host = host;
+    sable_status_bar_setup(win);
+
     int ncpu = 1;
     size_t sz = sizeof ncpu;
     sysctlbyname("hw.activecpu", &ncpu, &sz, NULL, 0);
@@ -1603,6 +1843,7 @@ static void sable_render(void) {
     if (!win) return;
     double scale = sable_device().scale;
     if (sable_ctx) sable_apply_orientation(scale);
+    sable_status_bar_update(win);
     if (!sable_ctx) {
         sable_w = (size_t)sable_device().pw;
         sable_h = (size_t)sable_device().ph;

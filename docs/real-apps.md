@@ -104,7 +104,8 @@ are usually harmless, and counts them. `--verbose` shows them.
 - `type` takes printable ASCII without autocorrect. The software keyboard is
   not drawn in screenshots, but the text reaches the field.
 - SwiftUI tab bars don't switch tabs yet. Translucent "glass" bars draw
-  incompletely, and there is no status bar.
+  incompletely. The status bar is UIKit's own, drawn as the Simulator shows
+  it (`SABLE_STATUS_TIME=9:41` pins the clock).
 - An app can stop drawing after typing followed by a swipe. Sable warns when
   this happens; relaunch the app (`sable app launch BUNDLE_ID`) to recover.
 - `rotate` turns the app: in landscape, screenshots are wider than tall and
