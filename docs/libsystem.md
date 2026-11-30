@@ -243,6 +243,22 @@ The CPU times show no extra cost. The wall-time gap moved with the machine's
 load during the run. Two attempts to repeat the measurement were stopped when
 the Docker VM was killed (load average above 600).
 
+### On a stock Graviton server with no macOS files
+
+`lab up graviton --clean` (scripts/lab, docs/lab.md): a c8g.4xlarge (Graviton4,
+Neoverse V2, Ubuntu 24.04, kernel 7.0, 4 KiB pages) with a fresh data volume
+that received only the iOS 27.2 runtime root, the agent and apps built on the
+lab's Mac host, device-type plists, the four fixture binaries and the
+reference frames (raw pixels, recorded with the Mac's host libraries on
+another lab box). The box was scanned before the tests: 112,558 files outside
+the runtime, no macOS or Mac Catalyst Mach-O, no device-type executable, no
+`/usr/lib/system`; the only files named like the host libraries are Sable's
+own, in its source tree. On commit 4a04bb1 (main plus the lab change),
+`real_runtime` (2 tests) and `zygote` (3 tests) pass there with
+`SABLE_REQUIRE_NO_MACOS=1`: the three tools print what the Simulator prints,
+UIKitTemplate's and SandboxDemo's first and tapped frames equal the reference
+byte for byte, the taps reach UIKit, and the fork server gives the same results.
+
 ## Inventory
 
 Columns: the library; the symbol (as dyld names it); how many images in the

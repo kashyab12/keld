@@ -1,0 +1,7 @@
+{
+ "error": "Traceback (most recent call last):\n  File \"/lab/bin/sizes_remote.py\", line 118, in <module>\n  File \"/lab/bin/sizes_remote.py\", line 74, in main\n  File \"/lab/bin/bar_remote.py\", line 77, in __init__\n  File \"/lab/bin/bar_remote.py\", line 163, in plist_exe\nOSError: [Errno 24] Too many open files: '/lab/apple/apps/SandboxDemo.app/Info.plist'\nlibgcc_s.so.1 must be installed for pthread_exit to work\n",
+ "instance_type": "c8g.48xlarge",
+ "usd_per_hour": 7.657,
+ "commit": "ae4a67d0691e3fc4d52244e056e6f8922996c25a",
+ "region": "us-east-2"
+}

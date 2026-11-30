@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import lab  # noqa: E402
 
-TARGET = 'metal'  # the big arm64 box: its own volume (data-arm64-b), never shared with a Fin's dev box
+TARGET = 'metal'  # --target: metal (sizes) or metal-clean (microVMs; a clean volume filled from the Mac host)
 
 
 def push(st, files):
@@ -39,13 +39,19 @@ def main():
     p.add_argument('--n', type=int, default=32)
     p.add_argument('--modes', default='process,fc-blk,fc-pmem,ch-pmem')
     p.add_argument('--hours', type=float, default=1.5)
+    p.add_argument('--target', default='metal')
     o = p.parse_args()
+    global TARGET
+    TARGET = o.target
     out = lab.ROOT / 'evidence' / 'lab' / o.kind
     out.mkdir(parents=True, exist_ok=True)
     day = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
     st = lab.up_linux(TARGET, type('O', (), {'type': o.type, 'hours': o.hours})())
     results = []
     try:
+        if lab.TARGETS[TARGET].get('clean'):
+            import mac
+            mac.main(type('O', (), {'ref': 'main', 'target': TARGET, 'no_build': True})(), lab)
         lab.sync(TARGET, type('O', (), {'ref': 'main', 'apple': False})())
         st = lab.load(TARGET)
         push(st, [HERE / 'bar_remote.py', HERE / 'sizes_remote.py'] + sorted(f for f in (HERE / 'microvm').glob('*') if f.is_file()))

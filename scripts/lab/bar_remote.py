@@ -75,8 +75,12 @@ class App:
                 os.unlink(p)
             os.mkfifo(p)
         exe = os.path.join(app, plist_exe(app))
-        env = dict(os.environ, SABLE_SIM_HOST_LIBS=a.hostlib, SABLE_SIM_CACHE=a.cache, SABLE_EXIT_AFTER=str(a.exit_after),
+        env = dict(os.environ, SABLE_SIM_CACHE=a.cache, SABLE_EXIT_AFTER=str(a.exit_after),
                    SABLE_SIM_HOME=os.path.join(self.dir, 'home'), **(env_extra or {}))
+        # Sable's own host libraries unless --host-libs names others (docs/libsystem.md)
+        env.pop('SABLE_SIM_HOST_LIBS', None)
+        if a.hostlib:
+            env['SABLE_SIM_HOST_LIBS'] = a.hostlib
         cmd = [a.sable, 'sim', '--root', a.root, '--device-type', a.device_type, '--agent', a.agent,
                '--frame-ring', self.ring, '--frame-notify', self.notify, '--frame-slots', '2', '--input', self.input, exe]
         self.log = open(os.path.join(self.dir, 'log.txt'), 'w')
@@ -350,10 +354,11 @@ def main():
     ap.add_argument('--fps-seconds', type=float, default=10)
     ap.add_argument('--settle', type=float, default=3)
     ap.add_argument('--launch-timeout', type=float, default=60)
+    ap.add_argument('--host-libs', default='', help='a directory of libsystem dylibs to use instead of Sable\'s own (comparisons)')
     ap.add_argument('--density-animation', default='small', help='SABLE_AGENT_TEST_ANIMATION for every copy: small|full')
     a = ap.parse_args()
     a.root = os.path.join(a.apple, 'runtime', 'RuntimeRoot')
-    a.hostlib = os.path.join(a.apple, 'hostlib')
+    a.hostlib = a.host_libs
     a.agent = os.path.join(a.apple, 'agent', 'libSableAgent.dylib')
     a.device_type = os.path.join(a.apple, 'devicetypes', a.device + '.simdevicetype')
     a.cache = '/lab/cache'

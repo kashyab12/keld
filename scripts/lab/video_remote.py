@@ -132,8 +132,9 @@ class Cell:
                 os.unlink(p)
             os.mkfifo(p)
         sc = a.render_scale
-        env = dict(os.environ, SABLE_SIM_HOST_LIBS=f'{APPLE}/hostlib', SABLE_SIM_CACHE='/lab/cache', SABLE_EXIT_AFTER=str(a.seconds + 120),
+        env = dict(os.environ, SABLE_SIM_CACHE='/lab/cache', SABLE_EXIT_AFTER=str(a.seconds + 120),
                    SABLE_SIM_HOME=f'{self.dir}/home')
+        env.pop('SABLE_SIM_HOST_LIBS', None)  # Sable's own host libraries (docs/libsystem.md)
         for k, v in {'SABLE_SCREEN_WIDTH': round(self.d['w'] * sc), 'SABLE_SCREEN_HEIGHT': round(self.d['h'] * sc), 'SABLE_SCREEN_SCALE': sc,
                      'SABLE_SAFE_TOP': top, 'SABLE_SAFE_BOTTOM': bottom, 'SABLE_STATUS_BAR_HEIGHT': status,
                      'SABLE_HOME_AFFORDANCE_ALLOWANCE': home, 'SABLE_CORNER_RADIUS': self.d['radius']}.items():

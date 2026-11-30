@@ -24,7 +24,8 @@ if [ ! -f rootfs.ext4 ]; then
   sudo mkdir -p root/lab/bin root/lab/apple/runtime/RuntimeRoot root/lab/cache root/lab/cache-seed
   sudo cp /lab/target/release/sable /lab/bin/bar_remote.py /lab/bin/guest_run.py root/lab/bin/
   sudo cp /lab/bin/init.sh root/init.sh; sudo chmod +x root/init.sh
-  sudo cp -a /lab/apple/hostlib /lab/apple/agent /lab/apple/apps /lab/apple/devicetypes root/lab/apple/
+  sudo cp -a /lab/apple/agent /lab/apple/apps /lab/apple/devicetypes root/lab/apple/
+  if [ -d /lab/apple/hostlib ]; then sudo cp -a /lab/apple/hostlib root/lab/apple/; fi
   sudo cp -a /lab/cache/. root/lab/cache-seed/
   # the host's Ubuntu kernel boots the guests (FS_DAX, virtio-blk built in); its modules give virtio-pmem
   sudo mkdir -p root/lib/modules && sudo cp -a /lib/modules/$(uname -r) root/lib/modules/
