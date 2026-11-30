@@ -614,9 +614,20 @@ mod runtime {
                 }
                 match why {
                     reason::NEXT => {
-                        let mut inner = self.inner.lock().unwrap();
-                        let at = self.block(&mut inner, state.pc, state.mem_base)?;
-                        code = inner.cache.rx_addr(at);
+                        // Unchained dispatch: the per-thread table first, the
+                        // shared map (under the lock) on a miss.
+                        let index = ((state.pc >> 2) as usize) & (IBTC_ENTRIES - 1);
+                        // SAFETY: this thread's table, IBTC_ENTRIES entries.
+                        let entry = unsafe { *state.ibtc.add(index) };
+                        if entry[0] == state.pc {
+                            code = entry[1];
+                        } else {
+                            let mut inner = self.inner.lock().unwrap();
+                            let at = self.block(&mut inner, state.pc, state.mem_base)?;
+                            code = inner.cache.rx_addr(at);
+                            // SAFETY: as above.
+                            unsafe { *state.ibtc.add(index) = [state.pc, code] };
+                        }
                     }
                     reason::LINK => {
                         let mut inner = self.inner.lock().unwrap();

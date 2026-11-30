@@ -831,6 +831,24 @@ impl Tr<'_> {
                     }
                     return;
                 }
+                if s && sub && rd == 31 {
+                    // CMP #imm in place.
+                    if let Some(hn) = self.host(rn, true) {
+                        self.a.alu_ri(Alu::Cmp, sf, hn, imm);
+                    } else {
+                        self.note(rn, false);
+                        self.a
+                            .alu_rmi(Alu::Cmp, sf, Rm::Mem(Mem::base(RBP, goff(rn))), imm);
+                    }
+                    self.flags_done();
+                    return;
+                }
+                if !s && let (Some(hd), Some(hn)) = (self.host(rd, true), self.host(rn, true)) {
+                    self.mark_dirty(rd);
+                    let disp = if sub { -imm } else { imm };
+                    self.a.lea(sf, hd, Mem::base(hn, disp));
+                    return;
+                }
                 self.get(RAX, rn, true, sf);
                 if !s && let Some(hd) = self.host(rd, true) {
                     self.mark_dirty(rd);
@@ -1115,6 +1133,47 @@ impl Tr<'_> {
                 self.alu(op, sf, hd, src);
                 return;
             }
+            let (hd, hn, hm) = (
+                self.host(rd, false),
+                self.host(rn, false),
+                self.host(rm, false),
+            );
+            if !s && let (Some(hd), Some(hn)) = (hd, hn) {
+                if !sub
+                    && shift == 0
+                    && amount <= 3
+                    && let Some(hm) = hm
+                {
+                    // ADD Xd, Xn, Xm{, LSL #0-3} -> LEA
+                    self.mark_dirty(rd);
+                    self.a.lea(sf, hd, Mem::indexed(hn, hm, 1 << amount, 0));
+                    return;
+                }
+                if sub && amount == 0 && rd != rm {
+                    self.mark_dirty(rd);
+                    self.a.mov_rr(sf, hd, hn);
+                    let src = self.operand(rm, false, RCX);
+                    self.alu(Alu::Sub, sf, hd, src);
+                    return;
+                }
+            }
+            if s && sub && rd == 31 && amount == 0 {
+                // CMP: compare in place, no copy.
+                if let Some(hn) = hn {
+                    let src = self.operand(rm, false, RCX);
+                    self.alu(Alu::Cmp, sf, hn, src);
+                    self.flags_done();
+                    return;
+                }
+                if let Some(hm) = hm
+                    && rn != 31
+                {
+                    self.note(rn, false);
+                    self.a.alu_mr(Alu::Cmp, sf, Mem::base(RBP, goff(rn)), hm);
+                    self.flags_done();
+                    return;
+                }
+            }
             self.get(RAX, rn, false, sf);
             if amount == 0 {
                 let src = self.operand(rm, false, RCX);
@@ -1224,6 +1283,22 @@ impl Tr<'_> {
                 return;
             }
             let cond = (w >> 12) & 15;
+            if op == 0
+                && rd != rm
+                && let (Some(hd), Some(hm), Some(c)) =
+                    (self.host(rd, false), self.host(rm, false), x86_cond(cond))
+            {
+                // CSEL: Xd = Xn, then CMOV(!cond) Xd = Xm.
+                self.mark_dirty(rd);
+                self.get(hd, rn, false, sf);
+                self.need_flags(live);
+                self.a.cmov(c ^ 1, sf, hd, hm);
+                if !sf {
+                    self.a.mov_rr(false, hd, hd);
+                }
+                self.flags_live = true;
+                return;
+            }
             self.get(RCX, rm, false, sf);
             let mut clobbered = false;
             match op {
