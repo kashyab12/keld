@@ -241,7 +241,7 @@ def bar_mac(lab, o, st):
     vm(lab, st, 'cat > /lab/bin/bar_remote.py', input=(HERE / 'bar_remote.py').read_bytes())
     args = f'--n {shlex.quote(o.n)}' + (' --cold-runs 1 --warm-runs 2 --taps 20 --fps-seconds 5' if o.quick else '')
     quiet(lab, st)
-    vm(lab, st, f'python3 /lab/bin/bar_remote.py {args} > /lab/out/bar.json 2> /lab/out/bar.log', check=False)
+    vm(lab, st, f'{lab.phone_cpu_env()}python3 /lab/bin/bar_remote.py {args} > /lab/out/bar.json 2> /lab/out/bar.log', check=False)
     out = vm(lab, st, 'cat /lab/out/bar.json', check=False).decode()
     sh(lab, st, 'limactl stop sable >/dev/null 2>&1', check=False)  # the Simulator gets the whole Mac
     quiet(lab, st)

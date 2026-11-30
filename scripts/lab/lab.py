@@ -197,6 +197,11 @@ def ssh_args(st, tty=False):
 ENV = 'export RUSTUP_HOME=/lab/rustup CARGO_HOME=/lab/cargo CARGO_TARGET_DIR=/lab/target PATH=/lab/cargo/bin:$PATH LAB=/lab; '
 
 
+def phone_cpu_env():
+    """Forward explicit benchmark CPU settings across SSH and the Mac's VM boundary."""
+    return ''.join(f'{k}={shlex.quote(os.environ[k])} ' for k in ('SABLE_PHONE_CPUS', 'SABLE_CPUS') if k in os.environ)
+
+
 def remote(st, cmd, input=None, check=True, stream=False):
     full = (ENV if st.get('user') == 'ubuntu' else '') + cmd
     if stream:
