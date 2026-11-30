@@ -31,6 +31,38 @@ pub static SPACE: Mutex<Space> = Mutex::new(Space {
     regions: BTreeMap::new(),
 });
 
+/// Read a small guest buffer that may be unmapped: `write` from it into a pipe fails with
+/// EFAULT instead of faulting. (Not process_vm_readv: the sandbox's seccomp
+/// filter refuses it, since it could name another process.)
+pub fn safe_read(addr: u64, buf: &mut [u8]) -> bool {
+    if buf.len() > 4096 {
+        return false; // keep the write atomic and below the pipe capacity
+    }
+    let mut p = [0i32; 2];
+    if unsafe {
+        sys::raw(
+            sys::nr::PIPE2,
+            [p.as_mut_ptr() as u64, 0o2000000, 0, 0, 0, 0],
+        )
+    } != 0
+    {
+        return false;
+    }
+    let len = buf.len() as u64;
+    let ok = unsafe { sys::raw(sys::nr::WRITE, [p[1] as u64, addr, len, 0, 0, 0]) } == len as i64
+        && unsafe {
+            sys::raw(
+                sys::nr::READ,
+                [p[0] as u64, buf.as_mut_ptr() as u64, len, 0, 0, 0],
+            )
+        } == len as i64;
+    unsafe {
+        sys::raw(sys::nr::CLOSE, [p[0] as u64, 0, 0, 0, 0, 0]);
+        sys::raw(sys::nr::CLOSE, [p[1] as u64, 0, 0, 0, 0, 0]);
+    }
+    ok
+}
+
 pub fn round_up(v: u64, a: u64) -> u64 {
     (v + a - 1) & !(a - 1)
 }

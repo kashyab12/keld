@@ -207,7 +207,10 @@ sim_docker() {
     -v "$WORK/devicetype":/sim/devicetype:ro \
     -v "$WORK/devicetypes":/sim/devicetypes:ro \
     -v "$WORK/frames":/sim/frames \
-    -v "$WORK/xctest":/sim/xctest:ro -v "$PLAT":/sim/xctest-platform:ro \
+    -v "$WORK/xctest":/sim/xctest:ro \
+    -v "$PLAT/Library/Frameworks":/sim/xctest-platform/Library/Frameworks:ro \
+    -v "$PLAT/Library/PrivateFrameworks":/sim/xctest-platform/Library/PrivateFrameworks:ro \
+    -v "$PLAT/usr/lib":/sim/xctest-platform/usr/lib:ro \
     -e SABLE_SIM_XCTEST=/sim/xctest -e SABLE_SIM_XCTEST_PLATFORM=/sim/xctest-platform \
     -e SABLE_SIM_ROOT=/sim/root -e SABLE_SIM_FIXTURES=/sim/bin \
     -e SABLE_SIM_CACHE=/sim/cache -e SABLE_REQUIRE_SIM=1 "$@"

@@ -584,33 +584,9 @@ fn image_path_matches(path: &str, suffix: &str) -> bool {
             .is_some_and(|name| suffix.strip_prefix('/') == Some(name))
 }
 
-/// Read a u32 that may be unmapped: `write` from it into a pipe fails with
-/// EFAULT instead of faulting. (Not process_vm_readv: the sandbox's seccomp
-/// filter refuses it, since it could name another process.)
 pub fn safe_read32(addr: u64) -> Option<u32> {
-    let mut p = [0i32; 2];
-    if unsafe {
-        sys::raw(
-            sys::nr::PIPE2,
-            [p.as_mut_ptr() as u64, 0o2000000, 0, 0, 0, 0],
-        )
-    } != 0
-    {
-        return None;
-    }
-    let mut v = 0u32;
-    let ok = unsafe { sys::raw(sys::nr::WRITE, [p[1] as u64, addr, 4, 0, 0, 0]) } == 4
-        && unsafe {
-            sys::raw(
-                sys::nr::READ,
-                [p[0] as u64, &mut v as *mut u32 as u64, 4, 0, 0, 0],
-            )
-        } == 4;
-    unsafe {
-        close(p[0]);
-        close(p[1]);
-    }
-    ok.then_some(v)
+    let mut b = [0; 4];
+    super::mem::safe_read(addr, &mut b).then(|| u32::from_le_bytes(b))
 }
 
 /// Overwrite `NAME=value` in the guest's environment strings, in place (the

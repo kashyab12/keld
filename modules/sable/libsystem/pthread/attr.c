@@ -6,6 +6,10 @@
 /* no NULL check: a NULL attribute faults, as in Apple's library */
 #define CHECK(attr) do { if (A(attr)->sig != PTHREAD_ATTR_SIG) return EINVAL; } while (0)
 
+enum {
+  WL_SCHED_PRI = 1, WL_SCHED_POL = 2, WL_CPU_PERCENT = 4, WL_WORK_INTERVAL = 8, WL_BOUND_THREAD = 16,
+};
+
 /* ---- attributes ---- */
 
 EXPORT int pthread_attr_init(pthread_attr_t *attr) {
@@ -43,6 +47,7 @@ EXPORT int pthread_attr_setschedpolicy(pthread_attr_t *attr, int policy) {
   CHECK(attr);
   if (policy != 1 && policy != 2 && policy != 4) return EINVAL; /* OTHER, RR, FIFO */
   A(attr)->policy = (uint32_t)policy;
+  A(attr)->workloop_flags |= WL_SCHED_POL;
   return 0;
 }
 EXPORT int pthread_attr_getschedpolicy(const pthread_attr_t *attr, int *policy) {
@@ -54,6 +59,7 @@ struct sched_param { int sched_priority; char opaque[4]; };
 EXPORT int pthread_attr_setschedparam(pthread_attr_t *attr, const struct sched_param *p) {
   CHECK(attr);
   A(attr)->priority = p->sched_priority;
+  A(attr)->workloop_flags |= WL_SCHED_PRI;
   return 0;
 }
 EXPORT int pthread_attr_getschedparam(const pthread_attr_t *attr, struct sched_param *p) {
@@ -133,14 +139,15 @@ EXPORT int pthread_attr_get_qos_class_np(pthread_attr_t *attr, unsigned *cls, in
 }
 EXPORT int pthread_attr_setcpupercent_np(pthread_attr_t *attr, int percent, unsigned long refill_ms) {
   CHECK(attr);
-  (void)refill_ms;
   if (percent < 0 || percent > 100) return EINVAL;
   A(attr)->cpupercent = (uint32_t)percent;
+  A(attr)->refill_ms = (uint32_t)refill_ms;
+  A(attr)->workloop_flags |= WL_CPU_PERCENT;
   return 0;
 }
-EXPORT int pthread_attr_setworkinterval_np(pthread_attr_t *attr, void *interval) {
+EXPORT int pthread_attr_setworkinterval_np(pthread_attr_t *attr, mach_port_t interval) {
   CHECK(attr);
-  A(attr)->workinterval = (uint64_t)(uintptr_t)interval;
+  A(attr)->workinterval = interval;
   return 0;
 }
 
@@ -373,6 +380,7 @@ EXPORT int posix_spawnattr_set_qos_class_np(void **attr, unsigned cls) {
 #define WQ_FLAG_THREAD_KEVENT 0x00080000
 #define WQ_FLAG_THREAD_EVENT_MANAGER 0x00100000
 #define WQ_FLAG_THREAD_WORKLOOP 0x00400000
+#define WQ_FLAG_THREAD_OUTSIDEQOS 0x00800000
 #define WQ_FLAG_THREAD_COOPERATIVE 0x01000000
 #define WQ_KEVENT_LIST_LEN 16
 #define KEVENT_QOS_SIZE 72
@@ -458,16 +466,28 @@ EXPORT int _pthread_workqueue_should_narrow(uint32_t pp) {
 EXPORT bool _pthread_workqueue_allow_kill(void) { return true; }
 
 int __kqueue_workloop_ctl(unsigned cmd, uint64_t options, void *addr, size_t size);
-struct workloop_params { int version, flags; uint64_t id; int sched_pri, sched_pol; uint32_t cpu_pct, cpu_refill; };
+struct __attribute__((packed)) workloop_params {
+  int version, flags;
+  uint64_t id;
+  int sched_pri, sched_pol;
+  uint32_t cpu_pct, cpu_refill;
+  mach_port_t interval;
+};
 EXPORT int _pthread_workloop_create(uint64_t id, uint64_t options, const pthread_attr_t *attr) {
-  struct workloop_params p = {(int)sizeof(struct workloop_params), 0, id, 0, 0, 0, 0};
   const struct pthread_attr_impl *a = (const void *)attr;
-  if (!a || a->sig != PTHREAD_ATTR_SIG) return EINVAL;
-  int r = __kqueue_workloop_ctl(1 /* KQ_WORKLOOP_CREATE */, options, &p, sizeof(p));
+  if (!a || a->sig != PTHREAD_ATTR_SIG || (options & ~1ull)) return EINVAL;
+  struct workloop_params p = {
+    .version = sizeof(p), .flags = a->workloop_flags, .id = id,
+    .sched_pri = a->priority, .sched_pol = (int)a->policy,
+    .cpu_pct = a->cpupercent, .cpu_refill = a->refill_ms, .interval = a->workinterval,
+  };
+  if (options & 1) p.flags |= WL_BOUND_THREAD;
+  if (p.interval && p.interval != (mach_port_t)-1) p.flags |= WL_WORK_INTERVAL;
+  int r = __kqueue_workloop_ctl(1 /* KQ_WORKLOOP_CREATE */, 0, &p, sizeof(p));
   return r == -1 ? errno : 0;
 }
 EXPORT int _pthread_workloop_destroy(uint64_t id) {
-  struct workloop_params p = {(int)sizeof(struct workloop_params), 0, id, 0, 0, 0, 0};
+  struct workloop_params p = {.version = sizeof(p), .id = id};
   int r = __kqueue_workloop_ctl(2 /* KQ_WORKLOOP_DESTROY */, 0, &p, sizeof(p));
   return r == -1 ? errno : 0;
 }
@@ -482,6 +502,7 @@ EXPORT int pthread_install_workgroup_functions_np(const void *fns) {
 }
 
 static uint32_t wq_priority(int flags) {
+  if (flags & WQ_FLAG_THREAD_OUTSIDEQOS) return pp_make(4, 0, 0x04000000u /* FALLBACK */);
   uint32_t pp = 0;
   if (flags & WQ_FLAG_THREAD_KEVENT) pp |= PP_NEEDS_UNBIND;
   if (flags & WQ_FLAG_THREAD_EVENT_MANAGER) return pp | PP_EVENT_MANAGER;

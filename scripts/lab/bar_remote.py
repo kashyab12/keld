@@ -17,6 +17,7 @@ PSS/USS; max N whose median per-instance fps holds 30 and 60.
 import argparse
 import json
 import os
+import re
 import statistics
 import struct
 import subprocess
@@ -26,6 +27,16 @@ import time
 import zlib
 
 TICK = os.sysconf('SC_CLK_TCK')
+
+
+def configure_phone_cpus():
+    """Give direct launches sabled's default before the first zygote starts."""
+    # A launch's SABLE_CPUS wins. sabled accepts a positive u32 for its default.
+    default = os.environ.get('SABLE_PHONE_CPUS', '')
+    digits = default.removeprefix('+').lstrip('0')
+    if not (re.fullmatch('[0-9]{1,10}', digits) and int(digits) <= 0xffffffff):
+        default = '1'
+    return os.environ.setdefault('SABLE_CPUS', default)
 
 
 def cpu_s(pid):
@@ -373,6 +384,7 @@ def main():
     ap.add_argument('--density-only', action='store_true', help='skip the per-app measurements')
     ap.add_argument('--density-animation', default='small', help='SABLE_AGENT_TEST_ANIMATION for every copy: small|full')
     a = ap.parse_args()
+    sable_cpus = configure_phone_cpus()
     a.root = os.path.join(a.apple, 'runtime', 'RuntimeRoot')
     a.hostlib = a.host_libs
     a.agent = os.path.join(a.apple, 'agent', 'libSableAgent.dylib')
@@ -391,7 +403,8 @@ def main():
         host['cpu'] = next((l.split(':', 1)[1].strip() for l in f if l.startswith(('model name', 'CPU part'))), '?')
     # the first launch builds the shared TPIDRRO index; not a measurement
     launch_once(a, os.path.join(a.apple, 'apps', a.apps.split(',')[0] + '.app'), work, False)
-    res = {'host': host, 'device': a.device, 'density_animation': a.density_animation, 'apps': []}
+    res = {'host': host, 'device': a.device, 'sable_cpus': sable_cpus,
+           'density_animation': a.density_animation, 'apps': []}
     for name in ([] if a.density_only else [n for n in (a.apps + ',' + a.corpus).split(',') if n]):
         spec = APPS.get(name, {})
         r = measure_app(a, name, spec, work, a.out)
