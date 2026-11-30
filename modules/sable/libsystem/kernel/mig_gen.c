@@ -1009,7 +1009,30 @@ EXPORT kern_return_t exception_raise(uint32_t exception_port, uint32_t thread, u
   return KERN_SUCCESS;
 }
 
-/* exception_raise_state: parameter types not resolved */
+EXPORT kern_return_t exception_raise_state(uint32_t exception_port, uint32_t exception, void * code, uint32_t codeCnt, void * flavor, void * old_state, uint32_t old_stateCnt, void * new_state, void * new_stateCnt) {
+  union { mach_msg_header_t h; unsigned char b[5316]; } __attribute__((aligned(8))) m;
+  sable_bzero(&m, sizeof(m));
+  long d = 0; (void)d;
+  sable_copy(m.b + 24 + d, &NDR_record, 8);
+  { __typeof__(exception) v = exception; sable_copy(m.b + 32 + d, &v, 4); }
+  { __typeof__(codeCnt) v = codeCnt; sable_copy(m.b + 36 + d, &v, 4); }
+  { uint32_t c = (uint32_t)(codeCnt); if (c > 2) return MIG_ARRAY_TOO_LARGE; sable_copy(m.b + 40 + d, code, (size_t)c * 4); d -= (long)(2 - c) * 4; }
+  sable_copy(m.b + 48 + d, flavor, 4);
+  { __typeof__(old_stateCnt) v = old_stateCnt; sable_copy(m.b + 52 + d, &v, 4); }
+  { uint32_t c = (uint32_t)(old_stateCnt); if (c > 1296) return MIG_ARRAY_TOO_LARGE; sable_copy(m.b + 56 + d, old_state, (size_t)c * 4); d -= (long)(1296 - c) * 4; }
+  m.h.msgh_bits = MACH_MSGH_BITS(19, 21);
+  m.h.msgh_remote_port = exception_port;
+  m.h.msgh_id = 2402;
+  m.h.msgh_size = (mach_msg_size_t)(5240 + d);
+  kern_return_t kr = __sable_mig_rpc(&m.h, sizeof(m), 2502, 1);
+  if (kr) return kr;
+  d = 0;
+  sable_copy(flavor, m.b + 36 + d, 4);
+  sable_copy(new_stateCnt, m.b + 40 + d, 4);
+  { uint32_t c; sable_copy(&c, m.b + 40 + d, 4); uint32_t cap = *(uint32_t *)new_stateCnt; if (c > cap) { sable_copy(new_state, m.b + 44 + d, (size_t)cap * 4); *(uint32_t *)new_stateCnt = c; return MIG_ARRAY_TOO_LARGE; } sable_copy(new_state, m.b + 44 + d, (size_t)c * 4); *(uint32_t *)new_stateCnt = c; d -= (long)(1296 - c) * 4; }
+  return KERN_SUCCESS;
+}
+
 EXPORT kern_return_t exception_raise_state_identity(uint32_t exception_port, uint32_t thread, uint32_t task, uint32_t exception, void * code, uint32_t codeCnt, void * flavor, void * old_state, uint32_t old_stateCnt, void * new_state, void * new_stateCnt) {
   union { mach_msg_header_t h; unsigned char b[5344]; } __attribute__((aligned(8))) m;
   sable_bzero(&m, sizeof(m));

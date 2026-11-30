@@ -27,9 +27,11 @@ _start_wqthread:
 // except x16 and x17.
 	.globl ____chkstk_darwin
 	.globl ___chkstk_darwin
+	.globl _thread_chkstk_darwin
 	.p2align 2
 ____chkstk_darwin:
 ___chkstk_darwin:
+_thread_chkstk_darwin:
 	mov	x16, sp
 	mov	x17, x15
 1:	cmp	x17, #0x1000

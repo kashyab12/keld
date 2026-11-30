@@ -493,7 +493,7 @@ NORETURN void wq_thread_exit(pthread_t self);
  * new thread whose pthread the kernel placed at the top of its stack, or a
  * parked one being reused (WQ_FLAG_THREAD_REUSE). Returning to the kernel
  * parks the thread until the next request. */
-HIDDEN NORETURN void _pthread_wqthread(pthread_t self, mach_port_t kport, void *stackaddr, void *keventlist,
+EXPORT NORETURN void _pthread_wqthread(pthread_t self, mach_port_t kport, void *stackaddr, void *keventlist,
                                        int flags, int nkevents) {
   if (!(flags & WQ_FLAG_THREAD_REUSE)) {
     self->sig = PTHREAD_SIG;

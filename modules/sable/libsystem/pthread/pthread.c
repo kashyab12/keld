@@ -56,6 +56,9 @@ HIDDEN bool pthread_valid(pthread_t t) {
   return found && t->sig == PTHREAD_SIG;
 }
 
+/* set once a second thread exists (libc reads it) */
+EXPORT int __is_threaded;
+
 /* ---- introspection hooks ---- */
 
 typedef void (*introspection_hook_t)(unsigned event, pthread_t thread, void *addr, size_t size);
@@ -66,13 +69,19 @@ EXPORT introspection_hook_t pthread_introspection_hook_install(introspection_hoo
   hook = h;
   return old;
 }
+/* the thread a hook is running for: the only one whose TSD
+ * pthread_introspection_get/setspecific_np may touch */
+HIDDEN pthread_t introspection_thread;
 static void notify(unsigned event, pthread_t t) {
   introspection_hook_t h = hook;
   if (!h) return;
+  pthread_t saved = introspection_thread;
+  introspection_thread = t;
   if (event == HOOK_CREATE || event == HOOK_DESTROY)
     h(event, t, t, sizeof(struct pthread_s));
   else
     h(event, t, (void *)t->stack_bottom, t->stack_top - t->stack_bottom);
+  introspection_thread = saved;
 }
 
 /* ---- QoS encoding (pthread_priority_t) ---- */
@@ -309,6 +318,7 @@ EXPORT int pthread_create(pthread_t *out, const pthread_attr_t *attr_, void *(*f
     t->joinsem = sem;
   }
   G.is_threaded = true;
+  __is_threaded = 1;
   list_add(t);
   notify(HOOK_CREATE, t);
   uint32_t flags = PTHREAD_START_CUSTOM;
@@ -336,7 +346,7 @@ EXPORT int pthread_create_suspended_np(pthread_t *out, const pthread_attr_t *att
 
 NORETURN void pthread_exit(void *value);
 
-HIDDEN NORETURN void _pthread_start(pthread_t self, mach_port_t kport, void *(*fun)(void *), void *arg,
+EXPORT NORETURN void _pthread_start(pthread_t self, mach_port_t kport, void *(*fun)(void *), void *arg,
                                     size_t stacksize, unsigned flags) {
   (void)fun; (void)arg; (void)stacksize; (void)flags;
   self->kport = kport;

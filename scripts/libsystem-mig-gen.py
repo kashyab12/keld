@@ -258,7 +258,7 @@ def main():
             if t.endswith("*"):
                 sizes[p["name"]] = "void *"
                 continue
-            sz, cls = psize.get(t, (None, None))
+            sz, cls = psize.get(t, psize.get(t[5:], (None, None)) if t.startswith("const") else (None, None))
             if sz is None:
                 ok = False
                 break

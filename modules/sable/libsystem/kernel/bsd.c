@@ -318,7 +318,7 @@ EXPORT int terminate_with_reason(int pid, uint32_t ns, uint64_t code, const char
 #define PROC_INFO_CALL_PIDINFO 2
 #define PROC_INFO_CALL_PIDFDINFO 3
 #define PROC_INFO_CALL_SETCONTROL 5
-#define PROC_INFO_CALL_DIRTYCONTROL 7
+#define PROC_INFO_CALL_DIRTYCONTROL 8
 #define PROC_INFO_CALL_PIDRUSAGE 9
 #define PROC_PIDPATHINFO 11
 #define PROC_PIDT_SHORTBSDINFO 13
@@ -349,37 +349,62 @@ EXPORT int proc_pidfdinfo(int pid, int fd, int flavor, void *buf, int size) {
   int n = proc_info(PROC_INFO_CALL_PIDFDINFO, pid, flavor, (uint64_t)fd, buf, size);
   return n < 0 ? 0 : n;
 }
+/* the short command name, from the process's BSD info (which needs the
+ * same rights over the process as Apple's library asks for) */
 EXPORT int proc_name(int pid, void *buf, uint32_t size) {
-  unsigned char info[64];
-  if (size < 16) {
-    errno = ENOMEM;
-    return 0;
+  unsigned char info[136]; /* struct proc_bsdinfo */
+  if (proc_pidinfo(pid, 3 /* PROC_PIDTBSDINFO */, 0, info, sizeof(info)) != (int)sizeof(info)) return 0;
+  const char *name = (const char *)info + 64; /* pbi_name, else pbi_comm */
+  size_t cap = 32;
+  if (!name[0]) {
+    name = (const char *)info + 48;
+    cap = 16;
   }
-  if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 1, info, sizeof(info)) != (int)sizeof(info)) return 0;
-  const char *comm = (const char *)info + 16;
   size_t n = 0;
-  while (n < 16 && comm[n]) n++;
-  sable_copy(buf, comm, n);
-  if (n < size) ((char *)buf)[n] = 0;
+  while (n < cap && name[n]) n++;
+  if (n >= size) n = size ? size - 1 : 0;
+  sable_copy(buf, name, n);
+  if (size) ((char *)buf)[n] = 0;
   return (int)n;
 }
 EXPORT int proc_pidpath(int pid, void *buf, uint32_t size) {
   if (proc_info(PROC_INFO_CALL_PIDINFO, pid, PROC_PIDPATHINFO, 0, buf, (int)size) < 0) return 0;
   return (int)sable_strlen(buf);
 }
+/* path buffers: at least MAXPATHLEN, at most PROC_PIDPATHINFO_MAXSIZE */
+static int path_size_ok(uint32_t size) {
+  if (size < 1024) {
+    errno = ENOMEM;
+    return 0;
+  }
+  if (size > 4096) {
+    errno = EOVERFLOW;
+    return 0;
+  }
+  return 1;
+}
 EXPORT int proc_pidpath_audittoken(void *token, void *buf, uint32_t size) {
+  if (!path_size_ok(size)) return 0;
   int pid = ((int *)token)[5];
   if ((int)ret(sys6(SYS_proc_info_extended_id, PROC_INFO_CALL_PIDINFO, 0, pid, PROC_PIDPATHINFO, (long)buf, size)) < 0)
-    return proc_pidpath(pid, buf, size);
+    return 0;
   return (int)sable_strlen(buf);
 }
 EXPORT int proc_pid_rusage(int pid, int flavor, void *buf) {
   return proc_info(PROC_INFO_CALL_PIDRUSAGE, pid, flavor, 0, buf, 0) < 0 ? -1 : 0;
 }
 EXPORT int proc_regionfilename(int pid, uint64_t addr, void *buf, uint32_t size) {
-  (void)pid; (void)addr; (void)buf; (void)size;
-  errno = ENOTSUP;
-  return 0;
+  if (size < 1024) {
+    errno = ENOMEM;
+    return 0;
+  }
+  struct { uint64_t addr, len; char path[1024]; } rp; /* struct proc_regionpath */
+  if (proc_info(PROC_INFO_CALL_PIDINFO, pid, 31 /* PROC_PIDREGIONPATH */, addr, &rp, sizeof(rp)) < 0) return 0;
+  size_t n = sable_strlen(rp.path);
+  if (n >= size) n = size - 1;
+  sable_copy(buf, rp.path, n);
+  ((char *)buf)[n] = 0;
+  return (int)n;
 }
 EXPORT int proc_set_dirty(pid_t pid, bool dirty) {
   return proc_info(PROC_INFO_CALL_DIRTYCONTROL, pid, 2 /* SET */, dirty, NULL, 0) < 0 ? errno : 0;
@@ -424,9 +449,8 @@ EXPORT int proc_setthread_cpupercent(uint8_t percentage, uint32_t ms_refill) {
   return (int)ret(sys6(SYS_process_policy, 1, 0, 0, 0, 0, 0));
 }
 EXPORT int proc_list_uptrs(pid_t pid, uint64_t *buf, uint32_t size) {
-  (void)pid; (void)buf; (void)size;
-  errno = ENOTSUP;
-  return -1;
+  int n = proc_info(PROC_INFO_CALL_PIDINFO, pid, 26 /* PROC_PIDLISTUPTRS */, 0, buf, (int)size);
+  return n < 0 ? -1 : n / 8;
 }
 
 /* ---- posix_spawn ---- */
@@ -516,6 +540,7 @@ EXPORT int __sable_spawnattr_field(void **attr, int field, void *v, size_t n, bo
   case 0: p = &a->flags; break;
   case 1: p = &a->sigdefault; break;
   case 2: p = &a->sigmask; break;
+  case 45: p = &a->qos; break;
   case 43: { /* binpref: count, then up to 4 */
     if (!get) return EINVAL;
     int *o = v;
@@ -604,16 +629,19 @@ EXPORT int work_interval_join_port(mach_port_t port) {
 EXPORT int work_interval_leave(void) {
   return (int)ret(sys4(SYS_work_interval_ctl, 6, 0, 0, 0));
 }
-EXPORT void *work_interval_instance_alloc(void *interval) { (void)interval; return NULL; }
-EXPORT void work_interval_instance_free(void *i) { (void)i; }
-EXPORT void work_interval_instance_clear(void *i) { (void)i; }
-EXPORT void work_interval_instance_set_start(void *i, uint64_t t) { (void)i; (void)t; }
-EXPORT void work_interval_instance_set_deadline(void *i, uint64_t t) { (void)i; (void)t; }
-EXPORT void work_interval_instance_set_finish(void *i, uint64_t t) { (void)i; (void)t; }
-EXPORT void work_interval_instance_set_complexity(void *i, uint8_t c) { (void)i; (void)c; }
-EXPORT int work_interval_instance_start(void *i) { (void)i; errno = EINVAL; return -1; }
-EXPORT int work_interval_instance_update(void *i) { (void)i; errno = EINVAL; return -1; }
-EXPORT int work_interval_instance_finish(void *i) { (void)i; errno = EINVAL; return -1; }
+EXPORT int work_interval_instance_start(void *i) {
+  (void)*(volatile const char *)i;
+  errno = EINVAL;
+  return -1;
+}
+EXPORT int work_interval_instance_update(void *i) {
+  (void)*(volatile const char *)i;
+  return 0;
+}
+EXPORT int work_interval_instance_finish(void *i) {
+  (void)*(volatile const char *)i;
+  return 0;
+}
 
 /* ---- Skywalk channels: not available ---- */
 

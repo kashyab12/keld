@@ -133,7 +133,7 @@ EXPORT kern_return_t exclaves_named_buffer_copyout(mach_port_t port, void *buf, 
 
 /* ---- identifiers, time ---- */
 
-EXPORT int __getprivatesystemidentifier(void *uuid, const struct timespec *timeout) {
+EXPORT int _getprivatesystemidentifier(void *uuid, const struct timespec *timeout) {
   return (int)ret(sys2(142 /* gethostuuid */, uuid, timeout));
 }
 static int (*gethostuuid_callback)(void *);
