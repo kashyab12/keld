@@ -184,9 +184,37 @@ class SheetContentViewController: UIViewController, UIAdaptivePresentationContro
 
 class AlertViewController: ButtonViewController {
     override var buttonTitle: String { "Show alert" }
+    private var keyboardMoving = false
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillMove),
+            name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardDidMove),
+            name: UIResponder.keyboardDidChangeFrameNotification, object: nil)
+    }
+
+    @objc private func keyboardWillMove() { keyboardMoving = true }
+
+    @objc private func keyboardDidMove() {
+        keyboardMoving = false
+        reportSubmitTarget()
+    }
+
+    // A hardware keystroke can hide the software keyboard and reposition the alert.
+    @objc private func reportSubmitTarget() {
+        guard !keyboardMoving, let alert = presentedViewController as? UIAlertController,
+              !alert.isBeingDismissed, let text = alert.textFields?.first?.text, !text.isEmpty,
+              let ok = alert.view.firstSubview(labeled: "OK") else { return }
+        at("ok for \(text)", ok)
+    }
+
     override func go() {
         let a = UIAlertController(title: "Name", message: "Who is this for?", preferredStyle: .alert)
-        a.addTextField { $0.placeholder = "Name" }
+        a.addTextField { field in
+            field.placeholder = "Name"
+            field.addTarget(self, action: #selector(self.reportSubmitTarget), for: .editingChanged)
+        }
         a.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in flow("alert cancel") })
         a.addAction(UIAlertAction(title: "OK", style: .default) { [weak a] _ in
             flow("alert ok \(a?.textFields?.first?.text ?? "")")
@@ -194,7 +222,10 @@ class AlertViewController: ButtonViewController {
         present(a, animated: true) {
             flow("alert presented")
             if let ok = a.view.firstSubview(labeled: "OK") { at("ok", ok) }
-            if let f = a.textFields?.first { at("field", f) }
+            if let f = a.textFields?.first {
+                at("field", f)
+                if f.isFirstResponder { flow("alert field focused") }
+            }
         }
     }
 }
