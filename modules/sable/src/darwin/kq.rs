@@ -649,6 +649,10 @@ pub fn kevent_id(a: &[u64; 8]) -> Ret {
     Ret::Ok(out.len() as u64)
 }
 
+pub fn service_started() -> bool {
+    with(|s| s.service)
+}
+
 fn ensure_service() {
     let start = with(|s| {
         let was = s.service;

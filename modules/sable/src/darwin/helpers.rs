@@ -389,6 +389,13 @@ fn call_inner(i: usize, name: &str, a: &[u64; 8], sarg: u64, frame: &mut Frame) 
         }
         "notifyMonitorOfMainCalled" => {
             super::prof::mark("dyld: main");
+            super::zygote::serve_at_main();
+            if std::env::var_os("SABLE_DEBUG_MAIN").is_some() {
+                super::log(&format!("at main: guest threads {:?}, kq service {}", super::thread::guest_tids(), super::kq::service_started()));
+                let tasks: Vec<String> = std::fs::read_dir("/proc/self/task").unwrap().map(|e| { let p = e.unwrap().path(); std::fs::read_to_string(p.join("comm")).unwrap_or_default().trim().to_string() + "/" + &p.file_name().unwrap().to_string_lossy() }).collect();
+                let fds: Vec<String> = std::fs::read_dir("/proc/self/fd").unwrap().map(|e| { let p = e.unwrap().path(); format!("{}->{}", p.file_name().unwrap().to_string_lossy(), std::fs::read_link(&p).map(|l| l.to_string_lossy().into_owned()).unwrap_or_default()) }).collect();
+                super::log(&format!("tasks {tasks:?}\nfds {fds:?}"));
+            }
             Ret::Raw(0)
         }
         // notifications and registrations: success, nothing to do

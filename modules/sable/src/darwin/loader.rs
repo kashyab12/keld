@@ -313,6 +313,7 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
         .map(|(i, a)| put_str(if i == 0 { &exe_path } else { a }))
         .collect();
     let env_p: Vec<u64> = env.iter().map(|s| put_str(s)).collect();
+    *ENV_STRINGS.lock().unwrap() = env_p.iter().zip(&env).map(|(a, s)| (*a, s.len())).collect();
     let apple_p: Vec<u64> = apple.iter().map(|s| put_str(s)).collect();
     let mut words: Vec<u64> = vec![main_mh, argv_p.len() as u64];
     words.extend(&argv_p);
@@ -366,6 +367,9 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     super::prof::mark("enter dyld_sim");
     trap::enter(&regs)
 }
+
+/// Guest environment strings on the initial stack: (address, length).
+pub static ENV_STRINGS: std::sync::Mutex<Vec<(u64, usize)>> = std::sync::Mutex::new(Vec::new());
 
 pub fn entropy() -> u64 {
     let mut v = 0u64;
