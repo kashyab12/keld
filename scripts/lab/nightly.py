@@ -72,7 +72,9 @@ def installed(st):
             continue
         phones = [t for t in r.get('supportedDeviceTypes', []) if t.get('productFamily') == 'iPhone']
         t = next((t for t in phones if t['name'] == PREFERRED_DEVICE), phones[0] if phones else None)
-        if t:
+        # two builds can share one identifier (26.5 23F73 and 23F77): a device
+        # made on it gets one of them, so a row per identifier
+        if t and not any(o['id'] == r['identifier'] for o in out):
             out.append({'id': r['identifier'], 'version': r['version'], 'build': r['buildversion'],
                         'bundle': r['bundlePath'], 'device_type': t['identifier'], 'device_name': t['name']})
     return out

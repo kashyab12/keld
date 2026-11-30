@@ -86,8 +86,15 @@ for d in os.listdir(sys.argv[2]):
            pr.get("productClass"), "com.apple.CoreSimulator.SimDeviceType." + str(pr.get("productClass"))}
     ids |= set(pr.get("representedModelIdentifiers", []))
     types[name] = ids
-for r in json.load(open(sys.argv[1])):
-    if r.get("kind") != "ios-simulator":
+rts = [r for r in json.load(open(sys.argv[1])) if r.get("kind") == "ios-simulator"]
+# a general runtime per version: the one `--runtime 'iOS V'` picks (newest build)
+general = {}
+for r in rts:
+    if not r.get("restricted_to_device_types"):
+        if r["version"] not in general or r["build"] > general[r["version"]]["build"]:
+            general[r["version"]] = r
+for r in rts:
+    if not r.get("restricted_to_device_types") and general[r["version"]] is not r:
         continue
     restricted = r.get("restricted_to_device_types") or []
     t = "iPhone 15 Pro"
