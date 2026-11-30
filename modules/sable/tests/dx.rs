@@ -233,8 +233,31 @@ fn firstframe_end_to_end_over_http_mcp_and_websocket() {
     );
     assert_eq!(tap.num("frames_presented"), Some(2.0), "{}", tap.pretty());
     assert_eq!(tap.bool("settled"), Some(true));
+    // touch-down to the next presented frame
+    assert!(
+        tap.num("latency_ms")
+            .is_some_and(|l| l >= 0.0 && l < 10_000.0),
+        "{}",
+        tap.pretty()
+    );
     let f2 = screen_is(&d, &dev, BLUE);
     assert_eq!(f2, f1 + 2);
+    // settle: false returns at the first frame after touch-down
+    let quick = ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/tap"),
+        Some(
+            Json::obj()
+                .set("x", 100.5)
+                .set("y", 400)
+                .set("settle", false),
+        ),
+    );
+    assert_eq!(quick.bool("settled"), Some(false), "{}", quick.pretty());
+    assert!(quick.num("frames_presented").is_some_and(|n| n >= 1.0));
+    assert!(quick.num("latency_ms").is_some());
+    let f2 = screen_is(&d, &dev, BLUE);
 
     // Right half with a fresh screenshot in the reply (PNG, points).
     let tap = ok(

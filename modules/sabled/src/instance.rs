@@ -87,6 +87,8 @@ struct Progress {
     exited: Option<String>,
     /// Bumped on every touch event (for overlays that follow fingers).
     touch_seq: u64,
+    /// When the latest frames arrived (frame number, time), newest last.
+    arrived: std::collections::VecDeque<(u64, Instant)>,
 }
 
 /// Fingers as Sable sent them, for drawing touches (screen points).
@@ -289,6 +291,12 @@ impl Instance {
                     if let Some(n) = line.split(' ').next().and_then(|n| n.parse::<u64>().ok()) {
                         let _ = reader.open_ring();
                         let mut p = reader.progress.lock().unwrap();
+                        if n > p.frames {
+                            p.arrived.push_back((n, Instant::now()));
+                            if p.arrived.len() > 64 {
+                                p.arrived.pop_front();
+                            }
+                        }
                         p.frames = p.frames.max(n);
                         reader.changed.notify_all();
                     }
@@ -569,6 +577,12 @@ impl Instance {
             p.exited = Some(status);
             me.changed.notify_all();
         });
+    }
+
+    /// When the first frame after frame `n` arrived, if it is still recorded.
+    pub fn arrived_after(&self, n: u64) -> Option<Instant> {
+        let p = self.progress.lock().unwrap();
+        p.arrived.iter().find(|(m, _)| *m > n).map(|(_, t)| *t)
     }
 
     pub fn frames(&self) -> u64 {
