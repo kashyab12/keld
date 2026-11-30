@@ -419,6 +419,13 @@ pub fn rd_bytes(addr: u64, len: usize) -> &'static [u8] {
 /// `sable sim [--root DIR] [--trace] EXE [ARGS...]`
 pub fn main(args: &[String]) -> i32 {
     prof::start();
+    // Large host buffers (a frame is 12.6 MB at 3x) come from mmap and go back
+    // to the kernel when freed. With glibc's sliding threshold they land in
+    // per-thread arenas instead, and each render thread kept one: about 140 MB
+    // more private memory per instance after a while.
+    unsafe {
+        sys::mallopt(-3 /* M_MMAP_THRESHOLD */, 4 << 20)
+    };
     let mut root = std::env::var("SABLE_SIM_ROOT").unwrap_or_default();
     let mut trace = std::env::var("SABLE_TRACE").is_ok_and(|v| v == "1");
     let mut agent_lib: Option<String> = None;

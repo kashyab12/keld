@@ -32,6 +32,7 @@ unsafe extern "C" {
     pub fn free(p: *mut c_void);
     pub fn sysconf(name: c_int) -> c_long;
     pub fn prctl(option: c_int, ...) -> c_int;
+    pub fn mallopt(param: c_int, value: c_int) -> c_int;
 }
 
 pub const PROT_READ: i32 = 1;
