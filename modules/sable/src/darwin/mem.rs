@@ -333,6 +333,9 @@ pub fn unmap(addr: u64, len: u64) -> Result<(), i32> {
 }
 
 pub static PATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether this launch scanned an executable mapping for the rewrite (no
+/// cached index yet): it then touched every page of it.
+pub static SCANNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Rewrite Darwin EL0 system register reads that mean something else on Linux:
 /// - `mrs Xt, TPIDRRO_EL0` (Darwin TSD base) -> `mrs Xt, TPIDR_EL0`
@@ -371,6 +374,9 @@ pub fn patch_exec(addr: u64, len: u64, path: Option<&str>, off: u64) {
             .map(|c| u32::from_le_bytes(*c))
             .collect();
     } else {
+        if len > 64 << 20 {
+            SCANNED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         for i in 0..words {
             let w = unsafe { *base.add(i as usize) };
             if (w & 0xFFFF_FFC0) == 0xD53B_D040 {

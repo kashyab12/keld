@@ -251,6 +251,11 @@ pub fn record() {
     {
         return;
     }
+    if super::mem::SCANNED.load(std::sync::atomic::Ordering::Relaxed) {
+        // this launch read the whole cache text to build the rewrite index:
+        // what it touched says nothing about a launch; the next one records
+        return;
+    }
     let mut opened = std::mem::take(&mut *OPENED.lock().unwrap());
     opened.sort();
     opened.dedup();
