@@ -1261,6 +1261,10 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             let mut addr = u64_at(m, o);
             let (size, mask, flags) = (u64_at(m, o + 8), u64_at(m, o + 16), u32_at(m, o + 24));
             let object = u32_at(m, 28);
+            crate::trace!(
+                "mach_vm_map size {size:#x} flags {flags:#x} inherit {}",
+                u32_at(m, o + 48)
+            );
             if object != 0 {
                 super::log(&format!(
                     "mach_vm_map with memory object {object:#x} unimplemented"

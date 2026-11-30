@@ -157,7 +157,7 @@ fn screen_is(d: &Daemon, dev: &str, color: [u8; 4]) -> u64 {
     let px = r.body().unwrap();
     assert_eq!(px.len(), 390 * 844 * 4);
     assert!(
-        px.chunks_exact(4).all(|p| p == color),
+        px.as_chunks::<4>().0.iter().all(|p| *p == color),
         "frame {frame} is not uniformly {color:?}"
     );
     frame
@@ -254,7 +254,7 @@ fn firstframe_end_to_end_over_http_mcp_and_websocket() {
     let (w, h, px) = png_pixels(&png);
     assert_eq!((w, h), (390, 844));
     assert!(
-        px.chunks_exact(4).all(|p| p == [0, 255, 0, 255]),
+        px.as_chunks::<4>().0.iter().all(|p| *p == [0, 255, 0, 255]),
         "PNG is RGBA green"
     );
     screen_is(&d, &dev, GREEN);

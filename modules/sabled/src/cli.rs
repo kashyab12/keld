@@ -23,16 +23,17 @@ Quick start:
   sable logs -f                       the app's output
 
 Devices and apps:
-  sable device ls | create [NAME] [--runtime ID] [--engine E] | boot D | shutdown D | rm D
+  sable device ls | create [NAME] [--runtime ID] [--engine E] [--scale 1|3] | boot D | shutdown D | rm D
   sable app install PATH | ls | launch BUNDLE_ID | terminate [BUNDLE_ID] | uninstall BUNDLE_ID
-  sable tap X Y [--output shot.png] | long-press X Y [MS] | swipe X1 Y1 X2 Y2 | type TEXT | key KEY | button NAME | open-url URL
+  sable tap X Y [--output shot.png] | long-press X Y [MS] | swipe X1 Y1 X2 Y2 [--duration MS]
+  sable pinch X Y SCALE [--duration MS] | type TEXT | key KEY | button home|lock | rotate ORIENTATION | open-url URL
   sable screenshot [FILE|-] [--format png|jpeg|raw]
   sable stream [--output FILE|-] [--frames N]   MJPEG; without --output, prints the URLs
   sable logs [-f] [--tail N] [--all]          since the latest launch (--all: every launch)
 
 Runtimes (Apple's runtime is never shipped by Sable; you import your own):
   sable runtime ls
-  sable runtime import PATH [--reference] [--host-libs DIR] [--with-apps] --accept-apple-license
+  sable runtime import PATH [--reference] [--host-libs DIR] [--agent DYLIB] [--device-type DIR] [--with-apps] --accept-apple-license
   sable runtime rm ID
 
 Daemon and agents:
@@ -59,6 +60,8 @@ const PRODUCT: &[&str] = &[
     "apps",
     "tap",
     "long-press",
+    "pinch",
+    "rotate",
     "open-url",
     "swipe",
     "type",
@@ -123,6 +126,9 @@ const VALUE_FLAGS: &[&str] = &[
     "-o",
     "--frames",
     "--tail",
+    "--agent",
+    "--device-type",
+    "--scale",
     "--host-libs",
     "--quality",
     "--name",
@@ -799,6 +805,8 @@ fn run(o: &Opts) -> Result<(), Fail> {
                     host_libs: o.flags.get("host-libs").map(PathBuf::from),
                     accept_license: o.switches.iter().any(|s| s == "accept-apple-license"),
                     with_apps: o.switches.iter().any(|s| s == "with-apps"),
+                    agent: o.flags.get("agent").map(PathBuf::from),
+                    device_type: o.flags.get("device-type").map(PathBuf::from),
                 };
                 if !crate::apple::license_accepted(&paths) {
                     // Shown until accepted once; the acceptance covers every Apple import.
@@ -862,7 +870,11 @@ fn run(o: &Opts) -> Result<(), Fail> {
                             o.pos.get(2).cloned().or(o.flags.get("name").cloned()),
                         )
                         .set("runtime", o.flags.get("runtime").cloned())
-                        .set("engine", o.flags.get("engine").cloned());
+                        .set("engine", o.flags.get("engine").cloned())
+                        .set(
+                            "scale",
+                            o.flags.get("scale").and_then(|v| v.parse::<f64>().ok()),
+                        );
                     let v = c.call("POST", "/v1/devices", Some(body))?;
                     out(o, &v, |d| {
                         format!(
@@ -1082,7 +1094,7 @@ fn run(o: &Opts) -> Result<(), Fail> {
             });
             Ok(())
         }
-        "swipe" | "type" | "key" | "button" | "open-url" => {
+        "swipe" | "pinch" | "rotate" | "type" | "key" | "button" | "open-url" => {
             let c = client()?;
             let o2 = Opts {
                 pos: vec![],
@@ -1096,7 +1108,20 @@ fn run(o: &Opts) -> Result<(), Fail> {
                     .set("start_x", number(o, 1, "x1")?)
                     .set("start_y", number(o, 2, "y1")?)
                     .set("end_x", number(o, 3, "x2")?)
-                    .set("end_y", number(o, 4, "y2")?),
+                    .set("end_y", number(o, 4, "y2")?)
+                    .set(
+                        "duration_ms",
+                        o.flags.get("duration").and_then(|d| d.parse::<f64>().ok()),
+                    ),
+                "pinch" => Json::obj()
+                    .set("x", number(o, 1, "x")?)
+                    .set("y", number(o, 2, "y")?)
+                    .set("scale", number(o, 3, "scale")?)
+                    .set(
+                        "duration_ms",
+                        o.flags.get("duration").and_then(|d| d.parse::<f64>().ok()),
+                    ),
+                "rotate" => Json::obj().set("orientation", arg(o, 1, "orientation")?),
                 "type" => Json::obj().set("text", arg(o, 1, "text")?),
                 "key" => Json::obj().set("key", arg(o, 1, "key")?),
                 "open-url" => Json::obj().set("url", arg(o, 1, "url")?),

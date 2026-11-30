@@ -1,0 +1,133 @@
+# The test lab (AWS)
+
+Every performance, density and correctness number comes from quiet, real
+servers, not from a shared developer Mac. The lab is three kinds of machine
+in `us-east-2`, driven by one script:
+
+| Target | What | Type (default) | On demand |
+|---|---|---|---|
+| `graviton` | Linux arm64, Graviton4 (Neoverse V2), Sable natively | `c8g.4xlarge` (16 vCPU, 32 GB); `--type c8g.16xlarge` for density | $0.638/h ($2.552/h) |
+| `x86` | Linux x86_64, Sapphire Rapids | `c7i.4xlarge` (16 vCPU, 32 GB); `--type c7i.16xlarge` | $0.714/h ($2.856/h) |
+| `mac` | EC2 Mac dedicated host: Xcode, the real Simulator, and Sable in a Linux arm64 VM (Lima, Virtualization.framework) on the same hardware | `mac-m4.metal` (M4, 10 cores, 24 GB) | $1.23/h, **$29.52/day, 24 h minimum** |
+
+```sh
+L=scripts/lab/lab.py
+python3 $L up graviton            # ~1-3 min; cached data volume attached at /lab
+python3 $L sync graviton --ref main   # or a branch or SHA: pushes the tree, builds sable there
+python3 $L bar graviton           # docs/bar.md suite -> evidence/lab/YYYY-MM-DD-graviton.md
+python3 $L ssh graviton 'cmd'     # or no command for a shell
+python3 $L video --cells 24       # grid video of concurrent apps in device frames
+python3 $L apps --ref main        # rebuild agent + apps on the Mac host, retake Simulator
+                                  # screenshots, copy them (and the runtime) to every box that is up
+python3 $L bar mac                # Simulator vs Sable-in-VM, same hardware
+python3 $L status                 # everything the lab owns, with prices
+python3 $L down graviton          # terminate; the data volume stays for next time
+python3 $L down all               # all Linux boxes; the Mac host stays (see below)
+```
+
+## What is on a box
+
+A Linux box is Ubuntu 24.04 with a 40 GB root disk and the target's **data
+volume** at `/lab` (gp3, 150 GB, 6000 IOPS, 500 MB/s, encrypted, kept between
+runs):
+
+```
+/lab/apple/runtime/RuntimeRoot   iOS 27.2 (24B8117) Simulator runtime root   (BUILD, VERSION)
+/lab/apple/devicetypes/*.simdevicetype   every iPhone and iPad device type
+/lab/apple/hostlib/              libsystem_{kernel,platform,pthread}.dylib (macOS)
+/lab/apple/agent/libSableAgent.dylib     built on the Mac host from the synced commit
+/lab/apple/apps/*.app            UIKitTemplate, SandboxDemo (built on the Mac host)
+/lab/apple/ref/*.png             the real Simulator's screenshots of those apps (iPhone 18 Pro)
+/lab/src                         the synced tree (/lab/src/.lab-sha)
+/lab/target/release/sable        its build;  /lab/rustup, /lab/cargo: Rust 1.93.1
+/lab/cache                       SABLE_SIM_CACHE;  /lab/out: results
+```
+
+Run a real app by hand:
+
+```sh
+python3 scripts/lab/lab.py ssh graviton 'SABLE_SIM_HOST_LIBS=/lab/apple/hostlib SABLE_SIM_CACHE=/lab/cache \
+  /lab/target/release/sable sim --root /lab/apple/runtime/RuntimeRoot \
+  --device-type "/lab/apple/devicetypes/iPhone 18 Pro.simdevicetype" \
+  --agent /lab/apple/agent/libSableAgent.dylib --frames /tmp/f /lab/apple/apps/SandboxDemo.app/SandboxDemo'
+```
+
+Every remote command gets `RUSTUP_HOME`, `CARGO_HOME`, `CARGO_TARGET_DIR=/lab/target`
+and `PATH` for the toolchain on the volume. `lab ssh` with no command opens a
+plain shell (run `. <(echo "$ENV")` yourself, or use full paths).
+
+On the Mac host: Xcode 27.2 at `/Applications/Xcode.app` (copied from the
+controlling Mac), both iOS 27.2 runtimes (24B8117 and 24B91016s, from
+`xcodebuild -downloadPlatform iOS`), Homebrew, Lima, the tree at `~/lab/src`
+and builds at `~/lab/built`. `limactl shell sable` is the Linux VM (Ubuntu
+24.04 arm64, 8 vCPUs, 16 GiB, 4K pages), laid out like a Linux box under `/lab`.
+
+## For each Fin
+
+- **zygote** (launch): `lab sync graviton --ref sable-zygote && lab bar graviton`.
+  Cold launch drops the page cache, so the runtime is read from EBS (500 MB/s);
+  warm launch has it cached. Both are spawn to first presented frame.
+- **real-runtime** (fps, tap latency, rendering): the suite runs
+  `SABLE_AGENT_TEST_ANIMATION=small|full` for frame rate, and taps for latency.
+  Density runs every copy with the small animation. Push the agent change with
+  `lab apps --ref BRANCH` (the agent is SDK-built on the Mac host), then
+  `lab sync graviton --ref BRANCH`.
+- **libsystem** (no macOS files): `/lab/apple/hostlib` is what you're replacing. Test
+  without it by pointing `SABLE_SIM_HOST_LIBS` at an empty directory, on a box
+  that has never seen macOS.
+- **dx** (viewer, device frames): `scripts/lab/video_remote.py` draws device
+  frames with your `sabled::frame` geometry (ported to Python until that
+  lands). Swap it for `sabled::frame::compose` once merged.
+- **build** (corpus): put corpus apps on the Mac host under `~/lab/built/apps/NAME.app`
+  (or build them there), `lab apps` copies them, and
+  `python3 /lab/bin/bar_remote.py --corpus NAME1,NAME2` (or `lab bar` after adding
+  them to `--corpus`) measures launch, memory and pixels against the Simulator.
+- **xjit** (x86_64): `lab up x86 && lab sync x86 --ref sable-xjit`. The real
+  runtime is on the x86 volume too. `qemu-user` comparisons: `apt install
+  qemu-user` on the box.
+- **versions**: other runtimes go to `/lab/apple/runtime-BUILD/` the same way
+  (`xcodebuild -downloadPlatform iOS -buildVersion ...` on the Mac host, then the
+  copy in `scripts/lab/mac.py:to_linux`).
+
+Two Fins can share a box. Only one `lab up`/`down` runs at a time per target
+(a lock in `~/.keld-lab`). Benchmarks need the box to themselves: check
+`lab ssh graviton uptime` first, and say in the report what else ran.
+
+## Safety and cost
+
+- Everything is tagged `Owner=fin:lab`, `KeldLab=<role>`. The lab never lists,
+  changes or deletes anything without those tags. The account also runs
+  production (an `iphone-sandbox` mac2 host); don't touch it.
+- Linux boxes have a hard timer: `shutdown -h +MIN` at boot, shutdown
+  behaviour `terminate` (default 3 h, `--hours` up to 8). `lab up` on a
+  running box resets it. SSH is open only to the caller's /32, plus the Mac
+  host's private address for in-VPC copies.
+- Apple's runtime, SDK and SDK-built apps go only to these tagged boxes, on
+  encrypted EBS. Never to S3, AMIs, other accounts, images or Git. They are
+  copied straight from the Mac host to a box over the VPC (`tar | zstd | ssh`).
+  `evidence/lab/` holds numbers only; videos go to the Thread's data folder.
+- The Mac host is a dedicated host with a **24-hour minimum**. It stays
+  allocated until the person or the Apex says to release it
+  (`lab down mac --release-mac-host`). `lab status` prints its daily cost.
+- Data volumes cost about $12/month each while kept (150 GB gp3 plus the
+  extra IOPS and throughput). `lab snapshot graviton` keeps an encrypted
+  snapshot for another AZ or a lost volume.
+
+## Provisioning times (measured)
+
+| Step | Time |
+|---|---|
+| `lab up graviton`/`x86`, empty volume (Rust installed onto it) | 178 s / 163 s |
+| `lab up`, cached volume | see the latest report |
+| iOS runtime root (18 GB) Mac host → box, in the VPC | 161–163 s |
+| `xcodebuild -downloadPlatform iOS` on the Mac host (two 8.3 GB runtimes) | 6 min 20 s |
+| Xcode.app 3.8 GB, laptop → Mac host | ~15 min (laptop uplink) |
+| Lima VM create + boot on the Mac host | 72 s |
+| `cargo build --release -p sable` on c8g.4xlarge, clean | 17 s |
+
+Mac capacity on 2026-11-30 (`~/.keld-lab/mac/capacity-attempts.log`):
+`mac2-m2pro.metal`, `mac2-m2.metal` and `mac2.metal` had no capacity in any
+AZ of us-east-1, us-east-2 or us-west-2. `mac-m4.metal` had none in us-east-1
+or us-west-2, and was allocated in us-east-2a. `mac-m4pro.metal` ($47/day),
+`mac-m4max` and `mac-m3ultra` were not tried: they cost more than the accepted
+$16–37/day.

@@ -19,6 +19,11 @@ const SINKS: &[&str] = &[
     "com.apple.UIKit.KeyboardManagement.hosted",
 ];
 
+/// Whether a bootstrap lookup of `name` succeeds under Sable.
+pub fn provided(name: &str) -> bool {
+    SINKS.contains(&name) || PROVIDED.contains(&name)
+}
+
 pub fn lookup(name: &str) -> Option<u32> {
     if SINKS.contains(&name) {
         let mut g = PORTS.lock().unwrap();

@@ -1,0 +1,256 @@
+{
+ "meta": {
+  "target": "graviton",
+  "instance_type": "c8g.4xlarge",
+  "usd_per_hour": 0.638,
+  "region": "us-east-2",
+  "commit": "c7f9b60a16a750dd10fea1efc96bfa6028a263df",
+  "measured_at": "2026-11-30T03:47:52+00:00"
+ },
+ "result": {
+  "host": {
+   "uname": "7.0.0-1018-aws",
+   "machine": "aarch64",
+   "cpus": 16,
+   "mem_gb": 30.7,
+   "loadavg_start": [
+    "0.41",
+    "0.39",
+    "0.51"
+   ],
+   "page_size": 4096,
+   "runtime": "24B8117",
+   "cpu": "0xd4f",
+   "loadavg_end": [
+    "2.26",
+    "1.06",
+    "0.72"
+   ]
+  },
+  "device": "iPhone 18 Pro",
+  "density_animation": "small",
+  "apps": [
+   {
+    "app": "SandboxDemo",
+    "cold_launch_s": {
+     "runs": [
+      4.268,
+      4.292,
+      4.296
+     ],
+     "median": 4.292
+    },
+    "warm_launch_s": {
+     "runs": [
+      0.73,
+      0.73,
+      0.741,
+      0.734,
+      0.727
+     ],
+     "median": 0.73,
+     "best": 0.727
+    },
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2373
+     ],
+     "identical_pct": 99.7794,
+     "within8_pct": 99.8744,
+     "mean_abs": 0.0347
+    },
+    "idle_cpu_pct": 2.2,
+    "memory": {
+     "rss_mb": 361.3,
+     "pss_mb": 359.8,
+     "uss_mb": 359.8,
+     "private_dirty_mb": 50.1
+    },
+    "tap_to_frame_ms": {
+     "n": 40,
+     "p50": 27.6,
+     "p99": 52.6,
+     "max": 52.6
+    },
+    "fps_continuous": {
+     "fps": 30.1,
+     "input_rate_hz": 30,
+     "cpu_pct": 49.5
+    },
+    "fps_animation_small": {
+     "fps": 59.6,
+     "cpu_pct": 6.1
+    },
+    "fps_animation_full": {
+     "fps": 55.4,
+     "cpu_pct": 100.4
+    }
+   },
+   {
+    "app": "UIKitTemplate",
+    "cold_launch_s": {
+     "runs": [
+      3.145,
+      3.142,
+      3.158
+     ],
+     "median": 3.145
+    },
+    "warm_launch_s": {
+     "runs": [
+      0.427,
+      0.426,
+      0.427,
+      0.427,
+      0.428
+     ],
+     "median": 0.427,
+     "best": 0.426
+    },
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2622
+     ],
+     "identical_pct": 100.0,
+     "within8_pct": 100.0,
+     "mean_abs": 0.0
+    },
+    "idle_cpu_pct": 1.6,
+    "memory": {
+     "rss_mb": 256.7,
+     "pss_mb": 255.2,
+     "uss_mb": 255.2,
+     "private_dirty_mb": 26.3
+    },
+    "fps_animation_small": {
+     "fps": 59.6,
+     "cpu_pct": 3.6
+    },
+    "fps_animation_full": {
+     "fps": 59.7,
+     "cpu_pct": 39.4
+    }
+   }
+  ],
+  "density": {
+   "app": "SandboxDemo",
+   "rows": [
+    {
+     "n": 1,
+     "launched": 1,
+     "all_first_frames_s": 1.57,
+     "launch_s_median": 1.548,
+     "fps_median": 59.4,
+     "fps_min": 59.4,
+     "tap_ms_p50": 7.5,
+     "tap_ms_p99": 16.6,
+     "cpu_pct_per_app": 35.0,
+     "pss_mb_median": 394.5,
+     "uss_mb_median": 394.5,
+     "pss_mb_total": 394.5,
+     "mem_available_drop_mb": 99.3,
+     "loadavg": [
+      "0.33",
+      "0.36",
+      "0.48"
+     ]
+    },
+    {
+     "n": 2,
+     "launched": 2,
+     "all_first_frames_s": 0.74,
+     "launch_s_median": 0.738,
+     "fps_median": 59.4,
+     "fps_min": 59.4,
+     "tap_ms_p50": 11.5,
+     "tap_ms_p99": 22.7,
+     "cpu_pct_per_app": 37.8,
+     "pss_mb_median": 239.10000000000002,
+     "uss_mb_median": 88.7,
+     "pss_mb_total": 478.2,
+     "mem_available_drop_mb": 248.8,
+     "loadavg": [
+      "0.32",
+      "0.36",
+      "0.47"
+     ]
+    },
+    {
+     "n": 4,
+     "launched": 4,
+     "all_first_frames_s": 0.73,
+     "launch_s_median": 0.71,
+     "fps_median": 59.5,
+     "fps_min": 59.4,
+     "tap_ms_p50": 7.4,
+     "tap_ms_p99": 21.7,
+     "cpu_pct_per_app": 38.4,
+     "pss_mb_median": 159.65,
+     "uss_mb_median": 81.5,
+     "pss_mb_total": 638.8,
+     "mem_available_drop_mb": 561.0,
+     "loadavg": [
+      "0.89",
+      "0.49",
+      "0.52"
+     ]
+    },
+    {
+     "n": 8,
+     "launched": 8,
+     "all_first_frames_s": 0.75,
+     "launch_s_median": 0.716,
+     "fps_median": 59.4,
+     "fps_min": 24.0,
+     "tap_ms_p50": 7.4,
+     "tap_ms_p99": 22.8,
+     "cpu_pct_per_app": 38.9,
+     "pss_mb_median": 120.5,
+     "uss_mb_median": 81.45,
+     "pss_mb_total": 920.8,
+     "mem_available_drop_mb": 1053.5,
+     "loadavg": [
+      "1.61",
+      "0.68",
+      "0.58"
+     ]
+    },
+    {
+     "n": 16,
+     "launched": 15,
+     "all_first_frames_s": 0.88,
+     "launch_s_median": 0.824,
+     "fps_median": 58.9,
+     "fps_min": 58.6,
+     "tap_ms_p50": 8.3,
+     "tap_ms_p99": 36.3,
+     "cpu_pct_per_app": 39.3,
+     "pss_mb_median": 102.6,
+     "uss_mb_median": 81.6,
+     "pss_mb_total": 1534.9,
+     "mem_available_drop_mb": 2247.0,
+     "loadavg": [
+      "2.99",
+      "1.05",
+      "0.70"
+     ],
+     "crashed": [
+      "SandboxDemo.app-d16-4: signal 5 (SIGTRAP) in libdispatch _dispatch_workloop_worker_thread / _dispatch_root_queue_drain_deferred_wlh"
+     ]
+    }
+   ],
+   "max_n_30fps": 16,
+   "max_n_60fps": 16
+  }
+ }
+}

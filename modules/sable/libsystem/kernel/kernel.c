@@ -77,13 +77,15 @@ EXPORT mach_port_t mach_task_self(void) { return mach_task_self_; }
 
 /* ---- process id, cached until fork ---- */
 
-static volatile pid_t current_pid;
+/* named like Apple's: Sable's fork server (darwin/zygote.rs) finds it by
+ * name and clears it in each forked launch */
+HIDDEN volatile pid_t _current_pid;
 pid_t __getpid(void);
 EXPORT pid_t getpid(void) {
-  pid_t p = current_pid;
+  pid_t p = _current_pid;
   if (likely(p > 0)) return p;
   p = __getpid();
-  if (p > 0) current_pid = p;
+  if (p > 0) _current_pid = p;
   return p;
 }
 /* pid_t __fork(void): x1 is 1 in the child */
@@ -94,7 +96,7 @@ EXPORT pid_t __fork(void) {
     return -1;
   }
   if (r.v1) {
-    current_pid = 0;
+    _current_pid = 0;
     return 0;
   }
   return (pid_t)r.v;

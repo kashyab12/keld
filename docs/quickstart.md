@@ -71,22 +71,27 @@ for the HTTP API.
 
 `sable run MyApp.app` takes an arm64 iOS Simulator build: an `.app`, or a
 `.zip`/`.ipa` holding one. The built-in runtime runs only apps written against
-Sable's UIKit subset, as FirstFrame is. A real app needs Apple's iOS runtime,
-which you import from your own Xcode. On Linux arm64 such an app gets through
-`UIApplicationMain`, but frames and input are not there yet.
-[support-matrix.md](support-matrix.md) has the details.
+Sable's UIKit subset, as FirstFrame is. Real UIKit and SwiftUI apps need
+Apple's iOS runtime, imported from your own Xcode, and run on Linux arm64.
+[support-matrix.md](support-matrix.md) lists exactly what works there.
 
 ```sh
-# From the installed .simruntime (on a Mac: `xcrun simctl list runtimes -j` prints bundlePath).
-# Copying takes about 4 min for iOS 27.2 (16.6 GB); --reference uses it in place.
-sable runtime import "/path/to/iOS 27.2.simruntime" --accept-apple-license
-# Or from an Xcode .xip that bundles a runtime, on Linux too (needs only xz).
-# A 7.6 GB archive took 95 s, and only RuntimeRoot is written.
-sable runtime import Xcode.xip --accept-apple-license
-sable device create ios --runtime ios-27.2-24b8117
-sable run MyApp.app -d ios
+# On a Mac: import the installed runtime. Sable builds its agent with Xcode and
+# copies the iPhone device type. --reference uses the runtime in place;
+# without it, the runtime is copied (16.6 GB, about 4 min).
+sable runtime import "/path/to/iOS 27.2.simruntime" --reference --accept-apple-license
+
+# On Linux arm64: bring the runtime (or a .xip that bundles one), the agent
+# built on a Mac (scripts/build-sim-agent.sh) and a device type. Nothing from
+# macOS itself: the three host libraries a simulator process loads from a
+# Mac's /usr/lib/system are Sable's own (libsystem.md).
+sable runtime import "/sim/iOS 27.2.simruntime" \
+  --agent /sim/libSableAgent.dylib --device-type "/sim/iPhone 18 Pro.simdevicetype" --accept-apple-license
+
+sable device create ios --runtime ios-27.2-24b8117     # --scale 1: much cheaper frames
+sable run MyApp.app -d ios                             # first launch: 6-25 s to the first frame
+sable tap 200 400 -d ios; sable type "hello" -d ios; sable swipe 200 600 200 200 -d ios
 ```
 
-Nothing from macOS is needed: the three host libraries a simulator process
-loads from a Mac's `/usr/lib/system` are Sable's own ([libsystem.md](libsystem.md)).
-`--host-libs DIR` makes a runtime use other copies instead, to compare.
+`--host-libs DIR` makes a runtime use other host libraries than Sable's own
+([libsystem.md](libsystem.md)), to compare.

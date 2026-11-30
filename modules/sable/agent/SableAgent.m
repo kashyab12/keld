@@ -40,16 +40,32 @@ static void sable_log(NSString *s) {
 }
 
 // Sable agent calls: svc #0x80 with x16 = 0x0AB20000 + n (darwin/agent.rs).
-static long sable_call(long n, long a0, long a1, long a2, long a3) {
+static long sable_call8(long n, long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7) {
     register long x16 __asm__("x16") = 0x0AB20000 + n;
     register long x0 __asm__("x0") = a0;
     register long x1 __asm__("x1") = a1;
     register long x2 __asm__("x2") = a2;
     register long x3 __asm__("x3") = a3;
-    __asm__ volatile("svc #0x80" : "+r"(x0) : "r"(x16), "r"(x1), "r"(x2), "r"(x3) : "memory", "cc");
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    register long x6 __asm__("x6") = a6;
+    register long x7 __asm__("x7") = a7;
+    __asm__ volatile("svc #0x80"
+                     : "+r"(x0)
+                     : "r"(x16), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x7)
+                     : "memory", "cc");
     return x0;
 }
+static long sable_call(long n, long a0, long a1, long a2, long a3) { return sable_call8(n, a0, a1, a2, a3, 0, 0, 0, 0); }
 
+#include <sys/time.h>
+// milliseconds since `sable sim` started (SABLE_T0_US), for the launch timeline
+static double sable_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    const char *t0 = getenv("SABLE_T0_US");
+    return t0 ? ((double)tv.tv_sec * 1e6 + tv.tv_usec - atof(t0)) / 1000.0 : -1;
+}
 static double env_double(const char *k, double d) {
     const char *v = getenv(k);
     return v ? atof(v) : d;
@@ -62,6 +78,11 @@ static id cls(const char *name) {
 }
 
 #define MSG(ret, ...) ((ret(*)(id, SEL, ##__VA_ARGS__))objc_msgSend)
+// -init… through objc_msgSend: the receiver ([X alloc]) is consumed and the
+// result is returned retained, as ARC expects of the init family. A plain MSG
+// cast makes ARC release the alloc'd object again, which over-releases it
+// whenever an initializer returns a different (cached) object.
+#define INIT(...) ((id __attribute__((ns_returns_retained)) (*)(id __attribute__((ns_consumed)), SEL, ##__VA_ARGS__))objc_msgSend)
 
 static id sable_display_configuration_build(double pw, double ph, double scale);
 static id sable_display_configuration(double pw, double ph, double scale) {
@@ -75,9 +96,9 @@ static id sable_display_configuration_build(double pw, double ph, double scale) 
     // configuration and reshape it into a UIKit main-like display.
     id base = MSG(id, id)(cls("FBSDisplayConfiguration"), sel_registerName("_virtualDisplayConfigurationWithIdentifier:"), @"sable-main-display");
     sable_log([NSString stringWithFormat:@"virtual display %@", base]);
-    id builder = MSG(id, id)([cls("FBSDisplayConfigurationBuilder") alloc], sel_registerName("initWithConfiguration:"), base);
+    id builder = INIT(id)([cls("FBSDisplayConfigurationBuilder") alloc], sel_registerName("initWithConfiguration:"), base);
     MSG(void)(builder, sel_registerName("setUIKitMainLike"));
-    id mode = MSG(id, unsigned long, unsigned long, unsigned long, double, double, long, long, long, BOOL, long)(
+    id mode = INIT(unsigned long, unsigned long, unsigned long, double, double, long, long, long, BOOL, long)(
         [cls("FBSDisplayMode") alloc],
         sel_registerName("_initWithWidth:height:preferredScale:scaleOverride:refreshRate:gamut:hdr:rotation:virtual:validityCheck:"),
         (unsigned long)pw, (unsigned long)ph, (unsigned long)scale, 0.0, 60.0, (long)env_double("SABLE_DISPLAY_GAMUT", 1), 0, 0, NO, 0);
@@ -96,14 +117,14 @@ static id sable_display_configuration_build(double pw, double ph, double scale) 
     // virtual display as an external, rectangular, non-rotating screen.
     // Rebuild it with the identity of the device's built-in main display
     // (type main, display 1, as the Simulator reports it).
-    id ident = MSG(id, long, BOOL, unsigned, long, unsigned, int, BOOL, id, BOOL, BOOL, id)(
+    id ident = INIT(long, BOOL, unsigned, long, unsigned, int, BOOL, id, BOOL, BOOL, id)(
         [cls("FBSDisplayIdentity") alloc],
         sel_registerName("_initWithType:UIKitMainLike:displayID:connectionType:connectionSeed:pid:external:uniqueIdentifier:secure:alwaysConnected:root:"),
         0, YES, 1, 0, 0, 0, NO, nil, NO, YES, nil);
     SEL full = sel_registerName("_initWithIdentity:hardwareIdentifier:name:deviceName:seed:comparable:tags:currentMode:preferredMode:otherModes:"
                                 "cloningSupported:overscanned:overscanCompensation:safeOverscanRatio:pixelSize:nativeBounds:bounds:pixelDensity:"
                                 "latency:originatingConfiguration:validityCheck:");
-    id main = ident ? MSG(id, id, id, id, id, unsigned, BOOL, long, id, id, id, BOOL, BOOL, long, CGSize, CGSize, CGRect, CGRect, id, double, id, long)(
+    id main = ident ? INIT(id, id, id, id, unsigned, BOOL, long, id, id, id, BOOL, BOOL, long, CGSize, CGSize, CGRect, CGRect, id, double, id, long)(
                           [cls("FBSDisplayConfiguration") alloc], full, ident, nil, @"LCD", @"primary", 1, NO, 0, mode, mode, [NSSet set], NO, NO, 0,
                           CGSizeMake(0.9, 0.9), CGSizeMake(pw, ph), native, bounds, nil, 0.0, nil, 0)
                     : nil;
@@ -123,12 +144,12 @@ static id sable_current_process_imp(id self, SEL _cmd) {
 static void sable_runningboard(void) {
     NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"unknown";
     id identity = MSG(id, id)(cls("RBSProcessIdentity"), sel_registerName("identityForEmbeddedApplicationIdentifier:"), bundleID);
-    id pid = MSG(id, int)([cls("RBSProcessIdentifier") alloc], sel_registerName("initWithPid:"), getpid());
+    id pid = INIT(int)([cls("RBSProcessIdentifier") alloc], sel_registerName("initWithPid:"), getpid());
     id instance = MSG(id, id, id)(cls("RBSProcessInstance"), sel_registerName("instanceWithIdentifier:identity:"), pid, identity);
     id bs = MSG(id)(cls("BSProcessHandle"), sel_registerName("processHandle"));
     id token = MSG(id)(bs, sel_registerName("auditToken"));
     NSString *exe = NSBundle.mainBundle.executablePath;
-    sable_current_process = MSG(id, id, id, id, unsigned char, id, id, BOOL)(
+    sable_current_process = INIT(id, id, id, unsigned char, id, id, BOOL)(
         [cls("RBSProcessHandle") alloc],
         sel_registerName("initWithInstance:auditToken:bundleData:manageFlags:beforeTranslocationBundlePath:executablePath:cache:"),
         instance, token, nil, 0, nil, exe, NO);
@@ -138,14 +159,37 @@ static void sable_runningboard(void) {
 }
 
 // --- 0. local CoreAnimation contexts ---
-static id sable_remote_as_local(id self, SEL _cmd, id options) {
-    return MSG(id, id)(self, sel_registerName("localContextWithOptions:"), options);
+// The app's contexts, weakly held: their commit ids tell the renderer
+// whether anything changed since the last frame.
+static NSHashTable *sable_contexts;
+static id sable_keep_context(id ctx) {
+    @synchronized(objc_getClass("CAContext")) {
+        if (!sable_contexts) sable_contexts = [NSHashTable weakObjectsHashTable];
+        if (ctx) [sable_contexts addObject:ctx];
+    }
+    return ctx;
 }
-static id sable_remote_as_local0(id self, SEL _cmd) {
-    return MSG(id)(self, sel_registerName("localContext"));
+// sum of the live contexts' commit ids: changes whenever one of them commits
+static unsigned long sable_commit_seed(void) {
+    unsigned long seed = 0;
+    @synchronized(objc_getClass("CAContext")) {
+        for (id c in sable_contexts) seed += MSG(unsigned)(c, sel_registerName("commitId")) + ((unsigned long)(__bridge void *)c >> 4);
+    }
+    return seed;
 }
+static id (*sable_local_opts_orig)(id, SEL, id);
+static id (*sable_local_orig)(id, SEL);
+static id sable_local_opts(id self, SEL _cmd, id options) {
+    return sable_keep_context(sable_local_opts_orig(self, sel_registerName("localContextWithOptions:"), options));
+}
+static id sable_local0(id self, SEL _cmd) { return sable_keep_context(sable_local_orig(self, sel_registerName("localContext"))); }
+static id sable_remote_as_local(id self, SEL _cmd, id options) { return sable_local_opts(self, _cmd, options); }
+static id sable_remote_as_local0(id self, SEL _cmd) { return sable_local0(self, _cmd); }
 static void sable_local_contexts(void) {
     Class ca = objc_getClass("CAContext");
+    sable_local_opts_orig = (id (*)(id, SEL, id))method_setImplementation(
+        class_getClassMethod(ca, sel_registerName("localContextWithOptions:")), (IMP)sable_local_opts);
+    sable_local_orig = (id (*)(id, SEL))method_setImplementation(class_getClassMethod(ca, sel_registerName("localContext")), (IMP)sable_local0);
     method_setImplementation(class_getClassMethod(ca, sel_registerName("remoteContextWithOptions:")), (IMP)sable_remote_as_local);
     method_setImplementation(class_getClassMethod(ca, sel_registerName("remoteContext")), (IMP)sable_remote_as_local0);
 }
@@ -173,7 +217,7 @@ static id sable_launch_display_context(void) {
     id edge = [objc_getClass("UISApplicationSupportDisplayEdgeInfo") new];
     Insets p = sable_portrait_insets(), l = sable_landscape_insets(), per = {sable_periphery_top(), 0, 0, 0};
     id (^ui)(Insets) = ^id(Insets i) {
-        return MSG(id, double, double, double, double)([objc_getClass("UISApplicationSupportDisplayEdgeInsetsWrapper") alloc],
+        return INIT(double, double, double, double)([objc_getClass("UISApplicationSupportDisplayEdgeInsetsWrapper") alloc],
                                                        sel_registerName("initWithTop:left:bottom:right:"), i.top, i.left, i.bottom, i.right);
     };
     MSG(void, id)(edge, sel_registerName("setSafeAreaInsetsPortrait:"), ui(p));
@@ -182,7 +226,7 @@ static id sable_launch_display_context(void) {
     MSG(void, id)(edge, sel_registerName("setSafeAreaInsetsLandscapeRight:"), ui(l));
     MSG(void, id)(edge, sel_registerName("setPeripheryInsets:"), ui(per));
     MSG(void, id)(edge, sel_registerName("setHomeAffordanceOverlayAllowance:"), @(sable_home_affordance_allowance()));
-    id m = MSG(id, id)([objc_getClass("UISMutableDisplayContext") alloc], sel_registerName("initWithDisplayConfiguration:"), display);
+    id m = INIT(id)([objc_getClass("UISMutableDisplayContext") alloc], sel_registerName("initWithDisplayConfiguration:"), display);
     MSG(void, id)(m, sel_registerName("setDisplayEdgeInfo:"), edge);
     MSG(void, unsigned long)(m, sel_registerName("setArtworkSubtype:"), (unsigned long)env_double("SABLE_ARTWORK_SUBTYPE", ph));
     MSG(void, unsigned long)(m, sel_registerName("setUserInterfaceStyle:"), 1);
@@ -405,6 +449,20 @@ static void sable_display_links(void) {
     }
 }
 
+
+// +[CADisplay displays] asks CARenderServer for the display list and polls
+// (usleep) for about 5 s before giving up when there is none: that was most of
+// a launch. There is no render server here by design, so answer at once.
+static id sable_no_displays(id self, SEL _cmd) { return @[]; }
+static id sable_no_display(id self, SEL _cmd) { return nil; }
+static void sable_cadisplay(void) {
+    Class c = objc_getClass("CADisplay");
+    Method m = class_getClassMethod(c, sel_registerName("displays"));
+    if (m) method_setImplementation(m, (IMP)sable_no_displays);
+    m = class_getClassMethod(c, sel_registerName("mainDisplay"));
+    if (m) method_setImplementation(m, (IMP)sable_no_display);
+}
+
 // --- 2. CPU frames ---
 static size_t sable_w, sable_h;
 static uint8_t *sable_pixels, *sable_last;
@@ -419,6 +477,284 @@ static UIWindow *sable_key_window(void) {
         for (UIWindow *w in ws.windows) if (!w.hidden) return w;
     }
     return nil;
+}
+
+
+// --- QuartzCore's own compositor on its CPU backend (SABLE_RENDERER=ca) ---
+// The render server's renderer (CA::OGL) has a software context
+// (CA::OGL::SWContext, kCARenderSoftwareCallbacks). A CARenderer made with
+// _initWithOptions: gets that context instead of a GL/Metal one, renders the
+// window's own CAContext (backdrops, filters and all), and reports the region
+// that changed since the last frame (updateBounds).
+static id sable_car;
+static void *sable_ogl;
+static id sable_display_context;
+static double sable_next_frame = INFINITY; // when the compositor next needs a frame
+static double sable_last_frame;            // start of the last rendered frame
+static id sable_window_context(UIWindow *win) {
+    if ([win.layer respondsToSelector:sel_registerName("context")]) {
+        id c = MSG(id)(win.layer, sel_registerName("context"));
+        if (c) return c;
+    }
+    @synchronized(objc_getClass("CAContext")) {
+        for (id c in sable_contexts)
+            if (MSG(id)(c, sel_registerName("layer")) == win.layer) return c;
+    }
+    return nil;
+}
+static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, double scale) {
+    void *(*ogl_new)(const void *, void *, unsigned) = dlsym(RTLD_DEFAULT, "CARenderOGLNew");
+    const void *callbacks = dlsym(RTLD_DEFAULT, "kCARenderSoftwareCallbacks");
+    void (*set_dest)(void *, void *, long, unsigned long, void *, long, int, int, int, int) =
+        dlsym(RTLD_DEFAULT, "CARenderSoftwareSetDestination");
+    void (*set_flags)(void *, uint32_t) = dlsym(RTLD_DEFAULT, "CARenderOGLSetFeatureFlags");
+    void (*set_cs)(void *, CGColorSpaceRef) = dlsym(RTLD_DEFAULT, "CARenderOGLSetColorSpace");
+    id ctx = sable_window_context(win);
+    if (!ogl_new || !callbacks || !set_dest || !ctx) {
+        @synchronized(objc_getClass("CAContext")) {
+            for (id c in sable_contexts)
+                sable_log([NSString stringWithFormat:@"ca renderer: context %@ id %u layer %@ (window layer %@)", c,
+                           MSG(unsigned)(c, sel_registerName("contextId")), MSG(id)(c, sel_registerName("layer")), win.layer]);
+        }
+        sable_log([NSString stringWithFormat:@"ca renderer: missing pieces (ogl_new %p callbacks %p set_dest %p context %@)", ogl_new, callbacks, set_dest, ctx]);
+        return NO;
+    }
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    id r = INIT(id)([objc_getClass("CARenderer") alloc], sel_registerName("_initWithOptions:"),
+                    @{@"kCARendererColorSpace" : (__bridge id)srgb});
+    void *ogl = ogl_new(callbacks, NULL, 0);
+    if (!r || !ogl) return NO;
+    char *priv = *(char **)((char *)(__bridge void *)r + 8);
+    void *octx = *(void **)ogl;
+    *(void **)(priv + 24) = octx;
+    *(void **)(priv + 32) = ogl;
+    if (set_flags) set_flags(ogl, *(uint32_t *)(priv + 88));
+    if (set_cs) set_cs(ogl, *(CGColorSpaceRef *)(priv + 72) ?: srgb);
+    *(uint16_t *)((char *)octx + 1480) |= (uint16_t)env_double("SABLE_CA_F1480", 4);
+    if (set_flags) set_flags(ogl, *(uint32_t *)(priv + 88) | (uint32_t)env_double("SABLE_CA_FEATURES", 3)); // bit 0: top-down rows, bit 1: top-down textures
+    set_dest(ogl, pixels, (long)(w * 4), 32, NULL, 0, 0, 0, (int)w, (int)h);
+    // The display's side, as the system compositor does it: our own context
+    // whose root scales points to pixels and hosts the app window's context.
+    CALayer *root = [CALayer layer];
+    root.anchorPoint = CGPointZero;
+    root.position = CGPointZero;
+    root.bounds = CGRectMake(0, 0, w, h);
+    root.sublayerTransform = CATransform3DMakeScale(scale, scale, 1);
+    root.geometryFlipped = getenv("SABLE_CA_ROOTFLIP") != NULL;
+    CALayer *host = [objc_getClass("CALayerHost") layer];
+    MSG(void, unsigned)(host, sel_registerName("setContextId:"), MSG(unsigned)(ctx, sel_registerName("contextId")));
+    host.anchorPoint = CGPointZero;
+    host.position = CGPointZero;
+    host.bounds = CGRectMake(0, 0, w / scale, h / scale);
+    [root addSublayer:host];
+    id display = MSG(id)(objc_getClass("CAContext"), sel_registerName("localContext"));
+    MSG(void, id)(display, sel_registerName("setLayer:"), root);
+    [CATransaction flush];
+    MSG(void, id)(r, sel_registerName("setContext:"), display);
+    MSG(void, CGRect)(r, sel_registerName("setBounds:"), CGRectMake(0, 0, w, h));
+    sable_display_context = display;
+    sable_car = r;
+    sable_ogl = ogl;
+    sable_log([NSString stringWithFormat:@"ca renderer: software CARenderer on context %@", ctx]);
+    return YES;
+}
+// returns the changed rectangle in points (empty: nothing changed)
+static CGRect sable_car_render(void) {
+    MSG(void, double, void *)(sable_car, sel_registerName("beginFrameAtTime:timeStamp:"), CACurrentMediaTime(), NULL);
+    {
+        static void (*allow)(void *, bool);
+        if (!allow) allow = dlsym(RTLD_DEFAULT, "CARenderUpdateSetAllowsHostedContexts");
+        char *priv = *(char **)((char *)(__bridge void *)sable_car + 8);
+        void *update = *(void **)(priv + 80);
+        if (allow && update) allow(update, true);
+    }
+    CGRect dirty = MSG(CGRect)(sable_car, sel_registerName("updateBounds"));
+    if (!CGRectIsEmpty(dirty)) {
+        MSG(void, CGRect)(sable_car, sel_registerName("addUpdateRect:"), dirty);
+        MSG(void)(sable_car, sel_registerName("render"));
+    }
+    {
+        static double (*next_time)(void *);
+        if (!next_time) next_time = dlsym(RTLD_DEFAULT, "CARenderUpdateGetNextTime");
+        char *priv = *(char **)((char *)(__bridge void *)sable_car + 8);
+        void *update = *(void **)(priv + 80);
+        sable_next_frame = next_time && update ? next_time(update) : INFINITY;
+    }
+    MSG(void)(sable_car, sel_registerName("endFrame"));
+    return dirty;
+}
+
+
+// --- test mode: a scripted scroll for frame-rate measurements ---
+// SABLE_AGENT_TEST_SCROLL="tapX,tapY,x,y0,y1,ms,repeats": after the first frame,
+// tap (tapX, tapY) (a tab, say), then drag from (x, y0) to (x, y1) over `ms`
+// milliseconds with a move every 8 ms, `repeats` times, alternating
+// direction. Only for measuring rendering: it is not Sable's input path.
+static void sable_test_hid(int phase, double x, double y) {
+    static const void *(*digitizer)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, double, double,
+                                    double, double, double, Boolean, Boolean, uint32_t);
+    static const void *(*finger)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, double, double, double, double, double,
+                                 Boolean, Boolean, uint32_t);
+    static void (*append)(const void *, const void *, uint32_t);
+    static void (*set_int)(const void *, uint32_t, long);
+    if (!digitizer) {
+        digitizer = dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerEvent");
+        finger = dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerFingerEvent");
+        append = dlsym(RTLD_DEFAULT, "IOHIDEventAppendEvent");
+        set_int = dlsym(RTLD_DEFAULT, "IOHIDEventSetIntegerValue");
+    }
+    BOOL down = phase != 2;
+    uint32_t mask = phase == 1 ? 4 : 3; // moved: position; began/ended: range|touch
+    uint64_t now = mach_absolute_time();
+    const void *hand = digitizer(kCFAllocatorDefault, now, 3, 0, 0, mask, 0, 0, 0, 0, 0, 0, down, down, 0);
+    const void *f = finger(kCFAllocatorDefault, now, 1, 2, mask, x, y, 0, down ? 1.0 : 0, 0, down, down, 0);
+    append(hand, f, 0);
+    set_int(hand, (11 << 16) | 25, 1);
+    static void (*set_sender)(const void *, uint64_t);
+    static void (*digitizer_info)(const void *, uint32_t, uint8_t, uint8_t, CFStringRef, double, float);
+    if (!set_sender) {
+        set_sender = dlsym(RTLD_DEFAULT, "IOHIDEventSetSenderID");
+        digitizer_info = dlsym(RTLD_DEFAULT, "BKSHIDEventSetDigitizerInfo");
+    }
+    if (set_sender) set_sender(hand, 0x000000010000a5b1ULL);
+    UIWindow *win = sable_key_window();
+    uint32_t ctx = win ? MSG(uint32_t)(win, sel_registerName("_contextId")) : 0;
+    if (digitizer_info && ctx) digitizer_info(hand, ctx, 0, 0, NULL, 0, 0);
+    MSG(void, id)(UIApplication.sharedApplication, sel_registerName("_enqueueHIDEvent:"), (__bridge id)hand);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    CFRelease(f);
+    CFRelease(hand);
+}
+
+static void *sable_test_scroll_thread(void *arg) {
+    double v[7] = {0};
+    if (sscanf(getenv("SABLE_AGENT_TEST_SCROLL"), "%lf,%lf,%lf,%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6]) != 7) {
+        sable_log(@"test scroll: SABLE_AGENT_TEST_SCROLL=tapX,tapY,x,y0,y1,ms,repeats");
+        return NULL;
+    }
+    while (!sable_frames) usleep(100000);
+    usleep(2000000);
+    void (^post)(int, double, double) = ^(int phase, double x, double y) {
+        dispatch_async(dispatch_get_main_queue(), ^{ sable_test_hid(phase, x, y); });
+    };
+    if (v[0] > 0) {
+        unsigned long before = sable_frames;
+        double t = CACurrentMediaTime();
+        post(0, v[0], v[1]);
+        usleep(80000);
+        post(2, v[0], v[1]);
+        // wait for the tab switch to show, then for it to settle
+        while (sable_frames == before && CACurrentMediaTime() - t < 20) usleep(50000);
+        sable_log([NSString stringWithFormat:@"test scroll: tab switched after %.0f ms", 1000 * (CACurrentMediaTime() - t)]);
+        usleep(3000000);
+    }
+    int steps = (int)(v[5] / 8);
+    for (int r = 0; r < (int)v[6]; r++) {
+        double a = r % 2 ? v[4] : v[3], b = r % 2 ? v[3] : v[4];
+        unsigned long f0 = sable_frames;
+        double t0 = CACurrentMediaTime();
+        post(0, v[2], a);
+        for (int i = 1; i <= steps; i++) {
+            usleep(8000);
+            post(1, v[2], a + (b - a) * i / steps);
+        }
+        post(2, v[2], b);
+        double t1 = CACurrentMediaTime();
+        usleep(1000000); // deceleration
+        double t2 = CACurrentMediaTime();
+        sable_log([NSString stringWithFormat:@"test scroll %d: %lu frames during the %.0f ms drag (%.1f fps), %lu more in the next %.0f ms",
+                   r, sable_frames - f0, 1000 * (t1 - t0), (sable_frames - f0) / (t1 - t0), 0UL, 1000 * (t2 - t1)]);
+    }
+    return NULL;
+}
+
+// SABLE_AGENT_TEST_TAPS="x,y,count,interval_ms": after the first frame, tap
+// (x, y) `count` times, one tap every interval (continuous animation), and log
+// frames presented per second over the burst.
+static void *sable_test_taps_thread(void *arg) {
+    double v[4] = {0};
+    if (sscanf(getenv("SABLE_AGENT_TEST_TAPS"), "%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3]) != 4) return NULL;
+    while (!sable_frames) usleep(100000);
+    usleep(3000000);
+    unsigned long f0 = sable_frames;
+    double t0 = CACurrentMediaTime();
+    double x = v[0], y = v[1];
+    for (int i = 0; i < (int)v[2]; i++) {
+        dispatch_async(dispatch_get_main_queue(), ^{ sable_test_hid(0, x, y); });
+        usleep((useconds_t)(v[3] * 500));
+        dispatch_async(dispatch_get_main_queue(), ^{ sable_test_hid(2, x, y); });
+        usleep((useconds_t)(v[3] * 500));
+    }
+    double t1 = CACurrentMediaTime();
+    sable_log([NSString stringWithFormat:@"test taps: %lu frames presented in %.0f ms of continuous tapping (%.1f fps)",
+               sable_frames - f0, 1000 * (t1 - t0), (sable_frames - f0) / (t1 - t0)]);
+    return NULL;
+}
+
+static void sable_start_test_scroll(void) {
+    if (getenv("SABLE_AGENT_TEST_TAPS")) {
+        pthread_t tt;
+        pthread_create(&tt, NULL, sable_test_taps_thread, NULL);
+        pthread_detach(tt);
+    }
+    if (!getenv("SABLE_AGENT_TEST_SCROLL")) return;
+    pthread_t t;
+    pthread_create(&t, NULL, sable_test_scroll_thread, NULL);
+    pthread_detach(t);
+}
+
+
+// Animations run in the compositor, not in the app: while CARenderer says a
+// next frame is due (nextFrameTime), render then, at most at the refresh rate.
+static void sable_render(void);
+static void sable_schedule_next_frame(void) {
+    static CFRunLoopTimerRef timer;
+    // CARenderUpdateGetNextTime can report no next frame for a frame that
+    // rendered nothing while an animation is still running: keep polling at
+    // the refresh rate for a few frames after one was last due.
+    static int grace;
+    double next = sable_next_frame;
+    if (next < 1e30) grace = 6;
+    else if (grace > 0) {
+        grace--;
+        next = CACurrentMediaTime();
+    }
+    static int logged;
+    if (getenv("SABLE_AGENT_STATS") && next < 1e30 && logged++ < 8)
+        sable_log([NSString stringWithFormat:@"next frame time %f (now %f)", next, CACurrentMediaTime()]);
+    if (!(next < 1e30) || next <= 0) return;
+    double now = CACurrentMediaTime();
+    // on the display's frame grid: one period after the last frame began
+    double at = fmax(next, sable_last_frame + 1.0 / env_double("SABLE_REFRESH_RATE", 60));
+    if (!timer) {
+        timer = CFRunLoopTimerCreateWithHandler(NULL, 1e30, 1e30, 0, 0, ^(CFRunLoopTimerRef t) {
+            @autoreleasepool { sable_render(); }
+        });
+        CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    }
+    CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + (at - now));
+}
+
+// SABLE_AGENT_TEST_ANIMATION=small|full: a compositor animation for frame-rate
+// measurements (small: a 60 pt square moving across; full: the whole window
+// pulsing in opacity, so every frame is a full frame). Test mode only.
+static void sable_test_animation(UIWindow *win) {
+    const char *kind = getenv("SABLE_AGENT_TEST_ANIMATION");
+    if (!kind) return;
+    CALayer *l = [CALayer layer];
+    BOOL full = !strcmp(kind, "full");
+    l.frame = full ? win.bounds : CGRectMake(20, 150, 60, 60);
+    l.backgroundColor = UIColor.systemRedColor.CGColor;
+    l.opacity = full ? 0.5 : 1;
+    [win.layer addSublayer:l];
+    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:full ? @"opacity" : @"position.x"];
+    a.fromValue = full ? @0.1 : @50;
+    a.toValue = full ? @0.9 : @(win.bounds.size.width - 50);
+    a.duration = 1.0;
+    a.autoreverses = YES;
+    a.repeatCount = HUGE_VALF;
+    [l addAnimation:a forKey:@"sable-test"];
+    sable_log([NSString stringWithFormat:@"test animation: %s", kind]);
 }
 
 static void sable_dump_display(UIWindow *w);
@@ -436,14 +772,73 @@ static void sable_render(void) {
                                           kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
         CGColorSpaceRelease(cs);
     }
+    // QuartzCore's own compositor on the CPU, unless SABLE_RENDERER=cg asks
+    // for -[CALayer renderInContext:] (CoreGraphics; no backdrops or glass)
+    if (!getenv("SABLE_RENDERER") || strcmp(getenv("SABLE_RENDERER"), "cg")) {
+        static BOOL tried;
+        if (!sable_car && !tried) {
+            tried = YES;
+            sable_car_setup(win, sable_pixels, sable_w, sable_h, scale);
+        }
+        if (sable_car) {
+            // at most one frame per display refresh
+            double period = 1.0 / env_double("SABLE_REFRESH_RATE", 60);
+            if (sable_frames && CACurrentMediaTime() - sable_last_frame < period * 0.9) {
+                sable_next_frame = sable_last_frame + period;
+                sable_schedule_next_frame();
+                return;
+            }
+            double t0 = CACurrentMediaTime();
+            sable_last_frame = t0;
+            CGRect dirty = sable_car_render();
+            double ms = 1000 * (CACurrentMediaTime() - t0);
+            if (getenv("SABLE_AGENT_STATS") && !CGRectIsEmpty(dirty)) {
+                sable_log([NSString stringWithFormat:@"ca frame: dirty %@ in %.1f ms", NSStringFromCGRect(dirty), ms]);
+                static double win_start;
+                static unsigned long win_frames;
+                double now = CACurrentMediaTime();
+                if (!win_start) win_start = now;
+                win_frames++;
+                if (now - win_start >= 2) {
+                    sable_log([NSString stringWithFormat:@"ca fps: %.1f over %.1f s", win_frames / (now - win_start), now - win_start]);
+                    win_start = now;
+                    win_frames = 0;
+                }
+            }
+            if (CGRectIsEmpty(dirty) && sable_frames) {
+                sable_schedule_next_frame();
+                return;
+            }
+            CGRect px = CGRectIntegral(dirty);
+            sable_schedule_next_frame();
+            long n = sable_frames ? sable_call8(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)(sable_w * 4), (long)px.origin.x,
+                                                (long)px.origin.y, (long)px.size.width, (long)px.size.height)
+                                  : sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)(sable_w * 4));
+            sable_frames++;
+            if (sable_frames == 1)
+                sable_log([NSString stringWithFormat:@"first frame presented at %.0f ms (#%ld, %zux%zu, ca renderer)", sable_ms(), n, sable_w, sable_h]);
+            return;
+        }
+    }
+    // Render only when the window's CAContext committed since the last render:
+    // display link ticks and other wakeups that change nothing cost nothing.
+    static unsigned long last_seed;
+    static unsigned long skipped;
+    {
+        unsigned long seed = sable_commit_seed();
+        if (sable_frames && seed == last_seed && !getenv("SABLE_AGENT_ALWAYS_RENDER")) {
+            skipped++;
+            return;
+        }
+    }
     static unsigned long renders;
     static double render_s, since;
     double t0 = CACurrentMediaTime();
     if (getenv("SABLE_AGENT_STATS")) {
         if (!since) since = t0;
         if (t0 - since >= 10) {
-            sable_log([NSString stringWithFormat:@"stats: %lu renders, %lu frames presented, %.1f ms per render, %.0f%% of a core rendering",
-                       renders, sable_frames, renders ? 1000 * render_s / renders : 0, 100 * render_s / (t0 - since)]);
+            sable_log([NSString stringWithFormat:@"stats: %lu renders (%lu skipped: no commit in %lu contexts), %lu frames presented, %.1f ms per render, %.0f%% of a core rendering",
+                       renders, skipped, (unsigned long)sable_contexts.count, sable_frames, renders ? 1000 * render_s / renders : 0, 100 * render_s / (t0 - since)]);
             renders = 0;
             render_s = 0;
             since = t0;
@@ -461,6 +856,7 @@ static void sable_render(void) {
     [CATransaction begin];
     [win.layer renderInContext:sable_ctx];
     [CATransaction commit];
+    last_seed = sable_commit_seed(); // after our own (empty) commit
     CGContextRestoreGState(sable_ctx);
     BOOL same = sable_frames && !memcmp(sable_pixels, sable_last, sable_w * sable_h * 4);
     render_s += CACurrentMediaTime() - t0;
@@ -469,7 +865,7 @@ static void sable_render(void) {
     long n = sable_call(0, (long)sable_pixels, (long)sable_w, (long)sable_h, (long)(sable_w * 4));
     sable_frames++;
     if (sable_frames == 1) {
-        sable_log([NSString stringWithFormat:@"first frame presented (#%ld, %zux%zu)", n, sable_w, sable_h]);
+        sable_log([NSString stringWithFormat:@"first frame presented at %.0f ms (#%ld, %zux%zu)", sable_ms(), n, sable_w, sable_h]);
         if (getenv("SABLE_AGENT_DUMP")) {
             UIWindowScene *ws = win.windowScene;
             id fbs = MSG(id)(ws, sel_registerName("_FBSScene"));
@@ -505,86 +901,339 @@ static void sable_start_frames(void) {
 }
 
 
-// --- 3. touch input ---
-// Each touch becomes an IOHIDEvent digitizer event, as backboardd delivers a
-// finger on the display: a hand event with one finger child, display
-// integrated, targeted at the key window's CAContext. It goes in through
-// -[UIApplication _enqueueHIDEvent:], UIKit's own HID event queue, so the
-// event fetcher, UIEventDispatcher, hit testing, gesture recognizers and
-// UIControl tracking all run as on the device.
+// --- 3. input ---
+// Touches become IOHIDEvent digitizer events, as backboardd delivers fingers
+// on the display: a hand event with one finger child per touch, display
+// integrated, targeted at the key window's CAContext. Keys become HID
+// keyboard events (usage page 7), as from a hardware keyboard. Both go in
+// through -[UIApplication _enqueueHIDEvent:], UIKit's own HID event queue, so
+// the event fetcher, UIEventDispatcher, hit testing, gesture recognizers,
+// UIControl tracking and the keyboard/text input system all run as on the
+// device. Home and lock change the scene's foreground state and orientation
+// changes its interface orientation, as SpringBoard does.
 typedef const void *HIDEvent;
-static void sable_inject_touch(int began, double x, double y) {
-    static HIDEvent (*digitizer)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, double, double, double,
-                                 double, double, Boolean, Boolean, uint32_t);
-    static HIDEvent (*finger)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, double, double, double, double, double, Boolean,
-                              Boolean, uint32_t);
-    static void (*append)(HIDEvent, HIDEvent, uint32_t);
-    static void (*set_int)(HIDEvent, uint32_t, long);
-    static void (*set_sender)(HIDEvent, uint64_t);
-    static void (*digitizer_info)(HIDEvent, uint32_t, uint8_t, uint8_t, CFStringRef, double, float);
-    if (!digitizer) {
-        digitizer = dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerEvent");
-        finger = dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerFingerEvent");
-        append = dlsym(RTLD_DEFAULT, "IOHIDEventAppendEvent");
-        set_int = dlsym(RTLD_DEFAULT, "IOHIDEventSetIntegerValue");
-        set_sender = dlsym(RTLD_DEFAULT, "IOHIDEventSetSenderID");
-        digitizer_info = dlsym(RTLD_DEFAULT, "BKSHIDEventSetDigitizerInfo");
+static struct {
+    HIDEvent (*digitizer)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, double, double, double, double,
+                          double, Boolean, Boolean, uint32_t);
+    HIDEvent (*finger)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, double, double, double, double, double, Boolean, Boolean,
+                       uint32_t);
+    HIDEvent (*keyboard)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t);
+    void (*append)(HIDEvent, HIDEvent, uint32_t);
+    void (*set_int)(HIDEvent, uint32_t, long);
+    void (*set_sender)(HIDEvent, uint64_t);
+    void (*digitizer_info)(HIDEvent, uint32_t, uint8_t, uint8_t, CFStringRef, double, float);
+} hid;
+static const uint64_t sable_sender = 0x000000010000a5b1ULL;
+
+static BOOL sable_hid_load(void) {
+    if (!hid.digitizer) {
+        hid.digitizer = dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerEvent");
+        hid.finger = dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerFingerEvent");
+        hid.keyboard = dlsym(RTLD_DEFAULT, "IOHIDEventCreateKeyboardEvent");
+        hid.append = dlsym(RTLD_DEFAULT, "IOHIDEventAppendEvent");
+        hid.set_int = dlsym(RTLD_DEFAULT, "IOHIDEventSetIntegerValue");
+        hid.set_sender = dlsym(RTLD_DEFAULT, "IOHIDEventSetSenderID");
+        hid.digitizer_info = dlsym(RTLD_DEFAULT, "BKSHIDEventSetDigitizerInfo");
     }
-    if (!digitizer || !finger || !append || !set_int) {
-        sable_log(@"touch: IOHIDEvent functions not found");
-        return;
+    if (!hid.digitizer || !hid.finger || !hid.append || !hid.set_int || !hid.keyboard) {
+        sable_log(@"input: IOHIDEvent functions not found");
+        return NO;
     }
-    uint64_t now = mach_absolute_time();
-    const uint32_t range = 1, touch = 2, position = 4;
-    uint32_t mask = began ? (range | touch | position) : (range | touch);
-    HIDEvent hand = digitizer(kCFAllocatorDefault, now, 3 /* hand */, 0, 0, mask, 0, 0, 0, 0, 0, 0, began, began, 0);
-    HIDEvent f = finger(kCFAllocatorDefault, now, 1, 2, mask, x, y, 0, began ? 1.0 : 0, 0, began, began, 0);
-    append(hand, f, 0);
-    set_int(hand, (11 << 16) | 25, 1); // kIOHIDEventFieldDigitizerIsDisplayIntegrated
-    if (set_sender) set_sender(hand, 0x000000010000a5b1ULL);
+    return YES;
+}
+
+static void sable_enqueue(HIDEvent e) {
+    MSG(void, id)(UIApplication.sharedApplication, sel_registerName("_enqueueHIDEvent:"), (__bridge id)e);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
+enum { PHASE_BEGAN = 1, PHASE_MOVED = 2, PHASE_ENDED = 3, PHASE_CANCELLED = 4 };
+
+// One digitizer report: n fingers (identities 2..n+1) all in the same phase.
+static void sable_inject_touches(uint64_t now, int phase, int n, const double *xs, const double *ys) {
+    if (!sable_hid_load() || n < 1 || n > 5) return;
+    const uint32_t range = 1, touch = 2, position = 4, cancel = 0x80;
+    BOOL down = phase == PHASE_BEGAN || phase == PHASE_MOVED;
+    uint32_t mask = phase == PHASE_BEGAN ? (range | touch | position)
+                  : phase == PHASE_MOVED ? position
+                  : phase == PHASE_ENDED ? (range | touch)
+                                         : (range | touch | cancel);
+    HIDEvent hand = hid.digitizer(kCFAllocatorDefault, now, 3 /* hand */, 0, 0, mask, 0, 0, 0, 0, 0, 0, down, down, 0);
+    for (int i = 0; i < n; i++) {
+        HIDEvent f = hid.finger(kCFAllocatorDefault, now, (uint32_t)i + 1, (uint32_t)i + 2, mask, xs[i], ys[i], 0, down ? 1.0 : 0, 0,
+                                down, down, 0);
+        hid.append(hand, f, 0);
+        CFRelease(f);
+    }
+    hid.set_int(hand, (11 << 16) | 25, 1); // kIOHIDEventFieldDigitizerIsDisplayIntegrated
+    if (hid.set_sender) hid.set_sender(hand, sable_sender);
     UIWindow *win = sable_key_window();
     uint32_t ctx = win && [win respondsToSelector:sel_registerName("_contextId")] ? MSG(uint32_t)(win, sel_registerName("_contextId")) : 0;
-    if (digitizer_info && ctx) digitizer_info(hand, ctx, 0, 0, NULL, 0, 0);
-    MSG(void, id)(UIApplication.sharedApplication, sel_registerName("_enqueueHIDEvent:"), (__bridge id)hand);
-    CFRunLoopWakeUp(CFRunLoopGetMain());
-    CFRelease(f);
+    if (hid.digitizer_info && ctx) hid.digitizer_info(hand, ctx, 0, 0, NULL, 0, 0);
+    sable_enqueue(hand);
     CFRelease(hand);
-    sable_log([NSString stringWithFormat:@"touch %s at (%g, %g) context %u", began ? "began" : "ended", x, y, ctx]);
+    if (getenv("SABLE_AGENT_LOG_INPUT"))
+        sable_log([NSString stringWithFormat:@"touch phase %d x%d at (%g, %g) context %u window %@ key %@", phase, n, xs[0], ys[0], ctx,
+                   win.class, win.windowScene.keyWindow.class]);
+}
+
+// A hardware keyboard key (HID usage page 7). The IOHIDEvent is turned into
+// UIKit's UIPhysicalKeyboardEvent by UIKit itself (-_setHIDEvent:keyboard:,
+// translated through the GraphicsServices keyboard UIKit keeps for this
+// sender and layout) and handed to UIKit's key-press handling, which routes it
+// to key commands, -pressesBegan: and the first responder's text input, as
+// it does for keys from a hardware keyboard. (Enqueued like touches, a key
+// event from a sender without a registered keyboard device is dropped.)
+// Under Sable the text itself is delivered through UIKeyInput (see below).
+static void sable_inject_key(uint64_t when, uint32_t usage, BOOL down) {
+    if (!sable_hid_load()) return;
+    UIApplication *app = UIApplication.sharedApplication;
+    SEL kbSel = sel_registerName("GSKeyboardForHWLayout:senderID:forceRebuild:createIfNeeded:");
+    SEL evSel = sel_registerName("_physicalKeyboardEventForWindow:");
+    SEL pressSel = sel_registerName("_handleKeyboardPressEvent:");
+    HIDEvent k = hid.keyboard(kCFAllocatorDefault, when, 7, usage, down, 0);
+    if (hid.set_sender) hid.set_sender(k, sable_sender);
+    UIWindow *win = sable_key_window();
+    if ([app respondsToSelector:kbSel] && [app respondsToSelector:evSel] && [app respondsToSelector:pressSel] && win) {
+        NSString *layout = @(getenv("SABLE_KEYBOARD_LAYOUT") ?: "US");
+        void *kb = MSG(void *, id, uint64_t, BOOL, BOOL)(app, kbSel, layout, sable_sender, NO, YES);
+        id ev = MSG(id, id)(app, evSel, win);
+        MSG(void, id, void *)(ev, sel_registerName("_setHIDEvent:keyboard:"), (__bridge id)k, kb);
+        NSString *text = MSG(id)(ev, sel_registerName("_modifiedInput"));
+        BOOL isDelete = MSG(BOOL)(ev, sel_registerName("_isDeleteKey"));
+        long mods = MSG(long)(ev, sel_registerName("_modifierFlags"));
+        MSG(void, id)(app, pressSel, ev);
+        // Under Sable the keyboard's input manager (the InputUI process,
+        // com.apple.inputservice.keyboardui) is absent, so UIKit's keyboard
+        // turns the key into no text. Deliver the key's text to the first
+        // responder through UIKeyInput, as the keyboard would at the end.
+        if (down && getenv("SABLE_AGENT_HOST") && !(mods & (UIKeyModifierCommand | UIKeyModifierControl))) {
+            id r = MSG(id)(app, sel_registerName("_responderForKeyEvents"));
+            if ([r conformsToProtocol:@protocol(UIKeyInput)]) {
+                NSString *t = [text isEqual:@"\r"] ? @"\n" : text;
+                // Ask first, as UIKeyboardImpl does: for a newline this is where
+                // a text field runs -textFieldShouldReturn: and EditingDidEndOnExit.
+                SEL ask = sel_registerName("keyboardInput:shouldInsertText:isMarkedText:");
+                BOOL insert = YES;
+                if (!isDelete && t.length && [r respondsToSelector:ask])
+                    insert = MSG(BOOL, id, id, BOOL)(r, ask, r, t, NO);
+                if (isDelete)
+                    [(id<UIKeyInput>)r deleteBackward];
+                else if (t.length && insert)
+                    [(id<UIKeyInput>)r insertText:t];
+            }
+        }
+        if (getenv("SABLE_AGENT_LOG_INPUT"))
+            sable_log([NSString stringWithFormat:@"key event input=%@ delete=%d mods=%lx", text, isDelete, mods]);
+    } else {
+        sable_log(@"input: UIKit's physical keyboard path is missing; enqueuing the key event");
+        sable_enqueue(k);
+    }
+    CFRelease(k);
+    if (getenv("SABLE_AGENT_LOG_INPUT")) sable_log([NSString stringWithFormat:@"key 0x%x %s", usage, down ? "down" : "up"]);
+}
+
+// Consumer-page buttons (volume): delivered as HID like the hardware's.
+static void sable_inject_consumer(uint32_t usage, BOOL down) {
+    if (!sable_hid_load()) return;
+    HIDEvent k = hid.keyboard(kCFAllocatorDefault, mach_absolute_time(), 0x0C, usage, down, 0);
+    if (hid.set_sender) hid.set_sender(k, sable_sender);
+    sable_enqueue(k);
+    CFRelease(k);
+}
+
+static id sable_main_scene(void) {
+    id manager = MSG(id)(cls("FBSceneManager"), sel_registerName("sharedInstance"));
+    if (!manager || ![manager respondsToSelector:sel_registerName("sceneWithIdentifier:")]) return nil;
+    return MSG(id, id)(manager, sel_registerName("sceneWithIdentifier:"), @"sable-main-scene");
+}
+
+// Change the scene's settings the way SpringBoard does (foreground state,
+// interface orientation).
+static BOOL sable_update_scene(void (^change)(id settings)) {
+    id scene = sable_main_scene();
+    if (!scene) {
+        sable_log(@"input: no scene to update");
+        return NO;
+    }
+    if ([scene respondsToSelector:sel_registerName("updateSettingsWithBlock:")]) {
+        MSG(void, id)(scene, sel_registerName("updateSettingsWithBlock:"), change);
+        return YES;
+    }
+    if ([scene respondsToSelector:sel_registerName("updateSettings:withTransitionContext:")]) {
+        id m = [MSG(id)(scene, sel_registerName("settings")) mutableCopy];
+        change(m);
+        MSG(void, id, id)(scene, sel_registerName("updateSettings:withTransitionContext:"), m, nil);
+        return YES;
+    }
+    sable_log(@"input: the scene cannot be updated");
+    return NO;
+}
+
+static BOOL sable_foreground = YES;
+static void sable_set_foreground(BOOL fg) {
+    if (fg == sable_foreground) return;
+    if (sable_update_scene(^(id s) { MSG(void, BOOL)(s, sel_registerName("setForeground:"), fg); })) {
+        sable_foreground = fg;
+        sable_log(fg ? @"scene moved to the foreground" : @"scene moved to the background");
+    }
+}
+
+enum { BUTTON_HOME = 1, BUTTON_LOCK = 2, BUTTON_VOLUME_UP = 3, BUTTON_VOLUME_DOWN = 4 };
+static void sable_press_button(uint32_t code, BOOL down) {
+    switch (code) {
+    case BUTTON_HOME: // the press is SpringBoard's: on release, the app leaves the foreground
+        if (!down) sable_set_foreground(NO);
+        break;
+    case BUTTON_LOCK: // lock, and on the next press, unlock back into the app
+        if (!down) sable_set_foreground(!sable_foreground);
+        break;
+    case BUTTON_VOLUME_UP: sable_inject_consumer(0xE9, down); break;
+    case BUTTON_VOLUME_DOWN: sable_inject_consumer(0xEA, down); break;
+    }
+}
+
+// UIInterfaceOrientation: 1 portrait, 2 upside down, 3 landscape right
+// (home button on the right), 4 landscape left. The wire codes are 1 portrait,
+// 2 upside down, 3 landscape_left, 4 landscape_right (device rotated left/right).
+static void sable_set_orientation(uint32_t code) {
+    long o = code == 1 ? 1 : code == 2 ? 2 : code == 3 ? 4 : 3;
+    double pw = env_double("SABLE_SCREEN_WIDTH", 1206), ph = env_double("SABLE_SCREEN_HEIGHT", 2622), sc = env_double("SABLE_SCREEN_SCALE", 3);
+    BOOL landscape = o == 3 || o == 4;
+    CGRect frame = landscape ? CGRectMake(0, 0, ph / sc, pw / sc) : CGRectMake(0, 0, pw / sc, ph / sc);
+    if (sable_update_scene(^(id s) {
+            MSG(void, long)(s, sel_registerName("setInterfaceOrientation:"), o);
+            MSG(void, CGRect)(s, sel_registerName("setFrame:"), frame);
+        }))
+        sable_log([NSString stringWithFormat:@"interface orientation %ld", o]);
+}
+
+// The record Sable's wait_input fills (crate::input in Sable).
+struct sable_input {
+    uint32_t kind, sequence, phase, count;
+    double x[5], y[5];
+    uint32_t code, flags;
+    uint64_t reserved[3];
+};
+_Static_assert(sizeof(struct sable_input) == 128, "input record is 128 bytes");
+
+// Events carry the time they arrived (reserved[0], mach ticks), so a busy
+// main thread does not compress the timing gestures and velocities see.
+// After input, commit what UIKit changed and ask for a frame. UIKit commits
+// from its update cycle; under Sable that cycle can stop ticking (a text field
+// with a blinking caret, scroll deceleration), which would leave the change
+// unrendered until some later event.
+static void sable_after_input(void) {
+    static atomic_flag pending = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&pending)) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        atomic_flag_clear(&pending);
+        @autoreleasepool {
+            [sable_key_window() layoutIfNeeded];
+            [CATransaction flush];
+        }
+        sable_request_frame();
+    });
+}
+
+static void sable_dispatch_input(struct sable_input ev) {
+    if (!ev.reserved[0]) ev.reserved[0] = mach_absolute_time();
+    if (getenv("SABLE_AGENT_HOST")) sable_after_input();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        switch (ev.kind) {
+        case 1: sable_inject_touches(ev.reserved[0], (int)ev.phase, (int)ev.count, ev.x, ev.y); break;
+        case 4: sable_inject_key(ev.reserved[0], ev.code, ev.phase != 0); break;
+        case 6: sable_press_button(ev.code, ev.phase != 0); break;
+        case 7: sable_set_orientation(ev.code); break;
+        }
+    });
+}
+
+// Same JSON-lines format as Sable's --input (for replay on the real
+// Simulator), plus {"type":"wait","ms":N} to keep the timing.
+static BOOL sable_parse_line(NSString *line, struct sable_input *ev, double *wait_ms) {
+    NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *e = d.length ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![e isKindOfClass:NSDictionary.class]) return NO;
+    memset(ev, 0, sizeof *ev);
+    NSString *type = e[@"type"];
+    if ([type isEqual:@"wait"]) {
+        *wait_ms = [e[@"ms"] doubleValue];
+        return NO;
+    }
+    if ([type isEqual:@"shot"]) {
+        // a screenshot point in a comparison script: say so (the host takes
+        // the Simulator screenshot) and hold still meanwhile
+        sable_log([NSString stringWithFormat:@"shot %@", e[@"name"]]);
+        *wait_ms = 5000;
+        return NO;
+    }
+    if ([type isEqual:@"quit"]) { ev->kind = 3; return YES; }
+    if ([type isEqual:@"touch"]) {
+        NSDictionary *phases = @{@"began" : @1, @"moved" : @2, @"ended" : @3, @"cancelled" : @4};
+        ev->kind = 1;
+        ev->phase = [phases[e[@"phase"]] unsignedIntValue];
+        NSArray *pts = e[@"touches"] ?: @[ @[ e[@"x"] ?: @0, e[@"y"] ?: @0 ] ];
+        for (NSArray *p in pts) {
+            if (ev->count >= 5) break;
+            ev->x[ev->count] = [p[0] doubleValue];
+            ev->y[ev->count] = [p[1] doubleValue];
+            ev->count++;
+        }
+        return ev->phase != 0;
+    }
+    if ([type isEqual:@"key"]) { ev->kind = 4; ev->code = [e[@"usage"] unsignedIntValue]; ev->phase = [e[@"down"] boolValue]; return YES; }
+    if ([type isEqual:@"button"]) {
+        NSDictionary *codes = @{@"home" : @1, @"lock" : @2, @"volume_up" : @3, @"volume_down" : @4};
+        ev->kind = 6; ev->code = [codes[e[@"button"]] unsignedIntValue]; ev->phase = [e[@"down"] boolValue];
+        return ev->code != 0;
+    }
+    if ([type isEqual:@"orientation"]) {
+        NSDictionary *codes = @{@"portrait" : @1, @"portrait_upside_down" : @2, @"landscape_left" : @3, @"landscape_right" : @4};
+        ev->kind = 7; ev->code = [codes[e[@"orientation"]] unsignedIntValue];
+        return ev->code != 0;
+    }
+    return NO;
 }
 
 static void *sable_input_thread(void *arg) {
-    // Under Sable: block in the agent's wait_event call (Sable's --input).
-    // On the real Simulator (for the comparison): SABLE_AGENT_INPUT is a
-    // JSON-lines file in the same format, replayed SABLE_AGENT_INPUT_GAP_MS apart.
+    // Under Sable: block in the agent's wait_input call (Sable's --input).
+    // On the real Simulator (for comparisons): SABLE_AGENT_INPUT is a
+    // JSON-lines file in the same format; {"type":"wait","ms":N} lines keep
+    // its timing (SABLE_AGENT_INPUT_GAP_MS between other lines, default 0).
     const char *file = getenv("SABLE_AGENT_INPUT");
-    NSArray *lines = nil;
-    NSUInteger next = 0;
     if (file) {
-        lines = [[NSString stringWithContentsOfFile:@(file) encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"];
+        NSArray *lines = [[NSString stringWithContentsOfFile:@(file) encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"];
         usleep((useconds_t)(env_double("SABLE_AGENT_INPUT_DELAY_MS", 4000) * 1000));
+        for (NSString *line in lines) {
+            struct sable_input ev;
+            double wait = -1;
+            if (!sable_parse_line(line, &ev, &wait)) {
+                if (wait > 0) usleep((useconds_t)(wait * 1000));
+                continue;
+            }
+            if (ev.kind == 3) return NULL;
+            sable_dispatch_input(ev);
+            double gap = env_double("SABLE_AGENT_INPUT_GAP_MS", 0);
+            if (gap > 0) usleep((useconds_t)(gap * 1000));
+        }
+        return NULL;
     }
     for (;;) {
-        long kind;
-        double x = 0, y = 0;
-        if (file) {
-            if (next >= lines.count) return NULL;
-            NSData *d = [lines[next++] dataUsingEncoding:NSUTF8StringEncoding];
-            NSDictionary *e = d.length ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-            if (![e isKindOfClass:NSDictionary.class]) continue;
-            if ([e[@"type"] isEqual:@"quit"]) return NULL;
-            kind = [e[@"phase"] isEqual:@"began"] ? 1 : 2;
-            x = [e[@"x"] doubleValue];
-            y = [e[@"y"] doubleValue];
-            usleep((useconds_t)(env_double("SABLE_AGENT_INPUT_GAP_MS", 100) * 1000));
-        } else {
+        struct sable_input ev = {0};
+        long kind = sable_call(3, (long)&ev, sizeof ev, 0, 0);
+        if (kind == -1) {
+            // an older Sable without wait_input: touches only, through wait_event
             struct { uint32_t kind, sequence; double x, y; uint64_t reserved; } rec = {0};
             kind = sable_call(1, (long)&rec, 0, 0, 0);
-            x = rec.x;
-            y = rec.y;
+            if (kind != 1 && kind != 2) return NULL;
+            ev = (struct sable_input){.kind = 1, .phase = kind == 1 ? PHASE_BEGAN : PHASE_ENDED, .count = 1};
+            ev.x[0] = rec.x;
+            ev.y[0] = rec.y;
+        } else if (kind <= 0 || kind == 3) {
+            return NULL; // no input, or quit
         }
-        if (kind != 1 && kind != 2) return NULL; // no input, or quit
-        int began = kind == 1;
-        dispatch_async(dispatch_get_main_queue(), ^{ sable_inject_touch(began, x, y); });
+        sable_dispatch_input(ev);
     }
 }
 
@@ -628,6 +1277,7 @@ static void sable_start_input(void) {
 }
 
 static void sable_host_scene(void) {
+    sable_log([NSString stringWithFormat:@"run loop reached at %.0f ms", sable_ms()]);
     if (!dlopen("/System/Library/PrivateFrameworks/FrontBoard.framework/FrontBoard", RTLD_NOW)) {
         sable_log([NSString stringWithFormat:@"cannot load FrontBoard: %s", dlerror()]);
         return;
@@ -673,7 +1323,7 @@ static void sable_host_scene(void) {
     MSG(void, CGRect)(settings, sel_registerName("setStatusBarAvoidanceFrame:"), CGRectMake(163, 0, 76, sb));
     MSG(void, double)(settings, sel_registerName("setHomeAffordanceOverlayAllowance:"), sable_home_affordance_allowance());
     MSG(void, long)(settings, sel_registerName("setUserInterfaceStyle:"), 1); // light
-    id corners = MSG(id, double)([cls("BSCornerRadiusConfiguration") alloc], sel_registerName("initWithCornerRadius:"),
+    id corners = INIT(double)([cls("BSCornerRadiusConfiguration") alloc], sel_registerName("initWithCornerRadius:"),
                                  env_double("SABLE_CORNER_RADIUS", 62));
     MSG(void, id)(settings, sel_registerName("setCornerRadiusConfiguration:"), corners);
     MSG(void, BOOL)(settings, sel_registerName("setCanShowAlerts:"), YES);
@@ -687,7 +1337,7 @@ static void sable_host_scene(void) {
                                                                          options:0 format:NULL error:NULL];
         xpc_object_t x = profile ? sable_plist_to_xpc(profile[@"settings"]) : NULL;
         Class sc = NSClassFromString(profile[@"settingsClass"]);
-        id captured = x && sc ? MSG(id, xpc_object_t)([sc alloc], sel_registerName("initWithXPCDictionary:"), x) : nil;
+        id captured = x && sc ? INIT(xpc_object_t)([sc alloc], sel_registerName("initWithXPCDictionary:"), x) : nil;
         if (captured) {
             id m = [captured mutableCopy];
             if ([m respondsToSelector:sel_registerName("setDisplayConfiguration:")])
@@ -707,12 +1357,17 @@ static void sable_host_scene(void) {
 
     id manager = MSG(id)(cls("FBSceneManager"), sel_registerName("sharedInstance"));
     id scene = MSG(id, id, id)(manager, sel_registerName("createSceneWithDefinition:initialParameters:"), def, params);
-    sable_log([NSString stringWithFormat:@"created scene %@", scene]);
+    sable_log([NSString stringWithFormat:@"created scene at %.0f ms", sable_ms()]);
     // createSceneWithDefinition:initialParameters: activates the scene itself
     sable_log(@"scene activated");
     sable_start_frames();
     sable_render();
     sable_start_input();
+    sable_start_test_scroll();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        UIWindow *w = sable_key_window();
+        if (w) sable_test_animation(w);
+    });
 }
 
 // --- XPC object <-> typed property list (a device profile file) ---
@@ -896,7 +1551,7 @@ static void sable_trace_getter(void) {
 }
 
 __attribute__((constructor)) static void sable_agent_init(void) {
-    sable_log(@"loaded");
+    sable_log([NSString stringWithFormat:@"loaded at %.0f ms", sable_ms()]);
     sable_trace_getter();
     if (!getenv("SABLE_AGENT_HOST")) {
         // On the real Simulator (for comparisons) the agent only observes
@@ -907,6 +1562,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
         return;
     }
     sable_local_contexts();
+    sable_cadisplay();
     sable_display_links();
     sable_display_corners();
     sable_launch_context();

@@ -60,6 +60,7 @@ scripts/density.sh --device UDID APP.app N   # N copies in linux/arm64 Docker: l
 | `--frame-ring F --frame-notify FIFO [--frame-slots N]` | shared-memory frame ring sized to the app's screen; one `frame slot` line per presented frame on the FIFO |
 | `--frames DIR` | without a ring: `NNNN.bgra` (BGRA8 premultiplied sRGB) plus `NNNN.txt` (`W H`) |
 | `--input FIFO` | JSON lines `{"type":"touch","phase":"began"\|"ended","x":X,"y":Y}` in points, or `{"type":"quit"}` |
+| `--zygote DIR` | launch through a fork server: fork this launch from a template of the app kept in `DIR` (built on first use). See "Launch and the fork server" |
 
 The agent reads `SABLE_SCREEN_WIDTH`/`HEIGHT`/`SCALE` (pixels, default
 1206×2622@3), `SABLE_SAFE_TOP`/`BOTTOM`, `SABLE_PERIPHERY_TOP`,
@@ -88,6 +89,10 @@ Environment:
 | `SABLE_WATCHDOG=N` | after N s, every guest thread prints where it is (guest PC, or the call it is blocked in) |
 | `SABLE_INVENTORY=f.tsv` | write the call inventory on exit |
 | `SABLE_EXIT_AFTER=N` | stop after N s (for apps), status 124 |
+| `SABLE_TIMING=1` | launch milestones on stderr, `[timing] +N ms NAME (cpu N ms)`: entering dyld_sim, before initializers, main, first frame |
+| `SABLE_PROFILE=FILE` | sample every thread's CPU at 1 kHz until the first frame (or exit) and write the samples with guest stacks; `scripts/sim-profile.py ROOT FILE [--callers FN]` summarizes them |
+| `SABLE_ZYGOTE_PIDFILE=F` | with `--zygote`: write the pid of the process running the app (the forked child) to F |
+| `SABLE_ZYGOTE_FORK_AT=main` | park templates at `main` instead of before the initializers (measurement only: children then share one seeded RNG, see below) |
 | `SABLE_SECCOMP=off` | do not install the trap filter (guest syscalls then reach Linux: debugging only) |
 
 `scripts/sim-symbolize.py ROOT ADDR...` symbolicates simulator shared-cache
@@ -292,7 +297,7 @@ lookups.
 | bsd | 372 | thread_selfid | implemented |  | 2 | 4 | 9 | 7 |
 | bsd | 374 | kevent_qos | implemented |  | 1 | 12 | 16 | 14 |
 | bsd | 375 | kevent_id | implemented |  | 5 |  | 14 | 16 |
-| bsd | 381 | __mac_syscall | stub: ENOSYS (no MAC policy) |  | 29 |  | 93 | 82 |
+| bsd | 381 | __mac_syscall | Sandbox `mach-lookup` checks answered (denied unless Sable provides the service); others ENOSYS |  | 29 |  | 93 | 82 |
 | bsd | 396 | read_nocancel | implemented |  | 2 |  | 2 | 2 |
 | bsd | 397 | write_nocancel | implemented | 1 | 1 | 1 |  |  |
 | bsd | 398 | open_nocancel | implemented | 1 | 14 |  | 77 | 68 |
@@ -444,10 +449,23 @@ frameworks:
   from it. The display corner radius comes from the device type
   (`--device-type`) or `SABLE_CORNER_RADIUS`.
 - **Rendering.** `CARenderServer` stays unprovided; remote `CAContext`s
-  become local ones. Before the main run loop sleeps (after CoreAnimation's
-  commit), the key window's layer tree is drawn with
-  `-[CALayer renderInContext:]` into a BGRA8 premultiplied sRGB bitmap at the
-  screen's pixel size; a frame is presented only if its pixels changed.
+  become local ones. Frames come from QuartzCore's own compositor, the
+  render server's `CA::OGL` renderer, running on its CPU backend
+  (`CA::OGL::SWContext`, `kCARenderSoftwareCallbacks`):
+  - A `CARenderer` made with `_initWithOptions:` gets a software context from
+    `CARenderOGLNew(&kCARenderSoftwareCallbacks, …)`.
+  - The frame buffer is its destination (`CARenderSoftwareSetDestination`).
+    Feature bits 0 and 1 make rows and textures top-down.
+  - It renders a display context of the agent's own, as the system
+    compositor does: a root layer scaling points to pixels hosts the app
+    window's context through a `CALayerHost`.
+  - `updateBounds` is the region that changed since the last frame. Only
+    that region is rendered, presented, and rewritten in the frame ring.
+  - Animations run in the compositor, so the next frame is scheduled at
+    `CARenderUpdateGetNextTime`, on the display's frame grid. An idle app
+    renders nothing.
+  - `SABLE_RENDERER=cg` falls back to `-[CALayer renderInContext:]`
+    (CoreGraphics, with no backdrops or glass).
 - **Display links.** No render server means no `CADisplay` and no vsync. The
   agent's `CADisplayLink` subclass ticks from a run-loop timer at the refresh
   rate (parked while paused) and asks for a frame after each tick, so
@@ -551,6 +569,217 @@ Two bugs found while measuring, both fixed:
 
 Still to do for density: render only damaged regions, cap the frame rate, and
 choose the output scale per client.
+
+### Rendering cost (QuartzCore's compositor on the CPU)
+
+SandboxDemo at 1206×2622 on this Mac, frame ring, timed under
+`~/.sable-bench.lock` (load average 25–100 during these runs). Commit
+6659763.
+
+| Workload | Render per frame (median / p99) | Presented fps | CPU |
+|---|---|---|---|
+| "+" button taps (dirty 252×174 px) | 1.2 / 5.1 ms (`renderInContext:`: 23.7 ms) | follows the taps | |
+| Small compositor animation | 0.4 / 1.7 ms | 52 | 11% of a core |
+| Full-screen opacity animation at 3× | 14–16 / 47–55 ms | 33–34 | |
+| Same at 2× (804×1748) | 8.8 ms | | |
+| Same at 1× (402×874) | 4.4 ms | | |
+
+Pixels against the Simulator, with this renderer:
+
+| App | Region | Identical | Mean abs diff |
+|---|---|---|---|
+| UIKitTemplate | below the status bar | 100% | 0 |
+| SandboxDemo | content | 99.78% | 0.035/255 (`renderInContext:`: 99.71%) |
+| SandboxDemo | tab bar rows 2373..2622 | 24.8% (within 8: 90.8%) | 17.4/255 (`renderInContext:`: 37.6/255) |
+
+In the tab bar, the selected-item glass lens is drawn but the glass platter
+and the tab items are not yet. The status bar is SpringBoard's and isn't
+drawn.
+
+Known issue found while measuring: tapping a tab in SandboxDemo under Sable
+sends UIKit's update sequence into a layout loop on the main thread. It never
+sleeps or presents again. This happens with both renderers.
+
+### Against the bar (docs/bar.md)
+
+Measured with commit 99b8c38 on the shared Mac (load average 250–660 during
+these runs, mostly other work). Times are upper bounds. Cold means the VM's
+page cache was dropped first.
+
+| Target | Bar | Measured | Status |
+|---|---|---|---|
+| Cold start to first frame | < 1 s | UIKitTemplate 2.86 s, SandboxDemo 1.41 s | not met |
+| Warm launch | < 300 ms | SandboxDemo 0.58 s, UIKitTemplate 1.19 s (best runs 0.39–0.5 s) | not met |
+| Frame rate under continuous input | ≥ 60 fps | not measured: no drag input yet. A changed 3× frame renders in 21–23 ms, which caps it near 45 fps on one core | not met |
+| Tap → changed frame, p99 | < 16 ms | N=1: p50 46 ms, p99 143 ms; N=8: p50 53 ms, p99 1.39 s | not met |
+| Private memory per instance | < 100 MB | USS 49–51 MB (PSS 75 MB at N=8) | met |
+| Pixels vs the real Simulator | small, explained | 99.71% identical in the content area, 100% for UIKitTemplate; differences explained above | met |
+
+Where launch time goes, warm: dyld_sim mapping and binding about 0.3–0.8 s,
+then `UIApplicationMain` about 0.05–0.1 s, scene creation 0.07–0.2 s, and
+the first render 0.02–0.13 s. Before the CADisplay fix, 5 s of every launch
+was QuartzCore polling for a render server that isn't there.
+
+## Launch and the fork server
+
+### Where launch time went
+
+Profiled with `SABLE_TIMING` and `SABLE_PROFILE` (1 kHz samples of every
+thread's CPU, with guest stacks), SandboxDemo, before this work (commit
+155f9ad, 6–9 s to the first frame):
+
+- About 5 s were not CPU at all: QuartzCore's `query_displays` polled
+  `usleep(500000)` for up to 5 s for a CARenderServer that Sable does not
+  run, because `CA::Render::Server::is_denied` asks
+  `sandbox_check(mach-lookup, "com.apple.CARenderServer")` and got ENOSYS.
+  Sable now answers that check: denied exactly when its bootstrap port does
+  not provide the service, so the lookup would fail anyway. (The agent also
+  answers `+[CADisplay displays]` at once since 99b8c38.)
+- dyld_sim took about half the CPU of a launch (0.3–1.4 s): every cache
+  dylib gets a `JustInTimeLoader`, and each dependency lookup
+  (`loadDependents` → `getLoader` → `matchesPath` → `installName`)
+  re-parses the Mach-O header of every image already loaded, so the cost
+  grows with the square of the ~560 images a SwiftUI app loads. This is
+  the runtime's own behaviour: on the real Simulator on this Mac
+  `DYLD_PRINT_LOADERS=all` shows JustInTimeLoaders for all 1,237 images too.
+- Sable's own calls were about 15%: `stat`/`open`/`openat` of the runtime
+  root, which on this Mac is a virtio-fs mount of macOS files (about 170 µs
+  a `stat`; dyld stats ~560 path variants, each once), and `vm_allocate`/
+  `vm_protect`.
+- Initializers (libSystem, libobjc, Swift, Foundation, UIKit, SwiftUI, the
+  agent) took 20–130 ms. From `main` to the first frame:
+  `UIApplicationMain`, the scene, the SwiftUI graph, Swift conformance scans
+  (`swift_conformsToProtocol`, about a quarter of it), AttributeGraph
+  layout, feature-flag and os_log preference plists read from disk, and
+  the 3× render.
+
+### The fork server
+
+`sable sim --zygote DIR ...` (darwin/zygote.rs) launches through a
+template: a process that ran the app through dyld_sim to
+`notifyMonitorOfDyldBeforeInitializers` and parked there, listening on
+`DIR/KEY.sock`. Each launch is a `fork` of it, so dyld's mapping and
+binding of the whole dependency closure, the shared-cache mappings and
+the TPIDRRO rewrites are done once and shared copy-on-write. The child runs
+the initializers and `main` itself. The first launch with a new key builds
+the template (detached, log in `DIR/KEY.log`) and is then forked like any
+other. The key hashes everything that can change the process before the
+fork: the `sable` binary, the runtime root, the app and agent paths and
+their size and mtime, `--device-type`, and the `SIMCTL_CHILD_*` and
+`SABLE_SIM_*` environment. The `sable sim` the caller runs stays as the
+child's proxy: it passes its stdin/stdout/stderr and working directory,
+forwards SIGINT/SIGTERM/SIGHUP, and exits with the child's status. The
+child exits when the proxy goes away. `SABLE_ZYGOTE_PIDFILE` names the
+child for measurement.
+
+Why a template per app, and why before the initializers:
+
+- dyld_sim ties a process to its main executable (image 0,
+  `@executable_path` rpaths, `NSBundle.mainBundle`, `_NSGetExecutablePath`)
+  and refuses to dlopen another MH_EXECUTE, so an app-independent template
+  would have to fake the app's identity. A per-app template runs the real
+  app's own launch.
+- At that point the process has one thread, no host service threads (the
+  kqueue and timer threads start later), and no open files, so `fork`
+  copies all of it. The template checks this and refuses to serve
+  otherwise.
+- Forking at `main` instead (`SABLE_ZYGOTE_FORK_AT=main`) would also
+  share the initializers' work, about 20–130 ms and 1 MB per instance.
+  But every child then continued the template's seeded RNG: `arc4random`
+  and `NSUUID` returned the same values in every launch. Darwin reseeds a
+  forked child only through atfork handlers, which a guest that does not
+  know it forked never runs, and running all of them is not an option
+  (CoreFoundation's deliberately makes CF unusable after fork). Before the
+  initializers, each child seeds its own.
+
+What fork changes, and what the child does about it:
+
+| what | handled |
+|---|---|
+| threads | only the forking thread survives; there is only one at the fork point. The child resets Sable's thread table to it (its new Linux tid) and re-arms its profiling timer |
+| pid | Linux gives the child a new pid; libsystem_kernel's cached `__current_pid` is cleared (Darwin's fork-child path does the same), so `getpid`, NSProcessInfo and libxpc's audit-token check agree |
+| per-launch options | stdio, cwd, `--frame-ring`/`--frame-notify`/`--frames`/`--input`, `SABLE_EXIT_AFTER`, `SABLE_TIMING`/`SABLE_PROFILE` come from the launch, not the template |
+| agent launch clock | `SABLE_T0_US` is rewritten in place in the guest's environment strings |
+| Mach ports, kqueues, address-space records, TPIDRRO rewrites | process memory, copied by fork; nothing refers to another process |
+| `apple[]` entropy (`ptr_munge`, `stack_guard`, `malloc_entropy`) | shared with the template: chosen when it started |
+| an unprivileged container | `fork` and Unix sockets only; no ptrace, CRIU or CAP_SYS_ADMIN |
+
+Snapshot and restore (CRIU-style, or Sable serialising its memory map and
+kernel tables) was not built: `fork` from a parked template already shares
+every initialised page copy-on-write without copying anything, costs 2–10
+ms here, and needs no privileges.
+
+`tests/zygote.rs` (run by `scripts/real-runtime.sh`): the Foundation
+fixtures print what the real Simulator printed, both on the launch that
+builds the template and on one forked from it. Forked launches have
+distinct pids (`getpid` = NSProcessInfo), random numbers and UUIDs; they get
+their own arguments and exit status, and libdispatch works. UIKitTemplate
+and SandboxDemo render byte-identical first frames with and without the
+fork server.
+
+### Measured
+
+`scripts/launch-bench.py` (launch to the first frame on the ring's FIFO, 9
+runs each) and `scripts/density-bench.py --zygote DIR --prewarm`, in
+linux/arm64 Docker on the shared Mac. Before is 155f9ad with its own agent;
+after is 12757c3 with the agent of that commit (before the compositor
+rendering in f8df780, which was not measured here).
+Plain is `sable sim` without the fork server. Cold builds the template and
+then forks. Warm forks from a parked template. The runtime's files are in
+the page cache in every mode. Two sessions: Mac load average about 30–80,
+and about 660 (the VM's own load was about 12 on 14 CPUs).
+
+| launch to first frame, median (min–max) | bar | UIKitTemplate | SandboxDemo |
+|---|---|---|---|
+| before, plain (load ~30) | | 5.92 s | 5.68 s |
+| after, plain (load ~30) | | 0.84 s | 0.56 s |
+| after, cold through the fork server (load ~30) | < 1 s | 0.73 s | 0.55 s |
+| after, warm (load ~30; SandboxDemo: 20 runs, load 25–50) | < 300 ms | 0.13 s | 0.35 s |
+| after, plain (load ~660) | | 0.75 s (0.49–1.64) | 1.25 s (0.95–2.68) |
+| after, cold (load ~660) | < 1 s | 0.71 s (0.60–1.31) | 1.04 s (0.63–4.45) |
+| after, warm (load ~660) | < 300 ms | 0.23 s (0.20–0.35) | 0.48 s (0.36–0.59) |
+
+App CPU time to the first frame at load ~660, plain/cold/warm: UIKitTemplate
+745/307/304 ms, SandboxDemo 1372/451/557 ms. A warm child spends 2–10 ms in
+`fork` and about 10 ms in the proxy. The rest is the app's own
+initializers and launch.
+
+Memory, SandboxDemo, after the idle period (`smaps_rollup`, MB per
+instance; fork-server totals include the template, which is 3–5 MB USS):
+
+| N | before PSS / USS | after (fork server) PSS / USS | before total PSS | after total PSS |
+|---|---|---|---|---|
+| 1 | 352.7 / 352.3 | 319.8 / 305.0 (+ template 18.6 PSS) | 353 | 338 |
+| 8 | 85.2 / 47.0 | 78.6 / 42.2 | 682 | 637 |
+| 32 | 56.5 / 47.8 | 50.1 / 41.3 | 1815 | 1609 |
+
+At N=1 the framework pages count as private because nothing else maps
+them. What the 41 MB private to a forked SandboxDemo holds: the agent's two
+full-screen 3× bitmaps, 12.1 MB each (`sable_pixels` and `sable_last`,
+the previous frame kept to skip unchanged ones), about 10 MB of malloc
+regions written after launch, and 4.3 MB of the shared cache's `__DATA`
+that the app dirties after `main`.
+
+Against the bar: warm launch is met for UIKitTemplate at both loads. For
+SandboxDemo it is met only at low load (0.35 s at load 25–50 is not under
+0.3 s). Cold start is under 1 s for both at low load, and for
+UIKitTemplate at high load. Private memory per instance is met (< 100 MB).
+
+Still slow, in order: SwiftUI's launch after `main` (Swift conformance
+scans, AttributeGraph layout); the agent's second full-screen buffer (a hash
+of the last frame would save 12 MB per instance); dyld_sim's O(N²) loader
+lookups on a cold start, which only the template amortises; and on this
+Mac, file-system round trips to the virtio-fs runtime mount.
+
+Seen during this work and not fixed: under heavy load, about 3 in 180
+launches through the fork server (and none of about 160 plain ones)
+stopped in libdispatch's "Invalid wlh state" check
+(`_dispatch_root_queue_drain_deferred_wlh`). A workloop was serviced
+while libdispatch did not consider it enqueued, which points at the
+workloop thread-request handling in `kq.rs`. The fork happens before any
+dispatch state exists, so it is probably a timing-dependent race that
+faster launches expose. A larger sample of 40 + 40 launches reproduced it
+in neither mode.
 
 ## Not verified
 

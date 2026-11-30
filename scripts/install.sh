@@ -98,6 +98,9 @@ for lib in UIKit Foundation libobjc libSystem; do
 done
 install -m 644 "$F/apps/FirstFrame/Info.bplist" "$PREFIX/share/sable/examples/FirstFrame.app/Info.plist"
 install -m 755 "$F/bin/firstframe/FirstFrame-Os-llvm" "$PREFIX/share/sable/examples/FirstFrame.app/FirstFrame"
+# The agent's source: on a Mac, `sable runtime import` builds it with Xcode.
+mkdir -p "$PREFIX/share/sable/agent"
+install -m 644 "$SRC/modules/sable/agent/SableAgent.m" "$PREFIX/share/sable/agent/"
 mkdir -p "$PREFIX/share/sable/docs/docs"
 install -m 644 "$SRC/AGENTS.md" "$SRC/llms.txt" "$PREFIX/share/sable/docs/"
 install -m 644 "$SRC"/docs/*.md "$PREFIX/share/sable/docs/docs/"

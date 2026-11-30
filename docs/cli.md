@@ -99,7 +99,7 @@ $SABLE_HOME/apple/
 
 | Command | Owner |
 |---|---|
-| `sable demo`, `sable run APP`, `device`, `app`, `tap`, `long-press`, `swipe`, `type`, `key`, `button`, `screenshot`, `stream`, `logs` | sabled |
+| `sable demo`, `sable run APP`, `device`, `app`, `tap`, `long-press`, `swipe`, `pinch`, `type`, `key`, `button`, `rotate`, `screenshot`, `stream`, `logs` | sabled |
 | `sable runtime import\|ls\|rm` | sabled |
 | `sable daemon`, `mcp`, `info` | sabled |
 | `sable sdk import\|ls\|rm` | sable-build |

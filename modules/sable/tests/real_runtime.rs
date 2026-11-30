@@ -81,6 +81,10 @@ const APPS: &[(&str, (f64, f64), bool)] = &[
 
 #[test]
 fn apps_render_the_same_frames_and_take_taps() {
+    if std::env::var_os("SABLE_SIM_NO_APPS").is_some() {
+        eprintln!("skipping: scripts/real-runtime.sh --no-apps");
+        return;
+    }
     let (Some(root), Some(apps), Some(dtype), Some(frames)) = (
         env_dir("SABLE_SIM_ROOT"),
         env_dir("SABLE_SIM_APPS"),
