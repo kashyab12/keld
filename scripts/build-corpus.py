@@ -411,7 +411,24 @@ def write_md(results, evidence):
             f"{d['fraction'] * 100:.3f}%" if "fraction" in d else ("no reference" if x.get("none") else "-"),
             f"{r['noise'] * 100:.3f}%" if isinstance(r.get("noise"), (int, float)) else "-",
             ("SAME (both crash)" if r.get("note", "").endswith("Both builds behave the same.") else "PASS") if r.get("pass") else "FAIL"))
-    lines += ["", "Screenshots (Xcode, sable build, diff with differing pixels in red) are in `shots/`."]
+    lines += ["", "Screenshots (Xcode, sable build, diff with differing pixels in red) are in `shots/`.", "",
+              "## Projects", "", "| Project | Source | Revision | Licence | Notes |", "|---|---|---|---|---|"]
+    corpus = {e["name"]: e for e in json.load(open(os.path.join(CORPUS, "corpus.json")))}
+    notes_by = {}
+    for r in results.values():
+        n = notes_by.setdefault(r["name"], [])
+        if r.get("note") and r["note"] not in n:
+            n.append(r["note"])
+        for w in r.get("linux", {}).get("warnings", []):
+            if "NOT built" in w and w not in n:
+                n.append(w.split(":")[0] + ".")
+    for name in sorted(corpus):
+        e = corpus[name]
+        extra = e.get("note", "")
+        notes = " ".join([extra] + [x for x in notes_by.get(name, []) if x != extra and not x.startswith(extra or "\0")]).strip()
+        lines.append("| {} | {} | {} | {} | {} |".format(
+            name, e.get("git", e.get("fetch", {}).get("repo", "corpus/" + e.get("path", ""))),
+            (e.get("rev") or "")[:12], e.get("license", ""), notes.replace("|", "/")))
     fails = [r for r in results.values() if not r.get("pass")]
     if fails:
         lines += ["", "## Failures", ""]

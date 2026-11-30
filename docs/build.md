@@ -355,8 +355,24 @@ pinned), screenshots each screen and diffs them (a pixel differs when a
 channel differs by more than 8). Third-party sources are cloned at pinned
 commits into a scratch directory and never committed.
 
-See [evidence/build/RESULTS.md](../evidence/build/RESULTS.md) for the table,
-build times and screenshots.
+Results (linux/arm64; full table, amd64 rows, times and screenshots in
+[evidence/build/RESULTS.md](../evidence/build/RESULTS.md)):
+
+| Project | What it exercises | Pixels differing vs Xcode | sable clean / incremental | Xcode clean / incremental |
+|---|---|---|---|---|
+| UIKitTemplate | Xcode UIKit template (storyboards) | 0.000% | 2.5s / 1.0s | 14.0s / 5.7s |
+| SwiftUITemplate | Xcode SwiftUI template | 0.000% | 10.4s / 1.1s | 35.6s / 30.4s |
+| StoryboardShowcase | tab bar, navigation, table cells, segues, xib, controls, constraints, asset catalog | 0.000-0.048% (3 screens) | 3.5s / 1.8s | 21.7s / 11.5s |
+| SandboxDemo | iphone-sandbox demo-app, plain Swift sources | 0.000% | 12.9s / 1.8s | 4.2s (swiftc script) |
+| PackageShowcase | SwiftPM app: executable target, Bundle.module, package asset catalog, remote package | no Xcode reference; launches | 65.8s / 7.7s | - |
+| Hackers (MIT) | SwiftUI, 6 local packages, iOS 26 | 0.204% (= Xcode vs Xcode) | 34.3s / 1.5s | 62.3s / 6.2s |
+| SimpleLogin (MIT) | SwiftUI, 9 remote packages, Core Data, extensions | 0.480% (PDF logo edges) | 66.1s / 4.0s | 72.0s / 11.7s |
+| Zeitgeist (Apache-2.0) | SwiftUI, 4 packages, widgets; animated | 7.163% (Xcode vs Xcode 8.067%) | 30.2s / 15.6s | 91.5s / 25.4s |
+| iOSSampleApp (MIT) | UIKit, FeedKit | crashes at launch on iOS 27 in both builds (no scene lifecycle) | 8.2s / 1.9s | 39.9s / 10.1s |
+
+Clean builds on both sides start from resolved packages and a warm SDK module
+cache; the very first build after `sable sdk import` also compiles the SDK's
+Swift interfaces (about a minute for SwiftUI on this Mac).
 
 ## Running what you built
 
@@ -368,7 +384,28 @@ build times and screenshots.
   action (`screenshot`, `format`). Both take `path`, `scheme`, `target`,
   `configuration`, `sdk` and `clean`. A build error comes back as the tool
   error with the compiler's diagnostics.
-- Until Sable's real-runtime backend renders frames (see
-  [real-runtime.md](real-runtime.md), Milestone 2), a real iOS app launched on
-  Sable runs to its run loop without frames; use `sable build --simulator` on
-  a Mac to see it on Apple's Simulator.
+- Status (checked in linux/arm64 Docker with the iOS 27.2 runtime imported by
+  reference): `sable build PATH --run -d ios` and one MCP `build_and_run
+  {path, phone}` call build on Linux, install and launch the app on Sable's
+  real runtime (the app runs through `UIApplicationMain`). The screenshot is
+  not available yet: the engine renders real apps (real-runtime.md,
+  Milestone 2), but sabled still starts the real runtime without the agent,
+  device type, frame ring and input FIFO (`modules/sabled/src/instance.rs`,
+  the `sim` launch) and reports `not_supported` for screenshots on that
+  runtime. `build_and_run` then returns the build and launch result with
+  that reason instead of failing. Until sabled wires frames, use
+  `sable build --simulator` on a Mac to see the app on Apple's Simulator.
+
+## Platforms and timing
+
+The sable-build image builds for linux/arm64 and linux/amd64 from the same
+Dockerfile. Both are checked on the corpus; amd64 ran under emulation on an
+Apple-silicon Mac, so its times are not meaningful, and with 8 GB of Docker
+memory emulated builds need `-j 3` (`scripts/build-corpus.py --platform
+linux/amd64 --jobs 3`). Build times in the corpus table are from linux/arm64
+Docker on the same Mac that runs Xcode (shared with other work). Clean builds
+keep resolved Swift packages on both sides; incremental builds touch one
+Swift source and rebuild. Unchanged Swift package graphs, asset catalogs,
+storyboards and xibs are reused between builds, and the SDK module cache
+(SwiftUI's interfaces) is shared across projects, so the first build after an
+SDK import is slower than later ones.

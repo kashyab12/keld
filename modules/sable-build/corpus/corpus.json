@@ -57,7 +57,8 @@
   "reference_cmd": "cd ../SandboxDemo-ref && ARCH=arm64 bash build.sh",
   "reference_app": "../SandboxDemo-ref/build/SandboxDemo.app",
   "project": "app",
-  "license": "Verbiflow/iphone-sandbox (private; fetched at test time, not vendored)"
+  "license": "Verbiflow/iphone-sandbox (private; fetched at test time, not vendored)",
+  "note": "Reference built by the project's own build.sh (swiftc on the Mac); sable builds the folder of sources."
  },
  {
   "name": "PackageShowcase",
@@ -85,7 +86,8 @@
   "rev": "0066577eb47f16c4f6ad503129abb1978358753e",
   "project": "SimpleLogin/SimpleLogin.xcodeproj",
   "scheme": "SimpleLogin",
-  "license": "MIT"
+  "license": "MIT",
+  "note": "Differences are along the edges of the PDF logo, which sable rasterises at build time (actool keeps the vector). Core Data model and generated entity classes come from sable."
  },
  {
   "name": "Zeitgeist",
@@ -95,7 +97,8 @@
   "project": "Zeitgeist.xcodeproj",
   "scheme": "Zeitgeist",
   "license": "Apache-2.0",
-  "setup": "cp Shared/Helpers/Secrets.swift.template Shared/Helpers/Secrets.swift"
+  "setup": "cp Shared/Helpers/Secrets.swift.template Shared/Helpers/Secrets.swift",
+  "note": "Animated background and icon: two launches of the Xcode build differ as much. Its two extensions need classes generated from an Intent definition (intentbuilderc), so sable leaves them out with a warning; the app itself matches."
  },
  {
   "name": "Hackers",
@@ -104,6 +107,7 @@
   "rev": "bac24ea7bd86307c3fef26626dd348d71f38aae6",
   "project": "Hackers.xcodeproj",
   "scheme": "Hackers",
-  "license": "MIT"
+  "license": "MIT",
+  "note": "Remaining difference is the same between two Xcode launches (an animated element)."
  }
 ]
