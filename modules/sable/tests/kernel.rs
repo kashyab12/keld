@@ -8,6 +8,10 @@
 //!                       (fixtures/sim/stress/*.c)
 //!   SABLE_SIM_APPS, SABLE_SIM_AGENT, SABLE_SIM_DEVICE_TYPE
 //!                       for the animation soak
+//!   SABLE_SIM_XCTEST    directory with KernelTests.xctest
+//!                       (fixtures/sim/xctest), and
+//!   SABLE_SIM_XCTEST_PLATFORM  Xcode's iPhoneSimulator platform Developer
+//!                       directory (XCTest's frameworks), for the xctest run
 //! SABLE_REQUIRE_SIM=1 fails instead of skipping when they are absent.
 //! SABLE_STRESS_RUNS (default 16) sets how many wlstress runs, 4 at a time.
 //! The soak runs only with SABLE_SOAK_SECS set (600 for the 10-minute soak).
@@ -149,6 +153,89 @@ fn idle_workqueue_threads_retire() {
     assert!(
         code == Some(0) && out.contains("wqidle busy="),
         "wqidle: exit {code:?}\nstdout: {out}\nstderr:\n{err}"
+    );
+}
+
+/// An XCTest bundle of kernel-level tests (threads, dispatch, Mach
+/// messages, kqueue, files, signals, sockets, memory, run loop timers), run
+/// by the runtime's own xctest with XCTest from Xcode's platform, reports
+/// what it reports on the real Simulator (fixtures/sim/xctest/
+/// KernelTests.expected, normalized by scripts/xctest-normalize.py): nine
+/// passes, the deliberate failure, exit status 1. It found getpagesize()
+/// returning -1 (hw.pagesize read as an int).
+#[test]
+fn xctest_bundle_reports_what_the_simulator_reports() {
+    let (Some(root), Some(xc), Some(plat)) = (
+        env_dir("SABLE_SIM_ROOT"),
+        env_dir("SABLE_SIM_XCTEST"),
+        env_dir("SABLE_SIM_XCTEST_PLATFORM"),
+    ) else {
+        return skip("the runtime, KernelTests.xctest and Xcode's platform frameworks");
+    };
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // the bundle is read from the phone's own data directory (the sandbox
+    // grants that, the runtime and the dyld paths it is given)
+    let home = std::env::temp_dir().join(format!("sable-xctest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let ok = Command::new("cp")
+        .arg("-R")
+        .arg(xc.join("KernelTests.xctest"))
+        .arg(&home)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "copy KernelTests.xctest");
+    let out = Command::new(env!("CARGO_BIN_EXE_sable"))
+        .arg("sim")
+        .arg("--root")
+        .arg(&root)
+        .arg(root.join("Developer/usr/bin/xctest"))
+        .arg(home.join("KernelTests.xctest"))
+        .current_dir(&home)
+        .env("SABLE_SIM_HOME", &home)
+        .env(
+            "SIMCTL_CHILD_DYLD_FRAMEWORK_PATH",
+            format!(
+                "{}:{}",
+                plat.join("Library/Frameworks").display(),
+                plat.join("Library/PrivateFrameworks").display()
+            ),
+        )
+        .env("SIMCTL_CHILD_DYLD_LIBRARY_PATH", plat.join("usr/lib"))
+        .output()
+        .expect("run sable sim");
+    let _ = std::fs::remove_dir_all(&home);
+    let mut all = out.stdout.clone();
+    all.extend_from_slice(&out.stderr);
+    let mut norm = Command::new("python3")
+        .arg(repo.join("scripts/xctest-normalize.py"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("python3");
+    std::io::Write::write_all(&mut norm.stdin.take().unwrap(), &all).unwrap();
+    let got = String::from_utf8(norm.wait_with_output().unwrap().stdout).unwrap();
+    let expected = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/sim/xctest/KernelTests.expected"),
+    )
+    .unwrap();
+    assert_eq!(
+        got,
+        expected,
+        "xctest under Sable differs from the real Simulator (exit {:?}); stderr tail:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .rev()
+            .take(15)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "xctest exits 1 for the deliberate failure"
     );
 }
 

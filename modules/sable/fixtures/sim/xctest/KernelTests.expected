@@ -1,0 +1,30 @@
+Test Suite 'All tests' started.
+Test Suite 'KernelTests.xctest' started.
+Test Suite 'KernelTests' started.
+Test Case '-[KernelTests testAnonymousMemory]' started.
+Test Case '-[KernelTests testAnonymousMemory]' passed (T seconds).
+Test Case '-[KernelTests testDeliberateFailure]' started.
+KernelTests.m:209: error: -[KernelTests testDeliberateFailure] : ((1 + 1) equal to (3)) failed: ("2") is not equal to ("3") - fails on purpose: failure reporting is compared too
+Test Case '-[KernelTests testDeliberateFailure]' failed (T seconds).
+Test Case '-[KernelTests testDispatchApplyAndGroups]' started.
+Test Case '-[KernelTests testDispatchApplyAndGroups]' passed (T seconds).
+Test Case '-[KernelTests testFilesInTheTemporaryDirectory]' started.
+Test Case '-[KernelTests testFilesInTheTemporaryDirectory]' passed (T seconds).
+Test Case '-[KernelTests testKqueueTimerAndPipe]' started.
+Test Case '-[KernelTests testKqueueTimerAndPipe]' passed (T seconds).
+Test Case '-[KernelTests testMachMessageRoundTrip]' started.
+Test Case '-[KernelTests testMachMessageRoundTrip]' passed (T seconds).
+Test Case '-[KernelTests testRunLoopTimerAndExpectation]' started.
+Test Case '-[KernelTests testRunLoopTimerAndExpectation]' passed (T seconds).
+Test Case '-[KernelTests testSignalHandler]' started.
+Test Case '-[KernelTests testSignalHandler]' passed (T seconds).
+Test Case '-[KernelTests testThreadsJoin]' started.
+Test Case '-[KernelTests testThreadsJoin]' passed (T seconds).
+Test Case '-[KernelTests testUnixSocketPair]' started.
+Test Case '-[KernelTests testUnixSocketPair]' passed (T seconds).
+Test Suite 'KernelTests' failed.
+	 Executed 10 tests, with 1 failure (0 unexpected) in T seconds
+Test Suite 'KernelTests.xctest' failed.
+	 Executed 10 tests, with 1 failure (0 unexpected) in T seconds
+Test Suite 'All tests' failed.
+	 Executed 10 tests, with 1 failure (0 unexpected) in T seconds

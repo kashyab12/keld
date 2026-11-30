@@ -325,7 +325,10 @@ pub fn exit(code: i32) -> ! {
     #[cfg(target_arch = "aarch64")]
     direct::report();
     #[cfg(target_arch = "x86_64")]
-    crate::xjit::helper_report();
+    {
+        crate::xjit::helper_report();
+        trap::cache_flush();
+    }
     zygote::report_exit(code);
     write_inventory();
     unsafe { sys::_exit(code) }
