@@ -1,0 +1,159 @@
+{
+ "date": "2026-11-30",
+ "commit": "7776b72f0c02",
+ "rows": [
+  {
+   "version": "26.5",
+   "build": "23F73",
+   "device": "iPhone 15 Pro",
+   "m1": {
+    "foundation_tool": true,
+    "libsystem_probe": true,
+    "runloop_tool": true,
+    "store_tool": true
+   },
+   "apps": {
+    "UIKitTemplate": {
+     "first_frame_s": 0.250626802444458,
+     "identical_before": 100.0,
+     "identical_after": 100.0,
+     "tap_changed": false
+    },
+    "SandboxDemo": {
+     "first_frame_s": 0.40093016624450684,
+     "identical_before": 96.9118,
+     "identical_after": 96.9105,
+     "tap_changed": true
+    }
+   },
+   "m1_pass": true
+  },
+  {
+   "version": "27.0",
+   "build": "24A434",
+   "device": "iPhone 15 Pro",
+   "m1": {
+    "foundation_tool": true,
+    "libsystem_probe": true,
+    "runloop_tool": true,
+    "store_tool": true
+   },
+   "apps": {
+    "UIKitTemplate": {
+     "first_frame_s": 1.3519420623779297,
+     "identical_before": 100.0,
+     "identical_after": 100.0,
+     "tap_changed": false
+    },
+    "SandboxDemo": {
+     "first_frame_s": 0.851391077041626,
+     "identical_before": 99.835,
+     "identical_after": 99.8338,
+     "tap_changed": true
+    }
+   },
+   "m1_pass": true
+  },
+  {
+   "version": "27.1",
+   "build": "24A94425",
+   "device": "iPhone Duo",
+   "m1": {
+    "foundation_tool": true,
+    "libsystem_probe": true,
+    "runloop_tool": true,
+    "store_tool": true
+   },
+   "apps": {
+    "UIKitTemplate": {
+     "first_frame_s": 0.8013525009155273,
+     "identical_before": 98.8672,
+     "identical_after": 98.8672,
+     "tap_changed": false
+    },
+    "SandboxDemo": {
+     "first_frame_s": 0.7513279914855957,
+     "identical_before": 95.4976,
+     "identical_after": 95.4962,
+     "tap_changed": true
+    }
+   },
+   "m1_pass": true
+  },
+  {
+   "version": "27.2",
+   "build": "24B8117",
+   "device": "iPhone 15 Pro",
+   "m1": {
+    "foundation_tool": true,
+    "libsystem_probe": true,
+    "runloop_tool": true,
+    "store_tool": true
+   },
+   "apps": {
+    "UIKitTemplate": {
+     "first_frame_s": 1.351957082748413,
+     "identical_before": 100.0,
+     "identical_after": 100.0,
+     "tap_changed": false
+    },
+    "SandboxDemo": {
+     "first_frame_s": 0.8513739109039307,
+     "identical_before": 99.835,
+     "identical_after": 99.8338,
+     "tap_changed": true
+    }
+   },
+   "m1_pass": true
+  },
+  {
+   "version": "27.2",
+   "build": "24B91016s",
+   "device": "iPhone Duo",
+   "m1": {
+    "foundation_tool": true,
+    "libsystem_probe": true,
+    "runloop_tool": true,
+    "store_tool": true
+   },
+   "apps": {
+    "UIKitTemplate": {
+     "first_frame_s": 1.4021086692810059,
+     "identical_before": 98.8619,
+     "identical_after": 98.8619,
+     "tap_changed": false
+    },
+    "SandboxDemo": {
+     "first_frame_s": 1.001523733139038,
+     "identical_before": 95.4918,
+     "identical_after": 95.4904,
+     "tap_changed": true
+    }
+   },
+   "m1_pass": true
+  }
+ ],
+ "e2e": {
+  "iOS 26.5 / iPhone 15 Pro": {
+   "ok": true,
+   "detail": "device 45429eeb on ios-26.5-23f73 | iPhone 15 Pro | {\"height\": 852, \"scale\": 3, \"units\": \"points\", \"width\": 393}; screenshot 393x852; tap (246, 437) changed the screen: yes; runtime is 23F73: yes"
+  },
+  "iOS 27.0 / iPhone 15 Pro": {
+   "ok": true,
+   "detail": "device 32ce0e87 on ios-27.0-24a434 | iPhone 15 Pro | {\"height\": 852, \"scale\": 3, \"units\": \"points\", \"width\": 393}; screenshot 393x852; tap (246, 437) changed the screen: yes; runtime is 24A434: yes"
+  },
+  "iOS 27.1 / iPhone Duo": {
+   "ok": true,
+   "detail": "device 6901fa56 on ios-27.1-24a94425 | iPhone Duo | {\"height\": 678, \"scale\": 3, \"units\": \"points\", \"width\": 466}; screenshot 466x678; tap (283, 348) changed the screen: yes; runtime is 24A94425: yes"
+  },
+  "iOS 27.2 / iPhone 15 Pro": {
+   "ok": true,
+   "detail": "device 24504e19 on ios-27.2-24b8117 | iPhone 15 Pro | {\"height\": 852, \"scale\": 3, \"units\": \"points\", \"width\": 393}; screenshot 393x852; tap (246, 437) changed the screen: yes; runtime is 24B8117: yes"
+  },
+  "iOS 27.2 / iPhone Duo": {
+   "ok": true,
+   "detail": "device 574be818 on ios-27.2-24b91016s | iPhone Duo | {\"height\": 678, \"scale\": 3, \"units\": \"points\", \"width\": 466}; screenshot 466x678; tap (283, 348) changed the screen: yes; runtime is 24B91016s: yes"
+  }
+ },
+ "regressions": []
+}
