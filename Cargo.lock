@@ -6,6 +6,14 @@ version = 4
 name = "sable"
 version = "0.1.0"
 dependencies = [
+ "sable-build",
+ "sabled",
+]
+
+[[package]]
+name = "sable-build"
+version = "0.1.0"
+dependencies = [
  "sabled",
 ]
 

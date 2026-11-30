@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Build the sable build corpus two ways and compare on Apple's Simulator.
+
+Runs on a Mac with Xcode and Docker. For every project in
+modules/sable-build/corpus/corpus.json:
+
+  1. Xcode: xcodebuild for the iOS Simulator (arm64), the reference build.
+  2. Linux: `sable build` inside the sable-build image (linux/arm64 by
+     default, --platform linux/amd64 for the cross-arch check), with Xcode
+     mounted read-only for `sable sdk import` (done once into SABLE_HOME).
+  3. Both .app bundles are installed and launched on a simulator this script
+     creates (status bar pinned to 9:41), screenshotted, and diffed.
+
+Writes evidence/build/RESULTS.json and RESULTS.md plus 1/3-scale screenshots
+and diff images. Third-party sources are cloned into the work directory and
+never committed; Apple files never leave this Mac.
+
+usage: scripts/build-corpus.py [--work DIR] [--platform linux/arm64] [--only NAME,...]
+                               [--image sable-build:arm64] [--sable-bin PATH] [--keep-sim]
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CORPUS = os.path.join(ROOT, "modules/sable-build/corpus")
+XCODE = os.environ.get("XCODE_APP", "/Applications/Xcode.app")
+DEV = os.path.join(XCODE, "Contents/Developer")
+ENV = dict(os.environ, DEVELOPER_DIR=DEV)
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import importlib.util
+
+spec = importlib.util.spec_from_file_location("pngdiff", os.path.join(ROOT, "scripts/png-diff.py"))
+pngdiff = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pngdiff)
+
+
+def sh(cmd, **kw):
+    kw.setdefault("env", ENV)
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def source_dir(entry, work):
+    if "git" not in entry:
+        return os.path.join(CORPUS, entry["path"])
+    dest = os.path.join(work, "src", entry["name"])
+    if not os.path.isdir(os.path.join(dest, ".git")):
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        r = sh(["git", "clone", "--quiet", entry["git"], dest])
+        if r.returncode:
+            raise RuntimeError(f"clone failed: {r.stderr}")
+    r = sh(["git", "-C", dest, "checkout", "--quiet", "--force", entry["rev"]])
+    if r.returncode:
+        sh(["git", "-C", dest, "fetch", "--quiet", "origin", entry["rev"]])
+        r = sh(["git", "-C", dest, "checkout", "--quiet", "--force", entry["rev"]])
+        if r.returncode:
+            raise RuntimeError(f"checkout {entry['rev']} failed: {r.stderr}")
+    sh(["git", "-C", dest, "submodule", "update", "--init", "--recursive", "--quiet"])
+    return os.path.join(dest, entry.get("path", "."))
+
+
+def container_flag(entry):
+    p = entry["project"]
+    return ["-workspace", p] if p.endswith(".xcworkspace") else ["-project", p]
+
+
+def xcode_build(entry, src, work):
+    dd = os.path.join(work, "xcode", entry["name"])
+    cmd = ["xcodebuild", *container_flag(entry), "-scheme", entry["scheme"], "-configuration",
+           entry.get("configuration", "Debug"), "-sdk", "iphonesimulator", "-destination",
+           "generic/platform=iOS Simulator", "-derivedDataPath", dd, "ARCHS=arm64",
+           "ONLY_ACTIVE_ARCH=YES", "build"]
+    t = time.time()
+    r = sh(cmd, cwd=src)
+    secs = time.time() - t
+    open(dd + ".log", "w").write(r.stdout + r.stderr)
+    if r.returncode:
+        return {"ok": False, "seconds": secs, "error": tail(r.stdout + r.stderr, 15)}
+    products = os.path.join(dd, "Build/Products", entry.get("configuration", "Debug") + "-iphonesimulator")
+    app = entry.get("app") and os.path.join(products, entry["app"])
+    if not app:
+        apps = [a for a in os.listdir(products) if a.endswith(".app")]
+        app = os.path.join(products, sorted(apps)[0]) if apps else None
+    return {"ok": bool(app), "seconds": secs, "app": app}
+
+
+def tail(text, n):
+    return "\n".join(text.strip().splitlines()[-n:])
+
+
+def linux_build(entry, src, work, args):
+    out = os.path.join(work, "linux", args.platform.replace("/", "-"), entry["name"])
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out, exist_ok=True)
+    home = os.path.join(work, "sable-home-" + args.platform.replace("/", "-"))
+    os.makedirs(home, exist_ok=True)
+    base = ["docker", "run", "--rm", "--platform", args.platform, "-v", f"{XCODE}:/xcode:ro",
+            "-v", f"{home}:/root/.sable", "-v", f"{src}:/project", "-v", f"{out}:/out"]
+    if args.sable_bin:
+        base += ["-v", f"{args.sable_bin}:/opt/sable/bin/sable:ro"]
+    base += ["-w", "/project", args.image]
+    if not os.path.isdir(os.path.join(home, "apple/sdks")) or not os.listdir(os.path.join(home, "apple/sdks")):
+        r = sh(base + ["sable", "sdk", "import", "/xcode", "--accept-apple-license"])
+        if r.returncode:
+            return {"ok": False, "error": "sdk import: " + tail(r.stdout + r.stderr, 10)}
+    cmd = base + ["sable", "build", entry["project"], "-o", "/out", "--json"]
+    if "scheme" in entry:
+        cmd += ["--scheme", entry["scheme"]]
+    if "configuration" in entry:
+        cmd += ["--configuration", entry["configuration"]]
+    if entry.get("clean_linux", True):
+        cmd += ["--clean"]
+    t = time.time()
+    r = sh(cmd)
+    wall = time.time() - t
+    open(out + ".log", "w").write(r.stdout + "\n--- stderr ---\n" + r.stderr)
+    try:
+        j = json.loads(r.stdout)
+    except json.JSONDecodeError:
+        return {"ok": False, "seconds": wall, "error": tail(r.stderr + r.stdout, 20)}
+    if "error" in j:
+        return {"ok": False, "seconds": wall, "error": j["error"]["message"][-3000:]}
+    app = os.path.join(out, os.path.basename(j["app"]))
+    return {"ok": True, "seconds": j["seconds"], "wall": wall, "app": app, "warnings": j.get("warnings", []),
+            "bundle_id": j["bundle_id"]}
+
+
+def bundle_id(app):
+    r = sh(["plutil", "-extract", "CFBundleIdentifier", "raw", os.path.join(app, "Info.plist")])
+    return r.stdout.strip()
+
+
+def shoot(udid, app, png, wait):
+    bid = bundle_id(app)
+    sh(["xcrun", "simctl", "terminate", udid, bid])
+    sh(["xcrun", "simctl", "uninstall", udid, bid])
+    r = sh(["xcrun", "simctl", "install", udid, app])
+    if r.returncode:
+        return {"ok": False, "error": "install: " + tail(r.stderr, 5)}
+    r = sh(["xcrun", "simctl", "launch", udid, bid])
+    if r.returncode:
+        return {"ok": False, "error": "launch: " + tail(r.stderr, 5)}
+    time.sleep(wait)
+    alive = sh(["xcrun", "simctl", "spawn", udid, "launchctl", "list"]).stdout
+    running = any(bid in line for line in alive.splitlines())
+    sh(["xcrun", "simctl", "io", udid, "screenshot", png])
+    sh(["xcrun", "simctl", "terminate", udid, bid])
+    return {"ok": running, "error": None if running else "app was not running after launch (crashed?)"}
+
+
+def downscale(src, dst, factor=3):
+    w, h, px = pngdiff.read_png(src)
+    nw, nh = w // factor, h // factor
+    out = bytearray(nw * nh * 3)
+    for y in range(nh):
+        for x in range(nw):
+            o = ((y * factor) * w + x * factor) * 3
+            out[(y * nw + x) * 3 : (y * nw + x) * 3 + 3] = px[o : o + 3]
+    pngdiff.write_png(dst, nw, nh, out)
+
+
+def compare(a, b, diff_png):
+    wa, ha, pa = pngdiff.read_png(a)
+    wb, hb, pb = pngdiff.read_png(b)
+    if (wa, ha) != (wb, hb):
+        return {"fraction": 1.0, "error": "size differs"}
+    n = 0
+    img = bytearray(len(pb))
+    for i in range(0, len(pa), 3):
+        if max(abs(pa[i] - pb[i]), abs(pa[i + 1] - pb[i + 1]), abs(pa[i + 2] - pb[i + 2])) > 8:
+            n += 1
+            img[i : i + 3] = b"\xff\x00\x00"
+        else:
+            img[i] = 128 + pb[i] // 2
+            img[i + 1] = 128 + pb[i + 1] // 2
+            img[i + 2] = 128 + pb[i + 2] // 2
+    pngdiff.write_png(diff_png, wa, ha, img)
+    return {"differing_pixels": n, "fraction": round(n / (wa * ha), 6)}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--work", default=os.environ.get("MAKO_THREAD_SCRATCH_DIR", "/tmp") + "/corpus")
+    ap.add_argument("--platform", default="linux/arm64")
+    ap.add_argument("--image", default=None)
+    ap.add_argument("--sable-bin", default=None)
+    ap.add_argument("--only", default=None)
+    ap.add_argument("--wait", type=float, default=6)
+    ap.add_argument("--keep-sim", action="store_true")
+    ap.add_argument("--evidence", default=os.path.join(ROOT, "evidence/build"))
+    args = ap.parse_args()
+    args.image = args.image or ("sable-build:" + args.platform.split("/")[1])
+    work = os.path.abspath(args.work)
+    os.makedirs(work, exist_ok=True)
+    shots = os.path.join(args.evidence, "shots")
+    os.makedirs(shots, exist_ok=True)
+    corpus = json.load(open(os.path.join(CORPUS, "corpus.json")))
+    if args.only:
+        names = args.only.split(",")
+        corpus = [e for e in corpus if e["name"] in names]
+
+    runtime = sh(["xcrun", "simctl", "list", "runtimes", "-j"]).stdout
+    import re
+    rts = [r for r in json.loads(runtime)["runtimes"] if r["platform"] == "iOS" and r["isAvailable"]]
+    rt = ([r for r in rts if re.fullmatch(r"com\.apple\.CoreSimulator\.SimRuntime\.iOS-\d+-\d+", r["identifier"])] or rts)[-1]
+    udid = sh(["xcrun", "simctl", "create", "sable-build corpus", "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+               rt["identifier"]]).stdout.strip()
+    sh(["xcrun", "simctl", "boot", udid])
+    sh(["xcrun", "simctl", "bootstatus", udid, "-b"])
+    sh(["xcrun", "simctl", "status_bar", udid, "override", "--time", "9:41", "--batteryState", "charged",
+        "--batteryLevel", "100", "--wifiBars", "3", "--cellularMode", "notSupported"])
+    sh(["xcrun", "simctl", "ui", udid, "appearance", "light"])
+    log(f"simulator {udid} ({rt['name']})")
+    results_path = os.path.join(args.evidence, "RESULTS.json")
+    results = json.load(open(results_path)) if os.path.exists(results_path) else {}
+    try:
+        for e in corpus:
+            name = e["name"]
+            log(f"== {name}")
+            row = {"name": name, "kind": e.get("kind", ""), "source": e.get("git", "corpus/" + e.get("path", "")),
+                   "rev": e.get("rev"), "license": e.get("license", ""), "platform": args.platform}
+            try:
+                src = source_dir(e, work)
+            except RuntimeError as ex:
+                row["error"] = str(ex)
+                results[f"{name}@{args.platform}"] = row
+                continue
+            x = xcode_build(e, src, work)
+            log(f"   xcode: {'ok' if x['ok'] else 'FAILED'} in {x['seconds']:.1f}s")
+            lx = linux_build(e, src, work, args)
+            log(f"   linux: {'ok' if lx['ok'] else 'FAILED'} in {lx.get('seconds', 0):.1f}s")
+            if not lx["ok"]:
+                log("   " + lx["error"].replace("\n", "\n   ")[:3000])
+            row["xcode"] = {k: v for k, v in x.items() if k != "app"}
+            row["linux"] = {k: v for k, v in lx.items() if k != "app"}
+            if x["ok"] and lx["ok"]:
+                xa = os.path.join(work, "shots", f"{name}-xcode.png")
+                la = os.path.join(work, "shots", f"{name}-linux.png")
+                os.makedirs(os.path.dirname(xa), exist_ok=True)
+                rx = shoot(udid, x["app"], xa, args.wait + e.get("extra_wait", 0))
+                rl = shoot(udid, lx["app"], la, args.wait + e.get("extra_wait", 0))
+                row["xcode_launch"], row["linux_launch"] = rx, rl
+                if os.path.exists(xa) and os.path.exists(la):
+                    d = compare(xa, la, os.path.join(work, "shots", f"{name}-diff.png"))
+                    row["diff"] = d
+                    for kind in ("xcode", "linux", "diff"):
+                        downscale(os.path.join(work, "shots", f"{name}-{kind}.png"), os.path.join(shots, f"{name}-{kind}.png"))
+                    log(f"   screenshots differ in {d.get('fraction', 1) * 100:.3f}% of pixels")
+                row["pass"] = bool(rl["ok"] and rx["ok"] and row.get("diff", {}).get("fraction", 1) <= e.get("max_diff", 0.01))
+            else:
+                row["pass"] = False
+            results[f"{name}@{args.platform}"] = row
+            json.dump(results, open(results_path, "w"), indent=1, sort_keys=True)
+    finally:
+        if not args.keep_sim:
+            sh(["xcrun", "simctl", "shutdown", udid])
+            sh(["xcrun", "simctl", "delete", udid])
+    write_md(results, args.evidence)
+
+
+def write_md(results, evidence):
+    lines = ["# sable build corpus", "",
+             "Each project is built twice: by Xcode on this Mac (reference) and by `sable build` on Linux in Docker.",
+             "Both apps are launched on the same iPhone 17 Pro simulator (iOS 27.2, status bar pinned) and screenshotted.",
+             "A pixel differs when any channel differs by more than 8. Regenerate with `scripts/build-corpus.py`.", "",
+             "| Project | Kind | Linux platform | Xcode build | sable build | Launches | Pixels differing | Result |",
+             "|---|---|---|---|---|---|---|---|"]
+    for key in sorted(results):
+        r = results[key]
+        x, l = r.get("xcode", {}), r.get("linux", {})
+        d = r.get("diff", {})
+        launch = r.get("linux_launch", {})
+        lines.append("| {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            r["name"], r.get("kind", ""), r.get("platform", ""),
+            f"{x['seconds']:.1f}s" if x.get("ok") else "failed",
+            f"{l['seconds']:.1f}s" if l.get("ok") else "failed",
+            "yes" if launch.get("ok") else ("no" if launch else "-"),
+            f"{d['fraction'] * 100:.3f}%" if "fraction" in d else "-",
+            "PASS" if r.get("pass") else "FAIL"))
+    lines += ["", "Screenshots (Xcode, sable build, diff with differing pixels in red) are in `shots/`."]
+    fails = [r for r in results.values() if not r.get("pass")]
+    if fails:
+        lines += ["", "## Failures", ""]
+        for r in fails:
+            err = r.get("linux", {}).get("error") or r.get("xcode", {}).get("error") or r.get("linux_launch", {}).get("error") or r.get("error") or "screenshots differ"
+            lines.append(f"- **{r['name']}** ({r.get('platform')}): {str(err).splitlines()[-1][:400] if err else ''}")
+    open(os.path.join(evidence, "RESULTS.md"), "w").write("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    main()
