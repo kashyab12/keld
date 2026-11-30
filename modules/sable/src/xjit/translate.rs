@@ -7,6 +7,8 @@ use super::{
 
 /// Guest register -> host register. Index 0-30 = X0-X30, 31 = SP.
 /// Chosen from register-operand frequency in the iOS frameworks (docs/xjit.md).
+mod fp_native;
+
 pub(crate) const MAP: [(u8, u8); 9] = [
     (0, x86::RBX),
     (1, x86::RSI),
@@ -474,7 +476,7 @@ impl Tr<'_> {
             0b1010 | 0b1011 => return self.branch_sys(w, live),
             0b0101 | 0b1101 => self.dp_reg(w, live),
             0b0100 | 0b0110 | 0b1100 | 0b1110 => self.load_store(w),
-            _ => self.simd_fp(w),
+            _ => self.simd_fp(w, live),
         }
         false
     }
@@ -2004,8 +2006,10 @@ impl Tr<'_> {
     }
 
     // ---------- FP / SIMD ----------
-    fn simd_fp(&mut self, _w: u32) {
-        self.helper();
+    fn simd_fp(&mut self, w: u32, live: bool) {
+        if !self.simd_fp_native(w, live) {
+            self.helper();
+        }
     }
 }
 

@@ -303,12 +303,6 @@ fn scalar_fp(st: &mut State, w: u32, fl: &mut u32) -> R<()> {
                 8 => soft::neg(f, soft::mul(f, a, b, fl)),
                 _ => return Err(Undefined),
             };
-            let r = if (w >> 12) & 15 == 8 && is_nan(f, r) {
-                // FNMUL: NaN results are not negated.
-                soft::mul(f, a, b, &mut 0)
-            } else {
-                r
-            };
             set_s(st, d, es, r);
             Ok(())
         }
@@ -732,6 +726,14 @@ fn permute(st: &mut State, w: u32) -> R<()> {
     }
     finish(st, d, r, q);
     Ok(())
+}
+
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+pub(crate) fn expand_imm_pub(op: u32, cmode: u32, imm8: u64) -> Option<u64> {
+    expand_simd_imm(op, cmode, imm8).ok()
 }
 
 fn expand_simd_imm(op: u32, cmode: u32, imm8: u64) -> R<u64> {
@@ -1608,6 +1610,8 @@ fn two_misc(st: &mut State, w: u32, scalar: bool, fl: &mut u32, qc: &mut bool) -
     if size == 3 && !q && !scalar {
         return Err(Undefined);
     }
+    // NOT and RBIT encode their variant in `size` but work on bytes.
+    let es = if opc == 5 && u { 8 } else { es };
     let lanes = if scalar { 1 } else { elems(q, es) };
     let mut r = 0u128;
     for i in 0..lanes {

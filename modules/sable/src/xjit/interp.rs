@@ -30,7 +30,12 @@ const UNDEF_REASON: u32 = 6;
 pub unsafe extern "C" fn xjit_helper(st: *mut State, word: u32, pc: u64) -> u32 {
     // SAFETY: translated code passes its own state pointer.
     let st = unsafe { &mut *st };
-    match exec(st, word, pc) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    super::mxcsr_fold(st);
+    let r = exec(st, word, pc);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    super::mxcsr_enter(st);
+    match r {
         Ok(Flow::Next) => 0,
         _ => {
             st.pc = pc;

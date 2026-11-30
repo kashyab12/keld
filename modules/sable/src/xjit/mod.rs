@@ -214,6 +214,40 @@ mod runtime {
         fn syscall(n: i64, ...) -> i64;
     }
 
+    /// Load MXCSR for translated code: flags clear, rounding and flush-to-zero
+    /// from FPCR (RMode, FZ), all exceptions masked.
+    #[inline]
+    pub(crate) fn mxcsr_enter(st: &State) {
+        let rc = match (st.fpcr >> 22) & 3 {
+            0 => 0,
+            1 => 2,
+            2 => 1,
+            _ => 3,
+        };
+        let fz = if st.fpcr & (1 << 24) != 0 { 0x8040 } else { 0 };
+        let v: u32 = 0x1f80 | rc << 13 | fz;
+        // SAFETY: LDMXCSR of a valid control word (reserved bits zero).
+        unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &v, options(nostack, readonly)) };
+    }
+
+    /// Fold the MXCSR exception flags native FP code raised into FPSR
+    /// (IE->IOC, ZE->DZC, OE->OFC, UE->UFC, PE->IXC; DE has no Arm meaning
+    /// with FZ = 0).
+    #[inline]
+    pub(crate) fn mxcsr_fold(st: &mut State) {
+        let mut v: u32 = 0;
+        // SAFETY: STMXCSR into a local.
+        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack)) };
+        let f = v & 0x3f;
+        let mut a = 0u64;
+        for (from, to) in [(1, 1), (4, 2), (8, 4), (16, 8), (32, 16)] {
+            if f & from != 0 {
+                a |= to;
+            }
+        }
+        st.fpsr |= a;
+    }
+
     /// Anonymous RW mapping; returns the address or u64::MAX on failure.
     pub(crate) fn map_anon(addr: u64, len: usize, flags: i32) -> u64 {
         // SAFETY: anonymous mapping; callers pass MAP_FIXED_NOREPLACE or no
@@ -283,6 +317,7 @@ mod runtime {
         rx: *mut u8,
         size: usize,
         used: usize,
+        single: bool,
     }
 
     // SAFETY: the mappings are process-wide; writes happen under Jit's mutex.
@@ -290,6 +325,22 @@ mod runtime {
 
     impl CodeCache {
         fn new(size: usize) -> Result<Self, String> {
+            if std::env::var_os("SABLE_XJIT_SINGLE_MAP").is_some() {
+                // Debug only (x86 emulators such as Rosetta don't observe
+                // writes through a second mapping): one RWX mapping.
+                // SAFETY: anonymous mapping, checked.
+                let p = unsafe { mmap(std::ptr::null_mut(), size, 7, 0x22, -1, 0) };
+                if p as isize == -1 {
+                    return Err(format!("mmap code: {}", std::io::Error::last_os_error()));
+                }
+                return Ok(Self {
+                    rw: p.cast(),
+                    rx: p.cast(),
+                    size,
+                    used: 0,
+                    single: true,
+                });
+            }
             // SAFETY: plain syscalls; results checked.
             unsafe {
                 let name = c"sable-xjit";
@@ -312,6 +363,7 @@ mod runtime {
                     rx: rx.cast(),
                     size,
                     used: 0,
+                    single: false,
                 })
             }
         }
@@ -351,7 +403,9 @@ mod runtime {
             // SAFETY: owned mappings.
             unsafe {
                 munmap(self.rw.cast(), self.size);
-                munmap(self.rx.cast(), self.size);
+                if !self.single {
+                    munmap(self.rx.cast(), self.size);
+                }
             }
         }
     }
@@ -506,7 +560,9 @@ mod runtime {
             loop {
                 // SAFETY: `code` is a published block; generated code accesses
                 // `state` and guest memory at mem_base + address only.
+                mxcsr_enter(state);
                 let why = unsafe { (self.entry_fn)(state, code) };
+                mxcsr_fold(state);
                 if (reason::NEXT..=reason::INDIRECT).contains(&why) {
                     EXITS[(why - 1) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
