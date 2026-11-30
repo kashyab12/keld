@@ -543,7 +543,8 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         77 => {
             // mach_port_request_notification(task, name, msgid, sync, notify, poly, *previous)
-            // (a dead-name request on a bridge proxy is the bridge's: bridge.rs)
+            // (a dead-name request on an untracked bridge proxy, such as a
+            // daemon's service port, is the bridge's: bridge.rs)
             super::bridge::request_notification(a[1] as u32, a[2] as u32, a[3] as u32, a[4] as u32);
             // mach_port_request_notification(task, name, msgid, sync, notify, poly, *previous)
             match super::ports::request_notification(
@@ -656,6 +657,10 @@ pub fn destroy_port(name: u32) {
 }
 
 fn destroy(name: u32) {
+    // a proxy's send rights go back to the port's owner (bridge.rs)
+    if super::ports::proxy_destroy(name) {
+        return;
+    }
     let gone = with(|s| {
         let gone = s.ports.contains_key(&name);
         if s.ports.get(&name).is_some_and(|p| p.tracked) {
@@ -666,30 +671,26 @@ fn destroy(name: u32) {
         gone
     });
     MSG_CV.notify_all();
+    // destroy_receive queued tracked ports for the bridge; the rest here
+    super::ports::flush_released();
     if gone {
         super::bridge::destroyed(name);
     }
 }
 
 /// Queue a message, already in the form its receiver sees, on `name`.
-/// False when there is no such port.
-pub fn enqueue(name: u32, m: Vec<u8>) -> bool {
-    enqueue_from(name, m, None)
-}
-
-pub fn enqueue_from(name: u32, bytes: Vec<u8>, sender: Option<Arc<[u32; 8]>>) -> bool {
-    let ok = with(|s| match s.ports.get_mut(&name) {
+/// The message back when there is no such port.
+pub fn enqueue(name: u32, bytes: Vec<u8>, sender: Option<Arc<[u32; 8]>>) -> Result<(), Vec<u8>> {
+    let sets = with(|s| match s.ports.get_mut(&name) {
         Some(p) => {
             p.queue.push_back(QueuedMessage { bytes, sender });
-            true
+            Ok(p.sets.clone())
         }
-        None => false,
-    });
-    if ok {
-        MSG_CV.notify_all();
-        super::kq::poke();
-    }
-    ok
+        None => Err(bytes),
+    })?;
+    MSG_CV.notify_all();
+    super::kq::message_for(name, &sets);
+    Ok(())
 }
 
 /// Change a port's kind; returns the messages it had queued (now dropped
