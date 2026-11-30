@@ -1,0 +1,626 @@
+//! xjit: a dynamic ARM64 -> x86-64 block translator for real framework code.
+//!
+//! Design (docs/xjit.md): guest code is translated lazily, one basic block at a
+//! time, into a shared code cache. Hot guest registers live in fixed host
+//! registers across all blocks, the rest in [`State`]. NZCV is kept in x86 form
+//! (`LAHF`/`SETO` image, carry stored inverted) so every A64 condition is one
+//! x86 `Jcc`/`CMOVcc`, and a flag producer followed by its consumer uses the
+//! live host flags. Direct branches are chained by patching `JMP rel32`;
+//! indirect branches go through a per-thread inline lookup table. Guest memory
+//! is flat: host address = `mem_base` + guest address (`mem_base` = 0 when the
+//! guest address space is the host's, as in the Darwin personality and the
+//! Linux runner). Instructions without a native translation call the
+//! [`interp`] helper, which runs that one instruction on the same state.
+//!
+//! Only x86-64 Linux hosts run the generated code; the decoder-side helpers
+//! (`interp`) are portable.
+
+pub mod interp;
+pub mod simd;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod translate;
+pub mod x86;
+
+use crate::engine::Cpu;
+
+/// Guest CPU state shared by translated code, the helper interpreter and Rust.
+/// The first 816 bytes have `Cpu`'s layout (x, sp, pc, remaining, nzcv slot,
+/// fpcr, fpsr, v), so FP helpers written for `Cpu` can be reused.
+#[repr(C, align(16))]
+#[derive(Clone, Debug)]
+pub struct State {
+    pub x: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub remaining: u64,
+    /// NZCV in x86 form while translated code runs: bits 15:8 are the `LAHF`
+    /// image (SF=N, ZF=Z, CF=!C), bit 0 is V. Use [`State::nzcv`] to read it.
+    pub flags: u64,
+    pub fpcr: u64,
+    pub fpsr: u64,
+    _pad0: u64,
+    pub v: [u128; 32],
+    pub tpidr: u64,
+    pub tpidrro: u64,
+    /// Exclusive monitor: address, size in bytes (0 = open), loaded value(s).
+    pub excl_addr: u64,
+    pub excl_size: u64,
+    pub excl_val: [u64; 2],
+    pub mem_base: u64,
+    /// Per-thread indirect-branch table (`IBTC_ENTRIES` x (guest pc, host code)).
+    pub ibtc: *mut [u64; 2],
+    /// Exit detail: the patch site for a chain request.
+    pub exit_info: u64,
+    pub scratch: [u64; 6],
+}
+
+// SAFETY: the raw ibtc pointer is owned by the thread that runs this state.
+unsafe impl Send for State {}
+
+pub const OFF_X: i32 = 0;
+pub const OFF_SP: i32 = 248;
+pub const OFF_PC: i32 = 256;
+pub const OFF_REMAINING: i32 = 264;
+pub const OFF_FLAGS: i32 = 272;
+pub const OFF_FPCR: i32 = 280;
+pub const OFF_FPSR: i32 = 288;
+pub const OFF_V: i32 = 304;
+pub const OFF_TPIDR: i32 = 816;
+pub const OFF_TPIDRRO: i32 = 824;
+pub const OFF_EXCL_ADDR: i32 = 832;
+pub const OFF_EXCL_SIZE: i32 = 840;
+pub const OFF_EXCL_VAL: i32 = 848;
+pub const OFF_MEM_BASE: i32 = 864;
+pub const OFF_IBTC: i32 = 872;
+pub const OFF_EXIT_INFO: i32 = 880;
+pub const OFF_SCRATCH: i32 = 888;
+
+pub const IBTC_BITS: u32 = 12;
+pub const IBTC_ENTRIES: usize = 1 << IBTC_BITS;
+
+/// Convert ARM NZCV (bits 31:28) to the x86 flag image.
+pub fn flags_from_nzcv(nzcv: u64) -> u64 {
+    let n = (nzcv >> 31) & 1;
+    let z = (nzcv >> 30) & 1;
+    let c = (nzcv >> 29) & 1;
+    let v = (nzcv >> 28) & 1;
+    ((n << 7 | z << 6 | (c ^ 1) | 2) << 8) | v
+}
+
+/// Convert the x86 flag image to ARM NZCV (bits 31:28).
+pub fn nzcv_from_flags(flags: u64) -> u64 {
+    let ah = flags >> 8;
+    let n = (ah >> 7) & 1;
+    let z = (ah >> 6) & 1;
+    let c = (ah & 1) ^ 1;
+    let v = flags & 1;
+    (n << 31) | (z << 30) | (c << 29) | (v << 28)
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            x: [0; 31],
+            sp: 0,
+            pc: 0,
+            remaining: u64::MAX,
+            flags: flags_from_nzcv(0),
+            fpcr: 0,
+            fpsr: 0,
+            _pad0: 0,
+            v: [0; 32],
+            tpidr: 0,
+            tpidrro: 0,
+            excl_addr: 0,
+            excl_size: 0,
+            excl_val: [0; 2],
+            mem_base: 0,
+            ibtc: std::ptr::null_mut(),
+            exit_info: 0,
+            scratch: [0; 6],
+        }
+    }
+}
+
+impl State {
+    pub fn nzcv(&self) -> u64 {
+        nzcv_from_flags(self.flags)
+    }
+    pub fn set_nzcv(&mut self, nzcv: u64) {
+        self.flags = flags_from_nzcv(nzcv);
+    }
+    pub fn from_cpu(cpu: &Cpu) -> Self {
+        let mut s = Self {
+            x: cpu.x,
+            sp: cpu.sp,
+            pc: cpu.pc,
+            remaining: cpu.remaining,
+            fpcr: cpu.fpcr,
+            fpsr: cpu.fpsr,
+            v: cpu.v,
+            ..Self::default()
+        };
+        s.set_nzcv(cpu.nzcv);
+        s
+    }
+    pub fn to_cpu(&self, cpu: &mut Cpu) {
+        cpu.x = self.x;
+        cpu.sp = self.sp;
+        cpu.pc = self.pc;
+        cpu.remaining = self.remaining;
+        cpu.nzcv = self.nzcv();
+        cpu.fpcr = self.fpcr;
+        cpu.fpsr = self.fpsr;
+        cpu.v = self.v;
+    }
+    /// View the `Cpu`-compatible prefix (with NZCV temporarily in ARM form).
+    pub fn with_cpu<R>(&mut self, f: impl FnOnce(&mut Cpu) -> R) -> R {
+        let mut cpu = Cpu::new(self.pc, self.remaining);
+        self.to_cpu(&mut cpu);
+        let r = f(&mut cpu);
+        self.x = cpu.x;
+        self.sp = cpu.sp;
+        self.set_nzcv(cpu.nzcv);
+        self.fpcr = cpu.fpcr;
+        self.fpsr = cpu.fpsr;
+        self.v = cpu.v;
+        r
+    }
+}
+
+/// Why translated execution returned to Rust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// `SVC #imm`; `pc` is the next instruction.
+    Svc(u16),
+    /// `BRK #imm`; `pc` is the BRK.
+    Brk(u16),
+    /// An encoding neither translated nor interpreted; `pc` points at it.
+    Undefined(u32),
+    /// The instruction budget ran out before the block at `pc`.
+    Budget,
+    /// `HLT`/`UDF` or another explicit stop.
+    Halt,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use runtime::*;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod runtime {
+    use super::*;
+    use std::{
+        collections::HashMap,
+        ffi::c_void,
+        sync::{Arc, Mutex},
+    };
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            off: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn ftruncate(fd: i32, len: i64) -> i32;
+        fn close(fd: i32) -> i32;
+        fn syscall(n: i64, ...) -> i64;
+    }
+
+    /// Exit reasons returned in EAX by generated code.
+    pub(crate) mod reason {
+        pub const NEXT: u32 = 1;
+        pub const LINK: u32 = 2;
+        pub const INDIRECT: u32 = 3;
+        pub const SVC: u32 = 4;
+        pub const BUDGET: u32 = 5;
+        pub const UNDEF: u32 = 6;
+        pub const BRK: u32 = 7;
+        pub const HALT: u32 = 8;
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Options {
+        /// Chain direct branches and use the inline indirect-branch table. Off:
+        /// every block exit returns to the Rust dispatcher (the reference mode).
+        pub chain: bool,
+        /// Maintain `State::remaining` per block and stop when it runs out.
+        pub count: bool,
+        /// Run every instruction through the helper interpreter (diagnostic).
+        pub interp_all: bool,
+        /// Maximum guest instructions per block.
+        pub max_block: usize,
+    }
+
+    impl Default for Options {
+        fn default() -> Self {
+            Self {
+                chain: true,
+                count: false,
+                interp_all: false,
+                max_block: 200,
+            }
+        }
+    }
+
+    impl Options {
+        /// Defaults plus `SABLE_XJIT_DISPATCH=exit|cache` and
+        /// `SABLE_XJIT_INTERP=1`.
+        pub fn from_env() -> Self {
+            let mut o = Self::default();
+            if let Ok(v) = std::env::var("SABLE_XJIT_DISPATCH") {
+                o.chain = v != "exit";
+            }
+            o.interp_all = std::env::var_os("SABLE_XJIT_INTERP").is_some();
+            o
+        }
+    }
+
+    /// Executable memory, mapped twice from one memfd: RW for writing, RX for
+    /// running. Nothing is ever mapped writable and executable at once.
+    struct CodeCache {
+        rw: *mut u8,
+        rx: *mut u8,
+        size: usize,
+        used: usize,
+    }
+
+    // SAFETY: the mappings are process-wide; writes happen under Jit's mutex.
+    unsafe impl Send for CodeCache {}
+
+    impl CodeCache {
+        fn new(size: usize) -> Result<Self, String> {
+            // SAFETY: plain syscalls; results checked.
+            unsafe {
+                let name = c"sable-xjit";
+                let fd = syscall(319, name.as_ptr(), 1i64 /* MFD_CLOEXEC */) as i32;
+                if fd < 0 {
+                    return Err(format!("memfd_create: {}", std::io::Error::last_os_error()));
+                }
+                if ftruncate(fd, size as i64) != 0 {
+                    close(fd);
+                    return Err(format!("ftruncate: {}", std::io::Error::last_os_error()));
+                }
+                let rw = mmap(std::ptr::null_mut(), size, 3, 1 /* SHARED */, fd, 0);
+                let rx = mmap(std::ptr::null_mut(), size, 5, 1, fd, 0);
+                close(fd);
+                if rw as isize == -1 || rx as isize == -1 {
+                    return Err(format!("mmap code: {}", std::io::Error::last_os_error()));
+                }
+                Ok(Self {
+                    rw: rw.cast(),
+                    rx: rx.cast(),
+                    size,
+                    used: 0,
+                })
+            }
+        }
+        fn alloc(&mut self, len: usize) -> Result<usize, String> {
+            let start = self.used.next_multiple_of(16);
+            if start + len > self.size {
+                return Err("xjit code cache full".into());
+            }
+            self.used = start + len;
+            Ok(start)
+        }
+        fn write(&mut self, at: usize, bytes: &[u8]) {
+            assert!(at + bytes.len() <= self.size);
+            // SAFETY: in-bounds copy into the RW view.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.rw.add(at), bytes.len()) };
+        }
+        fn rx_addr(&self, at: usize) -> u64 {
+            self.rx as u64 + at as u64
+        }
+        fn offset_of(&self, addr: u64) -> usize {
+            (addr - self.rx as u64) as usize
+        }
+        /// Atomically retarget a 4-aligned rel32 field.
+        fn patch_rel32(&mut self, field: usize, target: usize) {
+            assert!(field % 4 == 0);
+            let rel = (target as i64 - (field as i64 + 4)) as i32;
+            // SAFETY: aligned in-bounds 32-bit store into the RW view; x86 makes
+            // the aligned store atomic for concurrent instruction fetch.
+            unsafe {
+                (self.rw.add(field) as *mut i32).write_volatile(rel);
+            }
+        }
+    }
+
+    impl Drop for CodeCache {
+        fn drop(&mut self) {
+            // SAFETY: owned mappings.
+            unsafe {
+                munmap(self.rw.cast(), self.size);
+                munmap(self.rx.cast(), self.size);
+            }
+        }
+    }
+
+    struct Inner {
+        cache: CodeCache,
+        blocks: HashMap<u64, usize>,
+        entry: usize,
+        exit: usize,
+        tramp_end: usize,
+        translated: u64,
+        guest_insns: u64,
+    }
+
+    /// A translator instance: one code cache shared by every thread running
+    /// the same guest address space.
+    pub struct Jit {
+        inner: Mutex<Inner>,
+        pub opts: Options,
+        entry_fn: unsafe extern "C" fn(*mut State, u64) -> u32,
+        exit_addr: u64,
+    }
+
+    // SAFETY: all mutable state is behind the mutex; code is immutable once
+    // published except for atomic rel32 patches.
+    unsafe impl Send for Jit {}
+    unsafe impl Sync for Jit {}
+
+    /// Statistics for reports.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Stats {
+        pub blocks: u64,
+        pub guest_instructions: u64,
+        pub code_bytes: u64,
+    }
+
+    impl Jit {
+        pub fn new(opts: Options) -> Result<Arc<Self>, String> {
+            let size = std::env::var("SABLE_XJIT_CACHE_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(512)
+                << 20;
+            let mut cache = CodeCache::new(size)?;
+            let (entry_code, exit_off) = translate::trampolines();
+            let entry = cache.alloc(entry_code.len())?;
+            cache.write(entry, &entry_code);
+            let exit = entry + exit_off;
+            let entry_addr = cache.rx_addr(entry);
+            let exit_addr = cache.rx_addr(exit);
+            // SAFETY: the entry trampoline follows the SysV ABI: (state, code) -> u32.
+            let entry_fn = unsafe {
+                std::mem::transmute::<u64, unsafe extern "C" fn(*mut State, u64) -> u32>(entry_addr)
+            };
+            Ok(Arc::new(Self {
+                inner: Mutex::new(Inner {
+                    cache,
+                    blocks: HashMap::new(),
+                    entry,
+                    exit,
+                    tramp_end: entry + entry_code.len(),
+                    translated: 0,
+                    guest_insns: 0,
+                }),
+                opts,
+                entry_fn,
+                exit_addr,
+            }))
+        }
+
+        /// Drop every translation (no thread may be running guest code).
+        pub fn reset(&self) {
+            let mut inner = self.inner.lock().unwrap();
+            inner.blocks.clear();
+            // Code space is not reused: emulators of x86 (Rosetta) may not see
+            // writes through the RW alias to code they already ran.
+            let _ = inner.tramp_end;
+        }
+
+        pub fn stats(&self) -> Stats {
+            let inner = self.inner.lock().unwrap();
+            Stats {
+                blocks: inner.translated,
+                guest_instructions: inner.guest_insns,
+                code_bytes: inner.cache.used as u64,
+            }
+        }
+
+        /// Host code address for the block at `pc`, translating it if needed.
+        fn block(&self, inner: &mut Inner, pc: u64, mem_base: u64) -> Result<usize, String> {
+            if let Some(&at) = inner.blocks.get(&pc) {
+                return Ok(at);
+            }
+            let block = translate::translate(pc, mem_base, &self.opts)?;
+            let at = inner.cache.alloc(block.code.len())?;
+            let mut code = block.code;
+            let base = inner.cache.rx_addr(at);
+            for (field, target) in &block.abs_jumps {
+                let target = match target {
+                    translate::Target::Exit => inner.exit,
+                    translate::Target::Entry => inner.entry,
+                };
+                let rel = (target as i64 - (at + field + 4) as i64) as i32;
+                code[*field..field + 4].copy_from_slice(&rel.to_le_bytes());
+            }
+            for field in &block.self_addrs {
+                // imm64 holding the RX address of the rel32 patch site that follows.
+                let site = u64::from_le_bytes(code[*field..field + 8].try_into().unwrap());
+                code[*field..field + 8].copy_from_slice(&(base + site).to_le_bytes());
+            }
+            inner.cache.write(at, &code);
+            inner.blocks.insert(pc, at);
+            inner.translated += 1;
+            inner.guest_insns += block.guest_len as u64;
+            let _ = self.exit_addr;
+            Ok(at)
+        }
+
+        /// Run translated code from `state.pc` until something needs Rust.
+        pub fn run(&self, state: &mut State) -> Result<Exit, String> {
+            let mut table: Vec<[u64; 2]>;
+            let own_table = state.ibtc.is_null();
+            if own_table {
+                table = vec![[u64::MAX, 0]; IBTC_ENTRIES];
+                state.ibtc = table.as_mut_ptr();
+            } else {
+                table = Vec::new();
+            }
+            let result = self.run_inner(state);
+            if own_table {
+                state.ibtc = std::ptr::null_mut();
+                drop(table);
+            }
+            result
+        }
+
+        fn run_inner(&self, state: &mut State) -> Result<Exit, String> {
+            let mut code = {
+                let mut inner = self.inner.lock().unwrap();
+                let at = self.block(&mut inner, state.pc, state.mem_base)?;
+                inner.cache.rx_addr(at)
+            };
+            loop {
+                // SAFETY: `code` is a published block; generated code accesses
+                // `state` and guest memory at mem_base + address only.
+                let why = unsafe { (self.entry_fn)(state, code) };
+                match why {
+                    reason::NEXT => {
+                        let mut inner = self.inner.lock().unwrap();
+                        let at = self.block(&mut inner, state.pc, state.mem_base)?;
+                        code = inner.cache.rx_addr(at);
+                    }
+                    reason::LINK => {
+                        let mut inner = self.inner.lock().unwrap();
+                        let at = self.block(&mut inner, state.pc, state.mem_base)?;
+                        let site = inner.cache.offset_of(state.exit_info);
+                        inner.cache.patch_rel32(site, at);
+                        code = inner.cache.rx_addr(at);
+                    }
+                    reason::INDIRECT => {
+                        let mut inner = self.inner.lock().unwrap();
+                        let at = self.block(&mut inner, state.pc, state.mem_base)?;
+                        code = inner.cache.rx_addr(at);
+                        let index = ((state.pc >> 2) as usize) & (IBTC_ENTRIES - 1);
+                        // SAFETY: the table belongs to this thread and has
+                        // IBTC_ENTRIES entries.
+                        unsafe {
+                            *state.ibtc.add(index) = [state.pc, code];
+                        }
+                    }
+                    reason::SVC => return Ok(Exit::Svc(state.exit_info as u16)),
+                    reason::BRK => return Ok(Exit::Brk(state.exit_info as u16)),
+                    reason::BUDGET => return Ok(Exit::Budget),
+                    reason::UNDEF => return Ok(Exit::Undefined(state.exit_info as u32)),
+                    reason::HALT => return Ok(Exit::Halt),
+                    other => return Err(format!("xjit: bad exit reason {other}")),
+                }
+            }
+        }
+    }
+
+    /// A flat guest address space for tests and fixtures: `size` bytes of
+    /// PROT_NONE reserve with guest address 0 at `base`.
+    pub struct Flat {
+        pub base: *mut u8,
+        pub size: usize,
+    }
+
+    impl Flat {
+        pub fn reserve(size: usize) -> Result<Self, String> {
+            // SAFETY: anonymous private reserve; checked.
+            let p = unsafe { mmap(std::ptr::null_mut(), size, 0, 0x22 | 0x4000, -1, 0) };
+            if p as isize == -1 {
+                return Err(format!("reserve: {}", std::io::Error::last_os_error()));
+            }
+            Ok(Self {
+                base: p.cast(),
+                size,
+            })
+        }
+        /// Make `[addr, addr+len)` readable and writable (page-rounded).
+        pub fn map(&mut self, addr: u64, len: usize) -> Result<(), String> {
+            let start = addr & !0xfff;
+            let end = (addr + len as u64).next_multiple_of(0x1000);
+            if end as usize > self.size {
+                return Err("flat map out of range".into());
+            }
+            // SAFETY: inside our reserve; MAP_FIXED replaces only our own pages.
+            let p = unsafe {
+                mmap(
+                    self.base.add(start as usize).cast(),
+                    (end - start) as usize,
+                    3,
+                    0x32,
+                    -1,
+                    0,
+                )
+            };
+            if p as isize == -1 {
+                return Err(format!("map: {}", std::io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+        pub fn write(&mut self, addr: u64, bytes: &[u8]) {
+            assert!(addr as usize + bytes.len() <= self.size);
+            // SAFETY: caller mapped this range.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.base.add(addr as usize),
+                    bytes.len(),
+                )
+            }
+        }
+        pub fn read(&self, addr: u64, len: usize) -> &[u8] {
+            assert!(addr as usize + len <= self.size);
+            // SAFETY: caller mapped this range.
+            unsafe { std::slice::from_raw_parts(self.base.add(addr as usize), len) }
+        }
+    }
+
+    impl Drop for Flat {
+        fn drop(&mut self) {
+            // SAFETY: owned reserve.
+            unsafe {
+                munmap(self.base.cast(), self.size);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn layout() {
+        assert_eq!(std::mem::offset_of!(State, sp), OFF_SP as usize);
+        assert_eq!(std::mem::offset_of!(State, pc), OFF_PC as usize);
+        assert_eq!(
+            std::mem::offset_of!(State, remaining),
+            OFF_REMAINING as usize
+        );
+        assert_eq!(std::mem::offset_of!(State, flags), OFF_FLAGS as usize);
+        assert_eq!(std::mem::offset_of!(State, fpcr), OFF_FPCR as usize);
+        assert_eq!(std::mem::offset_of!(State, fpsr), OFF_FPSR as usize);
+        assert_eq!(std::mem::offset_of!(State, v), OFF_V as usize);
+        assert_eq!(std::mem::offset_of!(State, tpidr), OFF_TPIDR as usize);
+        assert_eq!(std::mem::offset_of!(State, tpidrro), OFF_TPIDRRO as usize);
+        assert_eq!(
+            std::mem::offset_of!(State, excl_addr),
+            OFF_EXCL_ADDR as usize
+        );
+        assert_eq!(
+            std::mem::offset_of!(State, excl_size),
+            OFF_EXCL_SIZE as usize
+        );
+        assert_eq!(std::mem::offset_of!(State, excl_val), OFF_EXCL_VAL as usize);
+        assert_eq!(std::mem::offset_of!(State, mem_base), OFF_MEM_BASE as usize);
+        assert_eq!(std::mem::offset_of!(State, ibtc), OFF_IBTC as usize);
+        assert_eq!(
+            std::mem::offset_of!(State, exit_info),
+            OFF_EXIT_INFO as usize
+        );
+        assert_eq!(std::mem::offset_of!(State, scratch), OFF_SCRATCH as usize);
+        for nzcv in 0..16u64 {
+            assert_eq!(nzcv_from_flags(flags_from_nzcv(nzcv << 28)), nzcv << 28);
+        }
+    }
+}

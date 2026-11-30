@@ -321,7 +321,7 @@ def oracle(case):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--binary',default='target/release/examples/oracle_batch');p.add_argument('--engine',choices=['interp','jit'],default='interp');p.add_argument('--cases',type=int,default=2000);p.add_argument('--seed',type=int,default=12648430);p.add_argument('--output',type=Path,default=Path('artifacts/oracle-summary.json'));o=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--binary',default='target/release/examples/oracle_batch');p.add_argument('--engine',choices=['interp','jit','xjit','xjit-exit','xjit-interp'],default='interp');p.add_argument('--cases',type=int,default=2000);p.add_argument('--seed',type=int,default=12648430);p.add_argument('--output',type=Path,default=Path('artifacts/oracle-summary.json'));o=p.parse_args()
     input_started=time.monotonic()
     cases=corpus(o.seed,o.cases)
     payload=bytearray(b'SABLE002'+struct.pack('<I',len(cases)))

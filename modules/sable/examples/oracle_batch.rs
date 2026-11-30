@@ -29,7 +29,21 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn main() {
-    let jit = std::env::args().nth(1).as_deref() == Some("jit");
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let jit = mode == "jit";
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let xjit = match mode.as_str() {
+        "xjit" | "xjit-exit" | "xjit-interp" => {
+            let mut o = sable::xjit::Options {
+                count: true,
+                ..Default::default()
+            };
+            o.chain = mode != "xjit-exit";
+            o.interp_all = mode == "xjit-interp";
+            Some(sable::xjit::Jit::new(o).unwrap())
+        }
+        _ => None,
+    };
     let mut input = Vec::new();
     io::stdin()
         .take(1024 * 1024 * 1024)
@@ -77,6 +91,11 @@ fn main() {
             objc: None,
             startup: None,
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(x) = &xjit {
+            xjit_case(x, &mut cpu, &image, stack, id);
+            continue;
+        }
         let mut memory = Memory::new(&image).unwrap();
         memory.write(STACK_BASE, stack).unwrap();
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -115,6 +134,43 @@ fn main() {
     }
     assert!(input.is_empty());
 }
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn xjit_case(x: &sable::xjit::Jit, cpu: &mut Cpu, image: &Image, stack: &[u8], id: u32) {
+    use sable::xjit::{Exit, Flat, State};
+    let mut flat = Flat::reserve(1 << 32).unwrap();
+    for seg in &image.segments {
+        flat.map(seg.address, 0x10000.max(seg.bytes.len())).unwrap();
+        flat.write(seg.address, &seg.bytes);
+    }
+    flat.map(STACK_BASE, 1024 * 1024).unwrap();
+    flat.write(STACK_BASE, stack);
+    x.reset();
+    let mut st = State::from_cpu(cpu);
+    st.mem_base = flat.base as u64;
+    let result = x.run(&mut st);
+    st.to_cpu(cpu);
+    match result {
+        Ok(Exit::Svc(_)) => println!(
+            "{{\"id\":{id},\"x\":{:?},\"sp\":{},\"nzcv\":{},\"v\":\"{}\",\"fpcr\":{},\"fpsr\":{},\"pc\":{},\"instructions\":{},\"data\":\"{}\",\"stack\":\"{}\"}}",
+            cpu.x,
+            cpu.sp,
+            cpu.nzcv,
+            hex(&cpu
+                .v
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()),
+            cpu.fpcr,
+            cpu.fpsr,
+            cpu.pc,
+            10000 - cpu.remaining,
+            hex(flat.read(0x20000, 512)),
+            hex(flat.read(STACK_BASE, 4096))
+        ),
+        other => println!("{{\"id\":{id},\"error\":\"{other:?} at {:#x}\"}}", cpu.pc),
+    }
+}
+
 fn until_svc(cpu: &mut Cpu, image: &Image, memory: &mut Memory) -> sable::Result<()> {
     while !step_memory(cpu, image, memory)? {}
     Ok(())

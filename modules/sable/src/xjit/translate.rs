@@ -1,0 +1,2004 @@
+//! Block translation: A64 words -> x86-64 code for one basic block.
+use super::{
+    OFF_EXCL_ADDR, OFF_EXCL_SIZE, OFF_EXCL_VAL, OFF_EXIT_INFO, OFF_FLAGS, OFF_IBTC, OFF_MEM_BASE,
+    OFF_PC, OFF_REMAINING, OFF_SP, OFF_TPIDR, OFF_TPIDRRO, OFF_V, Options, State, interp, reason,
+    x86::{self, Alu, Asm, Mem, RAX, RBP, RCX, RDX, RSP, Rm, Shift, cc},
+};
+
+/// Guest register -> host register. Index 0-30 = X0-X30, 31 = SP.
+/// Chosen from register-operand frequency in the iOS frameworks (docs/xjit.md).
+pub(crate) const MAP: [(u8, u8); 9] = [
+    (0, x86::RBX),
+    (1, x86::RSI),
+    (2, x86::RDI),
+    (8, x86::R8),
+    (19, x86::R9),
+    (20, x86::R10),
+    (9, x86::R12),
+    (29, x86::R13),
+    (31, x86::R14),
+];
+const R11: u8 = x86::R11;
+const R15: u8 = x86::R15;
+
+const fn host_table() -> [u8; 32] {
+    let mut t = [0xffu8; 32];
+    let mut i = 0;
+    while i < MAP.len() {
+        t[MAP[i].0 as usize] = MAP[i].1;
+        i += 1;
+    }
+    t
+}
+const HOST: [u8; 32] = host_table();
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Target {
+    Exit,
+    #[allow(dead_code)]
+    Entry,
+}
+
+pub(crate) struct Block {
+    pub code: Vec<u8>,
+    /// rel32 fields that jump to shared code (exit trampoline).
+    pub abs_jumps: Vec<(usize, Target)>,
+    /// imm64 fields holding a block-relative offset to be made absolute.
+    pub self_addrs: Vec<usize>,
+    pub guest_len: usize,
+}
+
+/// Entry and exit trampolines. Returns (code, exit offset).
+/// entry(state: RDI, code: RSI) -> EAX.
+pub(crate) fn trampolines() -> (Vec<u8>, usize) {
+    let mut a = Asm::default();
+    for r in [x86::RBX, RBP, x86::R12, x86::R13, x86::R14, R15] {
+        a.push(r);
+    }
+    a.alu_ri(Alu::Sub, true, RSP, 8);
+    a.mov_rr(true, RBP, x86::RDI);
+    a.mov_rr(true, R11, x86::RSI);
+    load_mapped(&mut a);
+    a.mov_rm(true, R15, Mem::base(RBP, OFF_MEM_BASE));
+    a.jmp_r(R11);
+    let exit = a.len();
+    store_mapped(&mut a);
+    a.alu_ri(Alu::Add, true, RSP, 8);
+    for r in [R15, x86::R14, x86::R13, x86::R12, RBP, x86::RBX] {
+        a.pop(r);
+    }
+    a.ret();
+    (a.code, exit)
+}
+
+fn goff(r: u8) -> i32 {
+    if r == 31 { OFF_SP } else { i32::from(r) * 8 }
+}
+
+fn load_mapped(a: &mut Asm) {
+    for (g, h) in MAP {
+        a.mov_rm(true, h, Mem::base(RBP, goff(g)));
+    }
+}
+fn store_mapped(a: &mut Asm) {
+    for (g, h) in MAP {
+        a.mov_mr(true, Mem::base(RBP, goff(g)), h);
+    }
+}
+
+fn vreg(n: u32) -> Mem {
+    Mem::base(RBP, OFF_V + 16 * n as i32)
+}
+
+pub(crate) fn sext(value: u64, bits: u32) -> i64 {
+    ((value << (64 - bits)) as i64) >> (64 - bits)
+}
+
+pub(crate) use super::interp::bit_mask;
+
+/// Map an A64 condition to the x86 condition code (with the inverted-carry
+/// flag image). None for AL/NV.
+pub(crate) fn x86_cond(c: u32) -> Option<u8> {
+    Some(match c {
+        0 => cc::E,
+        1 => cc::NE,
+        2 => cc::AE,
+        3 => cc::B,
+        4 => cc::S,
+        5 => cc::NS,
+        6 => cc::O,
+        7 => cc::NO,
+        8 => cc::A,
+        9 => cc::BE,
+        10 => cc::GE,
+        11 => cc::L,
+        12 => cc::G,
+        13 => cc::LE,
+        _ => return None,
+    })
+}
+
+/// What an instruction does to NZCV, for in-block liveness.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FlagUse {
+    reads: bool,
+    writes: bool,
+}
+
+fn flag_use(w: u32) -> FlagUse {
+    let none = FlagUse {
+        reads: false,
+        writes: false,
+    };
+    let write = FlagUse {
+        reads: false,
+        writes: true,
+    };
+    let read = FlagUse {
+        reads: true,
+        writes: false,
+    };
+    // add/sub imm, shifted, extended with S
+    if w & 0x1f00_0000 == 0x1100_0000 && w & 0x0080_0000 == 0 {
+        return if w & (1 << 29) != 0 { write } else { none };
+    }
+    if w & 0x1f00_0000 == 0x0b00_0000 {
+        return if w & (1 << 29) != 0 { write } else { none };
+    }
+    if w & 0x1f80_0000 == 0x1200_0000 {
+        return if (w >> 29) & 3 == 3 { write } else { none };
+    }
+    if w & 0x1f00_0000 == 0x0a00_0000 {
+        return if (w >> 29) & 3 == 3 { write } else { none };
+    }
+    if w & 0x1f80_0000 == 0x1280_0000
+        || w & 0x1f80_0000 == 0x1300_0000
+        || w & 0x1f80_0000 == 0x1380_0000
+        || w & 0x1f00_0000 == 0x1000_0000
+    {
+        return none;
+    }
+    // adc/sbc
+    if w & 0x1fe0_fc00 == 0x1a00_0000 {
+        return FlagUse {
+            reads: true,
+            writes: w & (1 << 29) != 0,
+        };
+    }
+    // ccmp/ccmn
+    if w & 0x1fe0_0000 == 0x1a40_0000 && w & (1 << 29) != 0 {
+        return FlagUse {
+            reads: true,
+            writes: true,
+        };
+    }
+    // csel family
+    if w & 0x1fe0_0000 == 0x1a80_0000 {
+        return read;
+    }
+    // b.cond
+    if w & 0xff00_0000 == 0x5400_0000 {
+        return read;
+    }
+    // dp 1/2/3 source, branches, plain loads/stores
+    if w & 0x1fe0_0000 == 0x1ac0_0000 || w & 0x1f00_0000 == 0x1b00_0000 {
+        return none;
+    }
+    if w & 0x7c00_0000 == 0x1400_0000
+        || w & 0x7e00_0000 == 0x3400_0000
+        || w & 0x7e00_0000 == 0x3600_0000
+    {
+        return none;
+    }
+    if w & 0x0a00_0000 == 0x0800_0000 && w & 0x3f00_0000 != 0x0800_0000 {
+        // loads and stores other than exclusives/CAS (which don't touch NZCV either)
+        return none;
+    }
+    // Everything else (system, FP compares, helpers): assume it may read.
+    read
+}
+
+/// Does this word end a basic block?
+fn ends_block(w: u32) -> bool {
+    w & 0x7c00_0000 == 0x1400_0000 // B, BL
+        || w & 0x7e00_0000 == 0x3400_0000 // CBZ/CBNZ
+        || w & 0x7e00_0000 == 0x3600_0000 // TBZ/TBNZ
+        || w & 0xff00_0000 == 0x5400_0000 // B.cond / BC.cond
+        || w & 0xff00_0000 == 0xd400_0000 // exception generation
+        || w & 0xfe00_0000 == 0xd600_0000 // branch register
+}
+
+struct Tr<'o> {
+    a: Asm,
+    opts: &'o Options,
+    identity: bool,
+    abs_jumps: Vec<(usize, Target)>,
+    self_addrs: Vec<usize>,
+    stubs: Vec<(usize, u64)>,
+    pc: u64,
+    word: u32,
+    /// Host EFLAGS hold the guest NZCV image right now.
+    flags_live: bool,
+    /// The current instruction's flag result must be stored to State.
+    store_flags: bool,
+}
+
+pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block, String> {
+    let mut words = Vec::new();
+    let mut at = pc;
+    loop {
+        // SAFETY: guest code is mapped at mem_base + pc for every PC the guest
+        // can branch to; a bad PC faults like the native fetch would.
+        let w = unsafe { ((mem_base.wrapping_add(at)) as *const u32).read_unaligned() };
+        words.push(w);
+        at += 4;
+        if ends_block(w) || words.len() >= opts.max_block {
+            break;
+        }
+    }
+    let uses: Vec<FlagUse> = words.iter().map(|&w| flag_use(w)).collect();
+    // A flag result is dead if a later instruction in this block overwrites
+    // NZCV before anything reads it.
+    let mut store = vec![true; words.len()];
+    let mut overwritten = false;
+    for i in (0..words.len()).rev() {
+        store[i] = !overwritten;
+        if uses[i].reads {
+            overwritten = false;
+        }
+        if uses[i].writes && !uses[i].reads {
+            overwritten = true;
+        }
+    }
+    let mut t = Tr {
+        a: Asm::default(),
+        opts,
+        identity: mem_base == 0,
+        abs_jumps: Vec::new(),
+        self_addrs: Vec::new(),
+        stubs: Vec::new(),
+        pc,
+        word: 0,
+        flags_live: false,
+        store_flags: true,
+    };
+    if opts.count {
+        let n = words.len() as i32;
+        t.a.alu_rmi(Alu::Cmp, true, Rm::Mem(Mem::base(RBP, OFF_REMAINING)), n);
+        let skip = t.a.jcc8(cc::AE);
+        t.set_pc(pc);
+        t.exit(reason::BUDGET);
+        let here = t.a.len();
+        t.a.patch8(skip, here);
+        t.a.alu_rmi(Alu::Sub, true, Rm::Mem(Mem::base(RBP, OFF_REMAINING)), n);
+    }
+    let mut ended = false;
+    for (i, &w) in words.iter().enumerate() {
+        t.pc = pc + 4 * i as u64;
+        t.word = w;
+        t.store_flags = store[i];
+        ended = t.insn(w);
+    }
+    if !ended {
+        t.flags_live = false;
+        t.direct(pc + 4 * words.len() as u64);
+    }
+    t.emit_stubs();
+    Ok(Block {
+        code: t.a.code,
+        abs_jumps: t.abs_jumps,
+        self_addrs: t.self_addrs,
+        guest_len: words.len(),
+    })
+}
+
+impl Tr<'_> {
+    // ---------- infrastructure ----------
+    fn host(r: u8, sp: bool) -> Option<u8> {
+        if r == 31 && !sp {
+            return None;
+        }
+        let h = HOST[r as usize];
+        (h != 0xff).then_some(h)
+    }
+    /// Load guest register `r` (ZR if 31 and !sp) into host `dst`; 32-bit loads
+    /// zero-extend. Never touches EFLAGS.
+    fn get(&mut self, dst: u8, r: u8, sp: bool, w: bool) {
+        if r == 31 && !sp {
+            self.a.mov_ri_keep_flags(dst, 0);
+        } else if let Some(h) = Self::host(r, sp) {
+            self.a.mov_rr(w, dst, h);
+        } else {
+            self.a.mov_rm(w, dst, Mem::base(RBP, goff(r)));
+        }
+    }
+    /// Write host `src` to guest register `r`; 32-bit writes zero-extend.
+    fn put(&mut self, src: u8, r: u8, sp: bool, w: bool) {
+        if r == 31 && !sp {
+            return;
+        }
+        if let Some(h) = Self::host(r, sp) {
+            self.a.mov_rr(w, h, src);
+        } else {
+            if !w {
+                self.a.mov_rr(false, src, src);
+            }
+            self.a.mov_mr(true, Mem::base(RBP, goff(r)), src);
+        }
+    }
+    /// A source operand for an ALU op (ZR materialised into `scratch`).
+    fn operand(&mut self, r: u8, sp: bool, scratch: u8) -> Rm {
+        if r == 31 && !sp {
+            self.a.mov_ri_keep_flags(scratch, 0);
+            Rm::Reg(scratch)
+        } else if let Some(h) = Self::host(r, sp) {
+            Rm::Reg(h)
+        } else {
+            Rm::Mem(Mem::base(RBP, goff(r)))
+        }
+    }
+    fn alu(&mut self, op: Alu, w: bool, dst: u8, src: Rm) {
+        match src {
+            Rm::Reg(s) => self.a.alu_rr(op, w, dst, s),
+            Rm::Mem(m) => self.a.alu_rm(op, w, dst, m),
+        }
+    }
+    fn set_pc(&mut self, pc: u64) {
+        self.a.mov_ri_keep_flags(RAX, pc);
+        self.a.mov_mr(true, Mem::base(RBP, OFF_PC), RAX);
+    }
+    fn exit(&mut self, why: u32) {
+        self.a.byte(0xb8);
+        self.a.u32(why);
+        let at = self.a.jmp32();
+        self.abs_jumps.push((at, Target::Exit));
+    }
+    fn exit_if_nonzero_eax(&mut self) {
+        self.a.test_rr(false, RAX, RAX);
+        let at = self.a.jcc32(cc::NE);
+        self.abs_jumps.push((at, Target::Exit));
+    }
+    /// Store host EFLAGS (already in the inverted-carry convention) to State.
+    fn save_flags(&mut self) {
+        self.a.lahf();
+        self.a.setcc(cc::O, RAX);
+        // MOV [rbp+FLAGS], AX
+        self.a.mov16_mr(Mem::base(RBP, OFF_FLAGS), RAX);
+    }
+    /// After a flag-producing x86 op: store if live-out, and mark EFLAGS live.
+    fn flags_done(&mut self) {
+        if self.store_flags {
+            self.save_flags();
+        }
+        self.flags_live = true;
+    }
+    /// Make host EFLAGS hold guest NZCV (clobbers RAX).
+    fn need_flags(&mut self, live: bool) {
+        if !live {
+            self.a.movzx16_rm(RAX, Rm::Mem(Mem::base(RBP, OFF_FLAGS)));
+            self.a.bytes(&[0x04, 0x7f]); // ADD AL, 0x7F: OF = V
+            self.a.sahf();
+        }
+    }
+    /// Patchable direct exit to `target`.
+    fn direct(&mut self, target: u64) {
+        self.a.align(4, 3);
+        let field = self.a.jmp32();
+        self.stubs.push((field, target));
+    }
+    fn direct_cond(&mut self, c: u8, target: u64) {
+        self.a.align(4, 2);
+        let field = self.a.jcc32(c);
+        self.stubs.push((field, target));
+    }
+    fn emit_stubs(&mut self) {
+        for (field, target) in std::mem::take(&mut self.stubs) {
+            let here = self.a.len();
+            self.a.patch32(field, here);
+            self.set_pc(target);
+            if self.opts.chain {
+                // MOV RAX, imm64 (patched to the RX address of `field`).
+                self.a.bytes(&[0x48, 0xb8]);
+                self.self_addrs.push(self.a.len());
+                self.a.u64(field as u64);
+                self.a.mov_mr(true, Mem::base(RBP, OFF_EXIT_INFO), RAX);
+                self.exit(reason::LINK);
+            } else {
+                self.exit(reason::NEXT);
+            }
+        }
+    }
+    /// Indirect branch to the guest address in RAX.
+    fn indirect(&mut self) {
+        if self.opts.chain {
+            self.a.mov_rr(false, RDX, RAX);
+            self.a.shift_ri(Shift::Shr, false, RDX, 2);
+            self.a
+                .alu_ri(Alu::And, false, RDX, (super::IBTC_ENTRIES - 1) as i32);
+            self.a.shift_ri(Shift::Shl, false, RDX, 4);
+            self.a.alu_rm(Alu::Add, true, RDX, Mem::base(RBP, OFF_IBTC));
+            self.a.alu_rm(Alu::Cmp, true, RAX, Mem::base(RDX, 0));
+            let miss = self.a.jcc8(cc::NE);
+            self.a.jmp_m(Mem::base(RDX, 8));
+            let here = self.a.len();
+            self.a.patch8(miss, here);
+            self.a.mov_mr(true, Mem::base(RBP, OFF_PC), RAX);
+            self.exit(reason::INDIRECT);
+        } else {
+            self.a.mov_mr(true, Mem::base(RBP, OFF_PC), RAX);
+            self.exit(reason::NEXT);
+        }
+    }
+    /// Run this instruction in the helper interpreter.
+    fn helper(&mut self) {
+        store_mapped(&mut self.a);
+        self.a.mov_rr(true, x86::RDI, RBP);
+        self.a.mov_ri(x86::RSI, u64::from(self.word));
+        self.a.mov_ri(RDX, self.pc);
+        self.a.mov_ri(RAX, interp::xjit_helper as *const () as u64);
+        self.a.call_r(RAX);
+        load_mapped(&mut self.a);
+        self.exit_if_nonzero_eax();
+        self.flags_live = false;
+    }
+    /// Call `f(state, a1, a2)` (a Rust helper that only touches State/memory).
+    fn call3(&mut self, f: u64, a1: u64, a2: u64) {
+        store_mapped(&mut self.a);
+        self.a.mov_rr(true, x86::RDI, RBP);
+        self.a.mov_ri(x86::RSI, a1);
+        self.a.mov_ri(RDX, a2);
+        self.a.mov_ri(RAX, f);
+        self.a.call_r(RAX);
+        load_mapped(&mut self.a);
+        self.flags_live = false;
+    }
+
+    /// Guest memory operand for host register `addr` (+disp).
+    fn gmem(&self, addr: u8, disp: i32) -> Mem {
+        if self.identity {
+            Mem::base(addr, disp)
+        } else {
+            Mem::indexed(R15, addr, 1, disp)
+        }
+    }
+    /// Base register of a guest address in a host register (no copy if mapped).
+    fn base_reg(&mut self, rn: u8, scratch: u8) -> u8 {
+        if let Some(h) = Self::host(rn, true) {
+            h
+        } else {
+            self.a.mov_rm(true, scratch, Mem::base(RBP, goff(rn)));
+            scratch
+        }
+    }
+
+    // ---------- dispatch ----------
+    /// Translate one instruction; true if it ended the block.
+    fn insn(&mut self, w: u32) -> bool {
+        let live = self.flags_live;
+        self.flags_live = false;
+        if self.opts.interp_all && !ends_block(w) {
+            self.helper();
+            return false;
+        }
+        let op0 = (w >> 25) & 0xf;
+        match op0 {
+            0b1000 | 0b1001 => self.dp_imm(w),
+            0b1010 | 0b1011 => return self.branch_sys(w, live),
+            0b0101 | 0b1101 => self.dp_reg(w, live),
+            0b0100 | 0b0110 | 0b1100 | 0b1110 => self.load_store(w),
+            _ => self.simd_fp(w),
+        }
+        false
+    }
+
+    // ---------- data processing: immediate ----------
+    fn dp_imm(&mut self, w: u32) {
+        let sf = w >> 31 != 0;
+        let rd = (w & 31) as u8;
+        let rn = ((w >> 5) & 31) as u8;
+        match (w >> 23) & 7 {
+            0 | 1 => {
+                // ADR / ADRP
+                let imm = sext((((w >> 5) & 0x7ffff) << 2 | ((w >> 29) & 3)) as u64, 21);
+                let value = if w >> 31 != 0 {
+                    (self.pc & !0xfff).wrapping_add((imm << 12) as u64)
+                } else {
+                    self.pc.wrapping_add(imm as u64)
+                };
+                if let Some(h) = Self::host(rd, false) {
+                    self.a.mov_ri_keep_flags(h, value);
+                } else {
+                    self.a.mov_ri_keep_flags(RAX, value);
+                    self.put(RAX, rd, false, true);
+                }
+            }
+            2 => {
+                // ADD/SUB immediate
+                let sub = w & (1 << 30) != 0;
+                let s = w & (1 << 29) != 0;
+                let imm = (((w >> 10) & 0xfff) << if w & (1 << 22) != 0 { 12 } else { 0 }) as i32;
+                let op = if sub { Alu::Sub } else { Alu::Add };
+                if !s
+                    && rd == rn
+                    && let Some(h) = Self::host(rd, true)
+                {
+                    if imm != 0 {
+                        self.a.alu_ri(op, sf, h, imm);
+                    } else if !sf {
+                        self.a.mov_rr(false, h, h);
+                    }
+                    return;
+                }
+                if !s && imm == 0 {
+                    // MOV to/from SP
+                    if let Some(hd) = Self::host(rd, true) {
+                        self.get(hd, rn, true, sf);
+                    } else {
+                        self.get(RAX, rn, true, sf);
+                        self.put(RAX, rd, true, sf);
+                    }
+                    return;
+                }
+                self.get(RAX, rn, true, sf);
+                if !s && let Some(hd) = Self::host(rd, true) {
+                    // LEA keeps it to one instruction and doesn't touch flags.
+                    let disp = if sub { -imm } else { imm };
+                    self.a.lea(sf, hd, Mem::base(RAX, disp));
+                    return;
+                }
+                self.a.alu_ri(op, sf, RAX, imm);
+                if s && !sub {
+                    self.a.cmc();
+                }
+                self.put(RAX, rd, !s, sf);
+                if s {
+                    self.flags_done();
+                }
+            }
+            3 => self.helper(), // ADDG/SUBG (MTE)
+            4 => {
+                // logical immediate
+                let opc = (w >> 29) & 3;
+                let Some(imm) = bit_mask((w >> 22) & 1, (w >> 10) & 63, (w >> 16) & 63, sf) else {
+                    self.helper();
+                    return;
+                };
+                self.get(RAX, rn, false, sf);
+                let op = match opc {
+                    0 | 3 => Alu::And,
+                    1 => Alu::Or,
+                    _ => Alu::Xor,
+                };
+                let fits = if sf {
+                    (imm as i64) >= i32::MIN as i64 && (imm as i64) <= i32::MAX as i64
+                } else {
+                    true
+                };
+                if fits {
+                    self.a.alu_ri(op, sf, RAX, imm as u32 as i32);
+                } else {
+                    self.a.mov_ri(RCX, imm);
+                    self.a.alu_rr(op, sf, RAX, RCX);
+                }
+                if opc == 3 {
+                    self.a.stc();
+                }
+                self.put(RAX, rd, opc != 3, sf);
+                if opc == 3 {
+                    self.flags_done();
+                }
+            }
+            5 => {
+                // MOVN / MOVZ / MOVK
+                let opc = (w >> 29) & 3;
+                let hw = (w >> 21) & 3;
+                let imm = u64::from((w >> 5) & 0xffff) << (hw * 16);
+                match opc {
+                    0 | 2 => {
+                        let mut v = if opc == 0 { !imm } else { imm };
+                        if !sf {
+                            v &= 0xffff_ffff;
+                        }
+                        if let Some(h) = Self::host(rd, false) {
+                            self.a.mov_ri_keep_flags(h, v);
+                        } else if rd != 31 {
+                            if (v as i64) >= i32::MIN as i64 && (v as i64) <= i32::MAX as i64 {
+                                self.a.mov_mi32(true, Mem::base(RBP, goff(rd)), v as i32);
+                            } else {
+                                self.a.mov_ri_keep_flags(RAX, v);
+                                self.put(RAX, rd, false, true);
+                            }
+                        }
+                    }
+                    3 => {
+                        if rd == 31 {
+                            return;
+                        }
+                        if Self::host(rd, false).is_none() {
+                            // 16-bit store into the in-memory register.
+                            self.a.mov_ri_keep_flags(RAX, (w >> 5) as u64 & 0xffff);
+                            self.a
+                                .mov16_mr(Mem::base(RBP, goff(rd) + (hw * 2) as i32), RAX);
+                            if !sf {
+                                self.a.mov_mi32(false, Mem::base(RBP, goff(rd) + 4), 0);
+                            }
+                            return;
+                        }
+                        self.get(RAX, rd, false, sf);
+                        self.a.mov_ri(RCX, !(0xffffu64 << (hw * 16)));
+                        self.a.alu_rr(Alu::And, sf, RAX, RCX);
+                        if imm != 0 {
+                            self.a.mov_ri(RCX, imm);
+                            self.a.alu_rr(Alu::Or, sf, RAX, RCX);
+                        }
+                        self.put(RAX, rd, false, sf);
+                    }
+                    _ => self.helper(),
+                }
+            }
+            6 => self.bitfield(w),
+            _ => {
+                // EXTR
+                if (w >> 29) & 3 != 0 || ((w >> 22) & 1 != 0) != sf || (w >> 21) & 1 != 0 {
+                    self.helper();
+                    return;
+                }
+                let rm = ((w >> 16) & 31) as u8;
+                let lsb = ((w >> 10) & 63) as u8;
+                if !sf && lsb >= 32 {
+                    self.helper();
+                    return;
+                }
+                self.get(RAX, rm, false, sf);
+                if lsb != 0 {
+                    self.get(RCX, rn, false, sf);
+                    self.a.shrd_ri(sf, RAX, RCX, lsb);
+                }
+                self.put(RAX, rd, false, sf);
+            }
+        }
+    }
+
+    fn bitfield(&mut self, w: u32) {
+        let sf = w >> 31 != 0;
+        let opc = (w >> 29) & 3;
+        let n = (w >> 22) & 1;
+        let immr = (w >> 16) & 63;
+        let imms = (w >> 10) & 63;
+        let rd = (w & 31) as u8;
+        let rn = ((w >> 5) & 31) as u8;
+        let width = if sf { 64u32 } else { 32 };
+        if opc == 3 || (n != 0) != sf || (!sf && (immr >= 32 || imms >= 32)) {
+            self.helper();
+            return;
+        }
+        // (source lsb, field width, destination lsb)
+        let (src_lsb, len, dst_lsb) = if imms >= immr {
+            (immr, imms - immr + 1, 0)
+        } else {
+            (0, imms + 1, width - immr)
+        };
+        match opc {
+            0 | 2 => {
+                let signed = opc == 0;
+                self.get(RAX, rn, false, sf);
+                // Extract the field to the top, then shift it down into place.
+                let up = (width - (src_lsb + len)) as u8;
+                let down = (width - len - dst_lsb) as u8;
+                if signed && dst_lsb == 0 && src_lsb == 0 && len == 8 {
+                    self.a.movsx8_rm(sf, RAX, Rm::Reg(RAX));
+                } else if signed && dst_lsb == 0 && src_lsb == 0 && len == 16 {
+                    self.a.movsx16_rm(sf, RAX, Rm::Reg(RAX));
+                } else if signed && sf && dst_lsb == 0 && src_lsb == 0 && len == 32 {
+                    self.a.movsxd_rm(RAX, Rm::Reg(RAX));
+                } else if !signed && dst_lsb == 0 && src_lsb == 0 && len == 8 {
+                    self.a.movzx8_rm(RAX, Rm::Reg(RAX));
+                } else if !signed && dst_lsb == 0 && src_lsb == 0 && len == 16 {
+                    self.a.movzx16_rm(RAX, Rm::Reg(RAX));
+                } else {
+                    self.a.shift_ri(Shift::Shl, sf, RAX, up);
+                    let op = if signed { Shift::Sar } else { Shift::Shr };
+                    self.a.shift_ri(op, sf, RAX, down);
+                    if signed && dst_lsb != 0 {
+                        // SBFIZ: bits below dst_lsb are zero (SAR may have shifted ones in? no: SAR
+                        // only fills the top; the low bits come from the shifted field and are
+                        // zero because `up` moved zeros in from the right).
+                    }
+                }
+                self.put(RAX, rd, false, sf);
+            }
+            _ => {
+                // BFM: insert `len` bits from src[src_lsb..] at dst[dst_lsb..].
+                let mask = if len == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << len) - 1) << dst_lsb
+                };
+                self.get(RCX, rn, false, true);
+                if src_lsb != 0 {
+                    self.a.shift_ri(Shift::Shr, true, RCX, src_lsb as u8);
+                }
+                if dst_lsb != 0 {
+                    self.a.shift_ri(Shift::Shl, true, RCX, dst_lsb as u8);
+                }
+                self.a.mov_ri(RDX, mask);
+                self.a.alu_rr(Alu::And, true, RCX, RDX);
+                self.a.not(true, RDX);
+                self.get(RAX, rd, false, true);
+                self.a.alu_rr(Alu::And, true, RAX, RDX);
+                self.a.alu_rr(Alu::Or, true, RAX, RCX);
+                self.put(RAX, rd, false, sf);
+            }
+        }
+    }
+
+    // ---------- data processing: register ----------
+    fn shifted(&mut self, dst: u8, rm: u8, shift: u32, amount: u8, sf: bool) {
+        self.get(dst, rm, false, sf);
+        let op = match shift {
+            0 => Shift::Shl,
+            1 => Shift::Shr,
+            2 => Shift::Sar,
+            _ => Shift::Ror,
+        };
+        self.a.shift_ri(op, sf, dst, amount);
+    }
+
+    fn dp_reg(&mut self, w: u32, live: bool) {
+        let sf = w >> 31 != 0;
+        let rd = (w & 31) as u8;
+        let rn = ((w >> 5) & 31) as u8;
+        let rm = ((w >> 16) & 31) as u8;
+        if w & 0x1f00_0000 == 0x0a00_0000 {
+            // logical, shifted register
+            let opc = (w >> 29) & 3;
+            let invert = w & (1 << 21) != 0;
+            let shift = (w >> 22) & 3;
+            let amount = ((w >> 10) & 63) as u8;
+            if !sf && amount >= 32 {
+                self.helper();
+                return;
+            }
+            if opc == 1 && !invert && amount == 0 && rn == 31 {
+                // MOV
+                if let Some(hd) = Self::host(rd, false) {
+                    self.get(hd, rm, false, sf);
+                } else {
+                    self.get(RAX, rm, false, sf);
+                    self.put(RAX, rd, false, sf);
+                }
+                self.flags_live = live;
+                return;
+            }
+            let op = match opc {
+                0 | 3 => Alu::And,
+                1 => Alu::Or,
+                _ => Alu::Xor,
+            };
+            self.get(RAX, rn, false, sf);
+            if amount == 0 && !invert {
+                let src = self.operand(rm, false, RCX);
+                self.alu(op, sf, RAX, src);
+            } else {
+                self.shifted(RCX, rm, shift, amount, sf);
+                if invert {
+                    self.a.not(sf, RCX);
+                }
+                self.a.alu_rr(op, sf, RAX, RCX);
+            }
+            if opc == 3 {
+                self.a.stc();
+            }
+            self.put(RAX, rd, false, sf);
+            if opc == 3 {
+                self.flags_done();
+            }
+            return;
+        }
+        if w & 0x1f20_0000 == 0x0b00_0000 {
+            // add/sub shifted register
+            let sub = w & (1 << 30) != 0;
+            let s = w & (1 << 29) != 0;
+            let shift = (w >> 22) & 3;
+            let amount = ((w >> 10) & 63) as u8;
+            if shift == 3 || (!sf && amount >= 32) {
+                self.helper();
+                return;
+            }
+            let op = if sub { Alu::Sub } else { Alu::Add };
+            if !s
+                && amount == 0
+                && rd == rn
+                && let Some(hd) = Self::host(rd, false)
+            {
+                let src = self.operand(rm, false, RCX);
+                self.alu(op, sf, hd, src);
+                return;
+            }
+            self.get(RAX, rn, false, sf);
+            if amount == 0 {
+                let src = self.operand(rm, false, RCX);
+                self.alu(op, sf, RAX, src);
+            } else {
+                self.shifted(RCX, rm, shift, amount, sf);
+                self.a.alu_rr(op, sf, RAX, RCX);
+            }
+            if s && !sub {
+                self.a.cmc();
+            }
+            self.put(RAX, rd, false, sf);
+            if s {
+                self.flags_done();
+            }
+            return;
+        }
+        if w & 0x1f20_0000 == 0x0b20_0000 {
+            // add/sub extended register
+            let sub = w & (1 << 30) != 0;
+            let s = w & (1 << 29) != 0;
+            let option = (w >> 13) & 7;
+            let amount = ((w >> 10) & 7) as u8;
+            if (w >> 22) & 3 != 0 || amount > 4 {
+                self.helper();
+                return;
+            }
+            self.get(RCX, rm, false, true);
+            self.extend(RCX, option);
+            self.a.shift_ri(Shift::Shl, true, RCX, amount);
+            self.get(RAX, rn, true, sf);
+            let op = if sub { Alu::Sub } else { Alu::Add };
+            self.a.alu_rr(op, sf, RAX, RCX);
+            if s && !sub {
+                self.a.cmc();
+            }
+            self.put(RAX, rd, !s, sf);
+            if s {
+                self.flags_done();
+            }
+            return;
+        }
+        if w & 0x1fe0_0000 == 0x1a00_0000 {
+            // ADC/SBC(S)
+            if (w >> 10) & 63 != 0 {
+                self.helper(); // RMIF/SETF
+                return;
+            }
+            let sub = w & (1 << 30) != 0;
+            let s = w & (1 << 29) != 0;
+            self.need_flags(live);
+            self.get(RAX, rn, false, sf);
+            let src = self.operand(rm, false, RCX);
+            if sub {
+                self.alu(Alu::Sbb, sf, RAX, src);
+            } else {
+                self.a.cmc();
+                self.alu(Alu::Adc, sf, RAX, src);
+                if s {
+                    self.a.cmc();
+                }
+            }
+            self.put(RAX, rd, false, sf);
+            if s {
+                self.flags_done();
+            }
+            return;
+        }
+        if w & 0x1fe0_0000 == 0x1a40_0000 {
+            // CCMN/CCMP
+            if w & (1 << 29) == 0 || w & (1 << 10) != 0 || w & (1 << 4) != 0 {
+                self.helper();
+                return;
+            }
+            let sub = w & (1 << 30) != 0;
+            let imm = w & (1 << 11) != 0;
+            let cond = (w >> 12) & 15;
+            let nzcv = u64::from(w & 15) << 28;
+            if !self.store_flags {
+                // Result is dead in this block.
+                return;
+            }
+            let Some(c) = x86_cond(cond) else {
+                // AL/NV: always compare.
+                self.compare(sf, sub, rn, rm, imm);
+                self.flags_done();
+                return;
+            };
+            self.need_flags(live);
+            let skip = self.a.jcc32(c ^ 1);
+            self.compare(sf, sub, rn, rm, imm);
+            self.save_flags();
+            let done = self.a.jmp32();
+            let else_at = self.a.len();
+            self.a.patch32(skip, else_at);
+            let image = super::flags_from_nzcv(nzcv) as u16;
+            self.a.mov16_mi(Mem::base(RBP, OFF_FLAGS), image);
+            let end = self.a.len();
+            self.a.patch32(done, end);
+            return;
+        }
+        if w & 0x1fe0_0000 == 0x1a80_0000 {
+            // CSEL/CSINC/CSINV/CSNEG
+            let op = ((w >> 30) & 1) << 1 | ((w >> 10) & 1);
+            if w & (1 << 29) != 0 || (w >> 11) & 1 != 0 {
+                self.helper();
+                return;
+            }
+            let cond = (w >> 12) & 15;
+            self.get(RCX, rm, false, sf);
+            let mut clobbered = false;
+            match op {
+                1 => self.a.lea(sf, RCX, Mem::base(RCX, 1)),
+                2 => self.a.not(sf, RCX),
+                3 => {
+                    self.a.neg(sf, RCX);
+                    clobbered = true;
+                }
+                _ => {}
+            }
+            self.get(RDX, rn, false, sf);
+            match x86_cond(cond) {
+                Some(c) => {
+                    self.need_flags(live && !clobbered);
+                    self.a.cmov(c ^ 1, sf, RDX, RCX);
+                    self.flags_live = true;
+                }
+                None => {}
+            }
+            self.put(RDX, rd, false, sf);
+            return;
+        }
+        if w & 0x5fe0_0000 == 0x1ac0_0000 {
+            self.dp2(w);
+            return;
+        }
+        if w & 0x5fe0_0000 == 0x5ac0_0000 {
+            self.dp1(w);
+            return;
+        }
+        if w & 0x1f00_0000 == 0x1b00_0000 {
+            self.dp3(w);
+            return;
+        }
+        self.helper();
+    }
+
+    fn extend(&mut self, r: u8, option: u32) {
+        match option {
+            0 => self.a.movzx8_rm(r, Rm::Reg(r)),
+            1 => self.a.movzx16_rm(r, Rm::Reg(r)),
+            2 => self.a.mov_rr(false, r, r),
+            4 => self.a.movsx8_rm(true, r, Rm::Reg(r)),
+            5 => self.a.movsx16_rm(true, r, Rm::Reg(r)),
+            6 => self.a.movsxd_rm(r, Rm::Reg(r)),
+            _ => {}
+        }
+    }
+
+    /// Flags for CMP/CMN rn, (rm | #imm5) in the inverted-carry image.
+    fn compare(&mut self, sf: bool, sub: bool, rn: u8, rm: u8, imm: bool) {
+        self.get(RAX, rn, false, sf);
+        if imm {
+            self.a.alu_ri(
+                if sub { Alu::Cmp } else { Alu::Add },
+                sf,
+                RAX,
+                i32::from(rm),
+            );
+        } else {
+            let src = self.operand(rm, false, RCX);
+            self.alu(if sub { Alu::Cmp } else { Alu::Add }, sf, RAX, src);
+        }
+        if !sub {
+            self.a.cmc();
+        }
+    }
+
+    fn dp2(&mut self, w: u32) {
+        let sf = w >> 31 != 0;
+        let rd = (w & 31) as u8;
+        let rn = ((w >> 5) & 31) as u8;
+        let rm = ((w >> 16) & 31) as u8;
+        let opcode = (w >> 10) & 63;
+        if w & (1 << 29) != 0 {
+            self.helper();
+            return;
+        }
+        match opcode {
+            2 | 3 => {
+                // UDIV / SDIV
+                let signed = opcode == 3;
+                self.get(RCX, rm, false, sf);
+                self.get(RAX, rn, false, sf);
+                self.a.test_rr(sf, RCX, RCX);
+                let zero = self.a.jcc8(cc::E);
+                let mut minus_one = None;
+                if signed {
+                    self.a.alu_ri(Alu::Cmp, sf, RCX, -1);
+                    minus_one = Some(self.a.jcc8(cc::E));
+                    self.a.cqo(sf);
+                    if !sf {
+                        // CDQ is the 32-bit form of CQO (0x99 without REX.W).
+                    }
+                    self.a.idiv_r(sf, RCX);
+                } else {
+                    self.a.alu_rr(Alu::Xor, false, RDX, RDX);
+                    self.a.div_r(sf, RCX);
+                }
+                let done = self.a.jmp8();
+                if let Some(m1) = minus_one {
+                    let here = self.a.len();
+                    self.a.patch8(m1, here);
+                    self.a.neg(sf, RAX);
+                    let done2 = self.a.jmp8();
+                    let here = self.a.len();
+                    self.a.patch8(zero, here);
+                    self.a.alu_rr(Alu::Xor, false, RAX, RAX);
+                    let end = self.a.len();
+                    self.a.patch8(done, end);
+                    self.a.patch8(done2, end);
+                } else {
+                    let here = self.a.len();
+                    self.a.patch8(zero, here);
+                    self.a.alu_rr(Alu::Xor, false, RAX, RAX);
+                    let end = self.a.len();
+                    self.a.patch8(done, end);
+                }
+                self.put(RAX, rd, false, sf);
+            }
+            8..=11 => {
+                // LSLV / LSRV / ASRV / RORV
+                self.get(RCX, rm, false, false);
+                self.get(RAX, rn, false, sf);
+                let op = [Shift::Shl, Shift::Shr, Shift::Sar, Shift::Ror][(opcode - 8) as usize];
+                self.a.shift_rcl(op, sf, RAX);
+                self.put(RAX, rd, false, sf);
+            }
+            _ => self.helper(), // CRC32, PACGA, SUBP, IRG, GMI, smax/smin...
+        }
+    }
+
+    fn dp1(&mut self, w: u32) {
+        let sf = w >> 31 != 0;
+        let rd = (w & 31) as u8;
+        let rn = ((w >> 5) & 31) as u8;
+        let opcode = (w >> 10) & 63;
+        if (w >> 16) & 31 != 0 || w & (1 << 29) != 0 {
+            self.helper(); // PAC (opcode2 = 1) and others
+            return;
+        }
+        match (opcode, sf) {
+            (1, false) => {
+                // REV16 (32-bit): bswap then rotate by 16.
+                self.get(RAX, rn, false, false);
+                self.a.bswap(false, RAX);
+                self.a.shift_ri(Shift::Ror, false, RAX, 16);
+                self.put(RAX, rd, false, false);
+            }
+            (1, true) => self.rev16_fix(rn, rd),
+            (0, _) => self.helper(), // RBIT
+            (2, false) | (3, true) => {
+                // REV (32 or 64)
+                self.get(RAX, rn, false, sf);
+                self.a.bswap(sf, RAX);
+                self.put(RAX, rd, false, sf);
+            }
+            (2, true) => {
+                // REV32: bswap each 32-bit half.
+                self.get(RAX, rn, false, true);
+                self.a.bswap(true, RAX);
+                self.a.shift_ri(Shift::Ror, true, RAX, 32);
+                self.put(RAX, rd, false, true);
+            }
+            (4, _) => {
+                // CLZ
+                self.get(RCX, rn, false, sf);
+                self.a.mov_ri(RAX, u64::MAX);
+                self.a.bsr(sf, RCX, RCX);
+                self.a.cmov(cc::E, true, RCX, RAX);
+                self.a.mov_ri(RAX, if sf { 63 } else { 31 });
+                self.a.alu_rr(Alu::Sub, sf, RAX, RCX);
+                self.put(RAX, rd, false, sf);
+            }
+            (5, _) => {
+                // CLS = CLZ((x ^ (x << 1)) | 1)
+                self.get(RCX, rn, false, sf);
+                self.a.lea(sf, RDX, Mem::indexed(RCX, RCX, 1, 0));
+                self.a.alu_rr(Alu::Xor, sf, RCX, RDX);
+                self.a.alu_ri(Alu::Or, sf, RCX, 1);
+                self.a.bsr(sf, RCX, RCX);
+                self.a.mov_ri(RAX, if sf { 63 } else { 31 });
+                self.a.alu_rr(Alu::Sub, sf, RAX, RCX);
+                self.put(RAX, rd, false, sf);
+            }
+            _ => self.helper(),
+        }
+    }
+
+    /// 64-bit REV16 via masks (overwrites rd).
+    fn rev16_fix(&mut self, rn: u8, rd: u8) {
+        self.get(RAX, rn, false, true);
+        self.a.mov_rr(true, RCX, RAX);
+        self.a.shift_ri(Shift::Shr, true, RAX, 8);
+        self.a.shift_ri(Shift::Shl, true, RCX, 8);
+        self.a.mov_ri(RDX, 0x00ff_00ff_00ff_00ff);
+        self.a.alu_rr(Alu::And, true, RAX, RDX);
+        self.a.not(true, RDX);
+        self.a.alu_rr(Alu::And, true, RCX, RDX);
+        self.a.alu_rr(Alu::Or, true, RAX, RCX);
+        self.put(RAX, rd, false, true);
+    }
+
+    fn dp3(&mut self, w: u32) {
+        let sf = w >> 31 != 0;
+        let rd = (w & 31) as u8;
+        let rn = ((w >> 5) & 31) as u8;
+        let rm = ((w >> 16) & 31) as u8;
+        let ra = ((w >> 10) & 31) as u8;
+        let o0 = w & (1 << 15) != 0;
+        let op31 = (w >> 21) & 7;
+        if (w >> 29) & 3 != 0 {
+            self.helper();
+            return;
+        }
+        match (op31, sf) {
+            (0, _) => {
+                // MADD/MSUB
+                self.get(RCX, rn, false, sf);
+                let src = self.operand(rm, false, RDX);
+                match src {
+                    Rm::Reg(r) => self.a.imul_rr(sf, RCX, r),
+                    Rm::Mem(m) => {
+                        self.a.mov_rm(sf, RDX, m);
+                        self.a.imul_rr(sf, RCX, RDX);
+                    }
+                }
+                self.get(RAX, ra, false, sf);
+                self.a
+                    .alu_rr(if o0 { Alu::Sub } else { Alu::Add }, sf, RAX, RCX);
+                self.put(RAX, rd, false, sf);
+            }
+            (1, true) | (5, true) => {
+                // SMADDL/SMSUBL, UMADDL/UMSUBL
+                let signed = op31 == 1;
+                self.get(RCX, rn, false, false);
+                self.get(RDX, rm, false, false);
+                if signed {
+                    self.a.movsxd_rm(RCX, Rm::Reg(RCX));
+                    self.a.movsxd_rm(RDX, Rm::Reg(RDX));
+                }
+                self.a.imul_rr(true, RCX, RDX);
+                self.get(RAX, ra, false, true);
+                self.a
+                    .alu_rr(if o0 { Alu::Sub } else { Alu::Add }, true, RAX, RCX);
+                self.put(RAX, rd, false, true);
+            }
+            (2, true) | (6, true) if !o0 => {
+                // SMULH / UMULH
+                self.get(RAX, rn, false, true);
+                self.get(RCX, rm, false, true);
+                if op31 == 2 {
+                    self.a.imul1_r(true, RCX);
+                } else {
+                    self.a.mul_r(true, RCX);
+                }
+                self.put(RDX, rd, false, true);
+            }
+            _ => self.helper(),
+        }
+    }
+
+    // ---------- branches, exceptions, system ----------
+    fn branch_sys(&mut self, w: u32, live: bool) -> bool {
+        if w & 0x7c00_0000 == 0x1400_0000 {
+            let target = self
+                .pc
+                .wrapping_add((sext(u64::from(w & 0x03ff_ffff), 26) << 2) as u64);
+            if w >> 31 != 0 {
+                self.a.mov_ri_keep_flags(RAX, self.pc + 4);
+                self.put(RAX, 30, false, true);
+            }
+            self.direct(target);
+            return true;
+        }
+        if w & 0x7e00_0000 == 0x3400_0000 {
+            // CBZ/CBNZ
+            let sf = w >> 31 != 0;
+            let rt = (w & 31) as u8;
+            let target = self
+                .pc
+                .wrapping_add((sext(u64::from((w >> 5) & 0x7ffff), 19) << 2) as u64);
+            if let Some(h) = Self::host(rt, false) {
+                self.a.test_rr(sf, h, h);
+            } else if rt == 31 {
+                self.a.alu_rr(Alu::Xor, false, RAX, RAX);
+            } else {
+                self.a
+                    .alu_rmi(Alu::Cmp, sf, Rm::Mem(Mem::base(RBP, goff(rt))), 0);
+            }
+            let nonzero = w & (1 << 24) != 0;
+            self.direct_cond(if nonzero { cc::NE } else { cc::E }, target);
+            self.direct(self.pc + 4);
+            return true;
+        }
+        if w & 0x7e00_0000 == 0x3600_0000 {
+            // TBZ/TBNZ
+            let rt = (w & 31) as u8;
+            let bit = (((w >> 31) << 5) | ((w >> 19) & 31)) as u8;
+            let target = self
+                .pc
+                .wrapping_add((sext(u64::from((w >> 5) & 0x3fff), 14) << 2) as u64);
+            let r = if let Some(h) = Self::host(rt, false) {
+                h
+            } else {
+                self.get(RAX, rt, false, true);
+                RAX
+            };
+            self.a.bt_ri(true, r, bit);
+            let nonzero = w & (1 << 24) != 0;
+            self.direct_cond(if nonzero { cc::B } else { cc::AE }, target);
+            self.direct(self.pc + 4);
+            return true;
+        }
+        if w & 0xff00_0000 == 0x5400_0000 {
+            let target = self
+                .pc
+                .wrapping_add((sext(u64::from((w >> 5) & 0x7ffff), 19) << 2) as u64);
+            match x86_cond(w & 15) {
+                Some(c) => {
+                    self.need_flags(live);
+                    self.direct_cond(c, target);
+                    self.direct(self.pc + 4);
+                }
+                None => self.direct(target),
+            }
+            return true;
+        }
+        if w & 0xff00_0000 == 0xd400_0000 {
+            let imm = u64::from((w >> 5) & 0xffff);
+            let opc = (w >> 21) & 7;
+            let ll = w & 31;
+            match (opc, ll) {
+                (0, 1) => {
+                    self.set_pc(self.pc + 4);
+                    self.a.mov_ri(RAX, imm);
+                    self.a.mov_mr(true, Mem::base(RBP, OFF_EXIT_INFO), RAX);
+                    self.exit(reason::SVC);
+                }
+                (1, 0) => {
+                    self.set_pc(self.pc);
+                    self.a.mov_ri(RAX, imm);
+                    self.a.mov_mr(true, Mem::base(RBP, OFF_EXIT_INFO), RAX);
+                    self.exit(reason::BRK);
+                }
+                _ => {
+                    self.set_pc(self.pc);
+                    self.exit(reason::HALT);
+                }
+            }
+            return true;
+        }
+        if w & 0xfe00_0000 == 0xd600_0000 {
+            let opc = (w >> 21) & 15;
+            let op2 = (w >> 16) & 31;
+            let op3 = (w >> 10) & 63;
+            let rn = ((w >> 5) & 31) as u8;
+            let ok = op2 == 31
+                && match opc {
+                    0..=2 => op3 == 0 || op3 == 2 || op3 == 3,
+                    8 | 9 => op3 == 2 || op3 == 3,
+                    _ => false,
+                };
+            if !ok {
+                self.set_pc(self.pc);
+                self.a.mov_ri(RAX, u64::from(w));
+                self.a.mov_mr(true, Mem::base(RBP, OFF_EXIT_INFO), RAX);
+                self.exit(reason::UNDEF);
+                return true;
+            }
+            // PAC-authenticating forms behave as the plain branch: Sable runs
+            // without pointer authentication, so pointers carry no signature.
+            self.get(RAX, rn, false, true);
+            if opc == 1 || opc == 9 {
+                self.a.mov_ri_keep_flags(RCX, self.pc + 4);
+                self.put(RCX, 30, false, true);
+            }
+            self.indirect();
+            return true;
+        }
+        // System
+        if w & 0xffff_f01f == 0xd503_201f {
+            // Hints: NOP, YIELD, WFE, WFI, SEV, SEVL, PAC hint space, BTI, CSDB...
+            // XPACLRI and PACI*/AUTI* in hint space are no-ops without PAC.
+            self.flags_live = live;
+            return false;
+        }
+        if w & 0xffff_f0ff == 0xd503_305f {
+            // CLREX
+            self.a.mov_mi32(true, Mem::base(RBP, OFF_EXCL_SIZE), 0);
+            self.flags_live = live;
+            return false;
+        }
+        if w & 0xffff_f0df == 0xd503_309f {
+            // DSB / DMB: only barriers ordering stores before loads need code.
+            let crm = (w >> 8) & 15;
+            if crm & 3 == 3 || crm == 0 {
+                self.a.mfence();
+            }
+            self.flags_live = live;
+            return false;
+        }
+        if w & 0xffff_f0ff == 0xd503_30df || w & 0xffff_f0ff == 0xd503_30ff {
+            // ISB, SB
+            self.flags_live = live;
+            return false;
+        }
+        if w & 0xffff_ffe0 == 0xd53b_d040 {
+            // MRS Xt, TPIDR_EL0
+            self.a.mov_rm(true, RAX, Mem::base(RBP, OFF_TPIDR));
+            self.put(RAX, (w & 31) as u8, false, true);
+            self.flags_live = live;
+            return false;
+        }
+        if w & 0xffff_ffe0 == 0xd53b_d060 {
+            self.a.mov_rm(true, RAX, Mem::base(RBP, OFF_TPIDRRO));
+            self.put(RAX, (w & 31) as u8, false, true);
+            self.flags_live = live;
+            return false;
+        }
+        if w & 0xffff_ffe0 == 0xd51b_d040 {
+            self.get(RAX, (w & 31) as u8, false, true);
+            self.a.mov_mr(true, Mem::base(RBP, OFF_TPIDR), RAX);
+            self.flags_live = live;
+            return false;
+        }
+        if w == 0xd500_401f {
+            // CFINV
+            self.a.bytes(&[0x80, 0x75]); // XOR BYTE [rbp+disp8], 1
+            self.a.byte((OFF_FLAGS + 1) as u8);
+            self.a.byte(1);
+            return false;
+        }
+        self.helper();
+        false
+    }
+
+    // ---------- loads and stores ----------
+    fn load_store(&mut self, w: u32) {
+        let live = self.flags_live;
+        let _ = live;
+        if w & 0x3f00_0000 == 0x0800_0000 {
+            self.exclusive(w);
+            return;
+        }
+        if w & 0x3b00_0000 == 0x1800_0000 {
+            self.literal(w);
+            return;
+        }
+        if w & 0x3a00_0000 == 0x2800_0000 {
+            self.pair(w);
+            return;
+        }
+        if w & 0x3f20_0c00 == 0x1900_0000 && w & (1 << 26) == 0 {
+            // LDAPUR/STLUR (RCpc, unscaled)
+            let size = w >> 30;
+            let opc = (w >> 22) & 3;
+            let rt = (w & 31) as u8;
+            let rn = ((w >> 5) & 31) as u8;
+            let off = sext(u64::from((w >> 12) & 511), 9) as i32;
+            let base = self.base_reg(rn, R11);
+            let m = self.gmem(base, off);
+            match opc {
+                0 => self.store_int(m, rt, size, true),
+                1 => self.load_int(m, rt, size, false, true),
+                2 if size < 3 => self.load_int(m, rt, size, true, true),
+                3 if size < 2 => self.load_int(m, rt, size, true, false),
+                _ => self.helper(),
+            }
+            return;
+        }
+        if w & 0x3b00_0000 == 0x3800_0000 || w & 0x3b00_0000 == 0x3900_0000 {
+            self.single(w);
+            return;
+        }
+        if w & 0xbf00_0000 == 0x0c00_0000 || w & 0xbf00_0000 == 0x0d00_0000 {
+            self.helper(); // AdvSIMD structure loads/stores
+            return;
+        }
+        self.helper();
+    }
+
+    /// Integer load of 1<<size bytes from `m` into guest `rt`.
+    fn load_int(&mut self, m: Mem, rt: u8, size: u32, signed: bool, wide: bool) {
+        let dst = Self::host(rt, false).unwrap_or(RAX);
+        let rm = Rm::Mem(m);
+        match (size, signed) {
+            (0, false) => self.a.movzx8_rm(dst, rm),
+            (1, false) => self.a.movzx16_rm(dst, rm),
+            (2, false) => self.a.mov_rm(false, dst, m),
+            (3, _) => self.a.mov_rm(true, dst, m),
+            (0, true) => self.a.movsx8_rm(wide, dst, rm),
+            (1, true) => self.a.movsx16_rm(wide, dst, rm),
+            (2, true) => self.a.movsxd_rm(dst, rm),
+            _ => unreachable!(),
+        }
+        if dst == RAX && rt != 31 {
+            self.a.mov_mr(true, Mem::base(RBP, goff(rt)), RAX);
+        }
+    }
+
+    fn store_int(&mut self, m: Mem, rt: u8, size: u32, release: bool) {
+        let src = match Self::host(rt, false) {
+            Some(h) => h,
+            None => {
+                self.get(RAX, rt, false, true);
+                RAX
+            }
+        };
+        if release {
+            // STLR: XCHG is a store with a full barrier, which also keeps a
+            // following LDAR from passing it (RCsc).
+            self.a.mov_rr(true, RDX, src);
+            match size {
+                0 => self.a.xchg8_mr(m, RDX),
+                1 => self.a.xchg16_mr(m, RDX),
+                2 => self.a.xchg_mr(false, m, RDX),
+                _ => self.a.xchg_mr(true, m, RDX),
+            }
+            return;
+        }
+        match size {
+            0 => self.a.mov8_mr(m, src),
+            1 => self.a.mov16_mr(m, src),
+            2 => self.a.mov_mr(false, m, src),
+            _ => self.a.mov_mr(true, m, src),
+        }
+    }
+
+    fn load_v(&mut self, m: Mem, t: u32, bytes: u32) {
+        let v = vreg(t);
+        match bytes {
+            16 => {
+                self.a.movdqu_load(0, m);
+                self.a.movdqu_store(v, 0);
+            }
+            8 => {
+                self.a.movq_load(0, m);
+                self.a.movdqu_store(v, 0);
+            }
+            4 => {
+                self.a.movd_load(0, m);
+                self.a.movdqu_store(v, 0);
+            }
+            2 => {
+                self.a.movzx16_rm(RAX, Rm::Mem(m));
+                self.a.movd_xr(0, RAX);
+                self.a.movdqu_store(v, 0);
+            }
+            _ => {
+                self.a.movzx8_rm(RAX, Rm::Mem(m));
+                self.a.movd_xr(0, RAX);
+                self.a.movdqu_store(v, 0);
+            }
+        }
+    }
+
+    fn store_v(&mut self, m: Mem, t: u32, bytes: u32) {
+        let v = vreg(t);
+        match bytes {
+            16 => {
+                self.a.movdqu_load(0, v);
+                self.a.movdqu_store(m, 0);
+            }
+            8 => {
+                self.a.mov_rm(true, RAX, v);
+                self.a.mov_mr(true, m, RAX);
+            }
+            4 => {
+                self.a.mov_rm(false, RAX, v);
+                self.a.mov_mr(false, m, RAX);
+            }
+            2 => {
+                self.a.mov_rm(false, RAX, v);
+                self.a.mov16_mr(m, RAX);
+            }
+            _ => {
+                self.a.mov_rm(false, RAX, v);
+                self.a.mov8_mr(m, RAX);
+            }
+        }
+    }
+
+    fn literal(&mut self, w: u32) {
+        let opc = w >> 30;
+        let v = w & (1 << 26) != 0;
+        let rt = (w & 31) as u8;
+        let addr = self
+            .pc
+            .wrapping_add((sext(u64::from((w >> 5) & 0x7ffff), 19) << 2) as u64);
+        if !v && opc == 3 {
+            return; // PRFM literal
+        }
+        self.a.mov_ri_keep_flags(RCX, addr);
+        let m = self.gmem(RCX, 0);
+        if v {
+            let bytes = match opc {
+                0 => 4,
+                1 => 8,
+                2 => 16,
+                _ => {
+                    self.helper();
+                    return;
+                }
+            };
+            self.load_v(m, u32::from(rt), bytes);
+        } else {
+            match opc {
+                0 => self.load_int(m, rt, 2, false, false),
+                1 => self.load_int(m, rt, 3, false, true),
+                _ => self.load_int(m, rt, 2, true, true),
+            }
+        }
+    }
+
+    fn single(&mut self, w: u32) {
+        let size = w >> 30;
+        let v = w & (1 << 26) != 0;
+        let opc = (w >> 22) & 3;
+        let rt = (w & 31) as u8;
+        let rn = ((w >> 5) & 31) as u8;
+        let unsigned_imm = w & (1 << 24) != 0;
+        // (bytes, load, signed, wide) for integer; for V, bytes and load.
+        let (bytes, load, signed, wide) = if v {
+            let q = opc >= 2;
+            if q && size != 0 {
+                self.helper();
+                return;
+            }
+            let bytes = if q { 16 } else { 1u32 << size };
+            (bytes, opc & 1 == 1, false, false)
+        } else {
+            match (size, opc) {
+                (_, 0) => (1 << size, false, false, size == 3),
+                (_, 1) => (1 << size, true, false, size == 3),
+                (3, 2) => {
+                    // PRFM / PRFUM
+                    return;
+                }
+                (2, 3) | (3, 3) => {
+                    self.helper();
+                    return;
+                }
+                (2, 2) => (4, true, true, true),
+                (_, 2) => (1 << size, true, true, true),
+                (_, _) => (1 << size, true, true, false),
+            }
+        };
+        let log = bytes.trailing_zeros();
+        if unsigned_imm {
+            let off = (((w >> 10) & 0xfff) << log) as i32;
+            let base = self.base_reg(rn, R11);
+            let m = self.gmem(base, off);
+            self.access(m, v, rt, log, load, signed, wide);
+            return;
+        }
+        let bit21 = w & (1 << 21) != 0;
+        let mode = (w >> 10) & 3;
+        if !bit21 {
+            let off = sext(u64::from((w >> 12) & 511), 9) as i32;
+            match mode {
+                0 | 2 => {
+                    let base = self.base_reg(rn, R11);
+                    let m = self.gmem(base, off);
+                    self.access(m, v, rt, log, load, signed, wide);
+                }
+                1 => {
+                    // post-index
+                    let base = self.base_reg(rn, R11);
+                    if base != R11 {
+                        self.a.mov_rr(true, R11, base);
+                    }
+                    let m = self.gmem(R11, 0);
+                    self.access(m, v, rt, log, load, signed, wide);
+                    self.a.lea(true, R11, Mem::base(R11, off));
+                    self.put(R11, rn, true, true);
+                }
+                _ => {
+                    // pre-index
+                    let base = self.base_reg(rn, R11);
+                    self.a.lea(true, R11, Mem::base(base, off));
+                    let m = self.gmem(R11, 0);
+                    self.access(m, v, rt, log, load, signed, wide);
+                    self.put(R11, rn, true, true);
+                }
+            }
+            return;
+        }
+        match mode {
+            2 => {
+                // register offset
+                let rm = ((w >> 16) & 31) as u8;
+                let option = (w >> 13) & 7;
+                let s = w & (1 << 12) != 0;
+                if option & 2 == 0 {
+                    self.helper();
+                    return;
+                }
+                self.get(RCX, rm, false, true);
+                self.extend(RCX, option);
+                let shift = if s { log } else { 0 };
+                let base = self.base_reg(rn, R11);
+                let m = if shift <= 3 {
+                    let scale = 1u8 << shift;
+                    if self.identity {
+                        Mem::indexed(base, RCX, scale, 0)
+                    } else {
+                        self.a.lea(true, R11, Mem::indexed(base, RCX, scale, 0));
+                        self.gmem(R11, 0)
+                    }
+                } else {
+                    self.a.shift_ri(Shift::Shl, true, RCX, shift as u8);
+                    self.a.lea(true, R11, Mem::indexed(base, RCX, 1, 0));
+                    self.gmem(R11, 0)
+                };
+                self.access(m, v, rt, log, load, signed, wide);
+            }
+            0 if !v => self.atomic(w),
+            _ if !v && size == 3 && w & (1 << 10) != 0 => {
+                // LDRAA/LDRAB: scaled signed 10-bit offset, optional pre-index.
+                let imm = sext(u64::from(((w >> 22) & 1) << 9 | ((w >> 12) & 511)), 10) << 3;
+                let base = self.base_reg(rn, R11);
+                self.a.lea(true, R11, Mem::base(base, imm as i32));
+                let m = self.gmem(R11, 0);
+                if w & (1 << 11) != 0 {
+                    self.put(R11, rn, true, true);
+                }
+                self.load_int(m, rt, 3, false, true);
+            }
+            _ => self.helper(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn access(&mut self, m: Mem, v: bool, rt: u8, log: u32, load: bool, signed: bool, wide: bool) {
+        match (v, load) {
+            (true, true) => self.load_v(m, u32::from(rt), 1 << log),
+            (true, false) => self.store_v(m, u32::from(rt), 1 << log),
+            (false, true) => self.load_int(m, rt, log, signed, wide),
+            (false, false) => self.store_int(m, rt, log, false),
+        }
+    }
+
+    fn pair(&mut self, w: u32) {
+        let opc = w >> 30;
+        let v = w & (1 << 26) != 0;
+        let mode = (w >> 23) & 3;
+        let load = w & (1 << 22) != 0;
+        let rt = (w & 31) as u8;
+        let rt2 = ((w >> 10) & 31) as u8;
+        let rn = ((w >> 5) & 31) as u8;
+        let (log, signed) = if v {
+            match opc {
+                0 => (2, false),
+                1 => (3, false),
+                2 => (4, false),
+                _ => {
+                    self.helper();
+                    return;
+                }
+            }
+        } else {
+            match (opc, load) {
+                (0, _) => (2, false),
+                (1, true) => (2, true),
+                (2, _) => (3, false),
+                _ => {
+                    self.helper(); // STGP and reserved
+                    return;
+                }
+            }
+        };
+        let bytes = 1i32 << log;
+        let off = sext(u64::from((w >> 15) & 127), 7) as i32 * bytes;
+        let base = self.base_reg(rn, R11);
+        let (addr, writeback) = match mode {
+            1 => {
+                self.a.mov_rr(true, R11, base);
+                (R11, Some(off))
+            }
+            3 => {
+                self.a.lea(true, R11, Mem::base(base, off));
+                (R11, Some(0))
+            }
+            _ => (base, None),
+        };
+        let disp = if mode == 0 || mode == 2 { off } else { 0 };
+        let m1 = self.gmem(addr, disp);
+        let m2 = self.gmem(addr, disp + bytes);
+        if v {
+            if load {
+                self.load_v(m1, u32::from(rt), bytes as u32);
+                self.load_v(m2, u32::from(rt2), bytes as u32);
+            } else {
+                self.store_v(m1, u32::from(rt), bytes as u32);
+                self.store_v(m2, u32::from(rt2), bytes as u32);
+            }
+        } else if load {
+            let wide = log == 3 || signed;
+            let ld = |t: &mut Self, m: Mem, dst: u8| {
+                if signed {
+                    t.a.movsxd_rm(dst, Rm::Mem(m));
+                } else {
+                    t.a.mov_rm(log == 3, dst, m);
+                }
+            };
+            ld(self, m1, RAX);
+            ld(self, m2, RDX);
+            self.put(RAX, rt, false, wide);
+            self.put(RDX, rt2, false, wide);
+        } else {
+            self.store_int(m1, rt, log, false);
+            self.store_int(m2, rt2, log, false);
+        }
+        if let Some(post) = writeback {
+            if post != 0 {
+                self.a.lea(true, R11, Mem::base(R11, post));
+            }
+            self.put(R11, rn, true, true);
+        }
+    }
+
+    /// Load/store exclusive, load-acquire/store-release, CAS, CASP.
+    fn exclusive(&mut self, w: u32) {
+        let size = w >> 30;
+        let o2 = w & (1 << 23) != 0;
+        let l = w & (1 << 22) != 0;
+        let o1 = w & (1 << 21) != 0;
+        let rs = ((w >> 16) & 31) as u8;
+        let rt2 = ((w >> 10) & 31) as u8;
+        let rn = ((w >> 5) & 31) as u8;
+        let rt = (w & 31) as u8;
+        let base = self.base_reg(rn, R11);
+        if base != R11 {
+            self.a.mov_rr(true, R11, base);
+        }
+        let base = R11;
+        let m = self.gmem(base, 0);
+        match (o2, o1) {
+            (true, false) => {
+                // LDAR/LDLAR (plain x86 loads are acquire) or STLR/STLLR.
+                if l {
+                    self.load_int(m, rt, size, false, size == 3);
+                } else {
+                    self.store_int(m, rt, size, true);
+                }
+            }
+            (true, true) => {
+                // CAS{A,L,AL}{B,H,,}: RAX = expected; [m] := Rt if equal; Rs := old.
+                if rt2 != 31 {
+                    self.helper();
+                    return;
+                }
+                self.get(RAX, rs, false, size == 3);
+                self.get(RDX, rt, false, size == 3);
+                // Use the address in R11 so RDX/RAX stay free.
+                match size {
+                    0 => self.a.lock_cmpxchg8(m, RDX),
+                    1 => self.a.lock_cmpxchg16(m, RDX),
+                    2 => self.a.lock_cmpxchg(false, m, RDX),
+                    _ => self.a.lock_cmpxchg(true, m, RDX),
+                }
+                match size {
+                    0 => self.a.movzx8_rm(RAX, Rm::Reg(RAX)),
+                    1 => self.a.movzx16_rm(RAX, Rm::Reg(RAX)),
+                    _ => {}
+                }
+                self.put(RAX, rs, false, size == 3);
+            }
+            (false, true) if size < 2 => {
+                // CASP: pairs of W (64-bit cmpxchg) or X (CMPXCHG16B).
+                if rt2 != 31 || rs & 1 != 0 || rt & 1 != 0 {
+                    self.helper();
+                    return;
+                }
+                self.helper();
+            }
+            (false, o1) => {
+                // LDXR/LDAXR/LDXP/LDAXP, STXR/STLXR/STXP/STLXP
+                let pair = o1;
+                if l {
+                    if pair {
+                        self.helper();
+                        return;
+                    }
+                    // Load, then open the monitor on (address, size, value).
+                    self.load_int(m, rt, size, false, size == 3);
+                    self.a.mov_mr(true, Mem::base(RBP, OFF_EXCL_ADDR), R11);
+                    self.a
+                        .mov_mi32(true, Mem::base(RBP, OFF_EXCL_SIZE), 1 << size);
+                    // Reload the loaded value (rt may be XZR or in memory).
+                    match size {
+                        0 => self.a.movzx8_rm(RAX, Rm::Mem(m)),
+                        1 => self.a.movzx16_rm(RAX, Rm::Mem(m)),
+                        2 => self.a.mov_rm(false, RAX, m),
+                        _ => self.a.mov_rm(true, RAX, m),
+                    }
+                    let _ = rt2;
+                    self.a.mov_mr(true, Mem::base(RBP, OFF_EXCL_VAL), RAX);
+                } else {
+                    if pair {
+                        self.helper();
+                        return;
+                    }
+                    // STXR: succeed iff the monitor matches and memory still
+                    // holds the value LDXR saw (CMPXCHG makes it atomic).
+                    self.a.alu_rmi(
+                        Alu::Cmp,
+                        true,
+                        Rm::Mem(Mem::base(RBP, OFF_EXCL_SIZE)),
+                        1 << size,
+                    );
+                    let fail1 = self.a.jcc32(cc::NE);
+                    self.a
+                        .alu_rm(Alu::Cmp, true, R11, Mem::base(RBP, OFF_EXCL_ADDR));
+                    let fail2 = self.a.jcc32(cc::NE);
+                    self.a.mov_rm(true, RAX, Mem::base(RBP, OFF_EXCL_VAL));
+                    self.get(RDX, rt, false, true);
+                    match size {
+                        0 => self.a.lock_cmpxchg8(m, RDX),
+                        1 => self.a.lock_cmpxchg16(m, RDX),
+                        2 => self.a.lock_cmpxchg(false, m, RDX),
+                        _ => self.a.lock_cmpxchg(true, m, RDX),
+                    }
+                    self.a.setcc(cc::NE, RAX);
+                    self.a.movzx8_rm(RAX, Rm::Reg(RAX));
+                    let done = self.a.jmp8();
+                    let fail = self.a.len();
+                    self.a.patch32(fail1, fail);
+                    self.a.patch32(fail2, fail);
+                    self.a.mov_ri_keep_flags(RAX, 1);
+                    let end = self.a.len();
+                    self.a.patch8(done, end);
+                    self.a.mov_mi32(true, Mem::base(RBP, OFF_EXCL_SIZE), 0);
+                    self.put(RAX, rs, false, false);
+                }
+            }
+        }
+    }
+
+    /// LSE atomic memory operations (LDADD..LDUMIN, SWP, LDAPR).
+    fn atomic(&mut self, w: u32) {
+        let size = w >> 30;
+        let rs = ((w >> 16) & 31) as u8;
+        let o3 = w & (1 << 15) != 0;
+        let opc = (w >> 12) & 7;
+        let rn = ((w >> 5) & 31) as u8;
+        let rt = (w & 31) as u8;
+        let wide = size == 3;
+        let base = self.base_reg(rn, R11);
+        if base != R11 {
+            self.a.mov_rr(true, R11, base);
+        }
+        let m = self.gmem(R11, 0);
+        if o3 {
+            match opc {
+                0 => {
+                    // SWP
+                    self.get(RAX, rs, false, wide);
+                    match size {
+                        0 => self.a.xchg8_mr(m, RAX),
+                        1 => self.a.xchg16_mr(m, RAX),
+                        2 => self.a.xchg_mr(false, m, RAX),
+                        _ => self.a.xchg_mr(true, m, RAX),
+                    }
+                    self.zext(RAX, size);
+                    self.put(RAX, rt, false, wide);
+                }
+                4 if rs == 31 => {
+                    // LDAPR
+                    self.load_int(m, rt, size, false, wide);
+                }
+                _ => self.helper(),
+            }
+            return;
+        }
+        if opc == 0 {
+            // LDADD: LOCK XADD
+            self.get(RAX, rs, false, wide);
+            match size {
+                0 => self.a.lock_xadd8(m, RAX),
+                1 => self.a.lock_xadd16(m, RAX),
+                2 => self.a.lock_xadd(false, m, RAX),
+                _ => self.a.lock_xadd(true, m, RAX),
+            }
+            self.zext(RAX, size);
+            self.put(RAX, rt, false, wide);
+            return;
+        }
+        // CMPXCHG loop: RAX = old, RDX = new.
+        self.get(RCX, rs, false, wide);
+        self.load_sized(RAX, m, size);
+        let top = self.a.len();
+        self.a.mov_rr(true, RDX, RAX);
+        match opc {
+            1 => {
+                // RDX &= ~RCX
+                self.a.push(RCX);
+                self.a.not(true, RCX);
+                self.a.alu_rr(Alu::And, true, RDX, RCX);
+                self.a.pop(RCX);
+            }
+            2 => self.a.alu_rr(Alu::Xor, true, RDX, RCX),
+            3 => self.a.alu_rr(Alu::Or, true, RDX, RCX),
+            _ => {
+                // SMAX, SMIN, UMAX, UMIN on `size`-bit values.
+                let signed = opc == 4 || opc == 5;
+                let max = opc == 4 || opc == 6;
+                // Compare sign/zero-extended copies in RSP-free scratch: use the
+                // stack for one temporary.
+                self.a.push(RCX);
+                self.a.push(RAX);
+                if signed {
+                    self.sext_reg(RCX, size);
+                    self.sext_reg(RAX, size);
+                } else {
+                    self.zext(RCX, size);
+                    self.zext(RAX, size);
+                }
+                self.a.alu_rr(Alu::Cmp, true, RAX, RCX);
+                self.a.pop(RAX);
+                self.a.pop(RCX);
+                // keep = old if (old >= rs for max) else rs
+                let c = match (signed, max) {
+                    (true, true) => cc::L,
+                    (true, false) => cc::G,
+                    (false, true) => cc::B,
+                    (false, false) => cc::A,
+                };
+                self.a.cmov(c, true, RDX, RCX);
+            }
+        }
+        match size {
+            0 => self.a.lock_cmpxchg8(m, RDX),
+            1 => self.a.lock_cmpxchg16(m, RDX),
+            2 => self.a.lock_cmpxchg(false, m, RDX),
+            _ => self.a.lock_cmpxchg(true, m, RDX),
+        }
+        let again = self.a.jcc32(cc::NE);
+        self.a.patch32(again, top);
+        self.zext(RAX, size);
+        self.put(RAX, rt, false, wide);
+    }
+
+    fn load_sized(&mut self, dst: u8, m: Mem, size: u32) {
+        match size {
+            0 => self.a.movzx8_rm(dst, Rm::Mem(m)),
+            1 => self.a.movzx16_rm(dst, Rm::Mem(m)),
+            2 => self.a.mov_rm(false, dst, m),
+            _ => self.a.mov_rm(true, dst, m),
+        }
+    }
+    fn zext(&mut self, r: u8, size: u32) {
+        match size {
+            0 => self.a.movzx8_rm(r, Rm::Reg(r)),
+            1 => self.a.movzx16_rm(r, Rm::Reg(r)),
+            2 => self.a.mov_rr(false, r, r),
+            _ => {}
+        }
+    }
+    fn sext_reg(&mut self, r: u8, size: u32) {
+        match size {
+            0 => self.a.movsx8_rm(true, r, Rm::Reg(r)),
+            1 => self.a.movsx16_rm(true, r, Rm::Reg(r)),
+            2 => self.a.movsxd_rm(r, Rm::Reg(r)),
+            _ => {}
+        }
+    }
+
+    // ---------- FP / SIMD ----------
+    fn simd_fp(&mut self, _w: u32) {
+        self.helper();
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: &State) {}
