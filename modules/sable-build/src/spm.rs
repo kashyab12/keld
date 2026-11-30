@@ -180,7 +180,12 @@ fn swift_build_args(env: &Env, scratch: &Path) -> Vec<String> {
         "-Xswiftc".into(),
         env.module_cache.display().to_string(),
     ]);
-    for f in env.tc.plugin_flags() {
+    for f in env
+        .tc
+        .plugin_flags()
+        .into_iter()
+        .chain(crate::prebuild::flags(env.module_cache))
+    {
         a.push("-Xswiftc".into());
         a.push(f);
     }

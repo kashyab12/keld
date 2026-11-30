@@ -22,6 +22,7 @@ pub mod nib;
 pub mod pbx;
 pub mod plistw;
 pub mod png;
+pub mod prebuild;
 pub mod resources;
 pub mod sdk;
 pub mod settings;
