@@ -4,7 +4,7 @@
 //! The runtime and the SDK-built fixtures come from scripts/real-runtime.sh
 //! (or a lab box), as for tests/real_runtime.rs:
 //!   SABLE_SIM_ROOT      the simulator RuntimeRoot
-//!   SABLE_SIM_FIXTURES  directory with wlstress and wqstress
+//!   SABLE_SIM_FIXTURES  directory with wlstress, wqstress and wqidle
 //!                       (fixtures/sim/stress/*.c)
 //!   SABLE_SIM_APPS, SABLE_SIM_AGENT, SABLE_SIM_DEVICE_TYPE
 //!                       for the animation soak
@@ -134,6 +134,21 @@ fn workqueue_thread_requests_all_arrive() {
     assert!(
         code == Some(0) && out.contains("wqstress ok"),
         "wqstress: exit {code:?}\nstdout: {out}\nstderr:\n{err}"
+    );
+}
+
+/// Idle workqueue threads retire after 5 s, keeping one, as XNU's: after a
+/// burst of parallel work and 8 idle seconds a process has a handful of
+/// threads (2 on the real Simulator), not a worker per CPU forever.
+#[test]
+fn idle_workqueue_threads_retire() {
+    let Some((root, exe)) = tool("wqidle") else {
+        return;
+    };
+    let (code, out, err) = run_tool(&root, &exe, &[], Duration::from_secs(120));
+    assert!(
+        code == Some(0) && out.contains("wqidle busy="),
+        "wqidle: exit {code:?}\nstdout: {out}\nstderr:\n{err}"
     );
 }
 

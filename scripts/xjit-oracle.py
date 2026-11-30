@@ -274,6 +274,122 @@ def special_cases(rng, out):
              for w, rm in kernel]
         add(k, 'simd_int_kernel')
 
+    # FP vector forms translated natively (translate/fpv_native.rs), with
+    # lanes weighted to normals, ties, conversion bounds and edges, and the
+    # FPCR rounding mode varied (FRINTX/FRINTI use it).
+    s_ints = [0x3f000000, 0xbf000000, 0x3fc00000, 0xbfc00000, 0x40200000, 0xc0200000, 0x4effffff, 0x4f000000,
+              0xcf000000, 0xceffffff, 0x4f7fffff, 0x4f800000, 0xbf7fffff, 0xbf800000, 0x3f7fffff, 0x80000000]
+
+    def lane32():
+        k = rng.randrange(4)
+        if k == 0:
+            return rng.choice(oracle.S_EDGES)
+        if k == 1:
+            return rng.choice(s_ints)
+        return rng.getrandbits(1) << 31 | rng.randrange(100, 160) << 23 | rng.getrandbits(23)
+
+    def lane64():
+        k = rng.randrange(3)
+        if k == 0:
+            return rng.choice(oracle.D_EDGES)
+        return rng.getrandbits(1) << 63 | rng.randrange(900, 1150) << 52 | rng.getrandbits(52)
+
+    def fpv(double):
+        if double:
+            return lane64() | lane64() << 64
+        return sum(lane32() << (32 * i) for i in range(4))
+    fp_words = []
+    for _ in range(50):
+        q, sz = rng.randrange(2), rng.randrange(2)
+        sz = sz if q else 0
+        for base in (0x0e20cc00, 0x0ea0cc00, 0x0e20e400, 0x2e20e400, 0x2ea0e400,  # FMLA/FMLS, FCMEQ/GE/GT
+                     0x0ea0c800, 0x2ea0c800, 0x0ea0d800, 0x2ea0d800, 0x0ea0e800,  # FCM* #0
+                     0x0e218800, 0x0e219800, 0x0ea18800, 0x0ea19800, 0x2e219800, 0x2ea19800, 0x2e218800,  # FRINT*
+                     0x0ea1b800, 0x2ea1b800):  # FCVTZS/FCVTZU
+            fp_words.append((regs(base | q << 30 | sz << 22, base & 0x0e200400 == 0x0e200400), sz))
+        for op in (0x1000, 0x5000, 0x9000):  # FMLA/FMLS/FMUL by element, vector and scalar
+            h, l, mm = rng.randrange(2), rng.randrange(2), rng.randrange(32)
+            for scalar in (0, 1):
+                d = rng.randrange(2) if (q or scalar) else 0
+                w = (0x5f800000 if scalar else 0x0f800000 | q << 30) | d << 22 | op | h << 11 | (0 if d else l << 21) | mm << 16
+                fp_words.append((w | r5() | r5() << 5, d))
+    for w, double in fp_words:
+        add([w], 'simd_fp_native')
+        c = out[-1]
+        c['v'] = [fpv(double) for _ in range(32)]
+        c['fpcr'] = rng.randrange(4) << 22 if rng.randrange(3) == 0 else 0
+    # Second batch (translate/fpv_native.rs, int_native.rs): scalar FP<->int
+    # conversions, FMIN/FMAX(NM), DUP, FADDP, FABS/FNEG, [SU]CVTF vector,
+    # [SU]SHL by register, [SU]MIN/MAX, SQRDMULH, EXT, REV64.
+    d_more = [0x41f0000000000000, 0x41efffffffffffff, 0x41dfffffffc00000, 0x4004000000000000, 0xc004000000000000,
+              0x3fe0000000000000, 0xbfe0000000000000, 0xbfefffffffffffff, 0x43dfffffffffffff, 0x43e0000000000000]
+
+    def fpv2(double):
+        if double:
+            return sum((rng.choice(d_more) if rng.randrange(3) == 0 else lane64()) << (64 * i) for i in range(2))
+        return fpv(False)
+
+    def shifts():
+        return sum(((rng.randrange(-40, 41) & 0xff) | rng.getrandbits(24) << 8) << (32 * i) for i in range(4))
+
+    def halves():
+        return sum(rng.choice([0x8000, 0x7fff, 0x8001, 0xffff, rng.getrandbits(16)]) << (16 * i) for i in range(8))
+    more = []
+    for _ in range(40):
+        q, u, sf, ty = rng.randrange(2), rng.randrange(2), rng.randrange(2), rng.randrange(2)
+        more.append((regs(0x1e230000 | sf << 31 | ty << 22, False), 'fp', ty))  # UCVTF
+        scale = rng.randrange(1, 64) if sf else rng.randrange(32, 64)
+        more.append((regs(0x1e180000 | sf << 31 | ty << 22 | scale << 10, False), 'fp', ty))  # FCVTZS fixed
+        for rmode in range(4):
+            for opc in (0, 1):
+                more.append((regs(0x1e200000 | sf << 31 | ty << 22 | rmode << 19 | opc << 16, False), 'fp', ty))
+        for op in (4, 5, 6, 7):
+            more.append((regs(0x1e200800 | ty << 22 | op << 12), 'fp', ty))
+        imm5 = rng.choice([1, 3, 5, 7, 2, 6, 10, 14, 4, 12, 8, 24])
+        more.append((regs(0x5e000400 | imm5 << 16, False), 'fp', 0))
+        more.append((regs(0x7e30d800 | ty << 22, False), 'fp', ty))
+        sz = ty if q else 0
+        more.append((regs(0x0ea0f800 | q << 30 | u << 29 | sz << 22, False), 'fp', sz))
+        more.append((regs(0x0e21d800 | q << 30 | u << 29, False), 'fp', 0))
+        more.append((regs(0x0ea04400 | q << 30 | u << 29), 'shift', 0))
+        for mn in (0, 1):
+            more.append((regs(0x0e206400 | q << 30 | u << 29 | rng.randrange(3) << 22 | mn << 11), 'int', 0))
+        more.append((regs(0x2e60b400 | q << 30), 'half', 0))
+        more.append((0x0f40d000 | q << 30 | rng.randrange(2) << 11 | rng.randrange(2) << 21 | rng.randrange(16) << 16 | r5() | r5() << 5, 'half', 0))
+        more.append((regs(0x2e000000 | q << 30 | rng.randrange(16 if q else 8) << 11), 'int', 0))
+        more.append((regs(0x0e200800 | q << 30 | rng.randrange(3) << 22, False), 'int', 0))
+    for w, vk, ty in more:
+        add([w], 'simd_more_native')
+        c = out[-1]
+        if vk == 'fp':
+            c['v'] = [fpv2(ty == 1) for _ in range(32)]
+            c['fpcr'] = rng.randrange(4) << 22 if rng.randrange(3) == 0 else 0
+        elif vk == 'shift':
+            c['v'] = [shifts() for _ in range(32)]
+        elif vk == 'half':
+            c['v'] = [halves() for _ in range(32)]
+    # Sequences over v0-v5 for the V-register cache in translated code: cache
+    # aware forms, forms with a slow path, raw writers (MOVI, INS, DUP, lane
+    # loads) and non-aware scalar FP, so stale copies would show.
+    seq_t = [0x4ea08400, 0x6ea08400, 0x4e609400, 0x6e60c000, 0x2e60c000, 0x4e405800, 0x6f300400,  # ADD/SUB/MLA/UMULL/UZP2/USHR
+             0x4f105400, 0x6e612800, 0x2e612800, 0x6e201c00, 0x4ea01c00, 0x4e20cc00, 0x6ea0e400,  # SHL/SQXTUN/EOR/ORR/FMLA/FCMGT
+             0x4ea0c800, 0x4e21d800, 0x6f00e400, 0x4f04e400, 0x4e040400, 0x6e0c0400, 0x5e0c0400,  # FCMGT0/SCVTF/MOVI/DUP/INS/DUP s
+             0x1e202800, 0x1e212800, 0x4e183c00, 0x6e004000, 0x4ea04400, 0x6e60b400, 0x0e200800]  # FADD s/d, UMOV, EXT, USHL, SQRDMULH, REV64
+    for _ in range(200):
+        ws = []
+        for _ in range(12):
+            t = rng.choice(seq_t)
+            ws.append(t | rng.randrange(6) | rng.randrange(6) << 5 | (rng.randrange(6) << 16 if t & 0x0e200400 == 0x0e200400 else 0))
+        ws.append(0x3dc00280 | rng.randrange(6))  # LDR q, [x20]
+        ws.append(0x4e608400 | rng.randrange(6) | rng.randrange(6) << 5 | rng.randrange(6) << 16)
+        add(ws, 'simd_vcache_seq')
+        out[-1]['v'] = [fpv(False) if i % 2 else halves() for i in range(32)]
+
+    for _ in range(100):
+        rt = rng.choice([0, 1, 5, 20, 29, 30])
+        add([0xd50b7420 | rt], 'dc_zva')
+        out[-1]['x'][rt] = DATA + rng.randrange(0, 448)
+
     # The SwiftUI sequence that exposed a bug: three tagged LDPs and a tagged
     # LDR off x4 (tag in bits 63:62), stores to the stack, register moves.
     swift = [0xa9416497, 0xa942709a, 0xa9432089, 0xa90027e8, 0xf940209b, 0xaa1703e0, 0xaa1303e1,

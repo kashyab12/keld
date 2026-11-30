@@ -277,6 +277,7 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
             // Re-importing with --agent/--device-type adds them to the runtime.
             let record = store::read_json(&dir.join("runtime.json")).map_err(ApiError::internal)?;
             let record = attach_agent_and_device(paths, &dir, record, o)?;
+            let record = index_patches(&dir, record);
             store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
             let ready = check(&record).is_ok();
             return Ok(record.set("updated", true).set("ready", ready));
@@ -394,6 +395,7 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
                 .collect::<Vec<_>>(),
         );
     let record = attach_agent_and_device(paths, &dir, record, o)?;
+    let record = index_patches(&dir, record);
     store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
     let no_cache = needs_cache && stored_cache.is_none();
     let mut out = record.set("ready", missing.is_empty() && !no_cache);
@@ -415,6 +417,76 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         );
     }
     Ok(out)
+}
+
+/// The dyld shared cache files a runtime record points at: its stored or
+/// referenced cache directory, else the one the runtime ships.
+fn cache_files(record: &Json) -> Vec<PathBuf> {
+    let dir = match record.str("dyld_cache").filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => match Path::new(record.str("root").unwrap_or(""))
+            .join(SHIPPED_CACHE)
+            .parent()
+        {
+            Some(p) => p.to_path_buf(),
+            None => return vec![],
+        },
+    };
+    let mut out: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name().is_some_and(|n| {
+                    let n = n.to_string_lossy();
+                    n.starts_with("dyld_sim_shared_cache_arm64")
+                        && !n.ends_with(".map")
+                        && !n.ends_with(".atlas")
+                })
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Index the shared cache's thread-register reads once, at import, so no
+/// launch has to read the whole cache text to rewrite them (`sable sim
+/// --index-patches`, darwin/mem.rs; about 8 s single-threaded from a cold
+/// disk). The index lives in the runtime's cache directory, next to the
+/// prefetch lists. A failure only costs the first launch that time.
+fn index_patches(dir: &Path, record: Json) -> Json {
+    if !cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        return record;
+    }
+    let files = cache_files(&record);
+    if files.is_empty() {
+        return record;
+    }
+    let t = std::time::Instant::now();
+    let out = std::process::Command::new(store::engine_bin())
+        .arg("sim")
+        .arg("--index-patches")
+        .arg(dir.join("cache"))
+        .args(&files)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let secs = (t.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+    match out {
+        Ok(o) if o.status.success() => record.set(
+            "patch_index",
+            Json::obj().set("files", files.len()).set("seconds", secs),
+        ),
+        Ok(o) => record.set(
+            "patch_index",
+            Json::obj().set(
+                "error",
+                String::from_utf8_lossy(&o.stderr).trim().to_string(),
+            ),
+        ),
+        Err(e) => record.set("patch_index", Json::obj().set("error", e.to_string())),
+    }
 }
 
 /// Map a path inside an Xcode .xip to its place in a RuntimeRoot, for the first

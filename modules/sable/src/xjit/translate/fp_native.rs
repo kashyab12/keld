@@ -21,20 +21,68 @@ fn vlane(n: u32, byte: u32) -> Mem {
 }
 
 impl Tr<'_> {
-    fn vload(&mut self, x: u8, n: u32) {
-        self.a.movdqu_load(x, vreg(n));
+    pub(super) fn vc_of(&self, n: u32) -> Option<u8> {
+        let c = self.vc[n as usize];
+        (c != 0xff).then_some(c)
+    }
+    /// Vd was written other than through vstore: forget its cached copy.
+    pub(super) fn vc_drop(&mut self, n: u32) {
+        self.vc[n as usize] = 0xff;
+    }
+    fn vc_alloc(&mut self, n: u32) -> u8 {
+        if let Some(c) = self.vc_of(n) {
+            return c;
+        }
+        let c = 8 + self.vc_rr;
+        self.vc_rr = (self.vc_rr + 1) % 8;
+        for e in self.vc.iter_mut() {
+            if *e == c {
+                *e = 0xff;
+            }
+        }
+        self.vc[n as usize] = c;
+        c
+    }
+    /// Vn as an SSE source operand: its cached xmm, or State.
+    pub(super) fn vsrc(&self, n: u32) -> Rm {
+        match self.vc_of(n) {
+            Some(c) => Rm::Reg(c),
+            None => Rm::Mem(vreg(n)),
+        }
+    }
+    pub(super) fn vload(&mut self, x: u8, n: u32) {
+        if let Some(c) = self.vc_of(n) {
+            self.a.sse(P66, &[0x6f], x, Rm::Reg(c)); // MOVDQA
+        } else {
+            self.a.movdqu_load(x, vreg(n));
+            let c = self.vc_alloc(n);
+            self.a.sse(P66, &[0x6f], c, Rm::Reg(x));
+        }
+    }
+    /// The low 64 bits of Vn, upper half zero.
+    pub(super) fn vload_lo(&mut self, x: u8, n: u32) {
+        match self.vc_of(n) {
+            Some(c) => self.a.sse(PF3, &[0x7e], x, Rm::Reg(c)), // MOVQ
+            None => self.a.movq_load(x, vreg(n)),
+        }
     }
     /// Store a whole vector result; Q = 0 zeroes the upper 64 bits.
-    fn vstore(&mut self, d: u32, x: u8, q: bool) {
+    pub(super) fn vstore(&mut self, d: u32, x: u8, q: bool) {
         if q {
             self.a.movdqu_store(vreg(d), x);
         } else {
             self.a.movq_store(vreg(d), x);
             self.a.mov_mi32(true, vlane(d, 8), 0);
         }
+        let c = self.vc_alloc(d);
+        if q {
+            self.a.sse(P66, &[0x6f], c, Rm::Reg(x));
+        } else {
+            self.a.sse(PF3, &[0x7e], c, Rm::Reg(x));
+        }
     }
     /// Load the low element (S or D) of Vn, zeroing the rest of the xmm.
-    fn sload(&mut self, x: u8, n: u32, double: bool) {
+    pub(super) fn sload(&mut self, x: u8, n: u32, double: bool) {
         if double {
             self.a.movq_load(x, vreg(n));
         } else {
@@ -47,7 +95,8 @@ impl Tr<'_> {
         self.a.mov_mi32(true, vlane(d, 8), 0);
     }
     /// Emit `body`; if it jumps to the returned slow label, run the exact helper.
-    fn with_slow(&mut self, body: impl FnOnce(&mut Self) -> Vec<usize>) {
+    pub(super) fn with_slow(&mut self, body: impl FnOnce(&mut Self) -> Vec<usize>) {
+        self.vno = true;
         let slow_jumps = body(self);
         let done = self.a.jmp32();
         let slow = self.a.len();
@@ -60,7 +109,7 @@ impl Tr<'_> {
         self.flags_live = false;
     }
     /// JP to slow path if any of `lanes` (mask) in xmm `x` is NaN.
-    fn nan_check_scalar(&mut self, x: u8, double: bool) -> usize {
+    pub(super) fn nan_check_scalar(&mut self, x: u8, double: bool) -> usize {
         if double {
             self.a.sse(P66, &[0x2e], x, Rm::Reg(x)); // UCOMISD x, x
         } else {
@@ -68,7 +117,7 @@ impl Tr<'_> {
         }
         self.a.jcc32(cc::P)
     }
-    fn nan_check_vector(&mut self, x: u8, double: bool, lanes_mask: i32) -> usize {
+    pub(super) fn nan_check_vector(&mut self, x: u8, double: bool, lanes_mask: i32) -> usize {
         // X2 = unordered(x, x); EAX = movemask; any bit -> slow.
         self.a.sse(None, &[0x28], X2, Rm::Reg(x)); // MOVAPS X2, x
         if double {
@@ -84,7 +133,7 @@ impl Tr<'_> {
 
     /// Jump to slow if 0 < |lane| <= min normal in any lane of xmm `x`: Arm
     /// detects underflow before rounding, x86 after, so only there can UFC differ.
-    fn tiny_check(&mut self, x: u8, double: bool, lanes: u32) -> usize {
+    pub(super) fn tiny_check(&mut self, x: u8, double: bool, lanes: u32) -> usize {
         if lanes == 1 {
             if double {
                 self.a.movq_rx(RAX, x);
@@ -138,7 +187,8 @@ impl Tr<'_> {
 
     /// Returns false if `w` has no native translation (caller uses the helper).
     pub(super) fn simd_fp_native(&mut self, w: u32, live: bool) -> bool {
-        if self.int_native(w) {
+        if self.int_native(w) || self.fpv_native(w) {
+            self.vaware = true;
             return true;
         }
         if w & 0x5f00_0000 == 0x1e00_0000 && w & (1 << 21) != 0 {
@@ -148,13 +198,21 @@ impl Tr<'_> {
             return self.fma(w);
         }
         if w & 0x9fe0_8400 == 0x0e00_0400 {
-            return self.copy(w);
+            let r = self.copy(w);
+            self.vc_drop(w & 31);
+            self.vaware = r;
+            return r;
         }
         if w & 0x9ff8_0400 == 0x0f00_0400 {
-            return self.movi(w);
+            let r = self.movi(w);
+            self.vc_drop(w & 31);
+            self.vaware = r;
+            return r;
         }
         if w & 0x9f20_0400 == 0x0e20_0400 {
-            return self.three_same(w);
+            let r = self.three_same(w);
+            self.vaware = r;
+            return r;
         }
         if w & 0xdfc0_fc00 == 0x5f40_0400 || w & 0xdfc0_fc00 == 0x5f40_5400 {
             // Scalar SSHR/USHR #imm and SHL #imm on D

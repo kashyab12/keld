@@ -161,6 +161,9 @@ def gen(r, sizes):
         if t == "mach_msg_port_descriptor_t":
             if p:
                 out.append(f"  sable_copy({n}, {at}, 4);")
+            if n + "Poly" in pmap:
+                # a polymorphic port: its type is the descriptor's disposition
+                out.append(f"  {{ uint32_t t = *(m.b + {o} + d + 10); sable_copy({n}Poly, &t, 4); }}")
         elif t in ("mach_msg_ool_descriptor_t", "mach_msg_ool_ports_descriptor_t"):
             if p:
                 out.append(f"  {{ uint64_t a; sable_copy(&a, {at}, 8); *(void **){n} = (void *)(uintptr_t)a; }}")

@@ -91,7 +91,7 @@ Environment:
 |---|---|
 | `SABLE_SIM_HOST_LIBS` | use the `libsystem_{kernel,platform,pthread}.dylib` in this directory instead of Sable's own, e.g. copies of a Mac's `/usr/lib/system` to compare ([libsystem.md](libsystem.md)) |
 | `SABLE_SIM_DYLD_CACHE` | the runtime's dyld shared cache directory, for runtimes that ship none (iOS 26 and earlier): the one CoreSimulator built on the Mac ("Runtime versions") |
-| `SABLE_SIM_CACHE` | writable directory for the TPIDRRO rewrite index (the 2 GB cache text is scanned once, later launches reuse the list) |
+| `SABLE_SIM_CACHE` | writable directory for the TPIDRRO rewrite index and the prefetch lists. `sable runtime import` fills the index (`sable sim --index-patches DIR CACHE_FILE...`); without it the first launch scans the 2 GB cache text once and later launches reuse the list |
 | `SABLE_SIM_HOME` | the simulated device's home (`HOME`, `CFFIXED_USER_HOME`, `TMPDIR`); default `/tmp/sable-sim-home` |
 | `SIMCTL_CHILD_X=v` | passes `X=v` to the guest, as `simctl spawn` does |
 | `SABLE_TRACE=1` | every BSD call, Mach trap, MIG routine, helper call and kevent change, with results |
@@ -99,6 +99,7 @@ Environment:
 | `SABLE_WATCHDOG=N` | after N s, every guest thread prints where it is (guest PC, or the call it is blocked in) |
 | `SABLE_INVENTORY=f.tsv` | write the call inventory on exit |
 | `SABLE_EXIT_AFTER=N` | stop after N s (for apps), status 124 |
+| `SABLE_CPUS=N` | the CPUs this phone may use (hw.ncpu, QOS_MAX_PARALLELISM, the workqueue's constrained pool); default: affinity mask and cgroup quota. sabled sets it from `SABLE_PHONE_CPUS` (default 1) |
 | `SABLE_KSTATS=N` | every N s, log guest memory by VM tag (mapped/resident), Mach ports by kind with queued messages, kqueues and stranded workloops; `SABLE_KSTATS_DISPATCH=1` adds the commonest `dc_func` in libdispatch's continuation heap (for leaks) |
 | `SABLE_TIMING=1` | launch milestones on stderr, `[timing] +N ms NAME (cpu N ms)`: entering dyld_sim, before initializers, main, first frame |
 | `SABLE_PROFILE=FILE` | sample every thread's CPU at 1 kHz until the first frame (or exit) and write the samples with guest stacks; `scripts/sim-profile.py ROOT FILE [--callers FN]` summarizes them |
@@ -192,6 +193,26 @@ mk_timers, `mach_vm_*` (allocate, deallocate, protect, map, remap, region,
 read), `task_threads` and `thread_get_state` (another thread's PC sampled with
 SIGUSR2, for libobjc's cache collector) are implemented.
 
+Port rights follow XNU (`ports.rs`) for receive rights the guest allocates
+(`mach_port_allocate`, `construct`, `mach_reply_port`). Every send right to
+those is made by this task, so the counts are exact:
+- send and dead-name user references, kept through deallocate, mod_refs,
+  insert_right, extract_right and message dispositions (send rights in queued
+  messages count until received);
+- send-once rights as names of their own;
+- when a receive right dies, its send rights become dead names and dead-name
+  requests are notified;
+- no-senders and send-once notifications;
+- port-set status;
+- queue limits set with MPO_QLIMIT or MACH_PORT_LIMITS_INFO: senders wait,
+  or get MACH_SEND_TIMED_OUT.
+
+Kernel and service ports get rights from places Sable does not count (MIG
+replies, bootstrap lookups, `mach_thread_self`), and libdispatch treats a
+failed `mach_port_deallocate` as a crash, so operations on them stay lenient.
+`fixtures/sim/mach_ports_tool.m` and `kevent_tool.m` print what the real
+Simulator prints.
+
 ### Threads, libdispatch and kqueue
 
 `bsdthread_create` and every workqueue thread are real host threads entering
@@ -203,7 +224,35 @@ WQOPS_QUEUE_REQTHREADS brings up as many threads as asked (the count is the
 third argument): libdispatch asks a root queue again only once every thread
 it asked for has arrived (`dgq_pending`), so fewer starve that queue for good.
 REQTHREADS2 threads carry WQ_FLAG_THREAD_COOPERATIVE (Swift's cooperative
-pool).
+pool). As in XNU's workqueue:
+
+- Constrained requests (not overcommit, kevent, workloop, manager or
+  cooperative) run only while fewer than the CPU count of constrained threads
+  at that QoS or above are active. A worker blocked in a receive, wait, sleep
+  or read does not count, and a held request gets a thread after 50 ms
+  anyway.
+- WQOPS_SHOULD_NARROW answers from the same count.
+- A thread idle for 5 s (500 ms while more than the CPU count are idle) is
+  retired, keeping one: it re-enters `_pthread_wqthread` with
+  `nkevents == -1` (WQ_SETUP_EXIT_THREAD) and libpthread exits it.
+
+The CPU count is the CPUs the phone may use: the process's affinity mask
+capped by its cgroup CPU quota, or `SABLE_CPUS`. hw.ncpu, hw.activecpu,
+QOS_MAX_PARALLELISM and the constrained pool all follow it. sabled gives each
+phone `SABLE_CPUS` from its own `SABLE_PHONE_CPUS` (default 1). A phone is
+one tenant of a shared host, and CoreAnimation's CPU renderer fans every
+frame out with `dispatch_apply`. On a real iOS 27.2 Simulator (EC2 M4)
+UIKitTemplate and SandboxDemo use 2-5 threads, idle or animating. With 32
+SandboxDemo phones animating on a c8g.4xlarge:
+
+| CPUs per phone | threads | CPU per phone | anonymous memory | fps |
+|---|---|---|---|---|
+| 16 (every host CPU) | 25 | 13.5% | 141.0 MB | 59.5 |
+| 2 | 6 | 7.0% | 138.5 MB | 59.5 |
+| 1 (sabled's default) | 4 | 4.1% | 138.2 MB | 59.6 |
+
+The kqueue service thread also fires mk_timers, so a phone's host threads are
+that one plus its guest threads.
 
 libdispatch on this runtime requires the kevent workqueue and workloops, so
 `kq.rs` implements both. It handles kevent, kevent64 and kevent_qos for
@@ -752,7 +801,11 @@ copy would otherwise get its own template. The bundle is read-only to the
 app, as on iOS. For the sandbox's template layer sabled sets
 `SABLE_SANDBOX_LAUNCH_ROOT` to `$SABLE_HOME/devices` and its own ring
 directory under /dev/shm, not all of SABLE_HOME (the token, the runtimes and
-the installed apps stay out of a template's reach).
+the installed apps stay out of a template's reach). A launch that replaces a
+running app ends it with SIGKILL, as iOS does when it relaunches an app, and
+sabled learns of the exit from `waitid`: the guest's own SIGTERM path and a
+25 ms exit poll had added about 8–20 ms to every relaunch. `terminate_app`
+still sends SIGTERM and waits up to 2 s.
 
 Why a template per app, and why before the initializers:
 
@@ -835,6 +888,18 @@ What made the difference after that, SandboxDemo cold on Graviton (none
   index (it read the whole cache text) records nothing; nor do children of a
   template that did, and children of a recording template stop recording,
   without freeing what they inherited, once the list exists.
+
+The other thing a cold first launch used to read whole is the cache text.
+Sable rewrites `mrs` of the thread registers (TPIDRRO_EL0, TPIDR_EL0) in
+every executable mapping and caches where they are per mapping. The first
+launch with a new cache directory had to read all 1.6 GB of text to find
+them: 8.5 s from EBS. `sable runtime import` now runs `sable sim
+--index-patches`, which reads only the cache's executable mappings (from the
+dyld cache header) in 64 MB pieces on all CPUs and writes one list of file
+offsets per cache file (`patch-KEY.idx`). From EBS that takes 3.2 s; with the
+files in the page cache, 0.2 s. A launch takes the offsets in its mapping's
+range from that list. The 2 GB iOS 27.2 cache holds exactly one such
+instruction.
 
 ### Launch fixes found on the lab
 
@@ -931,10 +996,31 @@ Through sabled, 16 phones launching SandboxDemo over MCP at once all came up
 (median 0.46 s with the fork server, 0.89 s without) at 42.3 MB USS per app
 (44.2 MB without), from one template holding 0.9 MB of private dirty memory.
 
-Against the bar: warm launch is met (0.099 s and 0.269 s). Cold start from a
-dropped page cache is met with margin (0.49 s and 0.71 s plain; 0.62 s and
-0.82 s when the launch also builds the template). Private memory per
-instance (< 100 MB) is met.
+On main after the merges (91e155c, so security's sandbox on, Sable's own
+libsystem) with the import-time index and the relaunch changes (ac1083d), on a
+clean c8g.4xlarge; `SABLE_TRAP=direct` is the direct entry of
+[sandboxing.md](sandboxing.md) 7.6
+([evidence/lab/2026-11-30-zygote-main-graviton.md](../evidence/lab/2026-11-30-zygote-main-graviton.md)):
+
+| launch to first frame | UIKitTemplate | SandboxDemo | bar |
+|---|---|---|---|
+| plain, page cache dropped (signal / direct) | 0.473 / 0.458 s | 0.701 / 0.670 s | < 1 s |
+| warm: forked from a parked template (signal / direct) | 0.091 / 0.075 s | 0.261 / 0.238 s | < 300 ms |
+| MCP `launch_app` through sabled, with its screenshot (signal / direct) | 0.098 / 0.086 s | 0.271 / 0.250 s | < 300 ms |
+| first `sable run` on a new SABLE_HOME (signal / direct) | 0.406 / 0.355 s | 0.606 / 0.579 s | |
+
+Density through sabled (every phone animating at 60 Hz and tapped twice a
+second; `scripts/lab/sabled_density.py`): a c8g.4xlarge holds 40 SandboxDemo
+phones at 60 fps (48 with the direct entry) and a c8g.16xlarge 128 (both
+entries), every phone up, at 39–40 MB USS each. The bigger box holds fewer
+phones per vCPU and is not CPU-bound at its limit (about 30% of its time in
+the kernel); details in the evidence file.
+
+Against the bar: warm launch is met (0.091 s and 0.261 s forked; 0.271 s for
+SandboxDemo through MCP with its screenshot, 0.250 s with the direct entry).
+Cold start from a dropped page cache is met with margin (0.47 s and 0.70 s
+plain; 0.60 s and 0.80 s when the launch also builds the template). Private
+memory per instance (< 100 MB) is met.
 
 Still slow: SwiftUI's launch after `main` (Swift's conformance scan, about a
 quarter of a warm launch's CPU, the same on the real Simulator;

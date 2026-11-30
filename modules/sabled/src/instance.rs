@@ -23,8 +23,29 @@ type ModeT = u32;
 unsafe extern "C" {
     fn mkfifo(path: *const std::ffi::c_char, mode: ModeT) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn waitid(idtype: i32, id: u32, info: *mut u8, options: i32) -> i32;
 }
 const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
+const P_PID: i32 = 1;
+const WEXITED: i32 = 4;
+#[cfg(target_os = "linux")]
+const WNOWAIT: i32 = 0x0100_0000;
+#[cfg(not(target_os = "linux"))]
+const WNOWAIT: i32 = 0x20;
+
+/// Block until our child `pid` has exited, without reaping it (the caller
+/// reaps it through its `Child`, which `kill` also needs).
+fn wait_exit(pid: u32) {
+    let mut info = [0u8; 256]; // siginfo_t: 128 bytes on Linux and macOS
+    loop {
+        // SAFETY: a buffer larger than siginfo_t, for our own child.
+        let r = unsafe { waitid(P_PID, pid, info.as_mut_ptr(), WEXITED | WNOWAIT) };
+        if r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(4 /* EINTR */) {
+            return;
+        }
+    }
+}
 
 pub fn make_fifo(path: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(path);
@@ -385,6 +406,7 @@ impl Instance {
         if let Some(d) = s.dyld_cache {
             cmd.env("SABLE_SIM_DYLD_CACHE", d);
         }
+        cmd.env("SABLE_CPUS", phone_cpus());
         for (k, v) in &s.env {
             cmd.env(k, v);
         }
@@ -456,6 +478,7 @@ impl Instance {
         if let Some(d) = s.dyld_cache {
             cmd.env("SABLE_SIM_DYLD_CACHE", d);
         }
+        cmd.env("SABLE_CPUS", phone_cpus());
         for (k, v) in &s.env {
             cmd.env(k, v);
         }
@@ -518,6 +541,8 @@ impl Instance {
         let me = Arc::clone(instance);
         std::thread::spawn(move || {
             let status = loop {
+                // wakes at exit (a 25 ms poll here delayed every stop and relaunch)
+                wait_exit(me.pid);
                 let polled = {
                     let mut guard = me.child.lock().unwrap();
                     match guard.as_mut() {
@@ -769,6 +794,34 @@ impl Instance {
 
     /// Ask the app to quit (profile: the quit event; otherwise SIGTERM), then
     /// SIGKILL after `grace`.
+    /// Stop the app for a new launch on its phone: SIGKILL, as iOS ends an
+    /// app it relaunches. A guest's own SIGTERM path took about 8 ms, all of
+    /// it on the next launch's time. Forked apps (darwin/zygote.rs) are not
+    /// the proxy's children, so both get it; before the proxy has written
+    /// the app's pid only SIGTERM reaches the app (the proxy forwards it).
+    pub fn replace(&self) {
+        let app = self.app_pid();
+        if self.quit_by_input
+            || self.exited().is_some()
+            || (self.pid_file.is_some() && app == self.pid)
+        {
+            return self.terminate(Duration::from_secs(2));
+        }
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: plain syscalls on our own child and the app it started.
+        unsafe {
+            if app != self.pid {
+                kill(app as i32, SIGKILL);
+            }
+            kill(self.pid as i32, SIGKILL);
+        }
+        self.wait_frames(u64::MAX, Duration::from_secs(5));
+        if let Some(r) = self.ring.get() {
+            let _ = std::fs::remove_file(&r.path);
+        }
+    }
+
     pub fn terminate(&self, grace: Duration) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -902,6 +955,20 @@ pub fn log_tail(path: &Path, lines: usize) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// The CPUs each phone may use (SABLE_CPUS for the engine: hw.ncpu,
+/// QOS_MAX_PARALLELISM and the workqueue's constrained pool follow it):
+/// the daemon's SABLE_PHONE_CPUS, else 1. A phone is one tenant of a shared
+/// host. With every host CPU, 32 animating phones on a c8g.4xlarge used 3.4x
+/// the CPU for the same frames (CoreAnimation's CPU renderer fans each frame
+/// out with dispatch_apply), and 25 threads each instead of 4. A launch's own
+/// environment (`env`) still overrides it.
+fn phone_cpus() -> String {
+    std::env::var("SABLE_PHONE_CPUS")
+        .ok()
+        .filter(|v| v.parse::<u32>().is_ok_and(|n| n > 0))
+        .unwrap_or_else(|| "1".into())
 }
 
 #[cfg(test)]

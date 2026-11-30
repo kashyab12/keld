@@ -1400,3 +1400,56 @@ through the slot, with spin-then-futex waits, still in one process. That
 measures the doorbell on real apps; 7.3 projects about 0.4 µs a call, which
 is what this step saved. Step 3 moves that thread into the supervisor
 process.
+
+### 7.7 Step 2 built: the doorbell (SABLE_TRAP=doorbell)
+
+The transport half of 7.2 is in the engine behind `SABLE_TRAP=doorbell`,
+still in one process.
+
+- **The call.** A guest thread posts each call (already saved by the direct
+  entry) through a slot in its context page, then waits: it spins for 20 µs,
+  then sleeps on a futex.
+- **Its server.** A host thread made on the guest thread's first call,
+  serving only that thread, waits the same way. It runs `dispatch` with the
+  guest's thread record as its `cur()` (`mod.rs` `SERVING`, built on
+  fin:kernel's port-keyed identity), then answers.
+- **What stays on the guest thread.** Calls that rewrite the frame or end
+  the thread keep the trap there; thread exit also stops the server.
+- **Signals.** Handlers on a guest thread whose call is being served read
+  the call from the context page, not the record the server owns.
+- **Zygote templates** keep direct calls, because the fork point must be
+  single-threaded.
+
+Measured on a clean c8g.4xlarge (`graviton-clean-sec`, load under 0.7,
+main 79a2f35 plus step 2), the three modes interleaved, bar runs twice each:
+
+| | signal | direct (default) | doorbell |
+|---|---|---|---|
+| Mach trap round trip | 1327-1349 ns | 71-72 ns | 411-429 ns |
+| getppid | 1592-1600 ns | 307 ns | 665-717 ns |
+| kevent, nothing ready | 2234-2244 ns | 939-941 ns | 1325-1336 ns |
+| SandboxDemo warm launch | 574 / 574 ms | 546 / 547 ms | 541 / 543 ms |
+| SandboxDemo cold launch | 0.71 / 0.72 s | 0.69 / 0.69 s | 0.68 / 0.68 s |
+| UIKitTemplate warm launch | 362 / 363 ms | 343 / 343 ms | 340 / 342 ms |
+| animation, small / full | 59.6-59.7 / 61.2 fps | 59.7 / 62.5-62.6 fps | 59.6-59.7 / 62.1 fps |
+| CPU, full animation | 100% | 100% | 109% |
+| CPU under 30 taps a second | 32.6% | 28.6-29.2% | 32.7-33.1% |
+| tap to frame p99 | 41.6 / 36.0 ms | 41.0 / 41.0 ms | 35.9 / 35.5 ms |
+| PSS | 400 / 266 MB | 400 / 266 MB | 400 / 266 MB |
+
+fin:kernel's stress (`tests/kernel.rs`: workloop races, workqueue thread
+requests, the animation soak) passes with the doorbell.
+
+So the doorbell costs what 7.3 projected: about 0.35 µs a call over the
+direct entry, still a third of today's signal. It costs nothing measurable in
+launch, frame rate or tap latency. Its price is CPU: spinning adds about 9% of
+a core under continuous animation and 4 points under input. Measured against
+[bar.md](bar.md), the split's transport is not what stands between Sable
+and the bar: warm launch (543 ms against under 300 ms) and tap p99 (36 ms
+against under 16 ms) miss for other reasons.
+
+Step 3 moves each server into a supervisor process: shared memory at
+identical addresses for anonymous guest memory, process_vm_* for the rest,
+and the zygote question in 7.5. The doorbell's cost should barely change,
+since cross-process futexes and spinning on shared memory cost what they cost
+in-process (7.3 measured 0.40 µs across processes).
