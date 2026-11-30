@@ -550,7 +550,19 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         529 => ok(0),
         169 | 170 => csops(a),
         177 => Ret::Err(2),
-        178..=180 => ok(0),
+        179 | 180 => {
+            // SABLE_KDEBUG=1: log kdebug tracepoints (UIKit's and UpdateCycle's
+            // signposts when their tracing defaults are on)
+            static KDEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *KDEBUG.get_or_init(|| std::env::var("SABLE_KDEBUG").is_ok_and(|v| v == "1")) {
+                super::log(&format!(
+                    "kdebug {:#010x} {:#x} {:#x} {:#x} {:#x}",
+                    a[0] as u32, a[1], a[2], a[3], a[4]
+                ));
+            }
+            ok(0)
+        }
+        178 => ok(0),
         322 | 323 | 446 | 482 | 489 | 533 | 547 | 548 | 440 => ok(0),
         453 => {
             if a[0] != 0 {
