@@ -184,6 +184,13 @@ static id sable_local_opts(id self, SEL _cmd, id options) {
 }
 static id sable_local0(id self, SEL _cmd) { return sable_keep_context(sable_local_orig(self, sel_registerName("localContext"))); }
 static id sable_remote_as_local(id self, SEL _cmd, id options) { return sable_local_opts(self, _cmd, options); }
+// -[CAContext initRemoteWithOptions:] (UIKit's text effects and keyboard
+// windows use it): a local context too. With the in-process window server a
+// remote context would try to commit through it and QuartzCore aborts.
+static id (*sable_init_local_orig)(id, SEL, id, BOOL);
+static id sable_init_remote_as_local(id self, SEL _cmd, id options) {
+    return sable_keep_context(sable_init_local_orig(self, sel_registerName("initWithOptions:localContext:"), options, YES));
+}
 static id sable_remote_as_local0(id self, SEL _cmd) { return sable_local0(self, _cmd); }
 static void sable_local_contexts(void) {
     Class ca = objc_getClass("CAContext");
@@ -192,6 +199,12 @@ static void sable_local_contexts(void) {
     sable_local_orig = (id (*)(id, SEL))method_setImplementation(class_getClassMethod(ca, sel_registerName("localContext")), (IMP)sable_local0);
     method_setImplementation(class_getClassMethod(ca, sel_registerName("remoteContextWithOptions:")), (IMP)sable_remote_as_local);
     method_setImplementation(class_getClassMethod(ca, sel_registerName("remoteContext")), (IMP)sable_remote_as_local0);
+    Method il = class_getInstanceMethod(ca, sel_registerName("initWithOptions:localContext:"));
+    Method ir = class_getInstanceMethod(ca, sel_registerName("initRemoteWithOptions:"));
+    if (il && ir) {
+        sable_init_local_orig = (id (*)(id, SEL, id, BOOL))method_getImplementation(il);
+        method_setImplementation(ir, (IMP)sable_init_remote_as_local);
+    }
 }
 
 
@@ -949,7 +962,7 @@ static void sable_render(void) {
         sable_w = (size_t)sable_device().pw;
         sable_h = (size_t)sable_device().ph;
         // tell Sable the screen, for input bounds (points)
-        sable_call(3, (long)sable_w, (long)sable_h, (long)(scale * 1000), 0);
+        sable_call(4, (long)sable_w, (long)sable_h, (long)(scale * 1000), 0);
         sable_pixels = calloc(sable_w * sable_h, 4);
         sable_last = calloc(sable_w * sable_h, 4);
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
