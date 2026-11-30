@@ -160,7 +160,8 @@ pub struct SimLaunch<'a> {
     /// Launch through the fork server in this directory (`sable sim --zygote`).
     pub zygote: Option<&'a Path>,
     /// What a zygote template may write besides each launch's own files
-    /// (the sandbox's SABLE_SANDBOX_LAUNCH_ROOT): sabled's home.
+    /// (the sandbox's SABLE_SANDBOX_LAUNCH_ROOT, ':'-separated): the devices
+    /// directory and this daemon's ring directory.
     pub launch_root: Option<&'a Path>,
 }
 

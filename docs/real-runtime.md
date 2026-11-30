@@ -714,8 +714,10 @@ one shared copy per build, `$SABLE_HOME/bundles/<hash>/NAME.app` (the hash
 covers every file's path and size and the executable and Info.plist bytes):
 the executable's path is part of a template's key, and each phone's own
 copy would otherwise get its own template. The bundle is read-only to the
-app, as on iOS. sabled sets `SABLE_SANDBOX_LAUNCH_ROOT` to SABLE_HOME for
-the sandbox's template layer.
+app, as on iOS. For the sandbox's template layer sabled sets
+`SABLE_SANDBOX_LAUNCH_ROOT` to `$SABLE_HOME/devices` and its own ring
+directory under /dev/shm, not all of SABLE_HOME (the token, the runtimes and
+the installed apps stay out of a template's reach).
 
 Why a template per app, and why before the initializers:
 

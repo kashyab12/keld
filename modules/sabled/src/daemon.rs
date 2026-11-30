@@ -1056,10 +1056,12 @@ impl Daemon {
         });
         let zygote = self.paths.zygote();
         // what a template may write besides each launch's own files: every
-        // phone's data and run directories, and the frame rings
+        // phone's data and run directories, and this daemon's frame rings. Not
+        // all of SABLE_HOME: a template runs the app's initializers, and
+        // SABLE_HOME holds the token, the runtimes and every installed app.
         let launch_root = PathBuf::from(format!(
             "{}:{}",
-            self.paths.home.display(),
+            self.paths.devices().display(),
             ring_root().display()
         ));
         let launch = instance::SimLaunch {
