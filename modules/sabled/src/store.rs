@@ -191,6 +191,28 @@ pub fn host_json() -> Json {
 
 /// Copy a tree, preserving symlinks and permissions. `skip` filters top-level names.
 pub fn copy_tree(src: &Path, dst: &Path, skip: &dyn Fn(&Path) -> bool) -> Result<u64, String> {
+    copy_tree_with(src, dst, skip, None)
+}
+
+/// Like [`copy_tree`], but paths this user may not read are recorded in
+/// `unreadable` and skipped instead of failing the copy (an Apple runtime holds
+/// a few root-only directories under private/var that apps never need).
+pub fn copy_tree_lenient(
+    src: &Path,
+    dst: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    unreadable: &mut Vec<PathBuf>,
+) -> Result<u64, String> {
+    copy_tree_with(src, dst, skip, Some(unreadable))
+}
+
+fn copy_tree_with(
+    src: &Path,
+    dst: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+    mut unreadable: Option<&mut Vec<PathBuf>>,
+) -> Result<u64, String> {
+    let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
     let mut bytes = 0u64;
     let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
     if meta.file_type().is_symlink() {
@@ -198,18 +220,81 @@ pub fn copy_tree(src: &Path, dst: &Path, skip: &dyn Fn(&Path) -> bool) -> Result
         let _ = std::fs::remove_file(dst);
         std::os::unix::fs::symlink(target, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     } else if meta.is_dir() {
+        let entries = match std::fs::read_dir(src) {
+            Ok(e) => e,
+            Err(e) if denied(&e) && unreadable.is_some() => {
+                unreadable.as_mut().unwrap().push(src.to_path_buf());
+                return Ok(0);
+            }
+            Err(e) => return Err(format!("{}: {e}", src.display())),
+        };
         std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-        for entry in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
             if skip(&path) {
                 continue;
             }
-            bytes += copy_tree(&path, &dst.join(entry.file_name()), skip)?;
+            bytes += copy_tree_with(
+                &path,
+                &dst.join(entry.file_name()),
+                skip,
+                unreadable.as_deref_mut(),
+            )?;
         }
     } else {
-        bytes += std::fs::copy(src, dst)
-            .map_err(|e| format!("{} -> {}: {e}", src.display(), dst.display()))?;
+        match std::fs::copy(src, dst) {
+            Ok(n) => bytes += n,
+            Err(e) if denied(&e) && unreadable.is_some() => {
+                unreadable.as_mut().unwrap().push(src.to_path_buf());
+            }
+            Err(e) => return Err(format!("{} -> {}: {e}", src.display(), dst.display())),
+        }
     }
     Ok(bytes)
+}
+
+/// Sable's docs: installed under share/sable/docs, else this source tree.
+pub fn docs_dir() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir() {
+        candidates.push(dir.join("../share/sable/docs"));
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    candidates
+        .into_iter()
+        .find(|d| d.join("AGENTS.md").is_file())
+        .map(|d| d.canonicalize().unwrap_or(d))
+}
+
+/// Doc names: AGENTS, llms, and every docs/*.md stem.
+pub fn doc_names(dir: &Path) -> Vec<String> {
+    let mut names = vec!["AGENTS".to_string(), "llms".to_string()];
+    if let Ok(entries) = std::fs::read_dir(dir.join("docs")) {
+        let mut more: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                e.file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(".md"))
+                    .map(str::to_string)
+            })
+            .collect();
+        more.sort();
+        names.extend(more);
+    }
+    names
+}
+
+pub fn doc_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    let name = name.trim_end_matches(".md").trim_end_matches(".txt");
+    let candidates = match name.to_ascii_lowercase().as_str() {
+        "agents" => vec![dir.join("AGENTS.md")],
+        "llms" => vec![dir.join("llms.txt")],
+        lower => vec![
+            dir.join("docs").join(format!("{lower}.md")),
+            dir.join("docs").join(format!("{name}.md")),
+        ],
+    };
+    candidates.into_iter().find(|p| p.is_file())
 }

@@ -153,7 +153,39 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         .path
         .canonicalize()
         .map_err(|e| ApiError::invalid(format!("{}: {e}", o.path.display())))?;
-    let (root, form) = resolve_root(&source, work)?;
+    let is_xip = source.extension().is_some_and(|e| e == "xip");
+    if is_xip && o.reference {
+        return Err(ApiError::invalid(
+            "--reference needs a directory; a .xip is extracted into the store",
+        )
+        .hint(
+            "drop --reference, or expand the .xip yourself and import the .simruntime by reference",
+        ));
+    }
+    // A .xip streams straight into scratch, keeping only the runtime's RuntimeRoot.
+    let mut extracted = None;
+    let (root, form) = if is_xip {
+        let chosen = std::cell::RefCell::new(None::<String>);
+        let with_apps = o.with_apps;
+        let select = |p: &str| runtime_member(p, with_apps, &chosen);
+        eprintln!(
+            "extracting the iOS runtime from {} (only RuntimeRoot is written)",
+            source.display()
+        );
+        let (scratch, stats) = crate::apple::extract_xip(paths, &source, &select)?;
+        if stats.written_files == 0 {
+            return Err(ApiError::invalid(format!(
+                "{} holds no iOS Simulator runtime: Xcode 15 and later ship it separately",
+                source.display()
+            ))
+            .hint("on a Mac: `xcodebuild -downloadPlatform iOS`, then import the installed .simruntime (`xcrun simctl list runtimes -j` prints its bundlePath)"));
+        }
+        let root = scratch.0.clone();
+        extracted = Some((scratch, stats.written_bytes));
+        (root, "xip".to_string())
+    } else {
+        resolve_root(&source, work)?
+    };
     let version_plist = root.join("System/Library/CoreServices/SystemVersion.plist");
     let version = std::fs::read(&version_plist)
         .map_err(|e| e.to_string())
@@ -195,8 +227,16 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
             None => missing.push(lib),
         }
     }
+    let mut unreadable: Vec<PathBuf> = Vec::new();
     let (stored_root, bytes) = if o.reference {
         (root.clone(), 0)
+    } else if let Some((_scratch, written)) = &extracted {
+        let dst = dir.join("root");
+        std::fs::rename(&root, &dst).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&dir);
+            ApiError::internal(format!("moving the extracted runtime into the store: {e}"))
+        })?;
+        (dst, *written)
     } else {
         let dst = dir.join("root");
         let with_apps = o.with_apps;
@@ -207,9 +247,9 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
                 && p.parent() == Some(top.as_path())
                 && p.file_name().is_some_and(|n| n == "Applications")
         };
-        let bytes = store::copy_tree(&root, &dst, &skip).map_err(|e| {
+        let bytes = store::copy_tree_lenient(&root, &dst, &skip, &mut unreadable).map_err(|e| {
             let _ = std::fs::remove_dir_all(&dir);
-            ApiError::internal(e)
+            ApiError::new(500, "copy_failed", e).hint("check free space in $SABLE_HOME (a runtime needs about 16 GB), or import with --reference to use it in place")
         })?;
         (dst, bytes)
     };
@@ -226,7 +266,14 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         .set("bytes_copied", bytes)
         .set("imported_at", store::now_unix())
         .set("license", "Apple software under the Xcode and Apple SDKs Agreement; local use only, never redistributed by Sable")
-        .set("missing_host_libs", missing.clone());
+        .set("missing_host_libs", missing.clone())
+        .set(
+            "skipped_unreadable",
+            unreadable
+                .iter()
+                .map(|p| p.strip_prefix(&root).unwrap_or(p).display().to_string())
+                .collect::<Vec<_>>(),
+        );
     store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
     let mut out = record.set("ready", missing.is_empty());
     if !missing.is_empty() {
@@ -239,6 +286,33 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         );
     }
     Ok(out)
+}
+
+/// Map a path inside an Xcode .xip to its place in a RuntimeRoot, for the first
+/// `*.simruntime` the archive holds. Built-in apps are skipped unless asked.
+fn runtime_member(
+    p: &str,
+    with_apps: bool,
+    chosen: &std::cell::RefCell<Option<String>>,
+) -> Option<PathBuf> {
+    let (_, after) = p.split_once("/Library/Developer/CoreSimulator/Profiles/Runtimes/")?;
+    let (bundle, rest) = after.split_once('/')?;
+    if !bundle.ends_with(".simruntime") {
+        return None;
+    }
+    let inner = rest.strip_prefix("Contents/Resources/RuntimeRoot/")?;
+    if inner.is_empty()
+        || (!with_apps && (inner == "Applications" || inner.starts_with("Applications/")))
+    {
+        return None;
+    }
+    let mut c = chosen.borrow_mut();
+    match c.as_deref() {
+        Some(b) if b != bundle => return None,
+        None => *c = Some(bundle.to_string()),
+        _ => {}
+    }
+    Some(PathBuf::from(inner))
 }
 
 pub fn remove(paths: &Paths, id: &str) -> Result<Json, ApiError> {

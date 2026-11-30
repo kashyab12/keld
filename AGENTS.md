@@ -6,8 +6,15 @@ at the end, working on Sable's code.
 
 ## Driving apps
 
+If `sable` is not installed, install it with
+`curl -fsSL https://raw.githubusercontent.com/kashyab12/keld/main/scripts/install.sh | sh`.
+`sable demo` then runs the bundled example app in one command. The app itself
+is at `share/sable/examples/FirstFrame.app` under the install prefix
+(`/usr/local` or `~/.local`), or `/usr/local/share/sable/examples` in the image.
+
 Connect over MCP (`sable mcp` on stdio, or `POST http://127.0.0.1:7480/mcp`) or
-use the `sable` CLI. Both start the daemon when it isn't running.
+use the `sable` CLI. Both start the daemon when it isn't running. CLI commands
+take `--json` for machine-readable output.
 
 Loop:
 
@@ -21,14 +28,37 @@ Conventions:
 
 - **Points.** Screenshots are 1 pixel per point, origin top-left. Pass the
   pixel coordinates you see straight to `tap`. The profile screen is 390x844.
-- **One app per phone.** Launching replaces the running app.
+- **One app per phone.** Launching replaces the running app. A launch that is
+  refused before it starts (`app_failed` with "Nothing was started") leaves
+  the running app alone.
+- **Screenshots from actions:** MCP actions attach one. In the CLI use
+  `sable tap X Y --output shot.png`, or `sable screenshot` afterwards.
 - **`phone`** can be left out when exactly one phone exists or is booted.
 - **`not_supported:`** errors mean the phone's runtime cannot do this yet. They
   are not transient, so don't retry. Change your plan: under the built-in
   `sable-profile` runtime, `swipe`, `type_text`, `press_key`, `press_button` and
   `open_url` all return it. `list_phones` shows each phone's `capabilities`.
-- **`app_failed`** carries the engine's last log lines. Usually the app uses
-  something the runtime lacks. Read them before you relaunch.
+- **`app_failed`** says why the app could not start: either Sable's own check
+  before launch (for example "not an iOS UI app"), or the engine's last log
+  lines when the app started and then exited. Usually the app uses something the runtime lacks: the built-in
+  runtime launches only scene-based apps written against Sable's UIKit subset.
+  Read it before you relaunch, because a relaunch fails the same way.
+
+Debugging: every error has a stable `code`, a `message` saying what failed and
+why, and a `hint` naming the next step. That includes usage errors (code `usage`)
+and unknown MCP arguments. JSON-RPC protocol errors (bad JSON, unknown method or
+tool) use JSON-RPC codes. The CLI prints the hint on its own
+`hint:` line, and MCP puts it in the tool error's text. CLI exit status: 0 ok,
+1 error, 2 usage, 3 not supported.
+
+1. `get_logs` (CLI: `sable logs`) shows the latest launch: the app's stdout
+   and stderr, the engine's errors, and Sable's `[sabled] launch` / `exited`
+   lines. `all: true` (CLI `--all`) covers every launch on the phone. An app
+   that Sable stopped says `stopped by sabled`.
+2. `list_phones` (CLI: `sable device ls --json`) shows whether the app is
+   running, its frame count and exit status, and what the phone can do.
+3. `frames_presented` / `settled` on a tap say whether the app redrew. A tap
+   that presents no frame means the app is not handling input.
 
 Runtimes: the built-in `sable-profile` runs apps written against Sable's
 UIKit subset (the example is FirstFrame: red screen, tap left for blue, tap
@@ -36,6 +66,9 @@ right for green). Apple's real runtime is imported by the user (`sable runtime
 import ... --accept-apple-license`). On Linux arm64 it launches unmodified apps,
 but they render no frames yet. Never import or copy Apple runtimes yourself
 unless the user asked you to and accepted Apple's licence.
+
+Docs ship with sable: `sable docs` lists them, and `sable docs NAME` prints
+one (for example `sable docs support-matrix`). Hints refer to them that way.
 
 References: [docs/api.md](docs/api.md) (HTTP routes, MCP tools, errors),
 [docs/support-matrix.md](docs/support-matrix.md) (what works where),

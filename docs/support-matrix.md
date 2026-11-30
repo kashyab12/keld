@@ -50,6 +50,16 @@ device's `capabilities` report this table at run time.
 - Apple's iOS 27.2 runtime, imported with `--reference` into the arm64
   container: the Xcode-template UIKit app launches and stays in its run loop.
   Screenshot and tap return `not_supported`.
+- Cold start in a clean `debian:bookworm-slim` arm64 container took 128 s:
+  `scripts/install.sh` (apt, rustup, build) 125 s, then `sable demo`,
+  screenshot, tap and screenshot, each under 130 ms.
+- Apple's iOS 27.2 runtime was imported three ways in linux/arm64 Docker, and
+  UIKitTemplate launched to its run loop from each: `--reference` (instant);
+  copy (16.6 GB, 227 s); and from a genuine-format `.xip` (xar + pbzx + odc
+  cpio, 7.6 GB, 95 s) with no xar, pbzx or cpio installed. That `.xip` was
+  packed on this Mac by `scripts/make-xip.py` from the installed runtime,
+  because no Xcode `.xip` was at hand. Apple's signature is not checked.
+- The parsers are fuzzed ([security.md](security.md)).
 
 ## Limits
 
@@ -59,8 +69,8 @@ device's `capabilities` report this table at run time.
 - Frames reach the daemon through the shared-memory ring (`/dev/shm` on Linux).
   The daemon reads the newest slot, so a reader that falls far behind skips
   frames instead of queueing them.
-- `.xip` import uses `xip` on macOS, and `xar` + `pbzx` + `cpio` on Linux. A
-  runtime `.dmg` must be mounted first. Xcode 15 and later do not bundle a
-  runtime, so import the downloaded `.simruntime` instead.
+- `.xip` import needs `xz`. Xcode 15 and later do not bundle a runtime, so
+  import the downloaded `.simruntime` instead. A runtime `.dmg` must be mounted
+  first.
 - The daemon is not a security boundary for hostile apps. It listens on
-  loopback by default and asks for a bearer token on any other address.
+  loopback by default and refuses any other address without a bearer token.
