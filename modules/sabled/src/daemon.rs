@@ -292,7 +292,7 @@ pub fn linked_libraries(executable: &Path) -> Vec<String> {
 
 fn real_runtime_advice() -> &'static str {
     if crate::store::sim_backend_available() {
-        "This host (Linux arm64) can run Apple's runtime: copy the iOS .simruntime and /usr/lib/system/libsystem_{kernel,platform,pthread}.dylib from a Mac, then `sable runtime import RUNTIME --host-libs DIR --accept-apple-license`, `sable device create ios --runtime ID` and `sable run APP -d ios`. Apps reach their run loop there but do not render yet."
+        "This host (Linux arm64) can run Apple's runtime: copy the iOS .simruntime from a Mac (or an Xcode .xip), then `sable runtime import RUNTIME --accept-apple-license`, `sable device create ios --runtime ID` and `sable run APP -d ios`. Apps reach their run loop there but do not render yet."
     } else {
         "Apple's runtime runs only on Linux arm64 hosts, so on this host only Sable's UIKit subset is available."
     }

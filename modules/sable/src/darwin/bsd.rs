@@ -802,7 +802,7 @@ fn proc_info(a: &[u64; 8]) -> Ret {
             d[64..64 + n].copy_from_slice(&exe.as_bytes()[..n]);
             put(&d)
         }
-        (2, 4) => put(&[0u8; 96]), // PROC_PIDTASKINFO
+        (2, 4) => put(&[0u8; 96]),            // PROC_PIDTASKINFO
         (5, 2) if size >= 64 => Ret::Err(63), // ENAMETOOLONG: MAXTHREADNAMESIZE
         (5, 2) => {
             // PROC_INFO_CALL_SETCONTROL / PROC_SELFSET_THREADNAME: name the host thread too

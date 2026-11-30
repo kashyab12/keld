@@ -231,9 +231,13 @@ impl Instance {
             .arg("--root")
             .arg(s.root)
             .arg(s.executable)
-            .env("SABLE_SIM_HOST_LIBS", s.host_libs)
             .env("SABLE_SIM_CACHE", s.cache)
             .env("SABLE_SIM_HOME", s.home);
+        if !s.host_libs.as_os_str().is_empty() {
+            cmd.env("SABLE_SIM_HOST_LIBS", s.host_libs);
+        } else {
+            cmd.env_remove("SABLE_SIM_HOST_LIBS");
+        }
         for (k, v) in &s.env {
             cmd.env(k, v);
         }

@@ -79,7 +79,12 @@ const SEALS: u64 = 0x1 | 0x2 | 0x4 | 0x8; // SEAL, SHRINK, GROW, WRITE
 /// An executable, sealed memfd holding the image, named by /proc/self/fd.
 fn memfd(name: &str, bytes: &[u8]) -> Option<String> {
     let cname = format!("sable-{name}\0");
-    let create = |flags: u64| sys::call(sys::nr::MEMFD_CREATE, [cname.as_ptr() as u64, flags, 0, 0, 0, 0]);
+    let create = |flags: u64| {
+        sys::call(
+            sys::nr::MEMFD_CREATE,
+            [cname.as_ptr() as u64, flags, 0, 0, 0, 0],
+        )
+    };
     let fd = create(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC)
         .or_else(|_| create(MFD_CLOEXEC | MFD_ALLOW_SEALING))
         .ok()?;
@@ -147,11 +152,26 @@ mod tests {
     #[test]
     fn embedded_images_are_arm64_dylibs_with_host_install_names() {
         for (name, bytes) in super::IMAGES {
-            assert_eq!(&bytes[..4], &[0xcf, 0xfa, 0xed, 0xfe], "{name}: 64-bit Mach-O");
-            assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 0x0100_000c, "{name}: arm64");
-            assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 6, "{name}: MH_DYLIB");
+            assert_eq!(
+                &bytes[..4],
+                &[0xcf, 0xfa, 0xed, 0xfe],
+                "{name}: 64-bit Mach-O"
+            );
+            assert_eq!(
+                u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+                0x0100_000c,
+                "{name}: arm64"
+            );
+            assert_eq!(
+                u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+                6,
+                "{name}: MH_DYLIB"
+            );
             let id = format!("/usr/lib/system/{name}");
-            assert!(bytes.windows(id.len()).any(|w| w == id.as_bytes()), "{name}: install name");
+            assert!(
+                bytes.windows(id.len()).any(|w| w == id.as_bytes()),
+                "{name}: install name"
+            );
         }
     }
 }

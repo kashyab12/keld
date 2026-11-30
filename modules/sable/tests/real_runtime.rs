@@ -41,7 +41,8 @@ fn skip(what: &str) {
 
 #[test]
 fn simulator_binaries_match_the_real_simulator() {
-    let (Some(root), Some(bins)) = (env_dir("SABLE_SIM_ROOT"), env_dir("SABLE_SIM_FIXTURES")) else {
+    let (Some(root), Some(bins)) = (env_dir("SABLE_SIM_ROOT"), env_dir("SABLE_SIM_FIXTURES"))
+    else {
         return skip("the simulator runtime and fixtures");
     };
     check_no_macos_files(&root);
@@ -89,20 +90,32 @@ fn apps_render_the_same_frames_and_take_taps() {
         return skip("the apps, the device type and the reference frames");
     };
     let agent = PathBuf::from(std::env::var_os("SABLE_SIM_AGENT").unwrap_or_default());
-    assert!(agent.is_file(), "SABLE_SIM_AGENT must name libSableAgent.dylib");
+    assert!(
+        agent.is_file(),
+        "SABLE_SIM_AGENT must name libSableAgent.dylib"
+    );
     let write = std::env::var_os("SABLE_SIM_FRAMES_WRITE").is_some();
     if !write {
         check_no_macos_files(&root);
     }
     for &(app, tap, changes) in APPS {
-        let run = run_app(&root, &dtype, &agent, &apps.join(format!("{app}.app/{app}")), tap);
+        let run = run_app(
+            &root,
+            &dtype,
+            &agent,
+            &apps.join(format!("{app}.app/{app}")),
+            tap,
+        );
         assert!(
             run.log.contains("event type=0 phase=0") && run.log.contains("phase=3"),
             "{app}: UIKit did not dispatch the tap's touch-down and touch-up:\n{}",
             tail(&run.log)
         );
         if changes {
-            assert_ne!(run.first, run.last, "{app}: the tap did not change the picture");
+            assert_ne!(
+                run.first, run.last,
+                "{app}: the tap did not change the picture"
+            );
         }
         for (what, got) in [("first", &run.first), ("tapped", &run.last)] {
             let path = frames.join(format!("{app}-{what}.bgra"));
@@ -125,7 +138,10 @@ fn apps_render_the_same_frames_and_take_taps() {
                 100.0 * same as f64 / total as f64
             );
         }
-        eprintln!("{app}: first and tapped frames match ({} bytes each)", run.first.len());
+        eprintln!(
+            "{app}: first and tapped frames match ({} bytes each)",
+            run.first.len()
+        );
     }
 }
 
@@ -146,7 +162,13 @@ fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64))
     let frames = dir.join("frames");
     std::fs::create_dir_all(&frames).unwrap();
     let fifo = dir.join("input");
-    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
     let log = dir.join("log");
     let mut child = Command::new(env!("CARGO_BIN_EXE_sable"))
         .args(["sim", "--root"])
@@ -163,7 +185,9 @@ fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64))
         .env("SABLE_EXIT_AFTER", "180")
         .env("SIMCTL_CHILD_SABLE_AGENT_LOG_EVENTS", "1")
         .stdout(std::fs::File::create(&log).unwrap())
-        .stderr(Stdio::from(std::fs::File::create(dir.join("stderr")).unwrap()))
+        .stderr(Stdio::from(
+            std::fs::File::create(dir.join("stderr")).unwrap(),
+        ))
         .spawn()
         .expect("run sable sim");
     // opening the FIFO for writing waits for the agent to open it
@@ -171,7 +195,11 @@ fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64))
     let input = std::thread::spawn(move || std::fs::OpenOptions::new().write(true).open(fifo2));
     let count = || {
         std::fs::read_dir(&frames)
-            .map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "bgra")).count())
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "bgra"))
+                    .count()
+            })
             .unwrap_or(0)
     };
     let settle = |after: usize, child: &mut std::process::Child| {
@@ -196,7 +224,12 @@ fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64))
     let n1 = settle(0, &mut child);
     let mut input = input.join().unwrap().expect("open the input FIFO");
     for phase in ["began", "ended"] {
-        writeln!(input, r#"{{"type":"touch","phase":"{phase}","x":{},"y":{}}}"#, tap.0, tap.1).unwrap();
+        writeln!(
+            input,
+            r#"{{"type":"touch","phase":"{phase}","x":{},"y":{}}}"#,
+            tap.0, tap.1
+        )
+        .unwrap();
         std::thread::sleep(Duration::from_millis(100));
     }
     let n2 = settle(n1 - 1, &mut child);
@@ -210,7 +243,11 @@ fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64))
     let frame = |i: usize| std::fs::read(frames.join(format!("{i:04}.bgra"))).unwrap();
     let mut log_text = std::fs::read_to_string(&log).unwrap_or_default();
     log_text += &std::fs::read_to_string(dir.join("stderr")).unwrap_or_default();
-    let run = AppRun { first: frame(1), last: frame(n2), log: log_text };
+    let run = AppRun {
+        first: frame(1),
+        last: frame(n2),
+        log: log_text,
+    };
     let _ = std::fs::remove_dir_all(&dir);
     run
 }
@@ -240,12 +277,14 @@ fn check_no_macos_files(runtime_root: &Path) {
     let mut scanned = 0usize;
     let mut stack = vec![PathBuf::from("/")];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in entries.flatten() {
             let p = e.path();
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
-                if !skip.iter().any(|s| p == *s) {
+                if !skip.contains(&p) {
                     stack.push(p);
                 }
             } else if ft.is_file() {
@@ -256,7 +295,11 @@ fn check_no_macos_files(runtime_root: &Path) {
             }
         }
     }
-    assert!(found.is_empty(), "macOS binaries in the container:\n{}", found.join("\n"));
+    assert!(
+        found.is_empty(),
+        "macOS binaries in the container:\n{}",
+        found.join("\n")
+    );
     eprintln!("no macOS binaries among {scanned} files outside the runtime");
 }
 
@@ -288,7 +331,10 @@ fn macos_platform(p: &Path) -> Option<&'static str> {
         f.seek(SeekFrom::Start(off)).ok()?;
         let n = f.read(&mut hdr).ok()?;
         hdr.truncate(n);
-        let u32_at = |o: usize| hdr.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        let u32_at = |o: usize| {
+            hdr.get(o..o + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        };
         let ncmds = u32_at(16)?;
         let mut o = if u32_at(0)? == 0xfeed_facf { 32 } else { 28 };
         for _ in 0..ncmds.min(512) {
