@@ -340,6 +340,12 @@ pub struct FileHost {
 /// number, then one line "n slot [sha256]\n" on the notify pipe. A reader that
 /// sees the slot number unchanged before and after copying has a whole frame.
 /// The SHA-256 is computed only for every `sha_every`-th frame (0: never).
+/// At offset 1024 + 8 * k, u32 width and u32 height of the frame in slot k
+/// (0: the header's): a rotated screen swaps them, with the same slot size,
+/// and the header's width, height and stride follow the newest frame. At
+/// 1536 + 4 * k, u32 orientation of the frame in slot k (0 or 1 portrait,
+/// 3 landscape_left, 4 landscape_right: the device turned left or right, the
+/// app upright in the frame).
 pub struct FrameRing {
     pub file: std::fs::File,
     pub notify: std::fs::File,
@@ -349,6 +355,10 @@ pub struct FrameRing {
     pub height: u64,
     /// Dirty row ranges [y0, y1) of the last `slots` frames (present_rows).
     pub recent_rows: std::collections::VecDeque<(u64, u64)>,
+    /// Frames still to be written whole (after a resize).
+    full_writes: u32,
+    /// The orientation recorded with each frame (see the layout above).
+    pub orientation: u32,
 }
 pub const RING_HEADER: u64 = 4096;
 impl FrameRing {
@@ -389,7 +399,42 @@ impl FrameRing {
             width,
             height,
             recent_rows: std::collections::VecDeque::new(),
+            full_writes: 0,
+            orientation: 1,
         })
+    }
+    /// Frames from now on are `width` x `height`, the same number of pixels
+    /// (the screen rotated). The next `slots` frames are written whole.
+    pub fn resize(&mut self, width: u64, height: u64) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        if width * height != self.width * self.height {
+            return Err(format!(
+                "frame size {width}x{height} does not fit the ring's {}x{} slots",
+                self.width, self.height
+            ));
+        }
+        let mut h = Vec::new();
+        for v in [width as u32, height as u32, width as u32 * 4] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        self.file.write_all_at(&h, 12).map_err(|e| e.to_string())?;
+        self.width = width;
+        self.height = height;
+        self.recent_rows.clear();
+        self.full_writes = self.slots;
+        Ok(())
+    }
+    fn slot_size(&self, slot: u32) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let mut b = (self.width as u32).to_le_bytes().to_vec();
+        b.extend_from_slice(&(self.height as u32).to_le_bytes());
+        self.file
+            .write_all_at(&b, 1024 + 8 * slot as u64)
+            .and_then(|_| {
+                self.file
+                    .write_all_at(&self.orientation.to_le_bytes(), 1536 + 4 * slot as u64)
+            })
+            .map_err(|e| e.to_string())
     }
     /// Publish frame `n` (1-based) of which only rows [y0, y1) changed since
     /// frame n-1. `frame` is the whole current frame (width * 4 * height
@@ -403,8 +448,11 @@ impl FrameRing {
         while self.recent_rows.len() > self.slots as usize {
             self.recent_rows.pop_front();
         }
-        // until every slot has been written once, write whole frames
-        let (lo, hi) = if (n as u64) <= self.slots as u64 {
+        // until every slot has been written once (since creation or a
+        // resize), write whole frames
+        let whole = self.full_writes > 0;
+        self.full_writes = self.full_writes.saturating_sub(1);
+        let (lo, hi) = if whole || (n as u64) <= self.slots as u64 {
             (0, self.height)
         } else {
             self.recent_rows
@@ -421,6 +469,7 @@ impl FrameRing {
                 .write_all_at(&frame[(lo * row) as usize..(hi * row) as usize], at)
                 .map_err(err)?;
         }
+        self.slot_size(slot)?;
         self.file
             .write_all_at(&(n as u64).to_le_bytes(), 64 + 8 * slot as u64)
             .map_err(err)?;
@@ -438,6 +487,7 @@ impl FrameRing {
         let at = RING_HEADER + slot as u64 * self.width * 4 * self.height;
         let err = |e: std::io::Error| e.to_string();
         self.file.write_all_at(pixels, at).map_err(err)?;
+        self.slot_size(slot)?;
         self.file
             .write_all_at(&(n as u64).to_le_bytes(), 64 + 8 * slot as u64)
             .map_err(err)?;
@@ -537,6 +587,31 @@ mod tests {
         let lines = std::fs::read_to_string(&notify).unwrap();
         let want = format!("1 0\n2 1 {}\n3 0\n", hex(&sha256(&frame(8))));
         assert_eq!(lines, want);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn frame_ring_resizes_for_rotation() {
+        let dir = std::env::temp_dir().join(format!("sable-ring-rot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ring, notify) = (dir.join("ring"), dir.join("notify"));
+        let file = std::fs::File::create(&notify).unwrap();
+        let mut r = FrameRing::create_sized(ring.to_str().unwrap(), file, 2, 0, 4, 6).unwrap();
+        r.present_rows(1, &[1; 4 * 6 * 4], 0, 6).unwrap();
+        assert!(r.resize(5, 5).is_err());
+        r.resize(6, 4).unwrap();
+        r.orientation = 3;
+        // a partial dirty region right after a rotation still writes whole frames
+        r.present_rows(2, &[2; 6 * 4 * 4], 0, 1).unwrap();
+        r.present_rows(3, &[3; 6 * 4 * 4], 0, 1).unwrap();
+        let data = std::fs::read(&ring).unwrap();
+        let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        assert_eq!((word(12), word(16), word(20)), (6, 4, 24));
+        assert_eq!((word(1024), word(1028)), (6, 4)); // slot 0: frame 3
+        assert_eq!((word(1032), word(1036)), (6, 4)); // slot 1: frame 2
+        assert_eq!((word(1536), word(1540)), (3, 3));
+        let at = RING_HEADER as usize;
+        assert!(data[at..at + 96].iter().all(|&b| b == 3));
+        assert!(data[at + 96..at + 192].iter().all(|&b| b == 2));
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

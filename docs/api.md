@@ -69,7 +69,7 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `POST /v1/devices/{d}/type` | `{"text"}`: printable ASCII, tab, newline (US layout) | as tap, plus `characters` |
 | `POST /v1/devices/{d}/key` | `{"key"}`: return, delete, escape, tab, space, up, down, left, right, forward_delete, or one character | as tap |
 | `POST /v1/devices/{d}/button` | `{"button"}`: home, lock (volume: `not_supported`) | as tap |
-| `POST /v1/devices/{d}/rotate` | `{"orientation"}` | `not_supported` on every runtime today |
+| `POST /v1/devices/{d}/rotate` | `{"orientation"}` | real runtime: `portrait`, `landscape_left` (the device turned left), `landscape_right`, `portrait_upside_down`; landscape frames are wider than tall and points follow them. `not_supported` under sable-profile |
 | `POST /v1/devices/{d}/open_url` | | `not_supported` on every runtime today |
 | `GET /v1/devices/{d}/screenshot` | `format=png` (default), `jpeg`, `raw` (BGRA8), `json` (base64); `quality=`; the look options below | image; headers `X-Sable-Frame`, `X-Sable-Width`, `X-Sable-Height`, `X-Sable-Screen-Rect` (`x y w h` of the screen in the image, in points) |
 | `GET /v1/devices/{d}/stream` | `quality=`, `fps=` (default 30), `frames=N`; the look options | `multipart/x-mixed-replace` MJPEG, one part per new frame (and per touch while touches are drawn) |

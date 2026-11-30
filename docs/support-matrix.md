@@ -55,7 +55,7 @@ with Show Touches circles. See [api.md](api.md#device-frames-and-touches).
 | press key (return, delete, escape, tab, arrows, characters) | not yet | yes |
 | home, lock | not yet | yes: the app's scene moves to the background; lock again (or launch the app) to return |
 | volume buttons | not yet | not yet: no system volume service |
-| rotate | not yet | not yet: the real runtime renders portrait frames only |
+| rotate | not yet | yes: portrait and both landscapes; frames turn with the app (wider than tall in landscape) and taps use the turned screen's points. Upside down only where the app allows it |
 | open URL | not yet | not yet: needs LaunchServices and SpringBoard |
 | the software keyboard in frames | n/a | not drawn: the keyboard UI belongs to InputUI |
 | stream: H.264 | not yet (planned) | not yet (planned) |
@@ -234,7 +234,8 @@ every runtime under `/lab/apple` through sabled on a lab box.
     touch (reported to the real-runtime work).
 - `tests/real_input.rs` (gated on Apple files, runs in linux/arm64 Docker)
   drives SandboxDemo and InputLab through sabled with everything above, plus
-  the not_supported answers for volume and rotation.
+  the not_supported answer for volume, and turns SandboxDemo to both
+  landscapes and back (frames, framed screenshots, a tap in landscape).
 - Cold start in a clean `debian:bookworm-slim` arm64 container took 128 s:
   `scripts/install.sh` (apt, rustup, build) 125 s, then `sable demo`,
   screenshot, tap and screenshot, each under 130 ms.

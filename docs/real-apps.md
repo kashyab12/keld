@@ -107,7 +107,9 @@ are usually harmless, and counts them. `--verbose` shows them.
   incompletely, and there is no status bar.
 - An app can stop drawing after typing followed by a swipe. Sable warns when
   this happens; relaunch the app (`sable app launch BUNDLE_ID`) to recover.
-- Volume buttons, rotation and opening URLs return `not_supported`.
+- `rotate` turns the app: in landscape, screenshots are wider than tall and
+  taps use the turned screen's points.
+- Volume buttons and opening URLs return `not_supported`.
 
 The full table is in `sable docs support-matrix`, and the HTTP and MCP
 interface in `sable docs api`.

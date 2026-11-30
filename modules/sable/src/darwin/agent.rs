@@ -118,11 +118,17 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
         }
         let ring = st.ring.as_mut().unwrap();
         if ring.width != w || ring.height != h {
-            log(&format!(
-                "agent: frame size {w}x{h} differs from the ring's"
-            ));
-            return Ret::Raw(u64::MAX);
+            // the screen rotated: the same pixels, width and height swapped
+            if let Err(e) = ring.resize(w, h) {
+                log(&format!("agent: {e}"));
+                return Ret::Raw(u64::MAX);
+            }
         }
+        // a frame wider than tall is the app in landscape: which way the device turned
+        ring.orientation = match ORIENTATION.load(std::sync::atomic::Ordering::Relaxed) {
+            o @ (3 | 4) if w > h => o,
+            _ => 1,
+        };
         if let Err(e) = ring.present_rows(n, pixels, y0, y1) {
             log(&format!("agent: present: {e}"));
             return Ret::Raw(u64::MAX);
@@ -201,6 +207,8 @@ fn wait_event(rec: u64, frame: &Frame) -> Ret {
 
 /// Landscape swaps the input bounds (set when an orientation event passes).
 static LANDSCAPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The last orientation event (input wire code), recorded with landscape frames.
+static ORIENTATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 fn screen_points() -> (f64, f64) {
     let env = |k: &str, d: f64| {
@@ -265,6 +273,7 @@ fn wait_input(rec: u64, cap: u64) -> Ret {
             Ok(ev) => {
                 if let Input::Orientation(o) = ev {
                     LANDSCAPE.store(o >= 3, std::sync::atomic::Ordering::Relaxed);
+                    ORIENTATION.store(o, std::sync::atomic::Ordering::Relaxed);
                 }
                 st.sequence += 1;
                 wr_bytes(rec, &ev.record(st.sequence));

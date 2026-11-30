@@ -1152,6 +1152,7 @@ static int sable_bands_used; // in the last frame
 static const double sable_band_min_pixels = 256 * 1024;
 static id sable_car; // band 0's renderer: set once the renderers exist
 static id sable_display_context;
+static CALayer *sable_display_root, *sable_display_host;
 static double sable_next_frame = INFINITY; // when the compositor next needs a frame
 static double sable_last_frame;            // start of the last rendered frame
 static id sable_window_context(UIWindow *win) {
@@ -1223,6 +1224,8 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     MSG(void, id)(display, sel_registerName("setLayer:"), root);
     [CATransaction flush];
     sable_display_context = display;
+    sable_display_root = root;
+    sable_display_host = host;
     int ncpu = 1;
     size_t sz = sizeof ncpu;
     sysctlbyname("hw.activecpu", &ncpu, &sz, NULL, 0);
@@ -1555,11 +1558,51 @@ static void sable_test_animation(UIWindow *win) {
     sable_log([NSString stringWithFormat:@"test animation: %s", kind]);
 }
 
+// The interface orientation frames are drawn for. In landscape UIKit lays the
+// window out landscape (the scene's frame stays the display's), so the frame
+// buffer turns landscape too: width and height swap, the same bytes, and the
+// display's root and host layers take the landscape size. Frames are what
+// the Simulator's screenshots show: the app upright.
+static _Atomic long sable_wanted_orientation = 1;
+static long sable_drawn_orientation = 1;
+static BOOL sable_is_landscape(long o) { return o == 3 || o == 4; }
+static void sable_apply_orientation(double scale) {
+    long o = sable_wanted_orientation;
+    if (o == sable_drawn_orientation) return;
+    BOOL land = sable_is_landscape(o), was = sable_is_landscape(sable_drawn_orientation);
+    sable_drawn_orientation = o;
+    if (land == was) return;
+    size_t pw = (size_t)sable_device().pw, ph = (size_t)sable_device().ph;
+    sable_w = land ? ph : pw;
+    sable_h = land ? pw : ph;
+    sable_stride = sable_w * 4;
+    memset(sable_pixels, 0, sable_stride * sable_h);
+    if (sable_ctx) {
+        CGContextRelease(sable_ctx);
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        sable_ctx = CGBitmapContextCreate(sable_pixels, sable_w, sable_h, 8, sable_stride, cs,
+                                          kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        CGColorSpaceRelease(cs);
+    }
+    if (sable_display_root) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        sable_display_root.bounds = CGRectMake(0, 0, sable_w, sable_h);
+        sable_display_host.bounds = CGRectMake(0, 0, sable_w / scale, sable_h / scale);
+        [CATransaction commit];
+        [CATransaction flush];
+        for (int i = 0; i < sable_nbands; i++)
+            MSG(void, CGRect)(sable_bands[i].car, sel_registerName("setBounds:"), CGRectMake(0, 0, sable_w, sable_h));
+    }
+    sable_log([NSString stringWithFormat:@"display: %s frames, %zux%zu", land ? "landscape" : "portrait", sable_w, sable_h]);
+}
+
 static void sable_dump_display(UIWindow *w);
 static void sable_render(void) {
     UIWindow *win = sable_key_window();
     if (!win) return;
     double scale = sable_device().scale;
+    if (sable_ctx) sable_apply_orientation(scale);
     if (!sable_ctx) {
         sable_w = (size_t)sable_device().pw;
         sable_h = (size_t)sable_device().ph;
@@ -1953,19 +1996,31 @@ static void sable_press_button(uint32_t code, BOOL down) {
     }
 }
 
-// UIInterfaceOrientation: 1 portrait, 2 upside down, 3 landscape right
-// (home button on the right), 4 landscape left. The wire codes are 1 portrait,
-// 2 upside down, 3 landscape_left, 4 landscape_right (device rotated left/right).
+// UIInterfaceOrientation: 1 portrait, 2 upside down, 3 landscape right (the
+// home side of the device on the right), 4 landscape left. The wire codes are
+// 1 portrait, 2 upside down, 3 landscape_left, 4 landscape_right: the device
+// turned left (counterclockwise) or right, the Simulator's Rotate Left and
+// Rotate Right. Turned left, the home side is on the right (and the Dynamic
+// Island on the left): interface orientation 3.
 static void sable_set_orientation(uint32_t code) {
-    long o = code == 1 ? 1 : code == 2 ? 2 : code == 3 ? 4 : 3;
-    double pw = env_double("SABLE_SCREEN_WIDTH", 1206), ph = env_double("SABLE_SCREEN_HEIGHT", 2622), sc = env_double("SABLE_SCREEN_SCALE", 3);
-    BOOL landscape = o == 3 || o == 4;
-    CGRect frame = landscape ? CGRectMake(0, 0, ph / sc, pw / sc) : CGRectMake(0, 0, pw / sc, ph / sc);
+    long o = code == 1 ? 1 : code == 2 ? 2 : code == 3 ? 3 : 4;
+    // FrontBoard scene frames are in the display's space: only the
+    // orientation changes, and UIKit turns its window and screen
+    sable_wanted_orientation = o;
     if (sable_update_scene(^(id s) {
             MSG(void, long)(s, sel_registerName("setInterfaceOrientation:"), o);
-            MSG(void, CGRect)(s, sel_registerName("setFrame:"), frame);
         }))
         sable_log([NSString stringWithFormat:@"interface orientation %ld", o]);
+    sable_request_frame();
+    if (getenv("SABLE_AGENT_TRACE_ROTATION"))
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            UIWindow *w = sable_key_window();
+            CALayer *l = w.layer;
+            sable_log([NSString stringWithFormat:@"rotation: safe area %@ window frame %@ bounds %@ layer frame %@ position %@ transform %@ scene orientation %ld screen bounds %@ coordinateSpace %@",
+                       NSStringFromUIEdgeInsets(w.safeAreaInsets), NSStringFromCGRect(w.frame), NSStringFromCGRect(w.bounds), NSStringFromCGRect(l.frame), NSStringFromCGPoint(l.position),
+                       NSStringFromCGAffineTransform(CATransform3DGetAffineTransform(l.transform)), (long)w.windowScene.interfaceOrientation,
+                       NSStringFromCGRect(w.screen.bounds), NSStringFromCGRect(w.screen.coordinateSpace.bounds)]);
+        });
 }
 
 // The record Sable's wait_input fills (crate::input in Sable).

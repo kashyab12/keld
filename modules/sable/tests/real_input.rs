@@ -409,12 +409,139 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
     );
     wait_log(&d, &dev, "lab: scene foreground");
 
-    // Not faked: volume and rotation are refused with the reason.
-    for (op, body) in [
-        ("button", Json::obj().set("button", "volume_up")),
-        ("rotate", Json::obj().set("orientation", "landscape_left")),
-    ] {
-        let (s, v) = call(&d, "POST", &format!("/v1/devices/{dev}/{op}"), Some(body));
-        assert_eq!(s, 501, "{op}: {}", v.pretty());
+    // Not faked: volume is refused with the reason.
+    let (s, v) = call(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/button"),
+        Some(Json::obj().set("button", "volume_up")),
+    );
+    assert_eq!(s, 501, "volume_up: {}", v.pretty());
+}
+
+/// A screenshot's size in points and its bytes (raw BGRA, or a PNG with `framed`).
+fn shot(d: &Daemon, dev: &str, query: &str) -> (i64, i64, Vec<u8>) {
+    let r = http::request(
+        &d.addr,
+        "GET",
+        &format!("/v1/devices/{dev}/screenshot?{query}"),
+        "",
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    let num = |k: &str| {
+        r.headers
+            .get(k)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(-1)
+    };
+    let (w, h) = (num("x-sable-width"), num("x-sable-height"));
+    (w, h, r.body().unwrap())
+}
+
+/// The width and height of a PNG.
+fn png_size(png: &[u8]) -> (u32, u32) {
+    let be = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    (be(16), be(20))
+}
+
+#[test]
+fn real_runtime_rotates_end_to_end() {
+    let Some(e) = env() else { return };
+    let d = start();
+    let mut import = Json::obj()
+        .set("path", e.root.as_str())
+        .set("reference", true);
+    if let Some(h) = &e.host_libs {
+        import = import.set("host_libs", h.as_str());
     }
+    if let Some(c) = &e.dyld_cache {
+        import = import.set("dyld_cache", c.as_str());
+    }
+    let import = import
+        .set("agent", e.agent.as_str())
+        .set("device_type", e.device_type.as_str())
+        .set("accept_apple_license", true);
+    let rt = ok(&d, "POST", "/v1/runtimes/import", Some(import));
+    let rid = rt.str("id").unwrap().to_string();
+    let dev = ok(
+        &d,
+        "POST",
+        "/v1/devices",
+        Some(Json::obj().set("name", "turn").set("runtime", rid.as_str())),
+    )
+    .str("id")
+    .unwrap()
+    .to_string();
+    let caps = ok(&d, "GET", &format!("/v1/devices/{dev}"), None);
+    let rotate = caps.get("capabilities").unwrap().get("rotate").unwrap();
+    assert_eq!(rotate.bool("supported"), Some(true), "{}", rotate.pretty());
+    ok(
+        &d,
+        "POST",
+        "/v1/run",
+        Some(
+            Json::obj()
+                .set("path", e.apps.join("SandboxDemo.app").display().to_string())
+                .set("device", dev.as_str()),
+        ),
+    );
+    let (pw, ph) = screen_size(&d, &dev);
+    assert!(pw < ph, "a phone starts in portrait: {pw}x{ph}");
+    for side in ["landscape_left", "landscape_right"] {
+        ok(
+            &d,
+            "POST",
+            &format!("/v1/devices/{dev}/rotate"),
+            Some(Json::obj().set("orientation", side)),
+        );
+        // the frame turns with the app: wider than tall, the same points
+        let (w, h, before) = shot(&d, &dev, "format=raw");
+        assert_eq!((w, h), (ph, pw), "{side}: the screenshot is {w}x{h}");
+        // SandboxDemo's "+" in landscape: 50 pt right of the middle, 191/402 down
+        let tap = ok(
+            &d,
+            "POST",
+            &format!("/v1/devices/{dev}/tap"),
+            Some(Json::obj().set("x", w / 2 + 50).set("y", h * 191 / 402)),
+        );
+        assert!(
+            tap.num("frames_presented").unwrap() >= 1.0,
+            "{}",
+            tap.pretty()
+        );
+        let (_, _, after) = shot(&d, &dev, "format=raw");
+        assert_ne!(
+            before, after,
+            "{side}: the tap on + changed nothing on screen"
+        );
+        // with the device drawn around it, the picture is turned too
+        let (_, _, png) = shot(&d, &dev, "format=png&frame=1");
+        let (fw, fh) = png_size(&png);
+        assert!(fw > fh, "{side}: the framed screenshot is {fw}x{fh}");
+        // points of the portrait screen below the turned one are off screen
+        let (s, v) = call(
+            &d,
+            "POST",
+            &format!("/v1/devices/{dev}/tap"),
+            Some(Json::obj().set("x", 10).set("y", ph - 10)),
+        );
+        assert_eq!(
+            s,
+            400,
+            "{side}: a tap below the turned screen: {}",
+            v.pretty()
+        );
+    }
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/rotate"),
+        Some(Json::obj().set("orientation", "portrait")),
+    );
+    let (w, h, _) = shot(&d, &dev, "format=raw");
+    assert_eq!((w, h), (pw, ph), "back in portrait: {w}x{h}");
 }

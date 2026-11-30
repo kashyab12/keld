@@ -107,7 +107,7 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             .set("type_text", note("keys go through UIKit's hardware-keyboard path; the text reaches the first responder through UIKeyInput (no autocorrect or predictive text: the keyboard's input manager runs in an InputUI process Sable does not have)"))
             .set("press_key", yes())
             .set("press_button", note("home and lock move the app to the background (lock again, or launch_app, to return); volume buttons are not supported: there is no system volume service"))
-            .set("rotate", no("the real runtime renders portrait frames only for now"))
+            .set("rotate", note("portrait and both landscapes; frames turn with the app (wider than tall in landscape) and taps use the turned screen's points. portrait_upside_down only changes the interface orientation when the app supports it (Face ID iPhones do not)"))
             .set("open_url", no("opening URLs needs LaunchServices and SpringBoard, which Sable does not provide yet"))
     } else if store::sim_backend_available() {
         let why = "this runtime has no Sable agent, so apps run headless: build it on a Mac (scripts/build-sim-agent.sh) and re-import the runtime with --agent DYLIB";
@@ -1291,7 +1291,11 @@ impl Daemon {
 
     fn check_point(&self, id: &str, x: f64, y: f64) -> Result<(), ApiError> {
         let (_, record) = self.device_kind(id)?;
-        let sc = self.screen_of(&record);
+        let mut sc = self.screen_of(&record);
+        // turned to landscape: points are the turned screen's
+        if self.running(id).is_some_and(|a| a.landscape()) {
+            std::mem::swap(&mut sc.width, &mut sc.height);
+        }
         if !(x.is_finite()
             && y.is_finite()
             && x >= 0.0
@@ -1650,6 +1654,7 @@ impl Daemon {
             ));
         }
         let line = format!("{{\"type\":\"orientation\",\"orientation\":\"{orientation}\"}}");
+        app.set_landscape(orientation.starts_with("landscape"));
         self.input(&app, vec![(line, Duration::ZERO)])
     }
 
@@ -1982,6 +1987,50 @@ pub fn render(
     touches: &[crate::frame::Touch],
 ) -> Picture {
     let touches = if look.touches { touches } else { &[] };
+    // A landscape frame (the app upright, the device turned left or right) is
+    // turned back to the device's own portrait for the device drawing, and the
+    // drawing is turned with it: the island and home indicator sit where they
+    // are on the turned device.
+    let turned = matches!(frame.orientation, 3 | 4)
+        && frame.width > frame.height
+        && spec.width < spec.height;
+    if look.frame && turned {
+        let left = frame.orientation == 3; // turned left: the device's top is on the left
+        let (px, pw, ph) = crate::frame::rotate_bgra(&frame.bgra, frame.width, frame.height, left);
+        let (w_pt, h_pt) = (
+            frame.width as f64 / frame.scale as f64,
+            frame.height as f64 / frame.scale as f64,
+        );
+        let ts: Vec<crate::frame::Touch> = touches
+            .iter()
+            .map(|t| {
+                let (x, y) = if left {
+                    (h_pt - t.y, t.x)
+                } else {
+                    (t.y, w_pt - t.x)
+                };
+                crate::frame::Touch {
+                    x,
+                    y,
+                    alpha: t.alpha,
+                }
+            })
+            .collect();
+        let (bgra, cw, ch, l) = crate::frame::compose(spec, &px, pw, ph, &ts, look.k);
+        let (bgra, w, h) = crate::frame::rotate_bgra(&bgra, cw, ch, !left);
+        let (sx, sy, sw, sh) = (
+            l.screen_x * look.k,
+            l.screen_y * look.k,
+            spec.width * look.k,
+            spec.height * look.k,
+        );
+        let screen = if left {
+            (sy, cw as f64 - (sx + sw), sh, sw)
+        } else {
+            (ch as f64 - (sy + sh), sx, sh, sw)
+        };
+        return Picture { bgra, w, h, screen };
+    }
     if look.frame {
         let (bgra, w, h, l) = crate::frame::compose(
             spec,
@@ -2743,6 +2792,7 @@ fn live_images(
     let mut shown = 0u64;
     let tick = Duration::from_secs_f64(1.0 / fps);
     let mut r = crate::frame::Renderer::new(spec, look.frame, look.k, opaque.then_some(look.bg));
+    let mut turned = false;
     while !stop() {
         let animating = look.touches && app.touches_animating();
         let timeout = if animating || was_animating {
@@ -2764,7 +2814,35 @@ fn live_images(
             };
             last_frame = frame.number.max(f);
             shown = frame.number;
+            // a landscape frame: the whole image, drawn turned, each time
+            // (the incremental renderer draws the portrait device)
+            if matches!(frame.orientation, 3 | 4) && frame.width > frame.height {
+                let touches = if look.touches {
+                    app.live_touches()
+                } else {
+                    Vec::new()
+                };
+                let mut p = render(spec, &frame, look, &touches);
+                if opaque {
+                    for px in p.bgra.as_chunks_mut::<4>().0 {
+                        let a = 255 - px[3] as u32;
+                        for (c, bgc) in [(0usize, look.bg[2]), (1, look.bg[1]), (2, look.bg[0])] {
+                            px[c] = (px[c] as u32 + bgc as u32 * a / 255).min(255) as u8;
+                        }
+                        px[3] = 255;
+                    }
+                }
+                turned = true;
+                if !emit(&p.bgra, p.w, p.h, None, shown) {
+                    break;
+                }
+                std::thread::sleep(tick);
+                continue;
+            }
             dirty = r.update(&frame.bgra, frame.width, frame.height);
+            if std::mem::take(&mut turned) {
+                dirty = None; // back from landscape: the whole image
+            }
         }
         let touches = if look.touches {
             app.live_touches()
