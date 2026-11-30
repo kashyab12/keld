@@ -193,7 +193,7 @@ pub fn start(root: &str, build: &str, exe: &str) {
             .unwrap_or(d)
     };
     let threads = env_n("SABLE_SIM_PREFETCH_THREADS", 8).max(1);
-    let chunk = env_n("SABLE_SIM_PREFETCH_CHUNK_KB", 1024).max(16) << 10;
+    let chunk = env_n("SABLE_SIM_PREFETCH_CHUNK_KB", 256).max(16) << 10;
     *RUNNING.lock().unwrap() = threads;
     for _ in 0..threads {
         let (jobs, next, done, bytes) = (jobs.clone(), next.clone(), done.clone(), bytes.clone());
