@@ -9,7 +9,7 @@ branch, iOS 27.2 SDK). Candidates for the runtime-compatibility corpus; each has
 |---|---|---|---|---|---|
 | [IceCubesApp](https://github.com/Dimillian/IceCubesApp) (SwiftUI, 20+ local and remote packages, SwiftData, async/await) | 98098b9c4b59 | AGPL-3.0 | `cp IceCubesApp.xcconfig.template IceCubesApp.xcconfig` | **builds** (76 s, one system-color warning) | the build run exposed a missing SwiftData app group. With per-phone app groups, the same revision now loads server details and public conversations. [Runtime results](../../docs/support-matrix.md#app-compatibility) |
 | [NetNewsWire](https://github.com/Ranchero-Software/NetNewsWire) (UIKit, ObjC + Swift, 15 local packages, dynamic library products) | 43964754dcab | MIT | `buildscripts/gyb.py` generates `SecretKey.swift` | **builds** (49.73 s, four system-color warnings) | exits 133 before the first frame in WebKit’s `API::createExtension` while compiling a content rule list. |
-| [mastodon-ios](https://github.com/mastodon/mastodon-ios) (UIKit, Core Data, Combine) | f3dc8d37ad81 | GPL-3.0 | - | **builds** (182.24 s, two intent-related extensions skipped) | exits 139 before the first frame. BacklightServices tries to encode a display reference during UIKit motion-effect setup, and the XPC string path faults on a null pointer. |
+| [mastodon-ios](https://github.com/mastodon/mastodon-ios) (UIKit, Core Data, Combine) | f3dc8d37ad81 | GPL-3.0 | - | **builds** (182.24 s, two intent-related extensions skipped) | launches on Sable with the display-reference fix. Apple’s iOS 27.2 Simulator rejects the Linux-built app at install because its SDWebImage privacy manifest is a symlink outside the app. |
 | [wikipedia-ios](https://github.com/wikimedia/wikipedia-ios) (UIKit, Core Data, binary xcframework) | 18bc98d389ea | MIT | `scripts/setup_bundle_id ci` | builds `WMFData`, including the generated `CDPage` | `WMFComponents` requires `TipKitMacros.ParameterMacro` |
 | [pocket-casts-ios](https://github.com/Automattic/pocket-casts-ios) (UIKit + SwiftUI, Firebase binary frameworks) | ddee3e46be32 | MPL-2.0 | - | passes package compilation | the watch target lists two missing generated files, `DerivedSources/ApiCredentials.swift` and `podcasts/Strings+Generated.swift` |
 | [DuckDuckGo iOS](https://github.com/duckduckgo/iOS) | 7b3f6010d27a | Apache-2.0 | - | resolve | lottie-spm's manifest: `#if os(Linux) #error("Linux is currently not supported")`; manifests are evaluated on the build host |
@@ -107,3 +107,16 @@ were resolved with Apple’s matching simulator shared cache. The launch binary 
 `567e547ec7cbcdb0df3e7db20da14a42a7a666999f35249f0d6489dde58aad47`.
 The build, launch and runtime logs are under `/lab/fb-color-18e6/out/mastodon-final/`
 and `/lab/fb-color-18e6/out/nnw-final/` on that host.
+
+### Mastodon package install on Apple Simulator
+
+The follow-up launch check used the unedited Linux product from builder `0fa0006`
+and Mastodon `f3dc8d37ad81`. It launched on Sable after the display-reference fix.
+On Apple’s iOS 27.2 Simulator, `simctl install` rejected the bundle with
+`IXUserPresentableErrorDomain` code 1 (invalid symlink), before a native frame could be captured.
+
+In the preserved product, `SDWebImage_SDWebImage.bundle/PrivacyInfo.xcprivacy`
+points to `../../WebImage/PrivacyInfo.xcprivacy`. From the symlink’s directory this
+resolves to `WebImage/PrivacyInfo.xcprivacy` beside `Mastodon.app`. That target is missing.
+The packaging regression check is a normal Simulator install of the Linux product
+with the SDWebImage privacy manifest contained in the app.
