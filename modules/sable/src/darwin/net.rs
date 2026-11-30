@@ -357,7 +357,13 @@ pub fn private_destination(ip: IpAddr) -> bool {
             if let Some(m) = a.to_ipv4_mapped() {
                 return v4(m);
             }
-            let s0 = a.segments()[0];
+            let segments = a.segments();
+            // Both NAT64 prefixes can carry an IPv4 destination in the low 32 bits.
+            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || segments[..3] == [0x64, 0xff9b, 1] {
+                let bytes = a.octets();
+                return v4(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]));
+            }
+            let s0 = segments[0];
             a.is_loopback()
                 || a.is_unspecified()
                 || (s0 & 0xffc0) == 0xfe80 // link-local
@@ -367,9 +373,32 @@ pub fn private_destination(ip: IpAddr) -> bool {
     }
 }
 
+fn configured_nameserver(ip: IpAddr, servers: &[IpAddr]) -> bool {
+    let ip = ip.to_canonical();
+    servers.iter().any(|server| server.to_canonical() == ip)
+}
+
+const MAX_LOGGED_REFUSALS: usize = 64;
+
+// None after the first unlogged destination. Further refusals need no lookup.
+fn refusal_message(seen: &mut Option<Vec<IpAddr>>, ip: IpAddr, port: u16) -> Option<String> {
+    let addresses = seen.as_mut()?;
+    let ip = ip.to_canonical();
+    if addresses.contains(&ip) {
+        return None;
+    }
+    if addresses.len() == MAX_LOGGED_REFUSALS {
+        *seen = None;
+        return Some("network: further refusals not logged".into());
+    }
+    addresses.push(ip);
+    Some(format!(
+        "network: refused {ip} port {port}: a private or link-local address (SABLE_NETWORK=on; =open allows it)"
+    ))
+}
+
 /// A Linux sockaddr the app sends to or connects to: true when
-/// SABLE_NETWORK=on refuses it (the caller answers EHOSTUNREACH), with one
-/// log line per destination.
+/// SABLE_NETWORK=on refuses it (the caller answers EHOSTUNREACH).
 pub fn egress_refused(sa: &[u8]) -> bool {
     if !egress_filtered() || sa.len() < 8 {
         return false;
@@ -387,16 +416,13 @@ pub fn egress_refused(sa: &[u8]) -> bool {
     if !private_destination(ip) {
         return false;
     }
-    if port == 53 && snap().servers.contains(&ip) {
+    if port == 53 && configured_nameserver(ip, &snap().servers) {
         return false;
     }
-    static SEEN: Mutex<Vec<IpAddr>> = Mutex::new(Vec::new());
+    static SEEN: Mutex<Option<Vec<IpAddr>>> = Mutex::new(Some(Vec::new()));
     let mut seen = SEEN.lock().unwrap();
-    if !seen.contains(&ip) {
-        seen.push(ip);
-        super::log(&format!(
-            "network: refused {ip} port {port}: a private or link-local address (SABLE_NETWORK=on; =open allows it)"
-        ));
+    if let Some(message) = refusal_message(&mut seen, ip, port) {
+        super::log(&message);
     }
     true
 }
@@ -1330,6 +1356,9 @@ mod tests {
             "fd00:ec2::254",
             "ff02::1",
             "::ffff:10.1.2.3",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::a00:2",
+            "64:ff9b:1:1234:5678:9abc:a00:2",
         ] {
             assert!(private_destination(a.parse().unwrap()), "{a}");
         }
@@ -1339,9 +1368,42 @@ mod tests {
             "100.128.0.1",
             "2606:4700::1111",
             "8.8.8.8",
+            "64:ff9b::808:808",
+            "64:ff9b:1:1234:5678:9abc:808:808",
+            "64:ff9b:2::a00:2",
         ] {
             assert!(!private_destination(a.parse().unwrap()), "{a}");
         }
+    }
+
+    #[test]
+    fn mapped_nameserver_matches_in_either_representation() {
+        let v4 = "127.0.0.53".parse().unwrap();
+        let mapped = "::ffff:127.0.0.53".parse().unwrap();
+        assert!(configured_nameserver(mapped, &[v4]));
+        assert!(configured_nameserver(v4, &[mapped]));
+        assert!(!configured_nameserver(
+            "127.0.0.54".parse().unwrap(),
+            &[mapped]
+        ));
+    }
+
+    #[test]
+    fn refusal_log_stops_after_one_suppression_notice() {
+        let mut seen = Some(Vec::new());
+        for i in 0..MAX_LOGGED_REFUSALS {
+            let ip = Ipv4Addr::new(10, 0, 0, i as u8);
+            assert!(refusal_message(&mut seen, ip.into(), 80).is_some());
+            assert!(refusal_message(&mut seen, ip.to_ipv6_mapped().into(), 443).is_none());
+        }
+        assert_eq!(seen.as_ref().unwrap().len(), MAX_LOGGED_REFUSALS);
+        let ip = Ipv4Addr::new(10, 1, 0, 1).into();
+        assert_eq!(
+            refusal_message(&mut seen, ip, 80).as_deref(),
+            Some("network: further refusals not logged")
+        );
+        assert!(refusal_message(&mut seen, ip, 443).is_none());
+        assert!(seen.is_none());
     }
 
     #[test]

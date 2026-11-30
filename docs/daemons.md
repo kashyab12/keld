@@ -43,8 +43,11 @@ as on the Simulator.
   namespace); sabled gives its phones `SABLE_PHONE_NETWORK`, default `on`:
   the internet, with connect, sendto and sendmsg to link-local, metadata,
   private (RFC 1918, CGNAT, ULA), loopback, 0/8 and multicast addresses
-  refused with EHOSTUNREACH and one log line per destination; the name
-  servers of the resolv.conf snapshot stay reachable on port 53. `open` is
+  refused with EHOSTUNREACH. For `64:ff9b::/96` and `64:ff9b:1::/48`, the
+  filter checks the IPv4 address in the low 32 bits. Each process logs the
+  first 64 distinct refused addresses and one notice when it skips the 65th.
+  The name servers in the resolv.conf snapshot stay reachable on port 53,
+  including their IPv4-mapped forms. `open` is
   the host's network unfiltered. The filter is Sable's own, in the emulated
   socket calls: not a boundary against native code that makes the Linux
   call itself ([deploy.md](deploy.md) has the host firewall rule that is).
