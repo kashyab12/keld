@@ -1443,7 +1443,10 @@ static id sable_status_data(void) {
 // transitions): they draw nothing, but QuartzCore's CPU renderer runs each as
 // an offscreen pass, in every render band, about 4 ms a frame.
 static void sable_status_bar_tidy(UIView *v) {
-    if ([v respondsToSelector:sel_registerName("percentageLabel")]) ((UIView *)MSG(id)(v, sel_registerName("percentageLabel"))).hidden = YES;
+    if ([v respondsToSelector:sel_registerName("percentageLabel")]) {
+        UIView *label = MSG(id)(v, sel_registerName("percentageLabel"));
+        label.hidden = YES;
+    }
     NSArray *fs = v.layer.filters;
     if (fs.count) {
         BOOL idle = YES;
@@ -1455,6 +1458,31 @@ static void sable_status_bar_tidy(UIView *v) {
         if (idle) v.layer.filters = nil;
     }
     for (UIView *s in v.subviews) sable_status_bar_tidy(s);
+}
+// The battery's solid body is masked shape layers, which QuartzCore's CPU
+// renderer draws through an offscreen pass in every frame that touches the
+// status bar (2.5 ms of a full frame). It changes only with the data: drawn
+// once into a bitmap (its own -renderInContext:) that stands in for its
+// layers until the next update.
+static void sable_status_bar_freeze_battery(UIView *v, BOOL freeze) {
+    if ([NSStringFromClass(v.class) isEqual:@"_UIStatusBarBatteryView"]) {
+        CALayer *l = v.layer;
+        for (CALayer *s in l.sublayers) s.hidden = NO;
+        if ([v respondsToSelector:sel_registerName("percentageLabel")]) ((UIView *)MSG(id)(v, sel_registerName("percentageLabel"))).hidden = YES;
+        l.contents = nil;
+        if (freeze && !CGRectIsEmpty(l.bounds) && !getenv("SABLE_STATUS_LIVE_BATTERY")) {
+            UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat];
+            f.scale = sable_device().scale;
+            UIImage *img = [[[UIGraphicsImageRenderer alloc] initWithBounds:l.bounds format:f] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+                [l renderInContext:c.CGContext];
+            }];
+            for (CALayer *s in l.sublayers) s.hidden = YES;
+            l.contentsScale = sable_device().scale;
+            l.contents = (__bridge id)img.CGImage;
+        }
+        return;
+    }
+    for (UIView *s in v.subviews) sable_status_bar_freeze_battery(s, freeze);
 }
 static void sable_status_bar_setup(UIWindow *win) {
     if (getenv("SABLE_STATUS_BAR") && !strcmp(getenv("SABLE_STATUS_BAR"), "0")) return;
@@ -1469,6 +1497,7 @@ static void sable_status_bar_setup(UIWindow *win) {
     MSG(void, id)(sb, sel_registerName("updateWithData:"), sable_status_data());
     [sb layoutIfNeeded];
     sable_status_bar_tidy(sb); // after layout, which sets the items up
+    sable_status_bar_freeze_battery(sb, YES);
     // On top of the app window's own layers, in the app's context: a sibling
     // of the app's CALayerHost in the display context would make QuartzCore
     // render the whole app as an offscreen group, in every band (about 4.5 ms
@@ -1502,6 +1531,9 @@ static void sable_status_bar_update(UIWindow *win) {
         [sb.layer removeFromSuperlayer];
         [win.layer addSublayer:sb.layer];
         [CATransaction commit];
+        static int raised;
+        if (getenv("SABLE_AGENT_STATS") && raised++ < 5)
+            sable_log([NSString stringWithFormat:@"status bar raised over %@", win.layer.sublayers.count > 1 ? win.layer.sublayers[win.layer.sublayers.count - 2] : nil]);
     }
     // UIStatusBarStyle: light content is white; the default follows the interface style
     long style = m.statusBarStyle == UIStatusBarStyleLightContent ||
@@ -1521,9 +1553,12 @@ static void sable_status_bar_update(UIWindow *win) {
         double scale = sable_device().scale;
         sb.frame = CGRectMake(0, 0, sable_w / scale, sable_status_bar_height());
     }
+    BOOL update = ![time isEqual:sable_status_time] || style != last_style || o != last_o;
+    if (update) sable_status_bar_freeze_battery(sb, NO);
     if (![time isEqual:sable_status_time]) MSG(void, id)(sb, sel_registerName("updateWithData:"), sable_status_data());
     [sb layoutIfNeeded];
     sable_status_bar_tidy(sb);
+    if (update) sable_status_bar_freeze_battery(sb, YES);
     [CATransaction commit];
     [CATransaction flush];
     last_hidden = hidden;
@@ -1571,7 +1606,11 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     int ncpu = 1;
     size_t sz = sizeof ncpu;
     sysctlbyname("hw.activecpu", &ncpu, &sz, NULL, 0);
-    int n = (int)env_double("SABLE_RENDER_BANDS", 8);
+    // 4: QuartzCore's own dispatch_apply now fans each band's scanlines out
+    // too (the workqueue answers QOS_MAX_PARALLELISM with the CPU count);
+    // more bands cost CPU and gain nothing (Graviton: 1 band 6.9 ms, 4 bands
+    // 5.2 ms, 8 bands 6.0 ms a full 3x frame)
+    int n = (int)env_double("SABLE_RENDER_BANDS", 4);
     if (n > ncpu) n = ncpu;
     if (n < 1) n = 1;
     if (n > SABLE_MAX_BANDS) n = SABLE_MAX_BANDS;

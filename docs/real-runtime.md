@@ -761,7 +761,9 @@ built on) in the app process, on top of the key window's layers:
   display context: any sibling of the host made QuartzCore render the whole
   app as an offscreen group, in every band (a full frame went from 7.7 to
   12.2 ms). Its items' idle gaussian blurs (radius 0, for UIKit's
-  transitions) are dropped: the CPU renderer runs them as offscreen passes.
+  transitions) are dropped, and the battery (masked shape layers, an
+  offscreen pass in every frame: 2.5 ms of a full frame) is drawn once into a
+  bitmap that stands in for it until the next update.
 
 Screenshots of the Simulator, like screenshots of a device, show neither the
 home indicator nor the Dynamic Island in portrait (both are SpringBoard
@@ -798,14 +800,14 @@ On a quiet c8g.4xlarge (Graviton4, 16 vCPU; `lab up graviton --clean`),
 SandboxDemo at 1206×2622 (iPhone 18 Pro), `scripts/lab/render_bench.py`
 ([evidence/lab/2026-11-30-render-graviton.md](../evidence/lab/2026-11-30-render-graviton.md)):
 
-| | Before (b4a5bd8) | After | Bar |
-|---|---|---|---|
-| Full-screen 3× frame, median / p99 | 15.3 / 15.5 ms | 7.8 / 8.0 ms | under 8 ms |
-| Full-screen animation | 60.7 fps, 100% of a core | 60.1 fps, interval p99 17.1 ms, 3.5 cores | ≥ 60 fps |
-| Small animation | 59.7 fps, 0.5 ms a frame, 4.4% | 60.0 fps, 0.2 ms, 3.2% | ≥ 60 fps |
-| Tap → changed frame, N=1, p50 / p99 | 12.9 / 18.8 ms | 4.3 / 5.3 ms | p99 < 16 ms |
-| Same, N=16 at once | 11.2 / 18.9 ms | 4.5 / 9.5 ms | p99 < 16 ms |
-| First tap after launch (cold UIKit paths) | 18–22 ms | 19–24 ms | |
+| | Before (b4a5bd8) | Bands, status bar (89823b4) | With main's workqueue (merged) | Bar |
+|---|---|---|---|---|
+| Full-screen 3× frame, median / p99 | 15.3 / 15.5 ms | 7.8 / 8.0 ms | 5.3 / 6.1 ms | under 8 ms |
+| Full-screen animation | 60.7 fps, 1 core | 60.1 fps, 3.5 cores | 60.1 fps, interval p99 17.5 ms, 3.6 cores | ≥ 60 fps |
+| Small animation | 59.7 fps, 4.4% | 60.0 fps, 3.2% | 60.0 fps, 17% (main's update cycle) | ≥ 60 fps |
+| Tap → changed frame, N=1, p50 / p99 | 12.9 / 18.8 ms | 4.3 / 5.3 ms | 4.5 / 7.7 ms (160 taps) | p99 < 16 ms |
+| Same, N=16 at once | 11.2 / 18.9 ms | 4.5 / 9.5 ms | 4.6 / 7.2 ms | p99 < 16 ms |
+| First tap after launch (cold UIKit paths) | 18–22 ms | 19–24 ms | 12–14 ms | |
 
 Taps hit an idle app at a random phase of the frame grid. Frames are
 byte-identical to the old renderer (first frame and after a tap, both apps).
@@ -823,9 +825,10 @@ What changed:
   the rasterizer clip. There is a band per 256K changed pixels, so small
   changes stay on one thread.
 - **Cost.** Offscreen passes (SandboxDemo's shadow masks and blurs) are built
-  whole in every band, so a full frame takes 3.5 cores and the time levels
-  off near 7 ms (t ≈ 6.7 ms + 8.5 ms / bands). Letting CA's own
-  `dispatch_apply` fan out (the workqueue) would be the cheaper fix.
+  whole in every band. Since main's workqueue answers
+  `QOS_MAX_PARALLELISM` with the CPU count, CA's own `dispatch_apply` fans
+  each band's scanlines out as well: one band alone takes 6.9 ms, 4 bands
+  (the default now) 5.2 ms, 8 bands 6.0 ms with more CPU.
 - **Frame grid.** Frames are scheduled on vsync slots instead of one period
   after the last frame. Input that arrived after the last frame is answered
   at once when that frame is 4 ms old, as a variable-refresh display would.

@@ -30,3 +30,18 @@ Band count, full frame render ms p50 / p99 and CPU (before the status bar):
 Pixels: frames byte-identical to b4a5bd8's for SandboxDemo and UIKitTemplate
 (first frame, and after a tap on "+") with the status bar off. Status bar and
 rotation diffs against the Simulator are in docs/real-runtime.md.
+
+After merging main (60e5159: the workqueue answers QOS_MAX_PARALLELISM with
+the CPU count; UIKit's update scheduler paces on the frame grid), default 4
+bands, status bar on (battery frozen):
+
+| | merged |
+|---|---|
+| full: render ms p50 / p99, fps, CPU | 5.3 / 6.1, 60.1, 358% |
+| small: fps, render ms p50, CPU | 60.0, 0.5, 17.3% (main's agent alone: 17.0%) |
+| taps N=1 (160 taps): p50 / p90 / p99 | 4.5 / 5.8 / 7.7 |
+| taps N=16 (640): p50 / p90 / p99 / max | 4.6 / 5.6 / 7.2 / 13.0 |
+
+Bands with CA's dispatch_apply parallel, status bar on: 1: 6.9 / 7.4 (277%);
+4: 5.2 / 6.1 (357%); 8: 6.0 / 7.4 (474%). Tab switching (Counter, Notes,
+List, Gestures) checked by screenshots.
