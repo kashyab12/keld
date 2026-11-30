@@ -248,7 +248,23 @@ fn helper_class(w: u32) -> u32 {
         0b1000 | 0b1001 => 1,                          // data processing, immediate
         0b0101 | 0b1101 => 2,                          // data processing, register
         0b0100 | 0b0110 | 0b1100 | 0b1110 => {
-            if w & (1 << 26) != 0 { 8 } else { 4 }    // loads/stores: SIMD 8, integer 4
+            if w & (1 << 26) != 0 {
+                8 // SIMD loads/stores
+            } else if w & 0x3f00_0000 == 0x0800_0000 {
+                64 // exclusives, LDAR/STLR, CAS
+            } else if w & 0x3b00_0000 == 0x1800_0000 {
+                128 // literal
+            } else if w & 0x3a00_0000 == 0x2800_0000 {
+                256 // pairs
+            } else if w & 0x3b00_0000 == 0x3900_0000 {
+                512 // unsigned immediate
+            } else if w & (1 << 21) == 0 {
+                1024 // unscaled / pre / post
+            } else if (w >> 10) & 3 == 2 {
+                2048 // register offset
+            } else {
+                4096 // LSE atomics, LDRAA
+            }
         }
         0b1010 | 0b1011 => 16,                         // system (non-branch)
         _ => 32,                                       // FP/AdvSIMD data processing
