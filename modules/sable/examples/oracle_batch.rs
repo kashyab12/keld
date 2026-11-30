@@ -33,10 +33,12 @@ fn main() {
     let jit = mode == "jit";
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let xjit = match mode.as_str() {
-        "xjit" | "xjit-exit" | "xjit-interp" | "xjit-id" => {
+        "xjit" | "xjit-exit" | "xjit-interp" | "xjit-id" | "xjit-perf" => {
+            // xjit-perf: production settings (no instruction counting, so
+            // superblocks and pending flags are on); the count is not reported.
             let mut o = sable::xjit::Options {
-                count: true,
-                identity: mode == "xjit-id",
+                count: mode != "xjit-perf",
+                identity: mode == "xjit-id" || mode == "xjit-perf",
                 ..Default::default()
             };
             o.chain = mode != "xjit-exit";

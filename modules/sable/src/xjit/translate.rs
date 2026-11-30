@@ -197,11 +197,12 @@ fn flag_use(w: u32) -> FlagUse {
     if w & 0x1fe0_0000 == 0x1ac0_0000 || w & 0x1f00_0000 == 0x1b00_0000 {
         return none;
     }
-    if w & 0x7c00_0000 == 0x1400_0000
-        || w & 0x7e00_0000 == 0x3400_0000
-        || w & 0x7e00_0000 == 0x3600_0000
-    {
+    if w & 0x7c00_0000 == 0x1400_0000 {
         return none;
+    }
+    if w & 0x7e00_0000 == 0x3400_0000 || w & 0x7e00_0000 == 0x3600_0000 {
+        // CBZ/TBZ side exits: the target may read NZCV.
+        return read;
     }
     if w & 0x0a00_0000 == 0x0800_0000 && w & 0x3f00_0000 != 0x0800_0000 {
         // loads and stores other than exclusives/CAS (which don't touch NZCV either)
@@ -221,13 +222,19 @@ fn ends_block(w: u32) -> bool {
         || w & 0xfe00_0000 == 0xd600_0000 // branch register
 }
 
+fn is_cond_branch(w: u32) -> bool {
+    w & 0x7e00_0000 == 0x3400_0000
+        || w & 0x7e00_0000 == 0x3600_0000
+        || w & 0xff00_0000 == 0x5400_0000 && w & 15 < 14
+}
+
 struct Tr<'o> {
     a: Asm,
     opts: &'o Options,
     identity: bool,
     abs_jumps: Vec<(usize, Target)>,
     self_addrs: Vec<usize>,
-    stubs: Vec<(usize, u64, bool)>,
+    stubs: Vec<(usize, u64, bool, Option<u32>)>,
     pc: u64,
     word: u32,
     /// Host EFLAGS hold the guest NZCV image right now.
@@ -251,8 +258,13 @@ struct Tr<'o> {
     block_pc: u64,
     /// A direct branch back to this block's start was emitted.
     self_loop: bool,
-    /// Index of the flag setter whose store is deferred to the exit stubs.
-    defer_at: Option<usize>,
+    /// Per instruction: its flag store is pending (kept in EFLAGS); the value
+    /// says whether it must still be stored after the following b.cond.
+    pending: Vec<Option<bool>>,
+    /// Flags not yet saved, and whether they are needed after the b.cond.
+    pend_need: Option<(usize, bool)>,
+    /// NZCV in host EFLAGS is newer than State (exit stubs must save it).
+    reads_flags_entry: bool,
     cur: usize,
     deferred: bool,
     put_gen: u32,
@@ -274,45 +286,51 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         let w = unsafe { ((mem_base.wrapping_add(at)) as *const u32).read_unaligned() };
         words.push(w);
         at += 4;
-        if ends_block(w) || words.len() >= opts.max_block {
+        // Conditional branches are side exits (superblocks) except in count
+        // mode, where every block must execute all of its instructions.
+        if ends_block(w) && (opts.count || !is_cond_branch(w)) || words.len() >= opts.max_block {
             break;
         }
     }
     let uses: Vec<FlagUse> = words.iter().map(|&w| flag_use(w)).collect();
     // A flag result is dead if a later instruction in this block overwrites
     // NZCV before anything reads it.
-    let mut store = vec![true; words.len()];
-    let mut overwritten = false;
-    for i in (0..words.len()).rev() {
-        store[i] = !overwritten;
-        if uses[i].reads {
-            overwritten = false;
-        }
-        if uses[i].writes && !uses[i].reads {
-            overwritten = true;
-        }
+    let n = words.len();
+    // live_from[j]: NZCV may be read at or after instruction j before being
+    // overwritten (live out of the block by default).
+    let mut live_from = vec![true; n + 2];
+    for j in (0..n).rev() {
+        live_from[j] = if uses[j].reads {
+            true
+        } else if uses[j].writes {
+            false
+        } else {
+            live_from[j + 1]
+        };
     }
+    let store: Vec<bool> = (0..n).map(|i| live_from[i + 1]).collect();
     let reads_flags = uses
         .iter()
         .find(|u| u.reads || u.writes)
         .is_some_and(|u| u.reads);
-    // `cmp; b.cond` at the block end: the setter's store moves into the exit
-    // stubs, where chaining skips it for successors that don't read NZCV.
-    let n = words.len();
-    let defer_at = (n >= 2 && opts.chain && {
-        let last = words[n - 1];
-        let prev = words[n - 2];
-        let bcond = last & 0xff00_0010 == 0x5400_0000 && last & 15 < 14;
-        let simple_setter = (prev & 0x1f00_0000 == 0x1100_0000
-            || prev & 0x1f00_0000 == 0x0b00_0000)
-            && prev & (1 << 29) != 0
-            || (prev & 0x1f80_0000 == 0x1200_0000 || prev & 0x1f00_0000 == 0x0a00_0000)
-                && (prev >> 29) & 3 == 3;
-        let target = (pc + 4 * (n as u64 - 1))
-            .wrapping_add((sext(u64::from((last >> 5) & 0x7ffff), 19) << 2) as u64);
-        bcond && simple_setter && !(target == pc && reads_flags)
-    })
-    .then_some(n - 2);
+    // `setter; b.cond`: the setter's NZCV stays in host EFLAGS; the b.cond's
+    // side exit saves it in its stub, and it is stored in-line only if a
+    // later instruction needs it (pending[i] = Some(need_after)).
+    let simple_setter = |w: u32| {
+        (w & 0x1f00_0000 == 0x1100_0000 || w & 0x1f00_0000 == 0x0b00_0000) && w & (1 << 29) != 0
+            || (w & 0x1f80_0000 == 0x1200_0000 || w & 0x1f00_0000 == 0x0a00_0000)
+                && (w >> 29) & 3 == 3
+    };
+    let pending: Vec<Option<bool>> = (0..n)
+        .map(|i| {
+            (opts.chain
+                && i + 1 < n
+                && words[i + 1] & 0xff00_0010 == 0x5400_0000
+                && words[i + 1] & 15 < 14
+                && simple_setter(words[i]))
+            .then(|| live_from[i + 2])
+        })
+        .collect();
     let pass = |local: [u8; 32], local_written: u32, local_load: u32, looping: bool| {
         let mut t = Tr {
             a: Asm::default(),
@@ -335,7 +353,9 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             loop_head: None,
             block_pc: pc,
             self_loop: false,
-            defer_at,
+            pending: pending.clone(),
+            pend_need: None,
+            reads_flags_entry: reads_flags,
             cur: 0,
             deferred: false,
             put_gen: 0,
@@ -550,8 +570,9 @@ impl Tr<'_> {
     }
     /// After a flag-producing x86 op: store if live-out, and mark EFLAGS live.
     fn flags_done(&mut self) {
-        if self.defer_at == Some(self.cur) {
+        if let Some(need) = self.pending[self.cur] {
             self.deferred = true;
+            self.pend_need = Some((self.cur, need));
         } else if self.store_flags {
             self.save_flags();
         }
@@ -579,10 +600,11 @@ impl Tr<'_> {
         self.flush_locals();
         self.a.align(4, 3);
         let field = self.a.jmp32();
-        self.stubs.push((field, target, self.deferred));
+        self.stubs.push((field, target, self.deferred, None));
     }
     fn direct_cond(&mut self, c: u8, target: u64) {
         if target == self.pc_block()
+            && !(self.deferred && self.reads_flags_entry)
             && let Some(head) = self.loop_head
         {
             self.self_loop = true;
@@ -590,16 +612,46 @@ impl Tr<'_> {
             self.a.patch32(at, head);
             return;
         }
-        self.flush_locals();
-        self.a.align(4, 2);
+        // Side exit: the write-back of block-local registers and any pending
+        // NZCV live in the out-of-line stub, off the fall-through path.
+        let mask = self.local_written & self.dirty;
         let field = self.a.jcc32(c);
-        self.stubs.push((field, target, self.deferred));
+        self.stubs.push((field, target, self.deferred, Some(mask)));
     }
     fn pc_block(&self) -> u64 {
         self.block_pc
     }
     fn emit_stubs(&mut self) {
-        for (field, target, deferred) in std::mem::take(&mut self.stubs) {
+        for (field, target, deferred, flush) in std::mem::take(&mut self.stubs) {
+            if let Some(mask) = flush {
+                let here = self.a.len();
+                self.a.patch32(field, here);
+                for g in 0..31u8 {
+                    let h = self.local[g as usize];
+                    if h != 0xff && mask & (1 << g) != 0 {
+                        self.a.mov_mr(true, Mem::base(RBP, goff(g)), h);
+                    }
+                }
+                if deferred {
+                    self.save_flags();
+                }
+                self.a.align(4, 3);
+                let link = self.a.jmp32();
+                let here = self.a.len();
+                self.a.patch32(link, here);
+                self.set_pc(target);
+                if self.opts.chain {
+                    self.a.bytes(&[0x48, 0xb8]);
+                    self.self_addrs.push(self.a.len());
+                    self.a.u64(link as u64);
+                    self.a.mov_mr(true, Mem::base(RBP, OFF_EXIT_INFO), RAX);
+                    self.a.mov_mi32(true, Mem::base(RBP, OFF_SCRATCH), 0);
+                    self.exit(reason::LINK);
+                } else {
+                    self.exit(reason::NEXT);
+                }
+                continue;
+            }
             let mut save_jump = None;
             if deferred && self.opts.chain {
                 // Save stub: store the deferred NZCV, then (once linked) jump
@@ -701,6 +753,16 @@ impl Tr<'_> {
     // ---------- dispatch ----------
     /// Translate one instruction; true if it ended the block.
     fn insn(&mut self, w: u32) -> bool {
+        if let Some((at, need)) = self.pend_need
+            && self.cur > at + 1
+        {
+            // Past the b.cond: EFLAGS still hold NZCV (jcc and moves keep them).
+            if need {
+                self.save_flags();
+            }
+            self.pend_need = None;
+            self.deferred = false;
+        }
         let live = self.flags_live;
         self.flags_live = false;
         if self.opts.interp_all && !ends_block(w) {
@@ -1471,6 +1533,9 @@ impl Tr<'_> {
             }
             let nonzero = w & (1 << 24) != 0;
             self.direct_cond(if nonzero { cc::NE } else { cc::E }, target);
+            if !self.opts.count {
+                return false; // superblock: continue on the fall-through path
+            }
             self.direct(self.pc + 4);
             return true;
         }
@@ -1490,6 +1555,9 @@ impl Tr<'_> {
             self.a.bt_ri(true, r, bit);
             let nonzero = w & (1 << 24) != 0;
             self.direct_cond(if nonzero { cc::B } else { cc::AE }, target);
+            if !self.opts.count {
+                return false;
+            }
             self.direct(self.pc + 4);
             return true;
         }
@@ -1501,6 +1569,11 @@ impl Tr<'_> {
                 Some(c) => {
                     self.need_flags(live);
                     self.direct_cond(c, target);
+                    if !self.opts.count {
+                        // Side exit; host EFLAGS still hold NZCV.
+                        self.flags_live = true;
+                        return false;
+                    }
                     self.direct(self.pc + 4);
                 }
                 None => self.direct(target),

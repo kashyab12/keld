@@ -390,6 +390,10 @@ def main():
     passed, failed, failures = {}, {}, []
     for c, e, a in zip(kept, expected, actual):
         a.pop('id')
+        if o.engine == 'xjit-perf':
+            e = dict(e)
+            e.pop('instructions')
+            a.pop('instructions', None)
         if a == e:
             passed[c['kind']] = passed.get(c['kind'], 0) + 1
             continue

@@ -321,7 +321,7 @@ def oracle(case):
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--binary',default='target/release/examples/oracle_batch');p.add_argument('--engine',choices=['interp','jit','xjit','xjit-exit','xjit-interp','xjit-id'],default='interp');p.add_argument('--cases',type=int,default=2000);p.add_argument('--seed',type=int,default=12648430);p.add_argument('--output',type=Path,default=Path('artifacts/oracle-summary.json'));o=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--binary',default='target/release/examples/oracle_batch');p.add_argument('--engine',choices=['interp','jit','xjit','xjit-exit','xjit-interp','xjit-id','xjit-perf'],default='interp');p.add_argument('--cases',type=int,default=2000);p.add_argument('--seed',type=int,default=12648430);p.add_argument('--output',type=Path,default=Path('artifacts/oracle-summary.json'));o=p.parse_args()
     input_started=time.monotonic()
     cases=corpus(o.seed,o.cases)
     payload=bytearray(b'SABLE002'+struct.pack('<I',len(cases)))
@@ -337,6 +337,7 @@ def main():
     kinds={}
     for i,(c,received) in enumerate(zip(cases,actual)):
         expected=oracle(c);received.pop('id')
+        if o.engine=='xjit-perf':expected.pop('instructions');received.pop('instructions',None)
         if received!=expected:
             failure=dict(case=i,kind=c['kind'],words=[hex(w) for w in c['words']],initial_x=c['x'],initial_sp=c['sp'],initial_nzcv=c['nzcv'],actual=received,expected=expected)
             o.output.with_suffix('.failure.json').write_text(json.dumps(failure,indent=2)+'\n')
