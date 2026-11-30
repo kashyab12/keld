@@ -309,11 +309,36 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             }
             r
         }
-        6 | 399 => {
+        220 => super::attrlist::getattrlist(a),
+        228 => super::attrlist::fgetattrlist(a),
+        476 => super::attrlist::getattrlistat(a, dirfd(a[0])),
+        // close; guarded_close_np(fd, guard): Sable does not enforce guards
+        6 | 399 | 442 => {
             if super::kq::is_kq(a[0]) {
                 super::kq::close(a[0]);
             }
             lx(nr::CLOSE, [a[0], 0, 0, 0, 0, 0])
+        }
+        // guarded_write_np(fd, guard, buf, n), guarded_pwrite_np(fd, guard, buf, n, off)
+        485 => lx(nr::WRITE, [a[0], a[2], a[3], 0, 0, 0]),
+        486 => lx(nr::PWRITE64, [a[0], a[2], a[3], a[4], 0, 0]),
+        // utimes(path, times) / futimes(fd, times): timevals to timespecs (NULL: now)
+        138 | 139 => {
+            let mut ts = [0u64; 4];
+            let tp = if a[1] == 0 {
+                0
+            } else {
+                for i in 0..2 {
+                    ts[i * 2] = super::rd64(a[1] + 16 * i as u64);
+                    ts[i * 2 + 1] = (super::rd32(a[1] + 16 * i as u64 + 8) as u64) * 1000;
+                }
+                ts.as_ptr() as u64
+            };
+            if n == 139 {
+                lx(nr::UTIMENSAT, [a[0], 0, tp, 0, 0, 0])
+            } else {
+                lx(nr::UTIMENSAT, [AT_FDCWD_LINUX, a[0], tp, 0, 0, 0])
+            }
         }
         20 => ok(unsafe { sys::getpid() } as u64),
         39 => lx(nr::GETPPID, [0; 6]),
@@ -529,7 +554,7 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         534 => ok(super::commpage::memsize() / 2),
         499 => work_interval_ctl(a),
-        220 | 228 | 461 | 476 | 427 | 535 | 494 | 483 | 545 => Ret::Err(45),
+        461 | 427 | 535 | 494 | 483 | 545 => Ret::Err(45),
         234 | 235 => Ret::Err(93),
         236..=239 => Ret::Err(45),
         240 | 241 => ok(0),
@@ -661,7 +686,14 @@ fn fcntl(a: &[u64; 8]) -> Ret {
             }
             None => Ret::Err(9),
         },
-        7..=9 => Ret::Ok(0), // record locks: single process
+        // record locks (F_GETLK/SETLK/SETLKW) and open-file-description locks
+        // (F_OFD_GETLK/SETLK/SETLKW, F_OFD_SETLKWTIMEOUT without its timeout):
+        // the host's own, so separate opens of a file exclude each other as on
+        // XNU (SQLite relies on it)
+        7..=9 | 90..=93 => flock_cmd(fd, cmd, arg),
+        // F_SETCONFINED / F_GETCONFINED: descriptors are not confined here
+        95 => Ret::Ok(0),
+        96 => Ret::Ok(0),
         48 | 44 | 45 | 42 | 51 | 85 | 73 | 74 | 63 | 64 | 101 | 76 | 49 => Ret::Ok(0),
         // F_ADDFILESIGS_RETURN / F_ADDFILESIGS_FOR_DYLD_SIM: the kernel reports
         // the end of the signed range in fs_file_start. Sable does not
@@ -681,6 +713,56 @@ fn fcntl(a: &[u64; 8]) -> Ret {
             Ret::Err(22)
         }
     }
+}
+
+/// Darwin `struct flock` {start, len, pid, type, whence} (types RD 1, UN 2,
+/// WR 3) to Linux's {type, whence, start, len, pid} (RD 0, WR 1, UN 2), the
+/// command run on the host, and the result written back for the GETLK forms.
+fn flock_cmd(fd: u64, cmd: u64, arg: u64) -> Ret {
+    let (start, len) = (super::rd64(arg), super::rd64(arg + 8));
+    let d = super::rd_bytes(arg + 20, 4);
+    let (dtype, whence) = (
+        i16::from_le_bytes([d[0], d[1]]),
+        i16::from_le_bytes([d[2], d[3]]),
+    );
+    let ltype: i16 = match dtype {
+        1 => 0,
+        3 => 1,
+        2 => 2,
+        _ => return Ret::Err(22),
+    };
+    let lcmd = match cmd {
+        7 => 5,
+        8 => 6,
+        9 => 7,
+        92 => 36,
+        90 | 93 => 37,
+        91 => 38,
+        _ => return Ret::Err(22),
+    };
+    let mut l = [0u8; 32];
+    l[0..2].copy_from_slice(&ltype.to_le_bytes());
+    l[2..4].copy_from_slice(&whence.to_le_bytes());
+    l[8..16].copy_from_slice(&start.to_le_bytes());
+    l[16..24].copy_from_slice(&len.to_le_bytes());
+    if let Err(e) = sys::call(nr::FCNTL, [fd, lcmd, l.as_mut_ptr() as u64, 0, 0, 0]) {
+        return Ret::Err(errno(e));
+    }
+    if cmd == 7 || cmd == 92 {
+        let t = i16::from_le_bytes([l[0], l[1]]);
+        let back: i16 = match t {
+            0 => 1,
+            1 => 3,
+            _ => 2,
+        };
+        super::wr64(arg, u64::from_le_bytes(l[8..16].try_into().unwrap()));
+        super::wr64(arg + 8, u64::from_le_bytes(l[16..24].try_into().unwrap()));
+        super::wr32(arg + 16, u32::from_le_bytes(l[24..28].try_into().unwrap()));
+        let mut tw = back.to_le_bytes().to_vec();
+        tw.extend_from_slice(&l[2..4]);
+        wr_bytes(arg + 20, &tw);
+    }
+    Ret::Ok(0)
 }
 
 fn mmap(a: &[u64; 8]) -> Ret {
@@ -775,9 +857,17 @@ fn statfs64(n: u64, a: &[u64; 8]) -> Ret {
     d[24..32].copy_from_slice(&s[4].to_le_bytes());
     d[32..40].copy_from_slice(&s[5].to_le_bytes());
     d[40..48].copy_from_slice(&s[6].to_le_bytes());
-    d[72..76].copy_from_slice(&0x1d_u32.to_le_bytes()); // f_type
-    d[72 + 16..72 + 16 + 4].copy_from_slice(b"apfs");
-    d[1112..1113].copy_from_slice(b"/");
+    // f_fsid 48, f_owner 56, f_type 60, f_flags 64, f_fssubtype 68,
+    // f_fstypename[16] 72, f_mntonname[1024] 88, f_mntfromname[1024] 1112.
+    // Reported as a local, journaled APFS volume, as an iOS app's data
+    // volume is: SQLite picks its locking style (and so whether WAL's
+    // shared memory works) from f_fstypename.
+    d[48..56].copy_from_slice(&s[7].to_le_bytes()); // f_fsid
+    d[60..64].copy_from_slice(&0x1a_u32.to_le_bytes()); // f_type
+    d[64..68].copy_from_slice(&(0x1000_u32 | 0x0080_0000).to_le_bytes()); // MNT_LOCAL | MNT_JOURNALED
+    d[72..76].copy_from_slice(b"apfs");
+    d[88..89].copy_from_slice(b"/");
+    d[1112..1124].copy_from_slice(b"/dev/disk1s1");
     wr_bytes(a[1], &d);
     Ret::Ok(0)
 }

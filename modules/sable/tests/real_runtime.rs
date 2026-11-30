@@ -23,7 +23,12 @@ use std::time::{Duration, Instant};
 
 /// Each fixture's stdout must equal what the real Simulator printed
 /// (fixtures/sim/*.expected, captured with simctl spawn).
-const FIXTURES: &[&str] = &["foundation_tool", "runloop_tool", "libsystem_probe"];
+const FIXTURES: &[&str] = &[
+    "foundation_tool",
+    "runloop_tool",
+    "libsystem_probe",
+    "store_tool",
+];
 
 fn env_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)

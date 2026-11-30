@@ -1,0 +1,7 @@
+sqlite version ok=1 threadsafe=1
+sqlite delete: open=0 journal=delete create=0 insert=0 reopen=0 rows=2 values=a,b integrity=0 close=0
+sqlite wal: open=0 journal=wal create=0 insert=0 reopen=0 rows=2 values=a,b integrity=0 close=0
+coredata pass 0: load=ok save=ok fetched=3 [note 0] [note 1] [note 2]
+coredata pass 1: load=ok fetched=3 [note 0] [note 1] [note 2]
+resource: name=notes.store dir=0 regular=1 size>0=1 total>0=1 parent-dir=1
+coredata store non-empty=1 stat-non-empty=1 wal=1 shm=1

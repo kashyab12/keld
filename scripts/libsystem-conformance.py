@@ -56,6 +56,43 @@ def build(out):
     return exes
 
 
+def build_apps(out):
+    """store_tool (fixtures/sim: SQLite and Core Data stores) and the build corpus's
+    SwiftDataTemplate (xcodebuild), the persistence real apps use"""
+    exe = os.path.join(out, 'store_tool')
+    run(['xcrun', '--sdk', 'iphonesimulator', 'clang', '-arch', 'arm64', '-mios-simulator-version-min=17.0', '-fobjc-arc',
+         '-O1', '-framework', 'Foundation', '-framework', 'CoreData', '-lsqlite3',
+         os.path.join(ROOT, 'modules/sable/fixtures/sim/store_tool.m'), '-o', exe])
+    proj = os.path.join(ROOT, 'modules/sable-build/corpus/SwiftDataTemplate')
+    dd = os.path.join(out, 'derived')
+    r = run(['xcodebuild', '-project', os.path.join(proj, 'SwiftDataTemplate.xcodeproj'), '-scheme', 'SwiftDataTemplate',
+             '-sdk', 'iphonesimulator', '-arch', 'arm64', '-configuration', 'Debug', '-derivedDataPath', dd,
+             'CODE_SIGNING_ALLOWED=NO', 'build'], capture_output=True, check=False)
+    app = os.path.join(dd, 'Build/Products/Debug-iphonesimulator/SwiftDataTemplate.app')
+    return exe, app if r.returncode == 0 and os.path.isdir(app) else None
+
+
+def app_store_run(udid, app, libs):
+    """Launch SwiftDataTemplate; after a few seconds: still running, and its
+    SwiftData store created and non-empty"""
+    bid = 'dev.sable.corpus.SwiftDataTemplate'
+    run(['xcrun', 'simctl', 'uninstall', udid, bid], check=False, capture_output=True)
+    run(['xcrun', 'simctl', 'install', udid, app])
+    env = dict(ENV)
+    if libs:
+        env['SIMCTL_CHILD_DYLD_LIBRARY_PATH'] = libs
+    r = subprocess.run(['xcrun', 'simctl', 'launch', udid, bid], env=env, capture_output=True, text=True, check=False)
+    time.sleep(8)
+    alive = subprocess.run(['xcrun', 'simctl', 'spawn', udid, 'launchctl', 'list'], env=ENV, capture_output=True,
+                           text=True, check=False).stdout.count(bid) > 0
+    data = run(['xcrun', 'simctl', 'get_app_container', udid, bid, 'data'], capture_output=True, text=True,
+               check=False).stdout.strip()
+    store = os.path.join(data, 'Library/Application Support/default.store')
+    size = os.path.getsize(store) if os.path.exists(store) else -1
+    run(['xcrun', 'simctl', 'terminate', udid, bid], check=False, capture_output=True)
+    return f'launch={r.returncode == 0} running={alive} store-created={size >= 0} store-non-empty={size > 0}'
+
+
 def signed_libs(src, out):
     d = os.path.join(out, 'sable-libs')
     shutil.rmtree(d, ignore_errors=True)
@@ -315,6 +352,20 @@ def main():
             runs[name] = generic_run(udid, exes['generic'], l, os.path.join(o.out, f'generic-{name}.txt'))
         sem_a, rc_a = semantic_run(udid, exes['semantic'], None)
         sem_m, rc_m = semantic_run(udid, exes['semantic'], libs)
+        store_exe, sd_app = build_apps(o.out)
+        st_a, _ = spawn(udid, store_exe, [], None, 600)
+        st_m, _ = spawn(udid, store_exe, [], libs, 600)
+        sem_a += '== store_tool\ncovers: \n' + st_a
+        sem_m += '== store_tool\ncovers: \n' + st_m
+        # the runtime's own tools, run with each library set: their exit status
+        for tool in (['launchctl', 'list'], ['launchctl', 'print', 'system']):
+            ra = spawn(udid, tool[0], tool[1:], None, 120)[1]
+            rm = spawn(udid, tool[0], tool[1:], libs, 120)[1]
+            sem_a += f'== tool {" ".join(tool)}\ncovers: \nexit {ra}\n'
+            sem_m += f'== tool {" ".join(tool)}\ncovers: \nexit {rm}\n'
+        if sd_app:
+            sem_a += '== SwiftDataTemplate\ncovers: \n' + app_store_run(udid, sd_app, None) + '\n'
+            sem_m += '== SwiftDataTemplate\ncovers: \n' + app_store_run(udid, sd_app, libs) + '\n'
         for name, text in (('semantic-apple.txt', sem_a), ('semantic-sable.txt', sem_m)):
             open(os.path.join(o.out, name), 'w').write(text)
         gen = compare_generic(runs['apple1'], runs['apple2'], runs['sable1'], runs['sable2'])

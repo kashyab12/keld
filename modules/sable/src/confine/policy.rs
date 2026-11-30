@@ -151,9 +151,12 @@ pub fn policy(role: Role, network: Network) -> Policy {
     any(
         &mut v,
         "fcntl",
-        // dup (0, 1030), fd flags (1, 2), status flags (3, 4); no locks
-        // beyond what Darwin forwards, no F_SETOWN/F_SETSIG/leases/seals.
-        [0, 1, 2, 3, 4, 1030]
+        // dup (0, 1030), fd flags (1, 2), status flags (3, 4), record locks
+        // (F_GETLK 5, F_SETLK 6, F_SETLKW 7) and open-file-description locks
+        // (F_OFD_GETLK 36, F_OFD_SETLK 37, F_OFD_SETLKW 38) on descriptors the
+        // guest holds (Darwin's fcntl locks; SQLite); no F_SETOWN/F_SETSIG,
+        // leases or seals.
+        [0, 1, 2, 3, 4, 5, 6, 7, 36, 37, 38, 1030]
             .iter()
             .map(|&c| vec![eq(1, c)])
             .collect(),

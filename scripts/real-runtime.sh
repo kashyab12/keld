@@ -100,7 +100,7 @@ fi
 for src in modules/sable/fixtures/sim/*.m; do
   name=$(basename "$src" .m)
   xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -fobjc-arc -O1 \
-    -framework Foundation "$src" -o "$WORK/bin/$name"
+    -framework Foundation -framework CoreData -lsqlite3 "$src" -o "$WORK/bin/$name"
 done
 
 # the sandbox exploit fixture as a real Simulator binary (tests/sandbox.rs)

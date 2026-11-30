@@ -262,6 +262,54 @@ SEC(misc_kernel) {
 }
 
 
+
+typedef struct { mach_msg_header_t h; mach_msg_body_t b; mach_msg_ool_descriptor_t d; } ool_msg_t;
+typedef struct { ool_msg_t m; mach_msg_trailer_t t; char pad[64]; } ool_rmsg_t;
+extern kern_return_t mach_vm_region(vm_map_t, mach_vm_address_t *, mach_vm_size_t *, vm_region_flavor_t, vm_region_info_t,
+                                    mach_msg_type_number_t *, mach_port_t *);
+static int region_mapped(mach_vm_address_t a) {
+  mach_vm_address_t r = a;
+  mach_vm_size_t s = 0;
+  vm_region_basic_info_data_64_t info;
+  mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t o;
+  return mach_vm_region(mach_task_self(), &r, &s, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &c, &o) == 0 && r <= a;
+}
+SEC(msg_destroy) {
+  covers("_mach_msg_destroy _mach_msg _mach_port_allocate _mach_port_insert_right");
+  mach_port_t p;
+  mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &p);
+  mach_port_insert_right(mach_task_self(), p, p, MACH_MSG_TYPE_MAKE_SEND);
+  static char data[200000];
+  for (int sz = 100; sz <= 100000; sz *= 10)
+    for (int dealloc = 0; dealloc < 2; dealloc++)
+      for (int copy = 0; copy < 2; copy++) {
+        memset(data, 7, sizeof data);
+        ool_msg_t m;
+        memset(&m, 0, sizeof m);
+        m.h.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) | MACH_MSGH_BITS_COMPLEX;
+        m.h.msgh_size = sizeof m;
+        m.h.msgh_remote_port = p;
+        m.b.msgh_descriptor_count = 1;
+        void *src = data;
+        if (dealloc) vm_allocate(mach_task_self(), (vm_address_t *)&src, 200000, VM_FLAGS_ANYWHERE);
+        m.d.address = src;
+        m.d.size = sz;
+        m.d.type = MACH_MSG_OOL_DESCRIPTOR;
+        m.d.deallocate = dealloc;
+        m.d.copy = copy ? MACH_MSG_PHYSICAL_COPY : MACH_MSG_VIRTUAL_COPY;
+        kern_return_t ks = mach_msg(&m.h, MACH_SEND_MSG, sizeof m, 0, 0, 0, 0);
+        ool_rmsg_t r;
+        memset(&r, 0, sizeof r);
+        kern_return_t kr = mach_msg(&r.m.h, MACH_RCV_MSG, 0, sizeof r, p, 0, 0);
+        mach_vm_address_t a = (mach_vm_address_t)r.m.d.address;
+        int before = region_mapped(a);
+        mach_msg_destroy(&r.m.h);
+        OUT("ool size %d dealloc %d copy %d: send %d rcv %d received copy %d dealloc %d mapped %d after destroy %d\n", sz,
+            dealloc, copy, ks, kr, r.m.d.copy, r.m.d.deallocate, before, region_mapped(a));
+      }
+}
+
 /* ---------------- libsystem_pthread ---------------- */
 
 #include <sched.h>
@@ -921,7 +969,7 @@ static const struct section sections[] = {
     {"special_ports", sec_special_ports}, {"mmap", sec_mmap},       {"sigsuspend_null", sec_sigsuspend_null},
     {"misc_kernel", sec_misc_kernel}, {"qos", sec_qos},       {"threads", sec_threads},
     {"strings", sec_strings},         {"atomics", sec_atomics}, {"jumps", sec_jumps},
-    {"simple", sec_simple},
+    {"simple", sec_simple},           {"msg_destroy", sec_msg_destroy},
 };
 
 int main(int argc, char **argv) {

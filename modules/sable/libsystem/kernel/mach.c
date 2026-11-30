@@ -138,17 +138,24 @@ EXPORT void mach_msg_destroy(mach_msg_header_t *msg) {
       d += sizeof(*p);
     } else if (type == MACH_MSG_OOL_DESCRIPTOR || type == MACH_MSG_OOL_VOLATILE_DESCRIPTOR) {
       mach_msg_ool_descriptor_t *o = (mach_msg_ool_descriptor_t *)d;
-      if (o->size) mach_vm_deallocate(mach_task_self_, o->address, o->size);
+      /* only memory the descriptor says is to be deallocated (a region whose
+       * flag is clear belongs to someone else, as XPC's payloads do) */
+      if (o->deallocate && o->size) mach_vm_deallocate(mach_task_self_, o->address, o->size);
       d += sizeof(*o);
     } else if (type == MACH_MSG_OOL_PORTS_DESCRIPTOR) {
       mach_msg_ool_ports_descriptor_t *o = (mach_msg_ool_ports_descriptor_t *)d;
       mach_port_t *ports = (mach_port_t *)(uintptr_t)o->address;
       for (mach_msg_size_t k = 0; k < o->count; k++) release_right(ports[k], o->disposition);
-      if (o->count) mach_vm_deallocate(mach_task_self_, o->address, o->count * sizeof(mach_port_t));
+      if (o->deallocate && o->count) mach_vm_deallocate(mach_task_self_, o->address, o->count * sizeof(mach_port_t));
       d += sizeof(*o);
     } else if (type == MACH_MSG_GUARDED_PORT_DESCRIPTOR) {
-      mach_port_t name = *(mach_port_t *)(d + 8);
-      mach_port_destruct(mach_task_self_, name, 0, 0);
+      /* {context 0, flags 8, disposition 10, type 11, name 12} */
+      uint64_t context;
+      mach_port_t name;
+      sable_copy(&context, d, 8);
+      sable_copy(&name, d + 12, 4);
+      if (d[10] == MACH_MSG_TYPE_MOVE_RECEIVE) mach_port_destruct(mach_task_self_, name, 0, context);
+      else release_right(name, d[10]);
       d += 16;
     } else {
       break;

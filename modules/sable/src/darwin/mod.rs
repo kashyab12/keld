@@ -21,6 +21,7 @@
 )]
 
 pub mod agent;
+pub mod attrlist;
 pub mod bplist;
 pub mod bsd;
 pub mod commpage;
