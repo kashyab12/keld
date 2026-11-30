@@ -29,6 +29,7 @@
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <mach/mach_time.h>
+#include <malloc/malloc.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -470,12 +471,26 @@ static void sable_link_add(id self, SEL _cmd, NSRunLoop *rl, NSRunLoopMode mode)
                     NSValue *k = [NSValue valueWithPointer:(__bridge void *)weakSelf];
                     [fired addObject:k];
                     NSUInteger c = [fired countForObject:k];
-                    if (c == 1 || c % 30 == 0)
-                        sable_log([NSString stringWithFormat:@"display link %p fire %lu on %@ t=%.2f", weakSelf, (unsigned long)c,
-                                   NSThread.currentThread.name, CACurrentMediaTime()]);
+                    if (c == 1 || c % 30 == 0) {
+                        NSString *extra = @"";
+                        if ([s->target isKindOfClass:objc_getClass("UIScrollView")])
+                            extra = [NSString stringWithFormat:@" offset=%@ decelerating=%d", NSStringFromCGPoint([s->target contentOffset]),
+                                                               (int)[s->target isDecelerating]];
+                        sable_log([NSString stringWithFormat:@"display link %p fire %lu on %@ t=%.2f%@", weakSelf, (unsigned long)c,
+                                   NSThread.currentThread.name, CACurrentMediaTime(), extra]);
+                    }
                 }
             }
-            ((void (*)(id, SEL, id))objc_msgSend)(s->target, s->selector, weakSelf);
+            if (s->selector == sel_registerName("_smoothScrollDisplayLink:") &&
+                [s->target respondsToSelector:sel_registerName("_smoothScrollWithUpdateTime:")])
+                // UIScrollView's handler steps deceleration by the time of the
+                // update cycle that drives display links on a device (a UIKit
+                // global). This link fires from a run-loop timer, outside that
+                // cycle, where the time is 0: every step would advance nothing
+                // and a fling would never stop. Step with the link's own time.
+                ((void (*)(id, SEL, double))objc_msgSend)(s->target, sel_registerName("_smoothScrollWithUpdateTime:"), s->timestamp);
+            else
+                ((void (*)(id, SEL, id))objc_msgSend)(s->target, s->selector, weakSelf);
             if (getenv("SABLE_AGENT_LOG_EVENTS") && [fired countForObject:[NSValue valueWithPointer:(__bridge void *)weakSelf]] == 1)
                 sable_log([NSString stringWithFormat:@"display link %p first callback returned", weakSelf]);
             sable_request_frame();
@@ -769,6 +784,7 @@ static void sable_config_display(void) {
     Method m = class_getInstanceMethod(objc_getClass("FBSDisplayConfiguration"), sel_registerName("CADisplay"));
     if (m) sable_config_cadisplay_orig = (id (*)(id, SEL))method_setImplementation(m, (IMP)sable_config_cadisplay);
 }
+
 
 // --- 2. CPU frames ---
 static size_t sable_w, sable_h;
@@ -1129,7 +1145,10 @@ static void sable_render(void) {
                 if (!win_start) win_start = now;
                 win_frames++;
                 if (now - win_start >= 2) {
-                    sable_log([NSString stringWithFormat:@"ca fps: %.1f over %.1f s", win_frames / (now - win_start), now - win_start]);
+                    malloc_statistics_t ms = {0};
+                    malloc_zone_statistics(NULL, &ms);
+                    sable_log([NSString stringWithFormat:@"ca fps: %.1f over %.1f s; guest malloc in use %zu KB", win_frames / (now - win_start),
+                               now - win_start, ms.size_in_use / 1024]);
                     win_start = now;
                     win_frames = 0;
                 }

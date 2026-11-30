@@ -13,11 +13,14 @@ static PORTS: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
 const PROVIDED: &[&str] = &["com.apple.backboard.display.services"];
 
 /// Services a UIKit app needs a connection object for, but whose messages
-/// can go unanswered for a first frame (backboardd's HID event delivery,
-/// the keyboard manager).
+/// can go unanswered (backboardd's HID event delivery, the keyboard manager,
+/// diagnosticd: libsystem_trace looks it up again for every log message
+/// while the lookup fails, tens of thousands of lookups a second when UIKit
+/// logs heavily, as it does after text editing).
 const SINKS: &[&str] = &[
     "com.apple.backboard.hid-services.xpc",
     "com.apple.UIKit.KeyboardManagement.hosted",
+    "com.apple.diagnosticd",
 ];
 
 /// Services the guest itself provides (bootstrap_check_in): name -> its

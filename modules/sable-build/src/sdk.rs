@@ -120,7 +120,7 @@ pub fn resolve(paths: &Paths, wanted: Option<&str>) -> Result<Sdk, ApiError> {
             Err(e) => problems.push(e.message),
         }
     }
-    ready.sort_by(|a, b| version_key(&a.version).cmp(&version_key(&b.version)));
+    ready.sort_by_key(|a| version_key(&a.version));
     match (wanted, ready.len()) {
         (_, 0) => Err(ApiError::not_found(match wanted {
             Some(w) if problems.is_empty() => {

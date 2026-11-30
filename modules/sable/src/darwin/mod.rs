@@ -183,6 +183,12 @@ fn fault(sig: i32, info: *mut u8, frame: &mut trap::Frame) -> ! {
             s.push_str(&format!("\n  frame {}", describe(ret)));
             fp = unsafe { *(fp as *const u64) };
         }
+        // a fault in Sable's own code: one known address places its image
+        // (addr2line offset = pc - this + nm address of darwin::fault)
+        s.push_str(&format!(
+            "\n  (sable: darwin::fault is at {:#x})",
+            fault as *const () as usize
+        ));
         log(&s);
         write_inventory();
     }
@@ -609,22 +615,40 @@ pub fn main(args: &[String]) -> i32 {
             exit(124)
         });
     }
+    if let Some(secs) = std::env::var("SABLE_MACH_STATS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        thread::spawn_host("mach-stats", move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(secs.max(1)));
+                log(&mach::stats());
+            }
+        });
+    }
     if let Some(secs) = std::env::var("SABLE_WATCHDOG")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|_| !template)
     {
+        // SABLE_WATCHDOG_EVERY=1: dump again every SABLE_WATCHDOG seconds
+        let every = std::env::var("SABLE_WATCHDOG_EVERY").is_ok_and(|v| v == "1");
         thread::spawn_host("watchdog", move || {
-            std::thread::sleep(std::time::Duration::from_secs(secs));
-            let pid = unsafe { sys::getpid() };
-            for tid in thread::guest_tids() {
-                unsafe {
-                    sys::raw(
-                        sys::nr::TGKILL,
-                        [pid as u64, tid as u64, sys::SIGUSR1 as u64, 0, 0, 0],
-                    )
-                };
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(secs.max(1)));
+                let pid = unsafe { sys::getpid() };
+                for tid in thread::guest_tids() {
+                    unsafe {
+                        sys::raw(
+                            sys::nr::TGKILL,
+                            [pid as u64, tid as u64, sys::SIGUSR1 as u64, 0, 0, 0],
+                        )
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                if !every {
+                    break;
+                }
             }
         });
     }
