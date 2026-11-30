@@ -34,7 +34,7 @@ RUN cd /tools && swift package resolve && \
 FROM swift:6.4.3-bookworm
 # Upstream LLVM lld: the Swift toolchain's own lld refuses every Mach-O platform.
 RUN apt-get update && apt-get install -y --no-install-recommends wget gnupg ca-certificates \
-        librsvg2-bin poppler-utils xz-utils cpio && \
+        librsvg2-bin poppler-utils xz-utils cpio unzip && \
     wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor > /usr/share/keyrings/llvm.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-21 main" \
         > /etc/apt/sources.list.d/llvm.list && \
@@ -49,7 +49,8 @@ RUN mkdir -p /opt/sable/lib/plugins && \
     mkdir -p /opt/sable/libexec/darwin-bin && \
     ln -s /usr/lib/llvm-21/bin/llvm-libtool-darwin /opt/sable/libexec/darwin-bin/libtool && \
     ln -s /usr/lib/llvm-21/bin/llvm-lipo /opt/sable/libexec/darwin-bin/lipo && \
-    ln -s /usr/lib/llvm-21/bin/ld64.lld /opt/sable/libexec/darwin-bin/ld64.lld
+    ln -s /usr/lib/llvm-21/bin/ld64.lld /opt/sable/libexec/darwin-bin/ld64.lld && \
+    ln -s /usr/lib/llvm-21/bin/dsymutil /opt/sable/libexec/darwin-bin/dsymutil
 COPY --from=rust /sable /opt/sable/bin/sable
 ENV PATH=/opt/sable/bin:$PATH SABLE_BUILD_TOOLS=/opt/sable
 WORKDIR /work
