@@ -445,7 +445,16 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         515 | 544 => ulock_wait(n, a),
         516 => ulock_wake(a),
-        478 => Ret::Ok(0), // bsdthread_ctl: QoS overrides are advisory here
+        // bsdthread_ctl BSDTHREAD_CTL_QOS_MAX_PARALLELISM: 1. An instance is
+        // one phone among many on the host, so dispatch_apply (CoreAnimation's
+        // software renderer calls it for every polygon) runs on the calling
+        // thread instead of fanning out to workers. The old answer, 0, made
+        // libdispatch use one worker per host CPU, and work items it handed
+        // to workers that never ran kept their continuations: libdispatch's
+        // heap grew 14 MB at a time, about 390 KB/s of private memory while
+        // animating. (Sable's workqueue requests are the open part of that.)
+        478 if a[0] == 0x800 => Ret::Ok(1),
+        478 => Ret::Ok(0), // other bsdthread_ctl: QoS overrides are advisory here
         _ => {
             super::unimplemented("bsd", n as i64, super::names::bsd(n), frame);
             Ret::Err(78)

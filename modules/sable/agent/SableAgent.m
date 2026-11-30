@@ -29,6 +29,7 @@
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <mach/mach_time.h>
+#include <malloc/malloc.h>
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -470,12 +471,26 @@ static void sable_link_add(id self, SEL _cmd, NSRunLoop *rl, NSRunLoopMode mode)
                     NSValue *k = [NSValue valueWithPointer:(__bridge void *)weakSelf];
                     [fired addObject:k];
                     NSUInteger c = [fired countForObject:k];
-                    if (c == 1 || c % 30 == 0)
-                        sable_log([NSString stringWithFormat:@"display link %p fire %lu on %@ t=%.2f", weakSelf, (unsigned long)c,
-                                   NSThread.currentThread.name, CACurrentMediaTime()]);
+                    if (c == 1 || c % 30 == 0) {
+                        NSString *extra = @"";
+                        if ([s->target isKindOfClass:objc_getClass("UIScrollView")])
+                            extra = [NSString stringWithFormat:@" offset=%@ decelerating=%d", NSStringFromCGPoint([s->target contentOffset]),
+                                                               (int)[s->target isDecelerating]];
+                        sable_log([NSString stringWithFormat:@"display link %p fire %lu on %@ t=%.2f%@", weakSelf, (unsigned long)c,
+                                   NSThread.currentThread.name, CACurrentMediaTime(), extra]);
+                    }
                 }
             }
-            ((void (*)(id, SEL, id))objc_msgSend)(s->target, s->selector, weakSelf);
+            if (s->selector == sel_registerName("_smoothScrollDisplayLink:") &&
+                [s->target respondsToSelector:sel_registerName("_smoothScrollWithUpdateTime:")])
+                // UIScrollView's handler steps deceleration by the time of the
+                // update cycle that drives display links on a device (a UIKit
+                // global). This link fires from a run-loop timer, outside that
+                // cycle, where the time is 0: every step would advance nothing
+                // and a fling would never stop. Step with the link's own time.
+                ((void (*)(id, SEL, double))objc_msgSend)(s->target, sel_registerName("_smoothScrollWithUpdateTime:"), s->timestamp);
+            else
+                ((void (*)(id, SEL, id))objc_msgSend)(s->target, s->selector, weakSelf);
             if (getenv("SABLE_AGENT_LOG_EVENTS") && [fired countForObject:[NSValue valueWithPointer:(__bridge void *)weakSelf]] == 1)
                 sable_log([NSString stringWithFormat:@"display link %p first callback returned", weakSelf]);
             sable_request_frame();
@@ -615,6 +630,18 @@ static void sable_link_dealloc(id self, SEL _cmd) {
 
 static id sable_screen_link_imp(id self, SEL _cmd, id target, SEL sel) { return sable_link_create(target, sel); }
 static id sable_class_link_imp(id self, SEL _cmd, id target, SEL sel) { return sable_link_create(target, sel); }
+
+// No dictation service runs under Sable. AssistantServices still reports a
+// dictation "availability change" again and again once a text field has
+// focus, and UIKit answers each one by rebuilding the keyboard dock (probing
+// the app bundle for its glyph images): thousands of times a second, which
+// held the main thread for seconds after typing and kept a CPU busy. The
+// availability never changes here, so UIKit is not told.
+static void sable_no_dictation_churn(void) {
+    SEL sel = sel_registerName("dictationConnnectionDidChangeAvailability:"); // sic, UIKit's spelling
+    Method m = class_getInstanceMethod(objc_getClass("UIDictationController"), sel);
+    if (m) method_setImplementation(m, imp_implementationWithBlock(^(id me, id connection) {}));
+}
 
 static void sable_display_links(void) {
     Class base = objc_getClass("CADisplayLink");
@@ -769,6 +796,7 @@ static void sable_config_display(void) {
     Method m = class_getInstanceMethod(objc_getClass("FBSDisplayConfiguration"), sel_registerName("CADisplay"));
     if (m) sable_config_cadisplay_orig = (id (*)(id, SEL))method_setImplementation(m, (IMP)sable_config_cadisplay);
 }
+
 
 // --- 2. CPU frames ---
 static size_t sable_w, sable_h;
@@ -1129,7 +1157,10 @@ static void sable_render(void) {
                 if (!win_start) win_start = now;
                 win_frames++;
                 if (now - win_start >= 2) {
-                    sable_log([NSString stringWithFormat:@"ca fps: %.1f over %.1f s", win_frames / (now - win_start), now - win_start]);
+                    malloc_statistics_t ms = {0};
+                    malloc_zone_statistics(NULL, &ms);
+                    sable_log([NSString stringWithFormat:@"ca fps: %.1f over %.1f s; guest malloc in use %zu KB", win_frames / (now - win_start),
+                               now - win_start, ms.size_in_use / 1024]);
                     win_start = now;
                     win_frames = 0;
                 }
@@ -1932,7 +1963,15 @@ static void sable_trace_getter(void) {
     NSArray *parts = [@(t) componentsSeparatedByString:@":"];
     Class c = NSClassFromString(parts[0]);
     Method m = c ? class_getInstanceMethod(c, NSSelectorFromString(parts[1])) : NULL;
-    if (!m) { sable_log([NSString stringWithFormat:@"trace: no method %s", t]); return; }
+    if (!m) {
+        // not loaded yet (a framework UIKit loads later): try again shortly
+        static int tries;
+        if (tries++ < 60)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ sable_trace_getter(); });
+        else
+            sable_log([NSString stringWithFormat:@"trace: no method %s", t]);
+        return;
+    }
     static double (*orig)(id, SEL);
     static NSMutableSet *seen;
     seen = [NSMutableSet set];
@@ -1940,6 +1979,8 @@ static void sable_trace_getter(void) {
     SEL sel = method_getName(m);
     method_setImplementation(m, imp_implementationWithBlock(^double(id me) {
         double v = orig(me, sel);
+        static long calls;
+        if (++calls % 1000 == 0) sable_log([NSString stringWithFormat:@"trace %s: %ld calls", t, calls]);
         NSArray *st = [NSThread callStackSymbols];
         NSString *key = st.count > 1 ? st[1] : @"";
         if (![seen containsObject:key]) {
@@ -2023,6 +2064,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     }
     sable_cadisplay();
     sable_display_links();
+    sable_no_dictation_churn();
     sable_display_corners();
     sable_launch_context();
     __block BOOL done = NO;
