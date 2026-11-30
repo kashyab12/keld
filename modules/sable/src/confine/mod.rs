@@ -384,8 +384,9 @@ pub fn host_exec_ranges() -> Vec<(u64, u64)> {
             continue;
         };
         // memfds (Sable's own libsystem images, xjit's code cache) are not
-        // host code to seal or route: the guest's images, or remapped on fork
-        if !perms.contains('x') || line.contains("/memfd:") {
+        // host code to seal or route: the guest's images, or remapped on fork;
+        // x86's [vsyscall] page is the kernel's, not a mapping mseal can seal
+        if !perms.contains('x') || line.contains("/memfd:") || line.contains("[vsyscall]") {
             continue;
         }
         let Some((a, b)) = range.split_once('-') else {
