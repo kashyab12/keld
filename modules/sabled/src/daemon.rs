@@ -1485,9 +1485,12 @@ impl Daemon {
     ) -> Result<Json, ApiError> {
         let before = app.frames();
         let (cpu0, t0) = (app.cpu_seconds(), std::time::Instant::now());
+        let mut first = None;
         for (line, pause) in &lines {
-            app.send_events(std::slice::from_ref(line))
+            let seq = app
+                .send_events(std::slice::from_ref(line))
                 .map_err(|e| ApiError::new(409, "no_app", e))?;
+            first.get_or_insert(seq);
             if !pause.is_zero() {
                 std::thread::sleep(*pause);
             }
@@ -1605,13 +1608,27 @@ impl Daemon {
             .arrived_after(before)
             .filter(|t| *t >= t0)
             .map(|t| ((t - t0).as_secs_f64() * 1e4).round() / 10.0);
-        Ok(Json::obj()
+        let mut result = Json::obj()
             .set("events", lines.len())
             .set("frame", after)
             .set("frames_presented", after - before)
             .set("settled", settled)
             .set("latency_ms", latency)
-            .set("warning", warning))
+            .set("warning", warning);
+        if app.bench_tap_response
+            && !settle
+            && let Some(seq) = first
+        {
+            let mark = Json::obj().set("sequence", seq).set("before_frame", before);
+            let mark = match app.wait_tap_response(seq, before, t0) {
+                Ok((frame, elapsed)) => mark
+                    .set("frame", frame)
+                    .set("latency_ms", elapsed.as_secs_f64() * 1000.0),
+                Err(reason) => mark.set("missing", reason),
+            };
+            result = result.set("tap_response", mark);
+        }
+        Ok(result)
     }
 
     pub fn tap(&self, id: &str, x: f64, y: f64) -> Result<Json, ApiError> {

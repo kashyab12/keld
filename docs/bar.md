@@ -17,6 +17,8 @@ Baseline, measured on the same app and workload (`scripts/baselines`): an M3 Max
 | Density vs Simulator, per $ | ≥ 10x |
 | x86_64 translated speed | ≥ 2x qemu-user, within 3–5x of native arm64 |
 
+On a dedicated 64-core c8g.16xlarge, the animated SandboxDemo workload exceeded the tap-response target at one phone. The p99 for the first frame visibly acknowledging that tap was 28.4 ms in both one-phone runs. At 192 phones, visible-response p99 was 127.1 ms and next-frame p99 was 42.0 ms. One of 11,520 attempts had an unread frame and counted as missing. [Density sweep, input workload and individual tap evidence](../evidence/lab/2026-11-30-visible-tap-density.md)
+
 ## Correctness
 
 - Every real app in the corpus renders the same as on the real Simulator. Measure the per-pixel difference after colour and scale normalisation, report it, and keep it small and explained.

@@ -2448,6 +2448,49 @@ static void sable_schedule_next_frame(void) {
     CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + (at - now));
 }
 
+// Density benchmark only. The 40 one-point cells encode a guard byte and
+// the FIFO sequence. Change them only after UIKit delivers this touch-down.
+static CALayer *sable_tap_marker;
+static uint32_t sable_marker_sequence;
+static double sable_marker_timestamp;
+static void (*sable_original_send_event)(UIWindow *, SEL, UIEvent *);
+
+static void sable_mark_delivered_touch(UIWindow *window, SEL sel, UIEvent *event) {
+    sable_original_send_event(window, sel, event);
+    if (!sable_marker_sequence || window.layer != sable_tap_marker.superlayer) return;
+    for (UITouch *touch in event.allTouches) {
+        if (touch.phase != UITouchPhaseBegan || fabs(touch.timestamp - sable_marker_timestamp) > 0.000001) continue;
+        uint64_t code = ((uint64_t)0xa7 << 32) | sable_marker_sequence;
+        sable_marker_sequence = 0;
+        uint8_t cells[40];
+        for (int i = 0; i < 40; i++) cells[i] = (code >> (39 - i)) & 1 ? 255 : 0;
+        CFDataRef data = CFDataCreate(NULL, cells, sizeof cells);
+        CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+        CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+        CGImageRef image = CGImageCreate(40, 1, 8, 8, 40, gray, (CGBitmapInfo)kCGImageAlphaNone, provider, NULL, false, kCGRenderingIntentDefault);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        sable_tap_marker.contents = (__bridge id)image;
+        [CATransaction commit];
+        CGImageRelease(image);
+        CGColorSpaceRelease(gray);
+        CGDataProviderRelease(provider);
+        CFRelease(data);
+        break;
+    }
+}
+
+static void sable_install_tap_marker(UIWindow *window) {
+    const char *enabled = getenv("SABLE_AGENT_TEST_TAP_RESPONSE");
+    if (sable_tap_marker || !enabled || strcmp(enabled, "1")) return;
+    sable_tap_marker = [CALayer layer];
+    sable_tap_marker.frame = CGRectMake(230, 423, 40, 4);
+    sable_tap_marker.magnificationFilter = kCAFilterNearest;
+    [window.layer addSublayer:sable_tap_marker];
+    Method m = class_getInstanceMethod(UIWindow.class, @selector(sendEvent:));
+    sable_original_send_event = (void *)method_setImplementation(m, (IMP)sable_mark_delivered_touch);
+}
+
 // SABLE_AGENT_TEST_ANIMATION=small|full: a compositor animation for frame-rate
 // measurements (small: a 60 pt square moving across; full: the whole window
 // pulsing in opacity, so every frame is a full frame). Test mode only.
@@ -2456,6 +2499,7 @@ static void sable_test_animation(UIWindow *win) {
     if (!kind) return;
     CALayer *l = [CALayer layer];
     BOOL full = !strcmp(kind, "full");
+    if (!strcmp(kind, "small")) sable_install_tap_marker(win);
     l.frame = full ? win.bounds : CGRectMake(20, 150, 60, 60);
     l.backgroundColor = UIColor.systemRedColor.CGColor;
     l.opacity = full ? 0.5 : 1;
@@ -2986,7 +3030,12 @@ static void sable_dispatch_input(struct sable_input ev) {
     if (getenv("SABLE_AGENT_HOST")) sable_after_input();
     dispatch_async(dispatch_get_main_queue(), ^{
         switch (ev.kind) {
-        case 1: sable_inject_touches(ev.reserved[0], (int)ev.phase, (int)ev.count, ev.x, ev.y); break;
+        case 1:
+            if (sable_tap_marker && ev.phase == PHASE_BEGAN) {
+                sable_marker_sequence = ev.sequence;
+                sable_marker_timestamp = sable_ticks_ms(ev.reserved[0]) / 1000.0;
+            }
+            sable_inject_touches(ev.reserved[0], (int)ev.phase, (int)ev.count, ev.x, ev.y); break;
         case 4: sable_inject_key(ev.reserved[0], ev.code, ev.phase != 0); break;
         case 6: sable_press_button(ev.code, ev.phase != 0); break;
         case 7: sable_set_orientation(ev.code); break;
