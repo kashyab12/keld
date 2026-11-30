@@ -243,6 +243,8 @@ struct Compiler<'d> {
     storyboard: bool,
     named_colors: HashMap<String, &'d Element>,
     system_colors: HashMap<String, &'d Element>,
+    /// Labels a styled table cell uses as its textLabel or detailTextLabel.
+    cell_labels: HashSet<String>,
 }
 
 /// A reference across nibs: an IB object id, or a segue template.
@@ -258,6 +260,8 @@ struct Nib {
     upstream: Vec<(String, Ref)>,
     upstream_id: HashMap<Ref, Id>,
     top: Vec<Id>,
+    /// Top-level objects that follow the others (a static table's data source).
+    late_top: Vec<Id>,
     all: Vec<Id>,
     connections: Vec<Id>,
     kv: Vec<Id>,
@@ -284,6 +288,7 @@ impl Nib {
             upstream: Vec::new(),
             upstream_id: HashMap::new(),
             top: vec![files_owner, first_responder],
+            late_top: Vec::new(),
             all: vec![files_owner, first_responder],
             connections: Vec::new(),
             kv: Vec::new(),
@@ -375,6 +380,7 @@ impl Nib {
         let mut top: Vec<Id> = self.top[..2].to_vec();
         top.extend(&ups);
         top.extend(self.top[2..].iter().copied().filter(|t| !ups.contains(t)));
+        top.extend(&self.late_top);
         let mut all: Vec<Id> = self.all[..2].to_vec();
         all.extend(&ups);
         all.extend(self.all[2..].iter().copied().filter(|t| !ups.contains(t)));
@@ -498,6 +504,22 @@ impl<'d> Compiler<'d> {
                 }
             }
         }
+        let mut cell_labels = HashSet::new();
+        doc.walk(&mut |x| {
+            if x.name == "tableViewCell" {
+                for k in ["textLabel", "detailTextLabel"] {
+                    if let Some(i) = x.attr(k) {
+                        cell_labels.insert(i.to_string());
+                    }
+                }
+            }
+            if x.name == "label"
+                && matches!(x.attr("key"), Some("textLabel" | "detailTextLabel"))
+                && let Some(i) = x.attr("id")
+            {
+                cell_labels.insert(i.to_string());
+            }
+        });
         Compiler {
             doc,
             by_id,
@@ -506,6 +528,7 @@ impl<'d> Compiler<'d> {
             storyboard,
             named_colors,
             system_colors,
+            cell_labels,
         }
     }
 
@@ -542,6 +565,9 @@ impl<'d> Compiler<'d> {
             && e.name != "viewLayoutGuide"
         {
             "UIClassSwapper"
+        } else if e.name == "label" && e.attr("id").is_some_and(|i| self.cell_labels.contains(i)) {
+            // A styled cell's own label, as UITableViewCell creates it.
+            "UITableViewLabel"
         } else {
             base
         };
@@ -921,6 +947,8 @@ impl<'d> Compiler<'d> {
         }
         if yes(e, "preservesSuperviewLayoutMargins") {
             nib.a.boolean(id, "UIViewPreservesSuperviewMargins", true);
+            // Every edge (top, left, bottom, right), as ibtool archives it.
+            nib.a.int(id, "UIViewPreservesSpecificSuperviewMargins", 15);
         }
         if no(e, "insetsLayoutMarginsFromSafeArea") {
             nib.a.int(id, "UIViewInsetsLayoutMarginsFromSafeArea", 0);
@@ -1158,14 +1186,15 @@ impl<'d> Compiler<'d> {
                 }
                 // Built-in labels and image view of styled cells.
                 let mut builtin = |key: &str, archive_key: &str| -> R<()> {
-                    let found = e
-                        .child("tableViewCellContentView")
-                        .and_then(|cv| cv.child("subviews"))
-                        .and_then(|s| s.children.iter().find(|c| c.attr("key") == Some(key)));
-                    match found
-                        .and_then(|f| f.attr("id"))
-                        .and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied())
-                    {
+                    // Current Xcode names them on the cell (textLabel="id"); older
+                    // documents key the subview itself.
+                    let found = e.attr(key).or_else(|| {
+                        e.child("tableViewCellContentView")
+                            .and_then(|cv| cv.child("subviews"))
+                            .and_then(|s| s.children.iter().find(|c| c.attr("key") == Some(key)))
+                            .and_then(|f| f.attr("id"))
+                    });
+                    match found.and_then(|i| nib.local.get(&Ref::Obj(i.to_string())).copied()) {
                         Some(x) => nib.a.obj(id, archive_key, x),
                         None => nib.a.nil(id, archive_key),
                     }
@@ -1650,7 +1679,7 @@ impl<'d> Compiler<'d> {
         let ds = nib.a.add("UITableViewDataSource");
         let arr = nib.a.array("NSArray", &sections);
         nib.a.obj(ds, "UITableSections", arr);
-        nib.top.push(ds);
+        nib.late_top.push(ds);
         nib.all.push(ds);
         nib.outlet("staticDataSource", nib.files_owner, ds);
         Ok(())
