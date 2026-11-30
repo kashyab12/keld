@@ -7,25 +7,18 @@
 //! pages present in its own page tables, from /proc/self/pagemap, over
 //! Sable's file mappings: not mincore, which would also count what other
 //! processes left in the page cache) in `SABLE_SIM_CACHE`; later
-//! launches ask the kernel to read those ranges ahead (`POSIX_FADV_WILLNEED`)
-//! from a host thread as soon as they start, so the reads go out in parallel
-//! and in file order while dyld_sim is still starting.
+//! launches read those ranges from 8 host threads as soon as they start, so
+//! the reads go out in parallel while dyld_sim is still starting.
 //!
 //! The files the launch opened (plists, bundle Info.plists, fonts) are
-//! recorded too, and later launches open them from 8 threads at once.
+//! recorded too (their first 2 MB).
 //!
 //! Keyed by the runtime root, its build and the executable. Nothing is
 //! recorded without SABLE_SIM_CACHE; SABLE_SIM_PREFETCH=0 turns it off.
 
 use super::sys;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 
-unsafe extern "C" {
-    fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32;
-}
-
-const POSIX_FADV_WILLNEED: i32 = 3;
 /// Ranges closer than this are merged (fewer, larger reads).
 const GAP: u64 = 256 << 10;
 
@@ -43,6 +36,46 @@ fn list_path(root: &str, build: &str, exe: &str) -> Option<String> {
 }
 
 static LIST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+/// Prefetch threads still running.
+static RUNNING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static DONE_CV: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Wait for the prefetch threads (a zygote template forks with one thread).
+pub fn wait() {
+    let mut g = RUNNING.lock().unwrap();
+    while *g > 0 {
+        g = DONE_CV.wait(g).unwrap();
+    }
+}
+
+unsafe extern "C" {
+    fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
+}
+
+/// Page-cache residency (one byte per 4 KiB page) of a file range.
+fn resident_pages(f: &std::fs::File, off: u64, len: u64) -> Option<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+    let start = off & !4095;
+    let maplen = (off + len - start) as usize;
+    let p = unsafe {
+        sys::mmap(
+            std::ptr::null_mut(),
+            maplen,
+            sys::PROT_READ,
+            sys::MAP_SHARED,
+            f.as_raw_fd(),
+            start as i64,
+        )
+    };
+    if p == sys::MAP_FAILED {
+        return None;
+    }
+    let mut v = vec![0u8; maplen.div_ceil(4096)];
+    let r = unsafe { mincore(p, maplen, v.as_mut_ptr()) };
+    unsafe { sys::munmap(p, maplen) };
+    // index 0 is the page holding `off`
+    (r == 0).then_some(v)
+}
 /// While recording (no list yet): files opened under the runtime root.
 static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OPENED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -73,53 +106,86 @@ pub fn start(root: &str, build: &str, exe: &str) {
         RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
         return;
     };
-    // files the launch opened: their inodes, directories and contents, read
-    // from a few threads at once (each cold open is a disk round trip)
-    let opens: Vec<String> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("open ").map(str::to_string))
-        .collect();
-    let opens = std::sync::Arc::new(opens);
+    // every recorded range, mapped files and opened files alike, read with
+    // pread from 8 threads: the page cache keeps what they read. Parallel
+    // reads go at the disk's rate (416 MB in 0.29 s on EBS gp3 against
+    // 2.1 s from one thread, and POSIX_FADV_WILLNEED was no faster than one).
+    let mut jobs: Vec<(std::sync::Arc<str>, u64, u64)> = vec![];
+    let mut cur: Option<std::sync::Arc<str>> = None;
+    for line in text.lines() {
+        if let Some(f) = line.strip_prefix("file ") {
+            cur = Some(f.into());
+        } else if let Some(f) = line.strip_prefix("open ") {
+            jobs.push((f.into(), 0, 2 << 20));
+        } else if let (Some(f), Some((o, l))) = (&cur, line.split_once(' ')) {
+            if let (Ok(o), Ok(l)) = (o.parse(), l.parse()) {
+                jobs.push((f.clone(), o, l));
+            }
+        }
+    }
+    let jobs = std::sync::Arc::new(jobs);
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    for _ in 0..8 {
-        let (opens, next) = (opens.clone(), next.clone());
-        super::thread::spawn_host("prefetch-open", move || {
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let t0 = super::prof::now_ns();
+    const THREADS: usize = 8;
+    *RUNNING.lock().unwrap() = THREADS;
+    for _ in 0..THREADS {
+        let (jobs, next, done, bytes) = (jobs.clone(), next.clone(), done.clone(), bytes.clone());
+        super::thread::spawn_host("prefetch", move || {
+            let mut buf = vec![0u8; 1 << 20];
+            let mut open: Option<(std::sync::Arc<str>, std::fs::File)> = None;
             loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(p) = opens.get(i) else {
+                let Some((path, off, len)) = jobs.get(i) else {
                     break;
                 };
-                if let Ok(f) = std::fs::File::open(p) {
-                    unsafe { posix_fadvise(f.as_raw_fd(), 0, 2 << 20, POSIX_FADV_WILLNEED) };
+                if open.as_ref().is_none_or(|(p, _)| p != path) {
+                    open = std::fs::File::open(&**path).ok().map(|f| (path.clone(), f));
                 }
+                let Some((_, f)) = &open else {
+                    continue;
+                };
+                // skip what is already in the page cache (a warm launch reads
+                // nothing): residency of the range through a temporary mapping
+                let resident = resident_pages(f, *off, *len);
+                let mut at = *off;
+                while at < off + len {
+                    let n = ((off + len - at) as usize).min(buf.len());
+                    if let Some(r) = &resident {
+                        let (p0, p1) = (
+                            ((at - off) / 4096) as usize,
+                            ((at - off + n as u64).div_ceil(4096)) as usize,
+                        );
+                        if r[p0..p1.min(r.len())].iter().all(|&b| b & 1 != 0) {
+                            at += n as u64;
+                            continue;
+                        }
+                    }
+                    match f.read_at(&mut buf[..n], at) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => {
+                            at += k as u64;
+                            bytes.fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            let last = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == THREADS;
+            {
+                let mut g = RUNNING.lock().unwrap();
+                *g -= 1;
+                DONE_CV.notify_all();
+            }
+            if last {
+                super::prof::mark(&format!(
+                    "prefetch: read {} MB in {:.1} ms",
+                    bytes.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+                    (super::prof::now_ns() - t0) as f64 / 1e6
+                ));
             }
         });
     }
-    super::thread::spawn_host("prefetch", move || {
-        let t0 = super::prof::now_ns();
-        let mut bytes = 0u64;
-        // lines: `FILE` then `OFFSET LENGTH` ranges for it
-        let mut cur: Option<std::fs::File> = None;
-        for line in text.lines() {
-            if let Some(f) = line.strip_prefix("file ") {
-                cur = std::fs::File::open(f).ok();
-                continue;
-            }
-            let (Some(file), Some((o, l))) = (&cur, line.split_once(' ')) else {
-                continue;
-            };
-            let (Ok(o), Ok(l)) = (o.parse::<i64>(), l.parse::<i64>()) else {
-                continue;
-            };
-            unsafe { posix_fadvise(file.as_raw_fd(), o, l, POSIX_FADV_WILLNEED) };
-            bytes += l as u64;
-        }
-        super::prof::mark(&format!(
-            "prefetch: {} MB requested in {:.1} ms",
-            bytes >> 20,
-            (super::prof::now_ns() - t0) as f64 / 1e6
-        ));
-    });
 }
 
 /// At the first frame of a launch with no list yet: record what is resident.
