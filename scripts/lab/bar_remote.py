@@ -104,7 +104,10 @@ class App:
 
     def send(self, **ev):
         if self.fd is not None:
-            os.write(self.fd, (json.dumps(ev) + '\n').encode())
+            try:
+                os.write(self.fd, (json.dumps(ev) + '\n').encode())
+            except OSError:  # the app exited (crash): stop sending, the caller counts it
+                self.fd = None
 
     def tap(self, x, y, hold=0.03):
         self.taps.append(time.monotonic())

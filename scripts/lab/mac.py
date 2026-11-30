@@ -169,8 +169,12 @@ def sim_baseline(lab, st, ns):
     if not ns:
         return ''
     env = 'export MAKO_THREAD_DATA_DIR=$HOME/lab/out SIM_BUILD_DIR=$HOME/lab/out/baselines; '
-    sh(lab, st, env + 'cd ~/lab/src && mkdir -p $SIM_BUILD_DIR/build && scripts/make-firstframe-app.sh $SIM_BUILD_DIR/build >/dev/null '
-                '&& [ -x $SIM_BUILD_DIR/bin/simbench ] || scripts/baselines/simbench/build.sh >/dev/null', stream=True)
+    # simbench: AXe's prebuilt FBSimulatorControl needs a matching Swift; if it doesn't build here, copy a built one to
+    # ~/lab/out/baselines/bin (and add the Frameworks rpath). A failure is reported, not fatal.
+    rc = sh(lab, st, env + 'cd ~/lab/src && mkdir -p $SIM_BUILD_DIR/build && scripts/make-firstframe-app.sh $SIM_BUILD_DIR/build >/dev/null '
+                     '&& { [ -x $SIM_BUILD_DIR/bin/simbench ] || scripts/baselines/simbench/build.sh >/dev/null; }', check=False, stream=True)
+    if rc:
+        return 'sim_baseline.py not run: simbench did not build (see scripts/baselines/simbench/build.sh)'
     quiet(lab, st)
     out = sh(lab, st, env + 'cd ~/lab/src && python3 scripts/baselines/sim_baseline.py ' + ' '.join(ns.split(',')) +
              ' --settle 60 --load-limit 3 --max-n 16 2>&1 | tail -40', check=False).decode()
@@ -208,6 +212,7 @@ echo "phone_processes $(pgrep -P $pids | wc -l | tr -d ' ')"
 def bar_mac(lab, o, st):
     import bar_suite
     provision(lab, st)
+    sh(lab, st, 'limactl start sable >/dev/null 2>&1; limactl list | tail -1')
     sha = vm_prepare(lab, st, o)
     lab.log('Sable in the VM first; the Simulator after, on a quiet host')
     bar_suite.push_runner(lab, {**st, 'user': 'ec2-user'}, where='~/lab/bin')

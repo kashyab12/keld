@@ -93,13 +93,15 @@ def main():
     mem = [B.smaps(x.proc.pid) for x in up]
     usedN = used_mb()
     crashed = [os.path.basename(x.dir) for x in apps if x.first is None]
+    died = [os.path.basename(x.dir) + ': ' + (open(x.log.name).read().split('guest signal', 1)[1][:80] if 'guest signal' in open(x.log.name).read() else f'exit {x.proc.returncode}')
+            for x in up if x.proc.poll() is not None]
     for x in apps:
         x.stop()
     with open('/proc/cpuinfo') as f:
         cpu = next((l.split(':', 1)[1].strip() for l in f if l.startswith(('model name', 'CPU part'))), '?')
     print(json.dumps({
         'vcpus': vcpus, 'numa_nodes': len(nodes), 'numa': a.numa, 'cpu': cpu, 'mem_gb': round(B.meminfo()['MemTotal'] / 1048576, 1),
-        'n': n, 'launched': len(up), 'crashed': crashed, 'launch_all_s': round(launch_s, 1), 'apps_per_vcpu': a.apps_per_vcpu,
+        'n': n, 'launched': len(up), 'crashed': crashed, 'died_during_run': died, 'launch_all_s': round(launch_s, 1), 'apps_per_vcpu': a.apps_per_vcpu,
         'cpu_util_pct': round(util, 1), 'fps_median': round(statistics.median(fps), 1) if fps else None,
         'fps_p5': round(sorted(fps)[int(0.05 * len(fps))], 1) if fps else None,
         'frame_ms_p50': B.pct(intervals, 0.5), 'frame_ms_p99': B.pct(intervals, 0.99),
