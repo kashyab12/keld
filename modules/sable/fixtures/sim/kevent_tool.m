@@ -66,12 +66,17 @@ int main(void) {
     change(9, EVFILT_USER, EV_DELETE, 0, 0, NULL);
 
     // timers: oneshot fires once and is gone; periodic counts expirations
+    int n;
     change(10, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_USECONDS, 20000, NULL);
-    show("oneshot timer", poll1(e, 8, 500), e);
+    n = poll1(e, 8, 500);
+    // data counts the intervals elapsed before delivery: 1, or more when the
+    // read comes late (a loaded host); print whether it fired at all
+    if (n == 1 && e[0].data >= 1) e[0].data = 1;
+    show("oneshot timer (data clamped to 1)", n, e);
     show("oneshot gone", change(10, EVFILT_TIMER, EV_DELETE | EV_RECEIPT, 0, 0, &r), &r);
     change(11, EVFILT_TIMER, EV_ADD, NOTE_USECONDS, 10000, NULL);
     usleep(55000);
-    int n = poll1(e, 8, 0);
+    n = poll1(e, 8, 0);
     printf("periodic timer after 55 ms: n=%d expirations>=4:%d\n", n, n == 1 && e[0].data >= 4);
     change(11, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
 
