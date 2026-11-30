@@ -797,3 +797,8 @@ pub fn connect(sock: &str, service: &str) -> Option<u32> {
     super::thread::spawn_host("bridge", move || serve(conn, |_| None));
     port
 }
+
+/// Whether connection `conn` is still open (daemons.rs: which clients remain).
+pub fn connected(conn: u32) -> bool {
+    with(|s| s.conns.get(&conn).is_some_and(|c| c.alive))
+}

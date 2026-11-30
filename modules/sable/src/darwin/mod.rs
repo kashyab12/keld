@@ -26,6 +26,7 @@ pub mod bplist;
 pub mod bridge;
 pub mod bsd;
 pub mod cacheopt;
+pub mod codesign;
 pub mod commpage;
 pub mod daemons;
 #[cfg(target_arch = "aarch64")]

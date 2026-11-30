@@ -11,13 +11,26 @@
 //! broker per tenant, and a standalone `sable sim` starts its own.
 //!
 //! Which services are bridged: SABLE_DAEMON_SERVICES (comma-separated),
-//! default com.apple.trustd. SABLE_DAEMONS=off turns daemons off.
+//! default com.apple.trustd and com.apple.containermanagerd. SABLE_DAEMONS=off
+//! turns daemons off. Daemons whose state belongs to one device run once
+//! per phone, with the phone's data directory as their home, as each
+//! Simulator device runs its own (containermanagerd: app group containers
+//! under Containers/Shared/AppGroup); the others once per broker.
+//!
+//! A client says who it is when it connects: the bridge's hello carries the
+//! service name, then (NUL-separated) the phone's data directory, its pid,
+//! its signing identifier and its entitlements. A daemon answers csops and
+//! proc_info about that pid from it (codesign.rs), as XNU answers about a
+//! client from the kernel's record of its signature.
 
 use super::sys::{self, nr};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-pub const DEFAULT_SERVICES: &str = "com.apple.trustd";
+pub const DEFAULT_SERVICES: &str = "com.apple.trustd,com.apple.containermanagerd";
+
+/// Daemons that run once per phone (their state is the device's).
+const PER_DEVICE: &[&str] = &["com.apple.containermanagerd"];
 
 fn services_allowed() -> Vec<String> {
     std::env::var("SABLE_DAEMON_SERVICES")
@@ -64,7 +77,16 @@ pub fn lookup(name: &str) -> Option<u32> {
             return Some(p);
         }
     }
-    let p = super::bridge::connect(&broker_socket()?, name)?;
+    // who is asking (see the module comment)
+    let me = super::codesign::own();
+    let hello = format!(
+        "{name}\0{}\0{}\0{}\0{}",
+        std::env::var("SABLE_SIM_HOME").unwrap_or_default(),
+        unsafe { sys::getpid() },
+        me.identifier,
+        String::from_utf8_lossy(&me.entitlements)
+    );
+    let p = super::bridge::connect(&broker_socket()?, &hello)?;
     crate::trace!("daemons: {name} is port {p:#x}");
     m.insert(name.to_string(), p);
     Some(p)
@@ -72,10 +94,72 @@ pub fn lookup(name: &str) -> Option<u32> {
 
 // ---- daemon side ----
 
+/// A client connected to this daemon, as it introduced itself.
+#[derive(Clone, Debug)]
+pub struct Peer {
+    pub conn: u32,
+    pub pid: u32,
+    pub home: String,
+    pub identity: super::codesign::Identity,
+}
+
+static PEERS: Mutex<Vec<Peer>> = Mutex::new(Vec::new());
+
+/// Record the client of `conn` from its hello; returns the service name.
+fn register_peer(conn: u32, hello: &str) -> String {
+    let mut f = hello.splitn(5, '\0');
+    let name = f.next().unwrap_or("").to_string();
+    let home = f.next().unwrap_or("").to_string();
+    let pid = f.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let identifier = f.next().unwrap_or("").to_string();
+    let entitlements = f.next().unwrap_or("").as_bytes().to_vec();
+    if pid != 0 {
+        let mut v = PEERS.lock().unwrap();
+        v.retain(|p| p.pid != pid);
+        v.push(Peer {
+            conn,
+            pid,
+            home,
+            identity: super::codesign::Identity {
+                identifier,
+                entitlements,
+            },
+        });
+    }
+    name
+}
+
+/// A client of this daemon by pid. A message that came over the bridge
+/// still carries this process's own audit token (mach.rs), so a daemon
+/// asking about its own pid while exactly one client is connected means
+/// that client.
+pub fn peer(pid: u32) -> Option<Peer> {
+    let v = PEERS.lock().unwrap();
+    if let Some(p) = v.iter().find(|p| p.pid == pid) {
+        return Some(p.clone());
+    }
+    None
+}
+
+/// The one client connected to this daemon, if there is exactly one.
+pub fn sole_peer() -> Option<Peer> {
+    let mut v = PEERS.lock().unwrap();
+    v.retain(|p| super::bridge::connected(p.conn));
+    (v.len() == 1).then(|| v[0].clone())
+}
+
 /// `--bridge-fd N`: the broker hands this daemon its client connections on
 /// N; each is served on a thread of its own once the guest has checked the
 /// service in.
+static IS_DAEMON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this process is a daemon serving bridge clients.
+pub fn is_daemon() -> bool {
+    IS_DAEMON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn serve_broker_fd(fd: u64) {
+    IS_DAEMON.store(true, std::sync::atomic::Ordering::Relaxed);
     super::thread::spawn_host("bridge-accept", move || {
         loop {
             let mut buf = [0u8; 256];
@@ -86,7 +170,9 @@ pub fn serve_broker_fd(fd: u64) {
             let _ = n;
             let conn = super::bridge::attach(cfd);
             super::thread::spawn_host("bridge", move || {
-                super::bridge::serve(conn, |name| {
+                super::bridge::serve(conn, |hello| {
+                    let name = register_peer(conn, hello);
+                    let name = name.as_str();
                     // the guest checks its services in early; wait for it
                     for _ in 0..300 {
                         if let Some(p) = super::services::checked_in(name) {
@@ -261,18 +347,21 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
             continue;
         };
         // the client's hello names the service; peek, the daemon reads it
-        let mut head = [0u8; 300];
+        let mut head = vec![0u8; 64 * 1024];
         let n = sys::call(
             nr::RECVFROM,
             [c, head.as_mut_ptr() as u64, head.len() as u64, 0x2, 0, 0],
         )
         .unwrap_or(0) as usize;
-        let service = if n > 5 && head[4] == 1 {
+        let hello = if n > 5 && head[4] == 1 {
             let len = (u32::from_le_bytes(head[0..4].try_into().unwrap()) as usize).min(n) - 1;
             String::from_utf8_lossy(&head[5..5 + len.min(n - 5)]).into_owned()
         } else {
             String::new()
         };
+        let mut parts = hello.split('\0');
+        let service = parts.next().unwrap_or("").to_string();
+        let phone = parts.next().unwrap_or("").to_string();
         let d = daemons
             .iter()
             .find(|d| d.services.contains(&service))
@@ -282,21 +371,34 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
             let _ = sys::call(nr::CLOSE, [c, 0, 0, 0, 0, 0]);
             continue;
         };
-        if let Some(r) = running.get_mut(&d.label) {
+        // a per-device daemon: one per phone, at home in the phone's data
+        let per_device = PER_DEVICE.contains(&service.as_str()) && !phone.is_empty();
+        let key = if per_device {
+            format!("{}@{phone}", d.label)
+        } else {
+            d.label.clone()
+        };
+        let dhome = if per_device {
+            phone.clone()
+        } else {
+            format!("{home}/{}", d.label)
+        };
+        if let Some(r) = running.get_mut(&key) {
             if !matches!(r.child.try_wait(), Ok(None)) {
                 let _ = sys::call(nr::CLOSE, [r.ctl, 0, 0, 0, 0, 0]);
-                running.remove(&d.label);
+                running.remove(&key);
             }
         }
-        if !running.contains_key(&d.label) {
-            match start(&exe, root, home, sock, d) {
+        if !running.contains_key(&key) {
+            let log = format!("{home}/{}.log", key.replace('/', "_"));
+            match start(&exe, root, &dhome, &log, sock, d) {
                 Some(r) => {
                     eprintln!(
                         "sable broker: started {} (pid {}) for {service}",
                         d.label,
                         r.child.id()
                     );
-                    running.insert(d.label.clone(), r);
+                    running.insert(key.clone(), r);
                 }
                 None => {
                     let _ = sys::call(nr::CLOSE, [c, 0, 0, 0, 0, 0]);
@@ -304,7 +406,7 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
                 }
             }
         }
-        let r = &running[&d.label];
+        let r = &running[&key];
         if !send_fd(r.ctl, service.as_bytes(), c) {
             eprintln!("sable broker: cannot hand a connection to {}", d.label);
         }
@@ -324,7 +426,7 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
     0
 }
 
-fn start(exe: &str, root: &str, home: &str, sock: &str, d: &Daemon) -> Option<Running> {
+fn start(exe: &str, root: &str, dhome: &str, log: &str, sock: &str, d: &Daemon) -> Option<Running> {
     let mut sv = [0i32; 2];
     // SOCK_SEQPACKET: one hand-off per message
     sys::call(
@@ -335,9 +437,9 @@ fn start(exe: &str, root: &str, home: &str, sock: &str, d: &Daemon) -> Option<Ru
     let (mine, theirs) = (sv[0] as u64, sv[1] as u64);
     // the daemon inherits its end
     let _ = sys::call(nr::FCNTL, [theirs, 2, 0, 0, 0, 0]);
-    let dhome = format!("{home}/{}", d.label);
-    let _ = std::fs::create_dir_all(&dhome);
-    let log = std::fs::File::create(format!("{dhome}.log")).ok()?;
+    let _ = std::fs::create_dir_all(dhome);
+    let _ = std::fs::create_dir_all(std::path::Path::new(log).parent()?);
+    let log = std::fs::File::create(log).ok()?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("sim")
         .arg("--root")

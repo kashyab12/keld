@@ -333,6 +333,12 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             }
             r
         }
+        // open_dprotected_np(path, flags, class, dpflags, mode): Linux has no
+        // data protection classes; the file opens as with open(2)
+        216 => lx(
+            nr::OPENAT,
+            [AT_FDCWD_LINUX, a[0], open_flags(a[1]), a[4], 0, 0],
+        ),
         463 | 464 => {
             let r = lx(
                 nr::OPENAT,
@@ -576,7 +582,8 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             super::exit(134)
         }
         529 => ok(0),
-        169 | 170 => csops(a),
+        169 => csops(a, false),
+        170 => csops(a, true),
         177 => Ret::Err(2),
         179 | 180 => {
             // SABLE_KDEBUG=1: log kdebug tracepoints (UIKit's and UpdateCycle's
@@ -918,9 +925,53 @@ fn statfs64(n: u64, a: &[u64; 8]) -> Ret {
     Ret::Ok(0)
 }
 
-fn csops(a: &[u64; 8]) -> Ret {
+fn csops(a: &[u64; 8], by_token: bool) -> Ret {
     // csops(pid, ops, addr, size) / csops_audittoken(pid, ops, addr, size, token)
-    let (ops, addr, size) = (a[1], a[2], a[3]);
+    let (pid, ops, addr, size) = (a[0] as u32, a[1], a[2], a[3]);
+    let me = unsafe { sys::getpid() } as u32;
+    // A daemon asking by audit token about a message's sender: its own pid
+    // there stands for the one connected client (daemons.rs `peer`).
+    let peer = if by_token && (pid == me || pid == 0) && super::daemons::is_daemon() {
+        super::daemons::sole_peer()
+    } else if pid != me && pid != 0 {
+        super::daemons::peer(pid)
+    } else {
+        None
+    };
+    let put_blob = |blob: &[u8]| -> Ret {
+        if (size as usize) < blob.len() {
+            if size >= 8 {
+                wr_bytes(addr, &blob[..8]);
+            }
+            return Ret::Err(34); // ERANGE, with the header that says how much
+        }
+        wr_bytes(addr, blob);
+        Ret::Ok(0)
+    };
+    if let Some(p) = &peer {
+        return match ops {
+            0 => {
+                if size >= 4 {
+                    wr32(addr, 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x2000_0000);
+                }
+                Ret::Ok(0)
+            }
+            7 => {
+                let e = &p.identity.entitlements;
+                let mut blob = 0xfade_7171u32.to_be_bytes().to_vec();
+                blob.extend_from_slice(&((8 + e.len()) as u32).to_be_bytes());
+                blob.extend_from_slice(e);
+                put_blob(&blob)
+            }
+            11 if !p.identity.identifier.is_empty() => {
+                put_blob(&super::codesign::identity_blob(&p.identity.identifier))
+            }
+            _ => Ret::Err(22),
+        };
+    }
+    if pid != me && pid != 0 {
+        return Ret::Err(3); // ESRCH: no such process here
+    }
     match ops {
         0 => {
             // CS_OPS_STATUS: valid, adhoc, get-task-allow, signed
@@ -934,6 +985,14 @@ fn csops(a: &[u64; 8]) -> Ret {
             Ret::Ok(0)
         }
         7 => entitlements_blob(addr, size),
+        11 => {
+            // CS_OPS_IDENTITY: the main executable's signing identifier
+            let id = &super::codesign::own().identifier;
+            if id.is_empty() {
+                return Ret::Err(22);
+            }
+            put_blob(&super::codesign::identity_blob(id))
+        }
         _ => Ret::Err(22),
     }
 }
@@ -1035,6 +1094,7 @@ fn proc_info(a: &[u64; 8]) -> Ret {
             put(&d)
         }
         (2, 4) => put(&[0u8; 96]),            // PROC_PIDTASKINFO
+        (2, 30) => put(&7u32.to_le_bytes()),  // PROC_PIDPLATFORMINFO: PLATFORM_IOSSIMULATOR
         (5, 2) if size >= 64 => Ret::Err(63), // ENAMETOOLONG: MAXTHREADNAMESIZE
         (5, 2) => {
             // PROC_INFO_CALL_SETCONTROL / PROC_SELFSET_THREADNAME: name the host thread too
