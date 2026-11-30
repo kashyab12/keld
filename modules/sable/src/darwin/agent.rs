@@ -85,6 +85,7 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
     if st.presented == 1 {
         super::prof::mark("first frame");
         super::prof::dump("first frame");
+        super::prefetch::record();
     }
     let n = st.presented;
     if let (Some(path), Some(notify)) = (

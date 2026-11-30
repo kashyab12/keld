@@ -180,6 +180,7 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     let exe_path = exe_path.to_string_lossy().into_owned();
     let exe_bytes = std::fs::read(&exe_path).map_err(|e| format!("{exe_path}: {e}"))?;
     let exe = parse(&exe_bytes)?;
+    super::prefetch::start(root, &runtime.build, &exe_path);
     if exe.filetype != 2 {
         return Err("not an MH_EXECUTE".into());
     }

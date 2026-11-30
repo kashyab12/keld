@@ -30,6 +30,7 @@ pub mod loader;
 pub mod mach;
 pub mod mem;
 pub mod names;
+pub mod prefetch;
 pub mod prof;
 pub mod services;
 pub mod socket;
