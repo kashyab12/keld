@@ -20,6 +20,11 @@ pub const F32: Format = Format {
     exp_bits: 8,
     frac_bits: 23,
 };
+/// IEEE binary16 (FEAT_FP16 arithmetic and the half-precision converts).
+pub const F16: Format = Format {
+    exp_bits: 5,
+    frac_bits: 10,
+};
 pub const F64: Format = Format {
     exp_bits: 11,
     frac_bits: 52,
@@ -517,18 +522,21 @@ pub fn round_int(f: Format, a: u64, mode: Rounding, flags: &mut u32) -> u64 {
         return a & f.mask();
     }
     let shift = (-x.exp) as u32;
-    let (int, fraction) = if shift >= 64 {
-        (0, x.sig != 0)
+    let (int, fraction, ordering) = if shift >= 64 {
+        (0, x.sig != 0, std::cmp::Ordering::Less)
     } else {
-        (x.sig >> shift, x.sig & ((1 << shift) - 1) != 0)
+        let rem = u128::from(x.sig) & ((1u128 << shift) - 1);
+        (x.sig >> shift, rem != 0, rem.cmp(&(1u128 << (shift - 1))))
     };
     let away = fraction
         && match mode {
             Rounding::Floor => x.sign,
             Rounding::Ceil => !x.sign,
             Rounding::Trunc => false,
-            Rounding::Nearest | Rounding::Away => {
-                unreachable!("FRINTN/FRINTA are rejected by the decoder")
+            Rounding::Away => ordering != std::cmp::Ordering::Less,
+            Rounding::Nearest => {
+                ordering == std::cmp::Ordering::Greater
+                    || (ordering == std::cmp::Ordering::Equal && int & 1 == 1)
             }
         };
     let int = int + u64::from(away);
@@ -540,7 +548,23 @@ pub fn round_int(f: Format, a: u64, mode: Rounding, flags: &mut u32) -> u64 {
 
 /// FCVT{N,A,P,M,Z}{S,U}: round per `mode`, saturate, NaN -> 0; bits = 32 or 64.
 pub fn to_int(f: Format, a: u64, signed: bool, bits: u32, mode: Rounding, flags: &mut u32) -> u64 {
-    let x = unpack(f, a);
+    to_int_scaled(f, a, signed, bits, 0, mode, flags)
+}
+
+/// FCVTZ{S,U} (fixed-point): value * 2^fbits, computed exactly, then to_int.
+pub fn to_int_scaled(
+    f: Format,
+    a: u64,
+    signed: bool,
+    bits: u32,
+    fbits: u32,
+    mode: Rounding,
+    flags: &mut u32,
+) -> u64 {
+    let mut x = unpack(f, a);
+    if x.kind == Kind::Finite {
+        x.exp += fbits as i32;
+    }
     let (min, max): (i128, i128) = if signed {
         (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
     } else {
@@ -608,6 +632,18 @@ pub fn to_int(f: Format, a: u64, signed: bool, bits: u32, mode: Rounding, flags:
 
 /// SCVTF/UCVTF from a `bits`-wide integer.
 pub fn from_int(f: Format, value: u64, signed: bool, bits: u32, flags: &mut u32) -> u64 {
+    from_int_scaled(f, value, signed, bits, 0, flags)
+}
+
+/// SCVTF/UCVTF (fixed-point): value / 2^fbits with a single rounding.
+pub fn from_int_scaled(
+    f: Format,
+    value: u64,
+    signed: bool,
+    bits: u32,
+    fbits: u32,
+    flags: &mut u32,
+) -> u64 {
     let value = if bits == 32 {
         value & 0xffff_ffff
     } else {
@@ -626,7 +662,7 @@ pub fn from_int(f: Format, value: u64, signed: bool, bits: u32, flags: &mut u32)
     if magnitude == 0 {
         return f.zero(false);
     }
-    round(f, sign, 0, magnitude as u128, flags)
+    round(f, sign, -(fbits as i32), magnitude as u128, flags)
 }
 
 /// FCVT between single and double precision.
