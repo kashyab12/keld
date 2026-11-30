@@ -367,6 +367,8 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
     );
     wait_log(&d, &dev, "lab: return Hi Sable!");
     assert_ne!(raw_screen(&d, &dev), blank, "typed text is not on screen");
+    // InputLab keeps the field focused after Return. Drag the card across
+    // the screen so its center remains above the software keyboard.
     ok(
         &d,
         "POST",
@@ -376,7 +378,7 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
                 .set("start_x", card.0)
                 .set("start_y", card.1)
                 .set("end_x", card.0 + 80)
-                .set("end_y", card.1 + 100)
+                .set("end_y", card.1)
                 .set("duration_ms", 500),
         ),
     );
@@ -388,7 +390,7 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         Some(
             Json::obj()
                 .set("x", card.0 + 70)
-                .set("y", card.1 + 90)
+                .set("y", card.1)
                 .set("duration_ms", 900),
         ),
     );
@@ -400,7 +402,7 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         Some(
             Json::obj()
                 .set("x", card.0 + 70)
-                .set("y", card.1 + 90)
+                .set("y", card.1)
                 .set("scale", 1.6),
         ),
     );
