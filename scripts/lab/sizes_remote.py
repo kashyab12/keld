@@ -51,6 +51,7 @@ def main():
     ap.add_argument('--apple', default='/lab/apple')
     ap.add_argument('--host-libs', action='store_true', help='the macOS host libraries in /lab/apple/hostlib (as the first size runs did)')
     a = ap.parse_args()
+    sable_cpus = B.configure_phone_cpus()
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))  # hundreds of apps x (log, FIFOs, ring)
     a.root = f'{a.apple}/runtime/RuntimeRoot'
@@ -105,6 +106,7 @@ def main():
     with open('/proc/cpuinfo') as f:
         cpu = next((l.split(':', 1)[1].strip() for l in f if l.startswith(('model name', 'CPU part'))), '?')
     print(json.dumps({
+        'sable_cpus': sable_cpus,
         'vcpus': vcpus, 'numa_nodes': len(nodes), 'numa': a.numa, 'cpu': cpu, 'mem_gb': round(B.meminfo()['MemTotal'] / 1048576, 1),
         'n': n, 'launched': len(up), 'crashed': crashed, 'died_during_run': died, 'launch_all_s': round(launch_s, 1), 'apps_per_vcpu': a.apps_per_vcpu,
         'cpu_util_pct': round(util, 1), 'fps_median': round(statistics.median(fps), 1) if fps else None,
