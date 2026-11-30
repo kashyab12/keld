@@ -348,7 +348,8 @@ pub struct FrameRing {
     pub width: u64,
     pub height: u64,
     /// Dirty row ranges [y0, y1) of the last `slots` frames (present_rows).
-    pub recent_rows: std::collections::VecDeque<(u64, u64)>,
+    /// Dirty rectangles (x0, x1, y0, y1) of the last `slots` frames.
+    pub recent: std::collections::VecDeque<(u64, u64, u64, u64)>,
     /// The whole file mapped shared (address, length), so frames are copied
     /// into it with memcpy. With pwrite the kernel's user copy and per-page
     /// locking were 15% of a busy host's CPU at 48 animating apps. 0 if the
@@ -454,36 +455,66 @@ impl FrameRing {
             sha_every,
             width,
             height,
-            recent_rows: std::collections::VecDeque::new(),
+            recent: std::collections::VecDeque::new(),
             map,
         })
     }
     /// Publish frame `n` (1-based) of which only rows [y0, y1) changed since
-    /// frame n-1. `frame` is the whole current frame (width * 4 * height
-    /// bytes). The slot was last written `slots` frames ago, so the rows
-    /// changed in any frame since then are rewritten (one write); the other
-    /// rows in the slot are already current.
+    /// frame n-1 (see `present_rect`).
     pub fn present_rows(&mut self, n: u32, frame: &[u8], y0: u64, y1: u64) -> Result<()> {
+        self.present_rect(n, frame, 0, self.width, y0, y1)
+    }
+    /// Publish frame `n` (1-based) of which only the pixels in columns
+    /// [x0, x1) of rows [y0, y1) changed since frame n-1. `frame` is the
+    /// whole current frame (width * 4 * height bytes). The slot was last
+    /// written `slots` frames ago, so the bounding box of everything changed
+    /// since then is rewritten; the rest of the slot is already current.
+    /// Copying only the changed columns matters: an animation's dirty
+    /// rectangle is often a small part of its rows (196 of 1206 pixels for
+    /// the compositor test), and whole rows were 17% of a busy host's CPU.
+    pub fn present_rect(
+        &mut self,
+        n: u32,
+        frame: &[u8],
+        x0: u64,
+        x1: u64,
+        y0: u64,
+        y1: u64,
+    ) -> Result<()> {
+        let (x0, x1) = (x0.min(self.width), x1.min(self.width));
         let (y0, y1) = (y0.min(self.height), y1.min(self.height));
-        self.recent_rows.push_back((y0, y1));
-        while self.recent_rows.len() > self.slots as usize {
-            self.recent_rows.pop_front();
+        self.recent.push_back((x0, x1, y0, y1));
+        while self.recent.len() > self.slots as usize {
+            self.recent.pop_front();
         }
         // until every slot has been written once, write whole frames
-        let (lo, hi) = if (n as u64) <= self.slots as u64 {
-            (0, self.height)
+        let (xl, xh, yl, yh) = if (n as u64) <= self.slots as u64 {
+            (0, self.width, 0, self.height)
         } else {
-            self.recent_rows
+            self.recent
                 .iter()
-                .filter(|r| r.1 > r.0)
-                .fold((u64::MAX, 0), |a, r| (a.0.min(r.0), a.1.max(r.1)))
+                .filter(|r| r.1 > r.0 && r.3 > r.2)
+                .fold((u64::MAX, 0, u64::MAX, 0), |a, r| {
+                    (a.0.min(r.0), a.1.max(r.1), a.2.min(r.2), a.3.max(r.3))
+                })
         };
         let slot = (n - 1) % self.slots;
         let row = self.width * 4;
         let err = |e: std::io::Error| e.to_string();
-        if hi > lo {
-            let at = RING_HEADER + slot as u64 * row * self.height + lo * row;
-            self.put(at, &frame[(lo * row) as usize..(hi * row) as usize])?;
+        let base = RING_HEADER + slot as u64 * row * self.height;
+        if yh > yl && xh > xl {
+            if xl == 0 && xh == self.width {
+                self.put(
+                    base + yl * row,
+                    &frame[(yl * row) as usize..(yh * row) as usize],
+                )?;
+            } else {
+                for y in yl..yh {
+                    let a = (y * row + xl * 4) as usize;
+                    let b = (y * row + xh * 4) as usize;
+                    self.put(base + a as u64, &frame[a..b])?;
+                }
+            }
         }
         self.put_seq(slot, n)?;
         let mut line = format!("{n} {slot}");

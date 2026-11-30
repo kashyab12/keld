@@ -68,11 +68,16 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
     if w == 0 || h == 0 || w > 16384 || h > 16384 || stride < w * 4 {
         return Ret::Raw(u64::MAX);
     }
-    // changed rows; the whole frame when no region is given
-    let (y0, y1) = if dirty[2] == 0 || dirty[3] == 0 {
-        (0, h)
+    // the changed rectangle; the whole frame when no region is given
+    let (x0, x1, y0, y1) = if dirty[2] == 0 || dirty[3] == 0 {
+        (0, w, 0, h)
     } else {
-        (dirty[1].min(h), (dirty[1] + dirty[3]).min(h))
+        (
+            dirty[0].min(w),
+            (dirty[0] + dirty[2]).min(w),
+            dirty[1].min(h),
+            (dirty[1] + dirty[3]).min(h),
+        )
     };
     // tightly packed frames are used in place; others are packed first
     let packed: Vec<u8>;
@@ -123,7 +128,7 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
             ));
             return Ret::Raw(u64::MAX);
         }
-        if let Err(e) = ring.present_rows(n, pixels, y0, y1) {
+        if let Err(e) = ring.present_rect(n, pixels, x0, x1, y0, y1) {
             log(&format!("agent: present: {e}"));
             return Ret::Raw(u64::MAX);
         }
