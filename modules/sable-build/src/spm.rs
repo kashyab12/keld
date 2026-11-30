@@ -234,9 +234,17 @@ fn swift_build_args(env: &Env, scratch: &Path, whole_module: bool) -> Vec<String
         .into_iter()
         .chain(crate::prebuild::flags(env.module_cache))
         // Dynamic library products SwiftPM links itself: with upstream
-        // ld64.lld by absolute path (clang would otherwise take the
-        // toolchain's own lld next to it, which refuses Apple platforms).
-        .chain([format!("-use-ld={}", env.tc.ld64.display())])
+        // ld64.lld, found first through -B (clang would otherwise take the
+        // toolchain's own lld beside it, which refuses Apple platforms; an
+        // absolute -use-ld path loses clang's Darwin linker arguments).
+        .chain([
+            "-use-ld=lld".to_string(),
+            "-Xclang-linker".to_string(),
+            format!(
+                "-B{}",
+                env.tc.ld64.parent().unwrap_or(Path::new("/")).display()
+            ),
+        ])
     {
         a.push("-Xswiftc".into());
         a.push(f);
