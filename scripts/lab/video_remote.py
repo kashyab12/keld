@@ -249,7 +249,9 @@ def main():
     rnd = random.Random(7)
     devs = [PADS[i % len(PADS)] for i in range(a.pads)] + [DEVICES[i % len(DEVICES)] for i in range(a.cells - a.pads)]
     rts = sorted(d for d in (os.path.join(APPLE, n) for n in os.listdir(APPLE) if n.startswith('runtime')) if os.path.exists(f'{d}/VERSION')) if a.versions else [f'{APPLE}/runtime']
-    cells = [Cell(i, dv, APPS[i % len(APPS)], a, rts[(i // len(APPS) + i) % len(rts)]) for i, dv in enumerate(devs)]
+    PAD_APPS = [x for x in APPS if x['name'] in ('SandboxDemo', 'InputLab')]  # UIKitTemplate's screen is empty by design
+    cells = [Cell(i, dv, (PAD_APPS[i % len(PAD_APPS)] if dv in PADS else APPS[i % len(APPS)]), a, rts[(i // len(APPS) + i) % len(rts)])
+             for i, dv in enumerate(devs)]
     t_launch = time.monotonic()
     while time.monotonic() - t_launch < 90 and not all(c.frames or c.proc.poll() is not None for c in cells):
         time.sleep(0.1)
@@ -258,27 +260,33 @@ def main():
     launched_s = round(time.monotonic() - t_launch, 2)
     print(f'{len(cells)} cells up in {launched_s} s; {len(failed)} failed', file=sys.stderr, flush=True)
 
-    # layout: rows of cells, each scaled to fit; tallest device sets the row height
-    label_h = 46
-    head_h = 70
+    # layout: one points-to-pixels scale k for every device (an iPad is drawn larger than an iPhone, as on
+    # a desk), rows packed greedily with gutters and an outer margin; k is the largest that fits the canvas
+    MARGIN, GUTTER, ROWGAP, label_h, head_h = 28, 22, 18, 58, 78
     n = len(cells)
-    best = None
-    for rows in range(1, 7):
-        per = math.ceil(n / rows)
-        cw, ch = CW / per, (CH - head_h) / rows
-        # each device fits its own cell; phones set the score (iPads are shown smaller, as Simulator windows would be)
-        kk = min(min((cw - 8) / layout(c.d)['W'], (ch - label_h) / layout(c.d)['H']) for c in cells if c.d['idiom'] == 'phone') if any(c.d['idiom'] == 'phone' for c in cells) else 0.3
-        if not best or kk > best[0]:
-            best = (kk, rows, per)
-    _, rows, per = best
-    cw, ch = CW / per, (CH - head_h) / rows
+    def pack(k):
+        rows, cur, w = [], [], 0
+        for c in cells:
+            cw = layout(c.d)['W'] * k + GUTTER
+            if cur and w + cw > CW - 2 * MARGIN + GUTTER:
+                rows.append(cur); cur, w = [], 0
+            cur.append(c); w += cw
+        if cur:
+            rows.append(cur)
+        hs = [max(layout(c.d)['H'] * k for c in r) + label_h for r in rows]
+        return rows, hs, sum(hs) + ROWGAP * (len(rows) - 1) <= CH - head_h - MARGIN
+    lo, hi = 0.05, 2.0
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if pack(mid)[2] else (lo, mid)
+    k_all = lo
+    grid, row_h, _ = pack(k_all)
     arts, ks = {}, {}
     for c in cells:
         if c.d['name'] not in arts:
-            L0 = layout(c.d)
-            ks[c.d['name']] = min((cw - 8) / L0['W'], (ch - label_h) / L0['H'])
-            arts[c.d['name']] = frame_art(c.d, ks[c.d['name']])
-    steps = {c.i: max(1, int(a.render_scale / ks[c.d['name']])) for c in cells}
+            ks[c.d['name']] = k_all
+            arts[c.d['name']] = frame_art(c.d, k_all)
+    steps = {c.i: max(1, int(a.render_scale / k_all)) for c in cells}
     font = ImageFont.truetype(FONT, 15)
     fontb = ImageFont.truetype(FONT_B, 26)
     fonts = ImageFont.truetype(FONT, 18)
@@ -309,7 +317,7 @@ def main():
     versions = sorted({(c.ios, c.build) for c in cells}, key=lambda v: [int(x) for x in v[0].split('.')])
     runtimes = ', '.join(f'{v} ({b})' for v, b in versions)
     title = a.title or f'{n} real iOS apps at once under Sable on one Linux server'
-    sub = f'unmodified Simulator apps on iOS {runtimes}, {os.uname().machine} Linux, {host}; real frames, real time; circles are the touches sent'
+    sub = f'unmodified Simulator apps on iOS {runtimes}, {os.uname().machine} Linux, {host}; real frames, real time; circles are the touches sent. (The dark shape low on SandboxDemo is its tab-bar glass, not yet rendered.)'
     ff = subprocess.Popen(['ffmpeg', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{CW}x{CH}', '-r', str(a.fps), '-i', '-',
                            '-c:v', 'libx264', '-preset', 'medium', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', a.out], stdin=subprocess.PIPE)
     base = Image.new('RGB', (CW, CH), (24, 24, 27))
@@ -317,22 +325,35 @@ def main():
     g.text((24, 10), title, font=fontb, fill=(245, 245, 247))
     g.text((24, 42), sub, font=fonts, fill=(160, 160, 166))
     pos = {}
-    for idx, c in enumerate(cells):
-        r, col = divmod(idx, per)
-        in_row = min(per, n - r * per)
-        cw = CW / per
-        art, mask, L = arts[c.d['name']]
-        k = ks[c.d['name']]
-        x = int((CW - in_row * cw) / 2 + col * cw + (cw - art.width) / 2)
-        y = int(head_h + r * (CH - head_h) / rows + ((CH - head_h) / rows - label_h - art.height) / 2)
-        base.paste(art, (x, y), art)
-        label = f'{c.d["name"]} · iOS {c.ios}'
-        tw = g.textlength(label, font=font)
-        g.text((x + art.width / 2 - tw / 2, y + art.height + 4), label, font=font, fill=(220, 220, 224))
-        app = c.app['name'] + (' + animation' if c.app.get('animation') else '')
-        tw = g.textlength(app, font=font)
-        g.text((x + art.width / 2 - tw / 2, y + art.height + 22), app, font=font, fill=(140, 140, 146))
-        pos[c.i] = (x + L['sx'] * k, y + L['sy'] * k, mask, L, k)
+    def fit(text, width, size, bold=False):
+        """The largest font from `size` down to 10 px that fits `width`, else ellipsized at 10 px."""
+        for sz in range(size, 9, -1):
+            f = ImageFont.truetype(FONT_B if bold else FONT, sz)
+            if g.textlength(text, font=f) <= width:
+                return text, f
+        f = ImageFont.truetype(FONT, 10)
+        while text and g.textlength(text + '…', font=f) > width:
+            text = text[:-1]
+        return text + '…', f
+    total_h = sum(row_h) + ROWGAP * (len(row_h) - 1)
+    y_row = head_h + (CH - head_h - MARGIN - total_h) / 2
+    for row, rh in zip(grid, row_h):
+        widths = [layout(c.d)['W'] * k_all for c in row]
+        x = (CW - (sum(widths) + GUTTER * (len(row) - 1))) / 2
+        for c, w in zip(row, widths):
+            art, mask, L = arts[c.d['name']]
+            k = k_all
+            ax, ay = int(x), int(y_row + rh - label_h - art.height)  # bottoms aligned within the row
+            base.paste(art, (ax, ay), art)
+            cell_w = w + GUTTER - 6
+            cx = ax + art.width / 2
+            for li, (text, size, bold, color) in enumerate([(c.d['name'], 14, True, (230, 230, 234)), (f'iOS {c.ios}', 13, False, (190, 190, 196)),
+                                                             (c.app['name'] + (' + animation' if c.app.get('animation') else ''), 12, False, (130, 130, 136))]):
+                t, f = fit(text, cell_w, size, bold)
+                g.text((cx - g.textlength(t, font=f) / 2, ay + art.height + 3 + li * 17), t, font=f, fill=color)
+            pos[c.i] = (ax + L['sx'] * k, ay + L['sy'] * k, mask, L, k)
+            x += w + GUTTER
+        y_row += rh + ROWGAP
     for tick in range(nticks):
         im = base.copy()
         g = ImageDraw.Draw(im)
