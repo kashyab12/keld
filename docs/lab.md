@@ -26,6 +26,7 @@ python3 $L down all               # all Linux boxes; the Mac host stays (see bel
 
 python3 $L up graviton --clean    # a box that never holds a macOS file (below);
 python3 $L apps --target graviton-clean --no-build   # runtime, agent, apps, device-type plists
+                                  # (--target graviton --clean --name N for a named box)
                                   # from the Mac host; --clean works with sync, ssh, bar, down
 ```
 
