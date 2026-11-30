@@ -72,3 +72,19 @@ The regression test compares every published byte with the current source frame 
 Rust 1.93.1 formatting, Clippy with warnings denied, and the release workspace suite passed. On the merged branch, one full real-runtime run missed a SandboxDemo tap in two tests. Both test targets passed with the same fixtures on an immediate retry. A subsequent complete run of `scripts/real-runtime.sh` passed. The optional ten-minute animation soak was skipped.
 
 Each performance workload ran alone on the handed-over lab host. AWS confirmed that the instance terminated after the measurements.
+
+## Why the render agent took 30.2 seconds to launch 192 phones
+
+On engine `d5829a5`, all 192 phones reached their first frame with both agents. The main agent took 3.0 seconds and render agent `949b38d` took 30.2 seconds. The launch timer starts after installation and template prewarming. The driver launches 16 phones concurrently, waits for every HTTP launch response in that batch, then starts the next 16. Each response waits for the phone’s first frame. The 27.2-second increase amounts to 2.27 seconds per batch averaged over 12 batches. The driver retained the overall times and removed the per-phone logs when it stopped the daemon. [Graviton results](2026-11-30-zygote-16xlarge-profile.json) · [Density driver](../../scripts/lab/sabled_density.py)
+
+A local Linux arm64 replay used the two saved agent binaries, the iOS 27.2 runtime, the iPhone 18 Pro device profile and SandboxDemo’s small animation. The table gives independent medians of three sequential launches per configuration after discarding the first launch. All stage boundaries use the observer’s monotonic clock. The child-running and engine first-frame markers come from the log stream. Delivery ends when the first frame notification arrives on the ring FIFO. [Individual timestamps](2026-11-30-render-launch.json)
+
+| Agent | Start to child running | Child running to first-frame marker | Marker to ring notification | Start to ring notification |
+|---|---:|---:|---:|---:|
+| Main | 387 ms | 254 ms | 12 ms | 656 ms |
+| Render | 393 ms | 2,482 ms | 16 ms | 2,912 ms |
+| Render with measured exclusion rectangle | 498 ms | 290 ms | 7 ms | 722 ms |
+
+Before setting up the scene, the render agent’s `sable_exclusion_area()` loads `SpringBoardUIServices` to look up the Dynamic Island’s size and position. Guest timestamps immediately around `dlopen` measured 1.806, 2.151 and 4.596 seconds. Disabling status-bar drawing still reached that call. The local increase of 2.23 seconds between child launch and the first-frame marker accounts for the scale of the Graviton batch delay.
+
+Passing the rectangle that the framework returned via the existing `SIMCTL_CHILD_SABLE_EXCLUSION_AREA` override bypassed this lookup in the same render binary. Median time to notification fell by 2.19 seconds. In a separate static-screen check with the status bar enabled, the full 12,648,528 bytes of frame 1 had the same SHA-256 in all three ordinary launches and all three override launches. The rectangle and hashes are in the timestamp file. This workaround was measured on this device and runtime. Its 192-phone all-up time remains unmeasured.
