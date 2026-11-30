@@ -1,0 +1,32 @@
+{
+ "mode": "ch-pmem",
+ "n": 32,
+ "ready": 32,
+ "results": 32,
+ "mem_mib_per_vm": 1024,
+ "runtime_device": "pmem-dax",
+ "boot_to_first_frame_s_median": 2.71,
+ "app_first_frame_in_guest_s_median": 1.308,
+ "fps_median": 58.8,
+ "frame_ms_p50": 16.96,
+ "frame_ms_p99": 21.84,
+ "tap_ms_p50": 11.13,
+ "tap_ms_p99": 48.71,
+ "guest_app_pss_mb_median": 253.7,
+ "guest_used_mb_median": 764.0,
+ "vmm_pss_mb_median": 673.0,
+ "vmm_rss_mb_median": 1345.6,
+ "host_used_mb_0": 1798,
+ "host_used_mb_n": 22984,
+ "host_mb_per_customer": 662.1,
+ "loadavg": [
+  "10.85",
+  "6.73",
+  "3.38"
+ ],
+ "failed": [],
+ "instance_type": "c7g.metal",
+ "usd_per_hour": 2.312,
+ "commit": "4d6a29e9aa0db919fbf7c2bf468b1c03820555b1",
+ "region": "us-east-2"
+}

@@ -1,14 +1,16 @@
 //! Block translation: A64 words -> x86-64 code for one basic block.
 use super::{
     OFF_EXCL_ADDR, OFF_EXCL_SIZE, OFF_EXCL_VAL, OFF_EXIT_INFO, OFF_FLAGS, OFF_FPCR, OFF_FPSR,
-    OFF_IBTC, OFF_MEM_BASE, OFF_PC, OFF_REMAINING, OFF_SCRATCH, OFF_SP, OFF_TPIDR, OFF_TPIDRRO,
-    OFF_V, Options, State, interp, reason,
+    OFF_HOST_RSP, OFF_IBTC, OFF_MEM_BASE, OFF_PC, OFF_REMAINING, OFF_SCRATCH, OFF_SHADOW_LIMIT,
+    OFF_SHADOW_RSP, OFF_SHADOW_TOP, OFF_SP, OFF_TPIDR, OFF_TPIDRRO, OFF_V, Options, State, interp,
+    reason,
     x86::{self, Alu, Asm, Mem, RAX, RBP, RCX, RDX, RSP, Rm, Shift, cc},
 };
 
 /// Guest register -> host register. Index 0-30 = X0-X30, 31 = SP.
 /// Chosen from register-operand frequency in the iOS frameworks (docs/xjit.md).
 mod fp_native;
+mod int_native;
 
 pub(crate) const MAP: [(u8, u8); 3] = [(0, x86::RBX), (1, x86::RSI), (31, x86::R14)];
 
@@ -57,6 +59,12 @@ pub(crate) struct Block {
     /// The block may read NZCV before writing it (predecessors that defer
     /// their flag store must save it before entering).
     pub reads_flags: bool,
+    /// (code offset, guest PC) at each instruction start, ascending.
+    pub pc_map: Vec<(u32, u64, u32)>,
+    /// Block-local register allocation (guest -> host, 0xff none).
+    pub local: [u8; 32],
+    /// Offset of the stub an invalidated block's entry is redirected to.
+    pub dead_off: usize,
 }
 
 /// Entry and exit trampolines. Returns (code, exit offset).
@@ -68,6 +76,9 @@ pub(crate) fn trampolines(identity: bool) -> (Vec<u8>, usize) {
     }
     a.alu_ri(Alu::Sub, true, RSP, 8);
     a.mov_rr(true, RBP, x86::RDI);
+    // Translated code runs on the thread's shadow stack.
+    a.mov_mr(true, Mem::base(RBP, OFF_HOST_RSP), RSP);
+    a.mov_rm(true, RSP, Mem::base(RBP, OFF_SHADOW_RSP));
     a.mov_rr(true, R11, x86::RSI);
     load_mapped(&mut a, identity);
     if !identity {
@@ -76,6 +87,8 @@ pub(crate) fn trampolines(identity: bool) -> (Vec<u8>, usize) {
     a.jmp_r(R11);
     let exit = a.len();
     store_mapped(&mut a, identity);
+    a.mov_mr(true, Mem::base(RBP, OFF_SHADOW_RSP), RSP);
+    a.mov_rm(true, RSP, Mem::base(RBP, OFF_HOST_RSP));
     a.alu_ri(Alu::Add, true, RSP, 8);
     for r in [R15, x86::R14, x86::R13, x86::R12, RBP, x86::RBX] {
         a.pop(r);
@@ -222,6 +235,82 @@ fn ends_block(w: u32) -> bool {
         || w & 0xfe00_0000 == 0xd600_0000 // branch register
 }
 
+/// BL, BLR (and the PAC forms): in production mode a predicted call that the
+/// block continues past.
+fn is_call(w: u32) -> bool {
+    w & 0xfc00_0000 == 0x9400_0000
+        || w & 0xfe00_0000 == 0xd600_0000 && matches!((w >> 21) & 15, 1 | 9) && (w >> 16) & 31 == 31
+}
+
+/// Diagnostic bisection classes (bit per class) for SABLE_XJIT_HELPER_CLASSES.
+fn helper_class(w: u32) -> u32 {
+    let op0 = (w >> 25) & 0xf;
+    match op0 {
+        0b1000 | 0b1001 => 1, // data processing, immediate
+        0b0101 | 0b1101 => 2, // data processing, register
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => {
+            if w & (1 << 26) != 0 {
+                8 // SIMD loads/stores
+            } else if w & 0x3f00_0000 == 0x0800_0000 {
+                64 // exclusives, LDAR/STLR, CAS
+            } else if w & 0x3b00_0000 == 0x1800_0000 {
+                128 // literal
+            } else if w & 0x3a00_0000 == 0x2800_0000 {
+                // pairs: 256 x (load, post | offset | pre) / store ..., 32-bit
+                let load = w & (1 << 22) != 0;
+                let mode = (w >> 23) & 3;
+                if w >> 31 == 0 {
+                    1 << 15
+                } else {
+                    256 << (if load { 0 } else { 3 }
+                        + match mode {
+                            1 => 0,
+                            3 => 2,
+                            _ => 1,
+                        })
+                }
+            } else if w & 0x3b00_0000 == 0x3900_0000 {
+                512 // unsigned immediate
+            } else if w & (1 << 21) == 0 {
+                1024 // unscaled / pre / post
+            } else if (w >> 10) & 3 == 2 {
+                2048 // register offset
+            } else {
+                4096 // LSE atomics, LDRAA
+            }
+        }
+        0b1010 | 0b1011 => 16, // system (non-branch)
+        _ => 32,               // FP/AdvSIMD data processing
+    }
+}
+
+fn in_helper_range(pc: u64) -> bool {
+    static R: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let (lo, hi) = *R.get_or_init(|| {
+        std::env::var("SABLE_XJIT_HELPER_RANGE")
+            .ok()
+            .and_then(|v| {
+                let (a, b) = v.split_once('-')?;
+                Some((
+                    u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()?,
+                    u64::from_str_radix(b.trim_start_matches("0x"), 16).ok()?,
+                ))
+            })
+            .unwrap_or((0, u64::MAX))
+    });
+    pc >= lo && pc < hi
+}
+
+fn helper_classes() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("SABLE_XJIT_HELPER_CLASSES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 fn is_cond_branch(w: u32) -> bool {
     w & 0x7e00_0000 == 0x3400_0000
         || w & 0x7e00_0000 == 0x3600_0000
@@ -258,6 +347,9 @@ struct Tr<'o> {
     block_pc: u64,
     /// A direct branch back to this block's start was emitted.
     self_loop: bool,
+    pc_map: Vec<(u32, u64, u32)>,
+    dead_off: usize,
+    thunks: Vec<usize>,
     /// Per instruction: its flag store is pending (kept in EFLAGS); the value
     /// says whether it must still be stored after the following b.cond.
     pending: Vec<Option<bool>>,
@@ -288,7 +380,9 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         at += 4;
         // Conditional branches are side exits (superblocks) except in count
         // mode, where every block must execute all of its instructions.
-        if ends_block(w) && (opts.count || !is_cond_branch(w)) || words.len() >= opts.max_block {
+        if ends_block(w) && (opts.count || !(is_cond_branch(w) || opts.ras && is_call(w)))
+            || words.len() >= opts.max_block
+        {
             break;
         }
     }
@@ -353,6 +447,9 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             loop_head: None,
             block_pc: pc,
             self_loop: false,
+            pc_map: Vec::new(),
+            dead_off: 0,
+            thunks: Vec::new(),
             pending: pending.clone(),
             pend_need: None,
             reads_flags_entry: reads_flags,
@@ -363,6 +460,9 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             flushed_at: None,
             store_flags: true,
         };
+        // Patchable entry: an 8-byte NOP that invalidation replaces, in one
+        // aligned 8-byte store, with a jump to the dead-block stub.
+        t.a.bytes(&[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00]);
         if opts.count {
             let n = words.len() as i32;
             t.a.alu_rmi(Alu::Cmp, true, Rm::Mem(Mem::base(RBP, OFF_REMAINING)), n);
@@ -380,6 +480,9 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         let mut ended = false;
         for (i, &w) in words.iter().enumerate() {
             t.pc = pc + 4 * i as u64;
+            // which block-local registers hold current values here
+            let valid = t.local_load | t.dirty;
+            t.pc_map.push((t.a.len() as u32, t.pc, valid));
             t.cur = i;
             t.word = w;
             t.store_flags = store[i];
@@ -390,6 +493,9 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             t.direct(pc + 4 * words.len() as u64);
         }
         t.emit_stubs();
+        t.dead_off = t.a.len();
+        t.set_pc(pc);
+        t.exit(reason::NEXT);
         t
     };
     // Pass 1 finds the unmapped guest registers this block uses; pass 2 gives
@@ -422,6 +528,9 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         self_addrs: t.self_addrs,
         guest_len: words.len(),
         reads_flags,
+        pc_map: t.pc_map,
+        local: t.local,
+        dead_off: t.dead_off,
     })
 }
 
@@ -618,10 +727,37 @@ impl Tr<'_> {
         let field = self.a.jcc32(c);
         self.stubs.push((field, target, self.deferred, Some(mask)));
     }
+    /// Before a predicted call: write locals back, keep the shadow stack
+    /// bounded (drop all frames when full), push the guest return PC.
+    fn push_frame(&mut self) {
+        self.flush_locals();
+        self.a
+            .alu_rm(Alu::Cmp, true, RSP, Mem::base(RBP, OFF_SHADOW_LIMIT));
+        let ok = self.a.jcc8(cc::A);
+        self.a.mov_rm(true, RSP, Mem::base(RBP, OFF_SHADOW_TOP));
+        let here = self.a.len();
+        self.a.patch8(ok, here);
+        self.a.mov_ri_keep_flags(RCX, self.pc + 4);
+        self.a.push(RCX);
+    }
+    /// At a return site: the callee may have changed any guest register.
+    fn after_call(&mut self) {
+        self.load_locals(true);
+        self.flags_live = false;
+        self.flushed = None;
+        self.flushed_at = None;
+    }
     fn pc_block(&self) -> u64 {
         self.block_pc
     }
     fn emit_stubs(&mut self) {
+        // BLR thunks: the call pushed the host return address; look the
+        // target (RAX) up and jump, or exit for the dispatcher.
+        for field in std::mem::take(&mut self.thunks) {
+            let here = self.a.len();
+            self.a.patch32(field, here);
+            self.indirect_jump_only();
+        }
         for (field, target, deferred, flush) in std::mem::take(&mut self.stubs) {
             if let Some(mask) = flush {
                 let here = self.a.len();
@@ -694,6 +830,13 @@ impl Tr<'_> {
                 self.exit(reason::NEXT);
             }
         }
+    }
+    /// Indirect branch to RAX without writing locals back (already done).
+    fn indirect_jump_only(&mut self) {
+        let saved = self.local;
+        self.local = [0xff; 32];
+        self.indirect();
+        self.local = saved;
     }
     /// Indirect branch to the guest address in RAX.
     fn indirect(&mut self) {
@@ -769,12 +912,23 @@ impl Tr<'_> {
             self.helper();
             return false;
         }
+        if !ends_block(w) && helper_class(w) & helper_classes() != 0 && in_helper_range(self.pc) {
+            // Diagnostic: SABLE_XJIT_HELPER_CLASSES routes classes to the helper.
+            self.helper();
+            return false;
+        }
         let op0 = (w >> 25) & 0xf;
         match op0 {
             0b1000 | 0b1001 => self.dp_imm(w),
             0b1010 | 0b1011 => return self.branch_sys(w, live),
             0b0101 | 0b1101 => self.dp_reg(w, live),
-            0b0100 | 0b0110 | 0b1100 | 0b1110 => self.load_store(w),
+            0b0100 | 0b0110 | 0b1100 | 0b1110 => {
+                self.load_store(w);
+                // A memory access can fault and be redone by the tagged-pointer
+                // retry, which writes State but not scratch registers: the
+                // next instruction must not reuse a scratch copy.
+                self.last_put = None;
+            }
             _ => self.simd_fp(w, live),
         }
         false
@@ -1586,6 +1740,17 @@ impl Tr<'_> {
             if w >> 31 != 0 {
                 self.a.mov_ri_keep_flags(RAX, self.pc + 4);
                 self.put(RAX, 30, false, true);
+                if !self.opts.count && self.opts.ras {
+                    // Predicted call: the block continues at the return site.
+                    self.push_frame();
+                    self.a.align(4, 3);
+                    self.a.byte(0xe8);
+                    let field = self.a.len();
+                    self.a.u32(0);
+                    self.stubs.push((field, target, false, None));
+                    self.after_call();
+                    return false;
+                }
             }
             self.direct(target);
             return true;
@@ -1707,6 +1872,26 @@ impl Tr<'_> {
             if opc == 1 || opc == 9 {
                 self.a.mov_ri_keep_flags(RCX, self.pc + 4);
                 self.put(RCX, 30, false, true);
+                if !self.opts.count && self.opts.ras {
+                    // Predicted indirect call through an out-of-line lookup thunk.
+                    self.push_frame();
+                    self.a.byte(0xe8);
+                    let field = self.a.len();
+                    self.a.u32(0);
+                    self.thunks.push(field);
+                    self.after_call();
+                    return false;
+                }
+            }
+            if opc == 2 && !self.opts.count && self.opts.ras {
+                // RET: if X30 is the predicted return address, return through
+                // the host's return stack; otherwise look it up.
+                self.flush_locals();
+                self.a.alu_rm(Alu::Cmp, true, RAX, Mem::base(RSP, 8));
+                let miss = self.a.jcc8(cc::NE);
+                self.a.bytes(&[0xc2, 0x08, 0x00]); // RET 8
+                let here = self.a.len();
+                self.a.patch8(miss, here);
             }
             self.indirect();
             return true;

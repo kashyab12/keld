@@ -1,0 +1,13 @@
+[package]
+name = "sable-build"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "sable sdk and sable build: build iOS Simulator apps on Linux from SwiftPM packages, .xcodeproj and .xcworkspace"
+repository = "https://github.com/kashyab12/keld"
+
+[lib]
+name = "sable_build"
+
+[dependencies]
+sabled = { path = "../sabled" }

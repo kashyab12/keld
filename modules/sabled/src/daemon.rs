@@ -329,7 +329,7 @@ pub fn linked_libraries(executable: &Path) -> Vec<String> {
 
 fn real_runtime_advice() -> &'static str {
     if crate::store::sim_backend_available() {
-        "This host (Linux arm64) can run Apple's runtime: copy the iOS .simruntime from a Mac (or an Xcode .xip), then `sable runtime import RUNTIME --accept-apple-license`, `sable device create ios --runtime ID` and `sable run APP -d ios`. Apps reach their run loop there but do not render yet."
+        "This host (Linux arm64) can run Apple's runtime: copy the iOS runtime from a Mac (the .simruntime, its RuntimeRoot, or an Xcode .xip), then `sable runtime import PATH --agent DYLIB --device-type DIR --accept-apple-license`, `sable device create ios --type 'iPhone 17 Pro' --runtime 'iOS 27.2'` and `sable run APP -d ios`. Unmodified UIKit and SwiftUI apps render and take input there: `sable docs real-apps`."
     } else {
         "Apple's runtime runs only on Linux arm64 hosts, so on this host only Sable's UIKit subset is available."
     }
@@ -532,6 +532,7 @@ impl Daemon {
                     .set("running", exited.is_none())
                     .set("exit", exited)
                     .set("frames", app.frames())
+                    .set("warning", app.warning.lock().unwrap().clone())
                     .set("log", app.log.display().to_string()),
             );
         }
@@ -983,14 +984,7 @@ impl Daemon {
                 crate::plist::write_binary(&app.info)
             };
             std::fs::write(&plist, bin).map_err(ApiError::internal)?;
-            let ring_path = if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
-                PathBuf::from(format!(
-                    "/dev/shm/sable-{id}-{seq}-{}.ring",
-                    std::process::id()
-                ))
-            } else {
-                run_dir.join("frames.ring")
-            };
+            let ring_path = ring_path(id, seq, &run_dir);
             let budget = std::env::var("SABLE_BUDGET")
                 .ok()
                 .and_then(|b| b.parse().ok())
@@ -1034,14 +1028,7 @@ impl Daemon {
                         .collect()
                 })
                 .unwrap_or_default();
-            let ring_path = if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
-                PathBuf::from(format!(
-                    "/dev/shm/sable-{id}-{seq}-{}.ring",
-                    std::process::id()
-                ))
-            } else {
-                run_dir.join("frames.ring")
-            };
+            let ring_path = ring_path(id, seq, &run_dir);
             let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
                 agent: a,
                 device_type: device_type.as_deref(),
@@ -1088,10 +1075,11 @@ impl Daemon {
         };
         if let Some(status) = inst.exited() {
             let mut err = ApiError::app_failed(format!(
-                "{} exited during launch ({status}). Last log lines:\n{}",
+                "{} exited during launch ({status}).\n{}",
                 app.bundle_id,
-                instance::log_tail(&log, 6)
-            ));
+                instance::log_diagnosis(&log)
+            ))
+            .hint(REAL_APP_FAILED_HINT);
             if kind == "profile" {
                 err = err.hint(format!(
                     "the lines above are the engine's reason: usually the app uses UIKit beyond Sable's subset. {} (The app stays installed: `sable app uninstall {}`, MCP uninstall_app.)",
@@ -1231,6 +1219,7 @@ impl Daemon {
     /// has been still for 0.4 s (at most 5 s).
     fn input(&self, app: &Instance, lines: Vec<(String, Duration)>) -> Result<Json, ApiError> {
         let before = app.frames();
+        let (cpu0, t0) = (app.cpu_seconds(), std::time::Instant::now());
         for (line, pause) in &lines {
             app.send_events(std::slice::from_ref(line))
                 .map_err(|e| ApiError::new(409, "no_app", e))?;
@@ -1243,10 +1232,15 @@ impl Daemon {
             let after = app.wait_frames(expected, INPUT_TIMEOUT);
             (after, after >= expected)
         } else {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            // Text input redraws in bursts with pauses (the field, then the
+            // label it updates), so key events wait for a longer quiet spell.
+            let keys = lines.iter().any(|(l, _)| l.contains("\"key\""));
+            let quiet = Duration::from_millis(if keys { 900 } else { 400 });
+            let deadline =
+                std::time::Instant::now() + Duration::from_secs(if keys { 8 } else { 5 });
             let mut seen = app.frames();
             loop {
-                let n = app.wait_frames(seen + 1, Duration::from_millis(400));
+                let n = app.wait_frames(seen + 1, quiet);
                 if n == seen || app.exited().is_some() {
                     break (n, true);
                 }
@@ -1258,15 +1252,84 @@ impl Daemon {
         };
         if let Some(status) = app.exited() {
             return Err(ApiError::app_failed(format!(
-                "the app exited while handling input ({status}). Last log lines:\n{}",
-                instance::log_tail(&app.log, 6)
-            )));
+                "the app exited while handling input ({status}).\n{}",
+                instance::log_diagnosis(&app.log)
+            ))
+            .hint(if app.backend == "profile" {
+                "read `sable logs` (MCP: get_logs) for the whole log"
+            } else {
+                REAL_APP_FAILED_HINT
+            }));
+        }
+        // Busy without drawing: the app's main thread may be stuck. Some work
+        // is slow but finishes (the first focus of a text field loads the
+        // keyboard machinery), so give it 3 s more before warning.
+        let busy_since = |c0: Option<f64>, t: std::time::Instant| match (c0, app.cpu_seconds()) {
+            (Some(a), Some(b)) => (b - a) / t.elapsed().as_secs_f64().max(0.05),
+            _ => 0.0,
+        };
+        let mut busy = busy_since(cpu0, t0);
+        let mut after = after;
+        if app.backend != "profile" && after == before && busy > 0.8 && app.exited().is_none() {
+            let (c1, t1) = (app.cpu_seconds(), std::time::Instant::now());
+            let n = app.wait_frames(before + 1, Duration::from_secs(3));
+            if n > before {
+                // it drew after all: let it settle as above
+                let mut seen = n;
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let m = app.wait_frames(seen + 1, Duration::from_millis(400));
+                    if m == seen || std::time::Instant::now() > deadline || app.exited().is_some() {
+                        break;
+                    }
+                    seen = m;
+                }
+                after = seen;
+            } else {
+                busy = busy_since(c1, t1);
+            }
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let real = app.backend != "profile";
+        let quiet = if real && after == before {
+            app.quiet_actions.fetch_add(1, Relaxed) + 1
+        } else {
+            app.quiet_actions.store(0, Relaxed);
+            0
+        };
+        let relaunch = format!(
+            "Relaunch the app (`sable app launch {}`, MCP launch_app) to recover; `sable logs` shows what it last did.",
+            app.bundle_id
+        );
+        let warning = if quiet == 0 {
+            None
+        } else if busy > 0.8 {
+            Some(format!(
+                "the app presented no new frame while using {:.0}% of a CPU core: its main thread looks stuck (input is delivered but not drawn). This is a known engine problem, most often after typing and then swiping. {relaunch}",
+                busy * 100.0
+            ))
+        } else if quiet >= 3 {
+            Some(format!(
+                "the app has drawn nothing for the last {quiet} actions while idle: it has probably stopped (its main thread is waiting, not working; a known engine problem, most often right after a text field starts editing). {relaunch}"
+            ))
+        } else if lines.iter().any(|(l, _)| l.contains("\"key\"")) {
+            Some(format!(
+                "the app drew nothing after these key presses: no text field has focus (tap one first), or the app has stopped drawing. If a tap on a field also draws nothing: {relaunch}"
+            ))
+        } else {
+            None
+        };
+        if after > before {
+            *app.warning.lock().unwrap() = None;
+        } else if busy > 0.8 || quiet >= 3 {
+            *app.warning.lock().unwrap() = warning.clone();
         }
         Ok(Json::obj()
             .set("events", lines.len())
             .set("frame", after)
             .set("frames_presented", after - before)
-            .set("settled", settled))
+            .set("settled", settled)
+            .set("warning", warning))
     }
 
     pub fn tap(&self, id: &str, x: f64, y: f64) -> Result<Json, ApiError> {
@@ -1576,7 +1639,16 @@ impl Daemon {
 
     /// The device log: from the most recent launch (or all of it), newest
     /// `tail` lines. The engine's exit counters are labelled.
-    pub fn logs(&self, id: &str, tail: usize, all: bool) -> Result<String, ApiError> {
+    /// The log since the latest launch (or every launch with `all`), last
+    /// `tail` lines. Repeated engine "unimplemented" lines are left out
+    /// unless `verbose`, with a count.
+    pub fn logs(
+        &self,
+        id: &str,
+        tail: usize,
+        all: bool,
+        verbose: bool,
+    ) -> Result<String, ApiError> {
         self.device_kind(id)?;
         let path = self.paths.device(id).join("logs/app.log");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -1588,7 +1660,12 @@ impl Daemon {
         {
             lines.drain(..start);
         }
-        let shown: Vec<String> = lines[lines.len().saturating_sub(tail)..]
+        let before = lines.len();
+        if !verbose {
+            lines.retain(|l| !instance::is_engine_noise(l));
+        }
+        let hidden = before - lines.len();
+        let mut shown: Vec<String> = lines[lines.len().saturating_sub(tail)..]
             .iter()
             .map(|l| {
                 if l.starts_with("instructions=") && l.contains(" syscalls=") {
@@ -1598,6 +1675,11 @@ impl Daemon {
                 }
             })
             .collect();
+        if hidden > 0 {
+            shown.push(format!(
+                "[sabled] {hidden} engine \"unimplemented\" lines hidden (calls the runtime does not have yet; usually harmless): `sable logs --verbose` shows them"
+            ));
+        }
         Ok(shown.join("\n"))
     }
 
@@ -2226,6 +2308,31 @@ fn route(
             }
         }
         ("GET", ["v1", "runtimes"]) => ok(Json::Arr(runtime::list(&d.paths))),
+        ("GET", ["v1", "builds"]) => ok(crate::builds::list()),
+        ("POST", ["v1", "builds"]) => {
+            local_paths(req)?;
+            let b = body_json(req)?;
+            let job = crate::builds::start(d, &b)?;
+            Ok(Some(Reply::Bytes(
+                "application/json",
+                job.to_string().into_bytes(),
+                vec![],
+            )))
+        }
+        ("GET", ["v1", "builds", id]) => ok(crate::builds::get(id)?.json()),
+        ("GET", ["v1", "builds", id, "log"]) => {
+            let job = crate::builds::get(id)?;
+            if matches!(req.q("follow"), Some("1" | "true")) {
+                crate::builds::follow(&job, stream);
+                return Ok(None);
+            }
+            let (lines, _) = job.lines(0, Duration::ZERO);
+            Ok(Some(Reply::Bytes(
+                "text/plain; charset=utf-8",
+                (lines.join("\n") + "\n").into_bytes(),
+                vec![],
+            )))
+        }
         ("GET", ["dashboard"]) => Ok(Some(Reply::Bytes(
             "text/html; charset=utf-8",
             DASHBOARD.as_bytes().to_vec(),
@@ -2405,6 +2512,8 @@ fn route(
                         ("X-Sable-Width", (frame.width / frame.scale).to_string()),
                         ("X-Sable-Height", (frame.height / frame.scale).to_string()),
                         ("X-Sable-Units", "points".to_string()),
+                        ("X-Sable-Image-Width", p.w.to_string()),
+                        ("X-Sable-Image-Height", p.h.to_string()),
                         (
                             "X-Sable-Screen-Rect",
                             format!(
@@ -2460,7 +2569,8 @@ fn route(
                 ("GET", ["logs"]) => {
                     let tail = req.q("tail").and_then(|t| t.parse().ok()).unwrap_or(200);
                     let all = matches!(req.q("all"), Some("1" | "true"));
-                    let text = d.logs(id, tail, all)?;
+                    let verbose = matches!(req.q("verbose"), Some("1" | "true"));
+                    let text = d.logs(id, tail, all, verbose)?;
                     if matches!(req.q("follow"), Some("1" | "true")) {
                         follow_logs(&d.paths.device(id).join("logs/app.log"), &text, stream);
                         return Ok(None);
@@ -2492,18 +2602,29 @@ fn route(
 /// Encoded images of the screen whenever it changes: a new app frame, or
 /// (with touches drawn) a finger moving or a lifted finger's circle fading.
 /// `emit` returns false to stop.
+/// Receives (image BGRA, width, height, changed region, frame number); false stops.
+type LiveEmit<'a> = dyn FnMut(&[u8], usize, usize, Option<crate::frame::PxRect>, u64) -> bool + 'a;
+
+/// Live images of a phone as `look` asks, rendered incrementally: `emit`
+/// gets the whole current image (BGRA), its size, the region that changed
+/// since the last call (None: anywhere) and the frame number, only when
+/// something visible changed. Opaque on `bg` when `opaque`. Idle phones
+/// cost one wake-up every half second.
 fn live_images(
     app: &Instance,
     spec: &crate::frame::DeviceSpec,
     look: Look,
-    (format, quality): (&str, u8),
+    opaque: bool,
     fps: f64,
     stop: &dyn Fn() -> bool,
-    emit: &mut dyn FnMut(Vec<u8>, u64) -> bool,
+    emit: &mut LiveEmit,
 ) {
     let (mut last_frame, mut last_seq) = (0u64, 0u64);
     let mut was_animating = false;
+    let mut had_touches = false;
+    let mut shown = 0u64;
     let tick = Duration::from_secs_f64(1.0 / fps);
+    let mut r = crate::frame::Renderer::new(spec, look.frame, look.k, opaque.then_some(look.bg));
     while !stop() {
         let animating = look.touches && app.touches_animating();
         let timeout = if animating || was_animating {
@@ -2515,23 +2636,40 @@ fn live_images(
         if app.exited().is_some() && f <= last_frame {
             break;
         }
-        let changed =
-            f > last_frame || (look.touches && (s > last_seq || animating || was_animating));
+        let touch_changed = look.touches && (s > last_seq || animating || was_animating);
         was_animating = animating;
         last_seq = s;
-        if !changed {
-            continue;
+        let mut dirty = None;
+        if f > last_frame {
+            let Ok(frame) = app.latest_frame() else {
+                continue;
+            };
+            last_frame = frame.number.max(f);
+            shown = frame.number;
+            dirty = r.update(&frame.bgra, frame.width, frame.height);
         }
-        let Ok(frame) = app.latest_frame() else {
-            continue;
+        let touches = if look.touches {
+            app.live_touches()
+        } else {
+            Vec::new()
         };
-        last_frame = frame.number.max(f);
-        let Ok((bytes, _, _)) =
-            encode_look(spec, &frame, look, &app.live_touches(), format, quality)
-        else {
-            break;
+        let draw_touches = !touches.is_empty() || had_touches;
+        if dirty.is_none() && !(touch_changed && draw_touches) {
+            continue; // nothing visible changed (an identical frame, or idle)
+        }
+        had_touches = !touches.is_empty();
+        let ok = if touches.is_empty() {
+            emit(
+                r.image(),
+                r.w,
+                r.h,
+                if draw_touches { None } else { dirty },
+                shown,
+            )
+        } else {
+            emit(&r.with_touches(&touches), r.w, r.h, None, shown)
         };
-        if !emit(bytes, frame.number) {
+        if !ok {
             break;
         }
         std::thread::sleep(tick);
@@ -2565,26 +2703,33 @@ fn stream_mjpeg(
         return;
     }
     let mut sent = 0u64;
-    live_images(
-        app,
-        spec,
-        look,
-        ("jpeg", quality),
-        fps,
-        &|| false,
-        &mut |jpeg, n| {
-            let head = format!(
-                "--sableframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Sable-Frame: {n}\r\n\r\n",
-                jpeg.len()
-            );
-            let ok = stream.write_all(head.as_bytes()).is_ok()
-                && stream.write_all(&jpeg).is_ok()
-                && stream.write_all(b"\r\n").is_ok()
-                && stream.flush().is_ok();
-            sent += 1;
-            ok && sent < limit
-        },
-    );
+    // An idle stream writes nothing, so look for the client hanging up.
+    let probe = stream.try_clone().ok();
+    let gone = || {
+        let Some(p) = &probe else { return false };
+        let mut b = [0u8; 1];
+        let _ = p.set_nonblocking(true);
+        let r = p.peek(&mut b);
+        let _ = p.set_nonblocking(false);
+        match r {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        }
+    };
+    live_images(app, spec, look, true, fps, &gone, &mut |img, w, h, _, n| {
+        let jpeg = codec::jpeg_from_bgra(img, w, h, quality);
+        let head = format!(
+            "--sableframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Sable-Frame: {n}\r\n\r\n",
+            jpeg.len()
+        );
+        let ok = stream.write_all(head.as_bytes()).is_ok()
+            && stream.write_all(&jpeg).is_ok()
+            && stream.write_all(b"\r\n").is_ok()
+            && stream.flush().is_ok();
+        sent += 1;
+        ok && sent < limit
+    });
 }
 
 fn follow_logs(path: &Path, initial: &str, stream: &mut TcpStream) {
@@ -2721,14 +2866,36 @@ fn websocket(
     let look = Look::parse(Some(req), None)?;
     let spec = d.spec_for(id)?;
     let stop = || closed.load(std::sync::atomic::Ordering::SeqCst);
+    // tiles=1: only changed rectangles (see tiles.rs); else whole images
+    let tiled = format == "jpeg" && matches!(req.q("tiles"), Some("1" | "true"));
+    let fps: f64 = req
+        .q("fps")
+        .and_then(|q| q.parse().ok())
+        .unwrap_or(30.0f64)
+        .clamp(0.1, 60.0);
+    let mut tiles: Option<crate::tiles::Tiles> = None;
     live_images(
         app,
         &spec,
         look,
-        (format, quality),
-        30.0,
+        format == "jpeg",
+        fps,
         &stop,
-        &mut |bytes, _| ws_send(&writer, 0x2, &bytes).is_ok(),
+        &mut |img, w, h, dirty, n| {
+            let bytes = if tiled {
+                let t = tiles.get_or_insert_with(|| crate::tiles::Tiles::new(w, h));
+                let rects = t.changes(img, dirty);
+                if rects.is_empty() {
+                    return true;
+                }
+                crate::tiles::message(img, w, h, &rects, n, quality)
+            } else if format == "png" {
+                codec::png_from_bgra(img, w, h)
+            } else {
+                codec::jpeg_from_bgra(img, w, h, quality)
+            };
+            ws_send(&writer, 0x2, &bytes).is_ok()
+        },
     );
     if let Some(status) = app.exited() {
         let _ = ws_send(
@@ -2745,5 +2912,34 @@ fn websocket(
     Ok(())
 }
 
+/// What to do when an app on the real runtime exits.
+const REAL_APP_FAILED_HINT: &str = "a Swift \"Fatal error\", an uncaught exception or an assertion above is the app's own failure: fix the app (often a missing Info.plist key, resource or configuration), reinstall and relaunch. A signal inside a system framework, or `unimplemented` engine lines, means the runtime lacks something the app uses (`sable docs support-matrix`). The whole log: `sable logs` (MCP: get_logs).";
+
 const VIEWER: &str = include_str!("viewer.html");
+
+/// Where a launch's frame ring lives: shared memory when there is some, in
+/// this daemon's own directory there (`ring_root`), one directory per device,
+/// so an engine's sandbox (Landlock) can allow this daemon's rings without
+/// allowing every other app's in /dev/shm.
+pub fn ring_root() -> PathBuf {
+    PathBuf::from(format!("/dev/shm/sable-{}", std::process::id()))
+}
+
+fn ring_path(id: &str, seq: impl std::fmt::Display, run_dir: &Path) -> PathBuf {
+    if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
+        let dir = ring_root().join(id);
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(ring_root());
+        if std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .is_ok()
+        {
+            return dir.join(format!("{seq}.ring"));
+        }
+    }
+    run_dir.join("frames.ring")
+}
+
 const DASHBOARD: &str = include_str!("dashboard.html");

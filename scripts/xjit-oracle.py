@@ -84,6 +84,8 @@ GROUPS = [
     ('simd_three_same_fp16', 0x0e400400, 0x9f60c400, None),
     ('simd_three_diff', 0x0e200000, 0x9f200c00, None),
     ('simd_two_misc', 0x0e200800, 0x9f3e0c00, None),
+    ('simd_two_misc_fp16', 0x0e780800, 0x9f7e0c00, None),
+    ('simd_scalar_two_misc_fp16', 0x5e780800, 0xdf7e0c00, None),
     ('simd_across', 0x0e300800, 0x9f3e0c00, None),
     ('simd_scalar_three_same', 0x5e200400, 0xdf200400, None),
     ('simd_scalar_two_misc', 0x5e200800, 0xdf3e0c00, None),
@@ -92,6 +94,12 @@ GROUPS = [
     ('simd_scalar_by_element', 0x5f000000, 0xdf000400, None),
     ('simd_scalar_dup', 0x5e000400, 0xdfe08400, None),
     ('simd_aes', 0x4e284800, 0xffffcc00, None),
+    ('crypto_sha_3reg', 0x5e000000, 0xff208c00, None),
+    ('crypto_sha_2reg', 0x5e280800, 0xff3e0c00, None),
+    ('crypto_sha512', 0xce608000, 0xffe0f000, None),
+    ('crypto_sha512su0', 0xcec08000, 0xfffffc00, None),
+    ('crypto_sha3_logic', 0xce000000, 0xff808000, None),
+    ('crypto_xar', 0xce800000, 0xffe00000, None),
     ('fp_1src', 0x1e204000, 0x5f207c00, None),
     ('fp_2src', 0x1e200800, 0x5f200c00, None),
     ('fp_3src', 0x1f000000, 0x5f000000, None),
@@ -200,6 +208,105 @@ def special_cases(rng, out):
         # countdown loop: subs x11, x11, #1; b.ne loop (self loop), then a flag reader
         add([0xd2800000 | rng.randrange(1, 40) << 5 | 11, 0xf100056b, 0x54ffffe1, reader, 0x9100054a], 'deferred_flags_loop')
 
+    # Calls and returns (predicted through the shadow stack in production
+    # mode): nesting, X30 overwritten before RET, BLR, a mismatching return.
+    NOP = 0xd503201f
+    for _ in range(100):
+        add([0x94000004, 0x91000529, 0x14000009, NOP,          # bl f; add x9; b end
+             0xa9bf7bfd, 0x94000004, 0xa8c17bfd, 0xd65f03c0, NOP,  # f: stp; bl g; ldp; ret
+             0x9100054a, 0xd65f03c0, NOP, NOP], 'call_nested')        # g: add x10; ret
+        add([0x10000088, 0xd63f0100, 0x91000529, 0x14000004,   # adr x8, f; blr x8; add x9; b end
+             0x9100054a, 0xd65f03c0, NOP, NOP], 'call_blr')
+        add([0x94000003, 0x91000529, 0x14000004,              # bl f; add x9; b end
+             0x1000005e, 0xd65f03c0, 0x9100054a], 'call_return_mismatch')  # f: adr x30, +8; ret -> skips to add x10
+
+    # Tagged base pointers (top-byte ignore): single and pair accesses, all
+    # modes, mixed with ALU uses of the data registers.
+    for _ in range(400):
+        words = []
+        for _ in range(rng.randrange(2, 7)):
+            k = rng.randrange(5)
+            t, t2 = rng.choice([0, 1, 9, 10, 19, 21, 29, 30]), rng.choice([2, 11, 12, 13, 22, 23])
+            if k == 0:
+                words.append(0xf9400000 | rng.randrange(8) << 10 | 20 << 5 | t)  # ldr x, [x20, #imm]
+            elif k == 1:
+                words.append(0xf9000000 | rng.randrange(8) << 10 | 20 << 5 | t)  # str
+            elif k == 2:
+                words.append(0x28000000 | 2 << 30 | rng.choice([1, 2, 3]) << 23 | rng.randrange(2) << 22 | (rng.choice([-2, 0, 2]) & 127) << 15 | t2 << 10 | 20 << 5 | t)
+            elif k == 3:
+                words.append(0x38400000 | 0 << 30 | (rng.randrange(-8, 8) & 511) << 12 | rng.choice([0, 1, 3]) << 10 | 20 << 5 | t)  # ldrb unscaled/post/pre
+            else:
+                words.append(0x8b000000 | t2 << 16 | t << 5 | rng.choice([3, 4, 5]))
+        add(words, 'tbi_tagged_base')
+        out[-1]['x'][20] = (DATA + 128) | rng.choice([0x5a, 0x01, 0x80, 0xff]) << 56
+
+    # Integer AdvSIMD forms translated natively (translate/int_native.rs), from
+    # CoreAnimation's compositing kernels: every size/Q/U, random registers,
+    # alone and as the kernel's sequence (so reg reuse across forms is covered).
+    def r5():
+        return rng.randrange(32)
+
+    def regs(w, m=True):
+        return w | r5() | r5() << 5 | (r5() << 16 if m else 0)
+    native = []
+    for _ in range(60):
+        q, u, sz = rng.randrange(2), rng.randrange(2), rng.randrange(4)
+        native.append(regs(0x0e209400 | q << 30 | u << 29 | sz << 22))  # MLA/MLS
+        for opc in (0, 1, 2, 3, 8, 10, 12):  # three different
+            native.append(regs(0x0e200000 | q << 30 | u << 29 | sz << 22 | opc << 12))
+        for opc in (2, 6, 18, 20):  # [SU]ADDLP/ADALP, XTN/SQXTUN/SQXTN
+            native.append(regs(0x0e200800 | q << 30 | u << 29 | sz << 22 | opc << 12, False))
+        for opc in (1, 2, 3, 5, 6, 7):  # permutes
+            native.append(regs(0x0e000800 | q << 30 | sz << 22 | opc << 12))
+        immh = rng.choice([1, 2, 3, 4, 7, 8, 15])
+        immhb = immh << 3 | rng.randrange(8)
+        for opc in (0, 0x0a, 0x14):  # [SU]SHR, SHL, [SU]SHLL
+            native.append(regs(0x0f000400 | q << 30 | u << 29 | immhb << 16 | opc << 11, False))
+    for w in native:
+        add([w], 'simd_int_native')
+    # (word, Rm is a register): USHLL, USHLL2, UMULL, UMULL2, UADDLP, UADDLP2,
+    # MLA, USHR .4s, UZP2 .8h, SHL .8h, SQXTUN
+    kernel = [(0x2f08a400, 0), (0x6f08a401, 0), (0x2e60c002, 1), (0x6e60c023, 1), (0x2e602844, 0),
+              (0x6e602865, 0), (0x4e609486, 1), (0x6f300447, 0), (0x4e4558e8, 1), (0x4f105509, 0),
+              (0x2e612aaa, 0)]
+    for _ in range(150):
+        k = [(w & ~(0x1f << 5) & ~(0x1f << 16 if rm else 0)) | rng.randrange(8) << 5 | (rng.randrange(8) << 16 if rm else 0)
+             for w, rm in kernel]
+        add(k, 'simd_int_kernel')
+
+    # The SwiftUI sequence that exposed a bug: three tagged LDPs and a tagged
+    # LDR off x4 (tag in bits 63:62), stores to the stack, register moves.
+    swift = [0xa9416497, 0xa942709a, 0xa9432089, 0xa90027e8, 0xf940209b, 0xaa1703e0, 0xaa1303e1,
+             0x8b1c0349, 0x8b1b0328]
+    for _ in range(100):
+        add(list(swift), 'tbi_swiftui_ldp')
+        out[-1]['x'][4] = (DATA + 64) | rng.choice([1, 2, 3]) << 62
+
+    # Integer pairs in sequences: random data registers (incl. the base and
+    # XZR), offset/pre/post, 32/64-bit and LDPSW, mixed with ALU uses so the
+    # registers become block-local in production mode.
+    for _ in range(600):
+        words = []
+        for _ in range(rng.randrange(3, 9)):
+            k = rng.randrange(4)
+            if k < 3:
+                opc = rng.choice([0, 1, 2])
+                load = rng.randrange(2) if opc != 1 else 1
+                mode = rng.choice([1, 2, 3])
+                base = rng.choice([20, 20, 20, 31])
+                imm = rng.choice([-4, -2, 0, 1, 2, 3])
+                t, t2 = rng.randrange(32), rng.randrange(32)
+                if load and t == t2:
+                    t2 = (t + 1) % 32
+                if mode != 2 and base != 31 and (t == base or t2 == base):
+                    t = rng.choice([0, 9, 10, 11])
+                    t2 = rng.choice([12, 13, 19])
+                words.append(0x28000000 | opc << 30 | mode << 23 | load << 22 | (imm & 127) << 15 | t2 << 10 | base << 5 | t)
+            else:
+                d, n, m = rng.choice([0, 1, 9, 10, 11, 12, 13, 19, 21]), rng.choice([0, 1, 9, 10, 11, 12, 13, 19, 21]), rng.choice([0, 1, 9, 10, 11, 12, 13, 19, 21])
+                words.append(0x8b000000 | m << 16 | n << 5 | d)
+        add(words, 'pair_sequences')
+
     # Flag fusion sequences: setter followed by consumer, and setter, store, consumer.
     for _ in range(400):
         a, b = rng.randrange(31), rng.randrange(31)
@@ -283,6 +390,7 @@ UNIMPLEMENTED = [
     (0x2e00c400, 0xbf20e400), (0x2e00e400, 0xbf20ec00), (0x2f001000, 0xbf009400),
     (0x0e20ec00, 0xbf60fc00), (0x0ea0ec00, 0xbfe0fc00), (0x2e20cc00, 0xbf60fc00),
     (0x0f800000, 0xbfc0b400), (0x2f808000, 0xbfc0b400),
+    (0xce400000, 0xffe08000),  # SM3SS1 (FEAT_SM3)
 ]
 # Unallocated in the Arm ARM but accepted by Unicorn: modified immediate o2=1, op=1.
 UNALLOCATED = [(0x2f000c00, 0xbff80c00)]
@@ -334,6 +442,7 @@ def main():
     p.add_argument('--seed', type=int, default=0x5ab1e)
     p.add_argument('--output', type=Path, default=Path('artifacts/xjit-oracle.json'))
     p.add_argument('--only', default='')
+    p.add_argument('--self-check', default='', help='reference engine instead of Unicorn (e.g. xjit-interp), for what Unicorn lacks (TBI)')
     o = p.parse_args()
     started = time.monotonic()
     cases = [c for c in corpus(o.seed, o.per_group) if not o.only or c['kind'].startswith(o.only)]
@@ -367,7 +476,11 @@ def main():
         return None
     unimplemented = {}
     cases = [c for c in cases if classify(c) != 'unallocated']
-    for c, e in zip(cases, [model_fixups(c, e) if isinstance(e, dict) else e for c, e in zip(cases, evaluate(cases))]):
+    if o.self_check:
+        evaluated = [dict(x=None)] * len(cases)  # filled from the reference engine below
+    else:
+        evaluated = [model_fixups(c, e) if isinstance(e, dict) else e for c, e in zip(cases, evaluate(cases))]
+    for c, e in zip(cases, evaluated):
         if e is None or e == 'crash':
             key = c['kind'] + (' (unicorn crash)' if e == 'crash' else '')
             dropped[key] = dropped.get(key, 0) + 1
@@ -378,6 +491,11 @@ def main():
     for c in kept:
         payload.extend(struct.pack('<I33Q', len(c['words']), *c['x'], c['sp'], c['nzcv']) + oracle.vbytes(c) +
                        struct.pack('<2Q', c['fpcr'], c['fpsr']) + struct.pack('<' + 'I' * len(c['words']), *c['words']) + c['data'] + c['stack'])
+    if o.self_check:
+        rr = subprocess.run([o.binary, o.self_check], input=bytes(payload), capture_output=True, timeout=3600)
+        expected = [json.loads(line) for line in rr.stdout.splitlines()]
+        for x in expected:
+            x.pop('id')
     r = subprocess.run([o.binary, o.engine], input=bytes(payload), capture_output=True, timeout=3600)
     if r.returncode:
         done = len(r.stdout.splitlines())
@@ -390,9 +508,9 @@ def main():
     passed, failed, failures = {}, {}, []
     for c, e, a in zip(kept, expected, actual):
         a.pop('id')
-        if o.engine == 'xjit-perf':
+        if o.engine == 'xjit-perf' or o.self_check:
             e = dict(e)
-            e.pop('instructions')
+            e.pop('instructions', None)
             a.pop('instructions', None)
         if a == e:
             passed[c['kind']] = passed.get(c['kind'], 0) + 1

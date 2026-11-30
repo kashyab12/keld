@@ -27,6 +27,8 @@ pub enum Val {
     Dict(Vec<(String, Val)>),
     /// A send right; carried in the message's port descriptors, in order.
     Port(u32),
+    /// A receive right (XPC mach_recv), moved to the receiver.
+    RecvPort(u32),
     Other(u32),
 }
 
@@ -179,6 +181,7 @@ fn put_val(out: &mut Vec<u8>, v: &Val) {
             out.extend(body);
         }
         Val::Port(_) => w32(out, 0xd000),
+        Val::RecvPort(_) => w32(out, 0x15000),
         Val::Other(_) => w32(out, 0x1000),
     }
 }
@@ -262,6 +265,12 @@ pub fn handle(m: &[u8]) -> Option<Vec<u8>> {
                         }
                     }
                 }
+                206 => {
+                    // bootstrap_check_in: the guest provides this service
+                    let port = super::services::check_in(&name);
+                    crate::trace!("launchd: check-in of service \"{name}\": port {port:#x}");
+                    Val::Dict(vec![("port".into(), Val::RecvPort(port))])
+                }
                 _ => {
                     log(&format!(
                         "launchd: unsupported pipe routine {routine} {d:?}"
@@ -278,10 +287,15 @@ pub fn handle(m: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
     };
-    let ports: Vec<u32> = match &reply {
+    // (port, disposition as the receiver sees it: 17 send, 16 receive)
+    let ports: Vec<(u32, u8)> = match &reply {
         Val::Dict(v) => v
             .iter()
-            .filter_map(|(_, x)| if let Val::Port(p) = x { Some(*p) } else { None })
+            .filter_map(|(_, x)| match x {
+                Val::Port(p) => Some((*p, 17)),
+                Val::RecvPort(p) => Some((*p, 16)),
+                _ => None,
+            })
             .collect(),
         _ => vec![],
     };
@@ -291,10 +305,10 @@ pub fn handle(m: &[u8]) -> Option<Vec<u8>> {
     if !ports.is_empty() {
         msg[0..4].copy_from_slice(&0x8000_0000u32.to_le_bytes());
         msg.extend((ports.len() as u32).to_le_bytes());
-        for p in &ports {
+        for (p, disposition) in &ports {
             msg.extend(p.to_le_bytes());
             msg.extend([0u8; 4]);
-            msg.extend([0u8, 0, 17, 0]); // pad2, disposition PORT_SEND, MACH_MSG_PORT_DESCRIPTOR
+            msg.extend([0u8, 0, *disposition, 0]); // pad2, disposition, MACH_MSG_PORT_DESCRIPTOR
         }
     }
     msg.extend(encode(&reply));

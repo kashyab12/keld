@@ -102,15 +102,25 @@ does not render. The app content matches.
 ² The iOS 26 Simulator fades the bottom 35 pt above the tab bar to grey
 (250–254); Sable draws it white (glass/backdrop, not rendered).
 
+After merging Sable's own libsystem (main ae4a67d), `scripts/real-runtime.sh`
+passed again for all five runtimes, with its default app frames: the
+reference frames with Apple's host libraries, then `real_runtime` (3 tests)
+and `zygote` (2 tests) with Sable's libsystem and no macOS files
+(`SABLE_REQUIRE_NO_MACOS=1`).
+
 Launch times in these runs were 1.5–13 s to the first frame. The Mac was
 shared, with load averages of 150–1,000, so they say nothing about speed.
 
 Not run:
 
-- iOS 18 and 17: Xcode 27.2 no longer serves them (`xcodebuild
-  -downloadPlatform iOS -buildVersion 18.6` answers "not available"), and
-  Apple's iOS 17.5 `.dmg` needs an Apple Developer sign-in. They need an older
-  Xcode or a person signed in.
+- iOS 18 and 17: Xcode 27.2 no longer serves them. `xcodebuild
+  -downloadPlatform iOS -buildVersion 18.6` (and 17.5, arm64 or universal)
+  answers "not available", on this Mac and on the lab's EC2 Mac
+  (`mac-m4.metal`, macOS 26.7.3, which has only Xcode 27.2). Apple's iOS 17.5
+  `.dmg` and every older Xcode download need an Apple Developer sign-in, and
+  Apple's MobileAsset catalog for simulator runtimes refuses anonymous
+  requests (403). Running them needs a person signed in to fetch an older Xcode
+  (not tried: whether one still serves them) or the runtime images.
 - iOS 27.3 betas: the index lists 27.3 beta 2 (24C5049d), but Xcode 27.2
   answers "not available"; it probably needs the matching beta Xcode.
 - iOS 26.0 to 26.4.1 and the 27.x betas were not downloaded. They are left
@@ -118,7 +128,9 @@ Not run:
 
 `sable sim` refuses any runtime outside this table (by major.minor version:
 26.5, 27.0, 27.1, 27.2) unless `SABLE_ALLOW_UNTESTED_RUNTIME=1` is set.
-iOS 26 runtimes need the dyld shared cache that CoreSimulator built on the Mac.
+Selecting by version (`--runtime 'iOS 27.2'`, MCP `ios: "27.2"`) picks the
+general runtime; the iPhone Duo runtimes are chosen only for the iPhone Duo
+device type. iOS 26 runtimes need the dyld shared cache that CoreSimulator built on the Mac.
 `sable runtime import` finds it on a Mac, or takes `--dyld-cache DIR`. How each
 version difference is handled: [real-runtime.md](real-runtime.md#runtime-versions).
 
@@ -130,6 +142,11 @@ version difference is handled: [real-runtime.md](real-runtime.md#runtime-version
   HTTP API, MCP, WebSocket, MJPEG, the CLI, bundle validation, launch failures,
   runtime import, device types (import, version checks, `--type`) and framed
   screenshots with touches.
+- Fresh agents on real apps, lab Graviton: two rounds of three agents each,
+  given only AGENTS.md, llms.txt and the tool. Each installed Sable, imported
+  the runtime, made an iPhone 17 Pro, drove SandboxDemo and InputLab and fixed
+  a broken app, in 225–401 s, with friction fixed between rounds
+  ([evidence](../evidence/lab/2026-11-30-agent-experience.md)).
 - Device frames and types against iOS 27.2 in linux/arm64 Docker, with all 89
   Xcode device types imported: iPhone 17 Pro (Dynamic Island), iPhone 11
   (notch) and iPhone SE 3rd generation (home button) running SandboxDemo and
