@@ -115,19 +115,41 @@ def snapshot(w):
     return out
 
 
+def load_timeout(base):
+    """The per-case limit, longer on a loaded host: a case is a whole process
+    launch, and on a busy Mac (Docker, Simulators) one can take far longer
+    than its work."""
+    try:
+        load = os.getloadavg()[0] / (os.cpu_count() or 1)
+    except OSError:
+        load = 0
+    return base * min(4.0, max(1.0, load))
+
+
 def run_cases(prefix_cmd, env, timeout, root='', launch_env=True):
     results = {}
     for name, argv in CASES:
-        w = workdir()
-        args = [a.replace('{W}', w) for a in argv]
-        # Sable's sandbox writes only the data container: the work directory is it
-        e = dict(env, SABLE_SIM_HOME=w) if root and launch_env else env
-        try:
-            r = subprocess.run(prefix_cmd(args), env=e, capture_output=True, timeout=timeout, cwd=w)
-            status, out, err = r.returncode, r.stdout, r.stderr
-        except subprocess.TimeoutExpired as e:
-            status, out, err = 'timeout', e.stdout or b'', e.stderr or b''
+        retried = None
+        for attempt in range(2):
+            w = workdir()
+            args = [a.replace('{W}', w) for a in argv]
+            # Sable's sandbox writes only the data container: the work directory is it
+            e = dict(env, SABLE_SIM_HOME=w) if root and launch_env else env
+            try:
+                r = subprocess.run(prefix_cmd(args), env=e, capture_output=True,
+                                   timeout=load_timeout(timeout), cwd=w)
+                status, out, err = r.returncode, r.stdout, r.stderr
+            except subprocess.TimeoutExpired as e:
+                status, out, err = 'timeout', e.stdout or b'', e.stderr or b''
+            if status != 'timeout' or attempt == 1:
+                break
+            # one more try, on record: a second timeout is a hang, and the
+            # first one's stderr says where it stopped
+            retried = err.decode('utf-8', 'replace')[-2000:]
+            print(f'{name}: timeout, retrying', file=sys.stderr)
+            shutil.rmtree(w, ignore_errors=True)
         results[name] = {
+            'retried_after_timeout': retried,
             'argv': argv,
             'status': status,
             # argv[0] is the runtime path on the Simulator, the host path under Sable
@@ -241,6 +263,11 @@ def main():
                         p, q = normalize(sim[name][stream]), normalize(sab[name][stream])
                         if p != q:
                             print(f'--- {name} {stream} (simulator)\n{p[:1500]}\n--- {name} {stream} (sable)\n{q[:1500]}')
+        for side, cases in (('simulator', sim), ('sable', sab)):
+            for name, c in cases.items():
+                if c.get('retried_after_timeout') is not None:
+                    print(f'note: {name} timed out once on {side} and was run again; '
+                          f'first attempt stderr tail:\n{c["retried_after_timeout"][-800:]}')
         if unknown:
             print('unexpected differences: ' + ', '.join(unknown))
         sys.exit(1 if unknown else 0)
