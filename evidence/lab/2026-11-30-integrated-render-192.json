@@ -1,0 +1,276 @@
+{
+  "engine_commit": "d05874fd8dbb14297f29f55abc7141a45b63565e",
+  "framework_agent_commit": "d663e7d591f87ce2c435ffecb2da6efe1205c7ee",
+  "integrated_agent_commit": "d05874fd8dbb14297f29f55abc7141a45b63565e",
+  "agent_sha256": {
+    "integrated": "1abb71a2acec8ea0c39dcdd904e18b5ebe170845eff306a390d4ab47136bb549",
+    "framework": "d53805b24bca6760f27b170b6e732b1969bc2c3b6486dbf0a70aab660d9fffd6"
+  },
+  "profile": {
+    "device": "iPhone 18 Pro",
+    "model": "iPhone19,2",
+    "os": "iOS 27.2",
+    "build": "24B8117",
+    "width_px": 1206,
+    "height_px": 2622,
+    "scale": 3,
+    "exclusion_rect_points": [
+      153.66666666666666,
+      14.000000000000004,
+      94.66666666666667,
+      36.666666666666664
+    ],
+    "exclusion_override": false
+  },
+  "graviton": {
+    "instance_type": "c8g.16xlarge",
+    "vcpus": 64,
+    "engine_sha256": "bd410f6d30eb7ff2656477e7bc34bf9000feb765a3b9c3ff331a5374f020fcd8",
+    "app_sha256": "800b05b4eef0b4eae17e0b3c38fa0e7e381fe3140b9e4c2b3413c2e104782c2e"
+  },
+  "workload": {
+    "app": "SandboxDemo",
+    "renderer_animation": "small",
+    "phones": 192,
+    "batch": 16,
+    "template_prewarm_s": 5,
+    "settle_s": 20,
+    "observation_s": 30,
+    "taps_per_phone_per_s": 2,
+    "guest_cpus": 1,
+    "trap": "direct",
+    "ring_slots": 2,
+    "driver": "scripts/lab/sabled_density.py with daemon listener 127.0.0.1:21750",
+    "driver_sha256": "43b74cf9c04aa9b307611950ae6ec4d5121172ad2bbe9e9e383af7b2f46682e8"
+  },
+  "stages": {
+    "local": {
+      "static_first_frame_sha256": "98e1e6a1bdcb6dabf0e9b6829e9cccb00b89ce8f0a01875c27d6b1f513fb0308",
+      "static_launches_per_agent": 4,
+      "small_animation_after_first_launch": [
+        {
+          "agent": "framework",
+          "repeat": 1,
+          "spawn_to_child_ms": 32.57,
+          "child_to_first_frame_ms": 2703.94,
+          "first_frame_to_fifo_ms": 16.36,
+          "spawn_to_fifo_ms": 2752.87
+        },
+        {
+          "agent": "framework",
+          "repeat": 2,
+          "spawn_to_child_ms": 48.44,
+          "child_to_first_frame_ms": 5703.44,
+          "first_frame_to_fifo_ms": 51.79,
+          "spawn_to_fifo_ms": 5803.67
+        },
+        {
+          "agent": "framework",
+          "repeat": 3,
+          "spawn_to_child_ms": 50.81,
+          "child_to_first_frame_ms": 5828.6,
+          "first_frame_to_fifo_ms": 40.64,
+          "spawn_to_fifo_ms": 5920.05
+        },
+        {
+          "agent": "integrated",
+          "repeat": 1,
+          "spawn_to_child_ms": 44.29,
+          "child_to_first_frame_ms": 297.39,
+          "first_frame_to_fifo_ms": 12.43,
+          "spawn_to_fifo_ms": 354.11
+        },
+        {
+          "agent": "integrated",
+          "repeat": 2,
+          "spawn_to_child_ms": 334.66,
+          "child_to_first_frame_ms": 553.64,
+          "first_frame_to_fifo_ms": 870.58,
+          "spawn_to_fifo_ms": 1758.88
+        },
+        {
+          "agent": "integrated",
+          "repeat": 3,
+          "spawn_to_child_ms": 56.12,
+          "child_to_first_frame_ms": 571.26,
+          "first_frame_to_fifo_ms": 39.9,
+          "spawn_to_fifo_ms": 667.28
+        }
+      ],
+      "framework_geometry": "[sable-agent] exclusion area {{153.66666666666666, 14.000000000000004}, {94.666666666666671, 36.666666666666664}} (sensor region {94.666666666666671, 36.666666666666664}, top 14)"
+    },
+    "remote": {
+      "static_first_frame_sha256": "98e1e6a1bdcb6dabf0e9b6829e9cccb00b89ce8f0a01875c27d6b1f513fb0308",
+      "static_launches_per_agent": 4,
+      "small_animation_after_first_launch": [
+        {
+          "agent": "framework",
+          "repeat": 1,
+          "spawn_to_child_ms": 13.98,
+          "child_to_first_frame_ms": 1986.18,
+          "first_frame_to_fifo_ms": 2.36,
+          "spawn_to_fifo_ms": 2002.52
+        },
+        {
+          "agent": "framework",
+          "repeat": 2,
+          "spawn_to_child_ms": 13.94,
+          "child_to_first_frame_ms": 1987.86,
+          "first_frame_to_fifo_ms": 2.38,
+          "spawn_to_fifo_ms": 2004.18
+        },
+        {
+          "agent": "framework",
+          "repeat": 3,
+          "spawn_to_child_ms": 13.93,
+          "child_to_first_frame_ms": 1982.72,
+          "first_frame_to_fifo_ms": 2.4,
+          "spawn_to_fifo_ms": 1999.05
+        },
+        {
+          "agent": "integrated",
+          "repeat": 1,
+          "spawn_to_child_ms": 13.77,
+          "child_to_first_frame_ms": 194.54,
+          "first_frame_to_fifo_ms": 2.36,
+          "spawn_to_fifo_ms": 210.67
+        },
+        {
+          "agent": "integrated",
+          "repeat": 2,
+          "spawn_to_child_ms": 14.01,
+          "child_to_first_frame_ms": 193.62,
+          "first_frame_to_fifo_ms": 2.38,
+          "spawn_to_fifo_ms": 210.01
+        },
+        {
+          "agent": "integrated",
+          "repeat": 3,
+          "spawn_to_child_ms": 13.95,
+          "child_to_first_frame_ms": 193.78,
+          "first_frame_to_fifo_ms": 2.36,
+          "spawn_to_fifo_ms": 210.09
+        }
+      ],
+      "framework_geometry": "[sable-agent] exclusion area {{153.66666666666666, 14.000000000000004}, {94.666666666666671, 36.666666666666664}} (sensor region {94.666666666666671, 36.666666666666664}, top 14)"
+    }
+  },
+  "density_runs": [
+    {
+      "run": 1,
+      "agent": "framework",
+      "row": {
+        "n": 192,
+        "launch_failed": 0,
+        "running": 192,
+        "up": 192,
+        "all_up_s": 28.5,
+        "fps_median": 57.4,
+        "fps_p5": 56.5,
+        "fps_min": 55.9,
+        "tap_ms_p50": 9,
+        "tap_ms_p99": 40.8,
+        "taps": 11478,
+        "host_cpu_pct": 98.7,
+        "pss_mb_median": 67.9,
+        "uss_mb_median": 65.9,
+        "templates": [
+          {
+            "pss": 5.4,
+            "uss": 5.2,
+            "dirty": 1.3
+          }
+        ],
+        "meets_60": false,
+        "failures": []
+      }
+    },
+    {
+      "run": 2,
+      "agent": "integrated",
+      "row": {
+        "n": 192,
+        "launch_failed": 0,
+        "running": 192,
+        "up": 192,
+        "all_up_s": 2.8,
+        "fps_median": 57.9,
+        "fps_p5": 56.9,
+        "fps_min": 56.3,
+        "tap_ms_p50": 8.9,
+        "tap_ms_p99": 39.8,
+        "taps": 11483,
+        "host_cpu_pct": 98.6,
+        "pss_mb_median": 66.5,
+        "uss_mb_median": 65.0,
+        "templates": [
+          {
+            "pss": 5.7,
+            "uss": 5.4,
+            "dirty": 1.2
+          }
+        ],
+        "meets_60": false,
+        "failures": []
+      }
+    },
+    {
+      "run": 3,
+      "agent": "integrated",
+      "row": {
+        "n": 192,
+        "launch_failed": 0,
+        "running": 192,
+        "up": 192,
+        "all_up_s": 2.8,
+        "fps_median": 57.0,
+        "fps_p5": 56.2,
+        "fps_min": 55.4,
+        "tap_ms_p50": 9.1,
+        "tap_ms_p99": 41,
+        "taps": 11466,
+        "host_cpu_pct": 98.7,
+        "pss_mb_median": 66.5,
+        "uss_mb_median": 65.0,
+        "templates": [
+          {
+            "pss": 5.7,
+            "uss": 5.4,
+            "dirty": 1.2
+          }
+        ],
+        "meets_60": false,
+        "failures": []
+      }
+    },
+    {
+      "run": 4,
+      "agent": "framework",
+      "row": {
+        "n": 192,
+        "launch_failed": 0,
+        "running": 192,
+        "up": 192,
+        "all_up_s": 29.0,
+        "fps_median": 57.6,
+        "fps_p5": 56.8,
+        "fps_min": 56.1,
+        "tap_ms_p50": 8.9,
+        "tap_ms_p99": 38.4,
+        "taps": 11484,
+        "host_cpu_pct": 98.7,
+        "pss_mb_median": 67.9,
+        "uss_mb_median": 65.9,
+        "templates": [
+          {
+            "pss": 5.4,
+            "uss": 5.2,
+            "dirty": 1.3
+          }
+        ],
+        "meets_60": false,
+        "failures": []
+      }
+    }
+  ]
+}

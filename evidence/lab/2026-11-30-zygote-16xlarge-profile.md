@@ -87,4 +87,28 @@ A local Linux arm64 replay used the two saved agent binaries, the iOS 27.2 runti
 
 Before setting up the scene, the render agent’s `sable_exclusion_area()` loads `SpringBoardUIServices` to look up the Dynamic Island’s size and position. Guest timestamps immediately around `dlopen` measured 1.806, 2.151 and 4.596 seconds. Disabling status-bar drawing still reached that call. The local increase of 2.23 seconds between child launch and the first-frame marker accounts for the scale of the Graviton batch delay.
 
-Passing the rectangle that the framework returned via the existing `SIMCTL_CHILD_SABLE_EXCLUSION_AREA` override bypassed this lookup in the same render binary. Median time to notification fell by 2.19 seconds. In a separate static-screen check with the status bar enabled, the full 12,648,528 bytes of frame 1 had the same SHA-256 in all three ordinary launches and all three override launches. The rectangle and hashes are in the timestamp file. This workaround was measured on this device and runtime. Its 192-phone all-up time remains unmeasured.
+Passing the rectangle that the framework returned via the existing `SIMCTL_CHILD_SABLE_EXCLUSION_AREA` override bypassed this lookup in the same render binary. Median time to notification fell by 2.19 seconds. In a separate static-screen check with the status bar enabled, the full 12,648,528 bytes of frame 1 had the same SHA-256 in all three ordinary launches and all three override launches. The rectangle and hashes are in the timestamp file. That test measured the manual override on one phone. The following runs exercised the integrated agent’s automatic selection at 192 phones.
+
+## Integrated geometry at 192 phones
+
+The integrated agent brought all 192 phones up in **2.8 s** in both runs. Its immediate parent took **28.5 s** and **29.0 s** to do the same work. Both agents included the keyboard and used the same `d05874f` engine with its rectangular frame ring. Only the agent’s source for the sensor geometry differed. Neither launch supplied an exclusion-area override. [Build identities, stage timings and density rows](2026-11-30-integrated-render-192.json)
+
+The lab volume identified the profile as iPhone 18 Pro (`iPhone19,2`), iOS 27.2 build `24B8117`, at 1206 × 2622 pixels and 3× scale. The framework returned a portrait exclusion rectangle with origin (153⅔, 14) and size (94⅔, 36⅔) points, rounded here. Four static launches per agent on each host produced the same SHA-256 over all 12,648,528 bytes of the first frame. The same digest matched the earlier manual-override test.
+
+On the c8g.16xlarge, single-phone launches with the small animation isolated the change to initialization. Each column gives an independent median of three launches per agent after its first launch. On the local Linux arm64 host, the corresponding total times were 5.80 s and 0.67 s.
+
+| Agent | Start to child running | Child to first-frame marker | Marker to ring notification | Start to notification |
+|---|---:|---:|---:|---:|
+| Framework lookup, `d663e7d` | 13.94 ms | 1,986.18 ms | 2.38 ms | 2,002.52 ms |
+| Integrated geometry, `d05874f` | 13.95 ms | 193.78 ms | 2.36 ms | 210.09 ms |
+
+The 64-vCPU host ran one density workload at a time, in the order below. Each used SandboxDemo’s small animation, the fork server, one guest CPU, 12 batches of 16 phones, 20 seconds to settle, then 30 seconds of measurement with two taps per phone per second. All 192 phones launched and presented frames in every run.
+
+| Run | Geometry source | All up | Median fps | Tap p50 | Tap p99 |
+|---:|---|---:|---:|---:|---:|
+| 1 | Framework | 28.5 s | 57.4 | 9.0 ms | 40.8 ms |
+| 2 | Integrated | 2.8 s | 57.9 | 8.9 ms | 39.8 ms |
+| 3 | Integrated | 2.8 s | 57.0 | 9.1 ms | 41.0 ms |
+| 4 | Framework | 29.0 s | 57.6 | 8.9 ms | 38.4 ms |
+
+The change saved 25.7–26.2 seconds across the 12 launch batches. Frame rate and tap latency showed no consistent change across these repeats. All four medians fell below the lab’s 58.8 fps gate.
