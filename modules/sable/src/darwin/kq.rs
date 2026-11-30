@@ -261,7 +261,9 @@ fn apply_workloop(kq: &mut Kq, c: &Kev) -> (i32, Option<u64>) {
     // good (dispatch_async_and_wait stuck in _dispatch_event_loop_wait_for_ownership).
     // A refused thread request or wait is safe: libdispatch rereads its state.
     let addr = c.ext[EV_EXTIDX_WL_ADDR];
-    if addr != 0 && c.fflags & NOTE_WL_SYNC_WAKE == 0 {
+    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let check = *CHECK.get_or_init(|| std::env::var("SABLE_WL_ESTALE").as_deref() != Ok("0"));
+    if check && addr != 0 && c.fflags & NOTE_WL_SYNC_WAKE == 0 {
         let now = unsafe { std::ptr::read_volatile(addr as *const u64) };
         let mask = c.ext[EV_EXTIDX_WL_MASK];
         if now & mask != c.ext[EV_EXTIDX_WL_VALUE] & mask {
