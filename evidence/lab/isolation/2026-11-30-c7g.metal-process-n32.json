@@ -1,0 +1,38 @@
+{
+ "vcpus": 64,
+ "numa_nodes": 1,
+ "numa": "none",
+ "cpu": "0xd40",
+ "mem_gb": 125.5,
+ "n": 32,
+ "launched": 31,
+ "crashed": [
+  "SandboxDemo.app-s7"
+ ],
+ "died_during_run": [],
+ "launch_all_s": 1.7,
+ "apps_per_vcpu": 2.0,
+ "cpu_util_pct": 22.9,
+ "fps_median": 59.4,
+ "fps_p5": 59.4,
+ "frame_ms_p50": 16.8,
+ "frame_ms_p99": 21.3,
+ "tap_ms_p50": 5.9,
+ "tap_ms_p99": 25.6,
+ "taps": 1860,
+ "pss_mb_median": 267.4,
+ "uss_mb_median": 253.8,
+ "host_used_mb_0_apps": 2075,
+ "host_used_mb_n_apps": 15151,
+ "host_mb_per_app": 421.8,
+ "loadavg": [
+  "3.81",
+  "2.48",
+  "1.24"
+ ],
+ "instance_type": "c7g.metal",
+ "usd_per_hour": 2.312,
+ "commit": "4d6a29e9aa0db919fbf7c2bf468b1c03820555b1",
+ "region": "us-east-2",
+ "mode": "process"
+}
