@@ -333,6 +333,33 @@ pub fn unmap(addr: u64, len: u64) -> Result<(), i32> {
     Ok(())
 }
 
+/// Overwrite guest code at `addr` (in one mapped region) with `words`, keeping
+/// its protection. Returns whether it was written.
+pub fn rewrite_code(addr: u64, words: &[u32]) -> bool {
+    let len = words.len() as u64 * 4;
+    let space = SPACE.lock().unwrap();
+    let Some((start, r)) = space.find(addr) else {
+        return false;
+    };
+    if addr + len > start + r.len {
+        return false;
+    }
+    let page = addr & !(PAGE - 1);
+    let span = round_up(addr + len, PAGE) - page;
+    let rw = sys::PROT_READ | sys::PROT_WRITE;
+    if unsafe { sys::mprotect(page as *mut c_void, span as usize, rw) } != 0 {
+        return false;
+    }
+    for (i, w) in words.iter().enumerate() {
+        unsafe { std::ptr::write_volatile((addr as *mut u32).add(i), *w) };
+    }
+    sys::flush_icache(addr, len);
+    unsafe { sys::mprotect(page as *mut c_void, span as usize, host_prot(r.prot)) };
+    drop(space);
+    super::trap::code_changed(addr, len);
+    true
+}
+
 pub static PATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Whether this launch scanned an executable mapping for the rewrite (no
 /// cached index yet): it then touched every page of it.

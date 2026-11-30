@@ -206,6 +206,7 @@ pub fn install_handlers() {
         sys::SIGUSR1,
         sys::SIGUSR2,
         sys::SIGPROF,
+        super::signal::SIG_INTERRUPT,
     ] {
         let act = SigAction {
             handler: sable_darwin_signal as *const () as usize,
@@ -267,6 +268,11 @@ pub fn code_changed(_addr: u64, _len: u64) {}
 
 thread_local! {
     static ALT_BASE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's alternate stack base (x18 in direct mode).
+pub fn alt_base() -> u64 {
+    ALT_BASE.with(|b| b.get())
 }
 
 pub fn enter(regs: &GuestRegs) -> ! {

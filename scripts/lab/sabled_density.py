@@ -10,14 +10,14 @@ For each N: a fresh daemon (own SABLE_HOME, SIMCTL_CHILD_SABLE_AGENT_TEST_ANIMAT
 in its environment, so the template and every app get it), the runtime
 imported by reference, N phones with SandboxDemo installed (one shared
 bundle, so one template), launched over HTTP in batches of vCPUs/4. After
-settling, each phone gets touch began/ended (POST /touch, no waiting) twice a
-second at the + button while presented frames are counted from
-GET /v1/devices at the start and end of the window. Prints one JSON line per
-N: phones up, fps median / p5 / min, host CPU, PSS/USS per app, template
-memory. The largest N at 60 fps needs 90% of
+settling, each phone is tapped twice a second at the + button (POST /tap with
+settle: false, which returns at the first frame after touch-down and reports
+latency_ms) while presented frames are counted from GET /v1/devices at the
+start and end of the window. Prints one JSON line per N: phones up, fps
+median / p5 / min, tap-to-frame p50 / p99, host CPU, PSS/USS per app,
+template memory. The largest N at 60 fps needs 90% of
 phones up and the median phone at 98% of 60 (58.8 fps), as bar_remote.py
-counts it. Tap-to-frame latency is not measured here (the tap route waits
-for the screen to settle, which an animating app never does).
+counts it.
 """
 import argparse
 import json
@@ -162,15 +162,15 @@ def run(a, n):
                 list(ex.map(launch, devs[i:i + batch]))
         all_up = time.monotonic() - t0
         time.sleep(a.settle)
-        stop = threading.Event()
+        stop, measuring, lat = threading.Event(), threading.Event(), []
 
         def tapper(dev):
             nxt = time.monotonic()
             while not stop.is_set():
                 try:
-                    d.http('POST', f'/v1/devices/{dev}/touch', {'phase': 'began', 'x': TAP[0], 'y': TAP[1]}, timeout=10)
-                    time.sleep(0.06)
-                    d.http('POST', f'/v1/devices/{dev}/touch', {'phase': 'ended', 'x': TAP[0], 'y': TAP[1]}, timeout=10)
+                    r = d.http('POST', f'/v1/devices/{dev}/tap', {'x': TAP[0], 'y': TAP[1], 'settle': False}, timeout=10)
+                    if measuring.is_set() and r.get('latency_ms') is not None:
+                        lat.append(r['latency_ms'])
                 except Exception:
                     pass
                 nxt += 1 / a.taps
@@ -181,7 +181,9 @@ def run(a, n):
         time.sleep(2)
         f0 = {p['id']: (p.get('app') or {}).get('frames', 0) for p in d.phones()}
         c0, i0, w0 = *cpu_times(), time.monotonic()
+        measuring.set()
         time.sleep(a.seconds)
+        measuring.clear()
         ph = d.phones()
         f1 = {p['id']: (p.get('app') or {}).get('frames', 0) for p in ph}
         c1, i1, w1 = *cpu_times(), time.monotonic()
@@ -195,6 +197,7 @@ def run(a, n):
         row = {
             'n': n, 'launch_failed': len(failed), 'running': len(running), 'up': up, 'all_up_s': round(all_up, 1),
             'fps_median': round(statistics.median(fps), 1), 'fps_p5': pct(fps, 0.05), 'fps_min': round(min(fps), 1),
+            'tap_ms_p50': pct(lat, 0.5), 'tap_ms_p99': pct(lat, 0.99), 'taps': len(lat),
             'host_cpu_pct': round(100 * (1 - (i1 - i0) / max(1, c1 - c0)), 1),
             'pss_mb_median': round(statistics.median(m['pss'] for m in mem), 1) if mem else None,
             'uss_mb_median': round(statistics.median(m['uss'] for m in mem), 1) if mem else None,
@@ -216,7 +219,7 @@ def main():
     ap.add_argument('--batch', type=int, default=0)
     ap.add_argument('--settle', type=float, default=20)
     ap.add_argument('--seconds', type=float, default=30)
-    ap.add_argument('--trap', help='SABLE_TRAP for the daemon (direct)')
+    ap.add_argument('--trap', help='SABLE_TRAP for the daemon (signal, direct; default: the engine default)')
     ap.add_argument('--plain', action='store_true', help='SABLE_ZYGOTE=0: no fork server')
     ap.add_argument('--stop-below', type=float, default=50, help='stop stepping once the median falls under this fps')
     ap.add_argument('--sable', default='/lab/target/release/sable')
@@ -232,7 +235,7 @@ def main():
             best = max(best, n)
         if row['fps_median'] < a.stop_below:
             break
-    print(json.dumps({'max_n_at_60fps': best, 'vcpus': os.cpu_count(), 'trap': a.trap or 'signal',
+    print(json.dumps({'max_n_at_60fps': best, 'vcpus': os.cpu_count(), 'trap': a.trap or 'default',
                       'zygote': not a.plain}), flush=True)
 
 

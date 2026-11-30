@@ -91,6 +91,7 @@ Environment:
 |---|---|
 | `SABLE_SIM_HOST_LIBS` | use the `libsystem_{kernel,platform,pthread}.dylib` in this directory instead of Sable's own, e.g. copies of a Mac's `/usr/lib/system` to compare ([libsystem.md](libsystem.md)) |
 | `SABLE_SIM_DYLD_CACHE` | the runtime's dyld shared cache directory, for runtimes that ship none (iOS 26 and earlier): the one CoreSimulator built on the Mac ("Runtime versions") |
+| `SABLE_SIM_CACHE_OVERRIDDEN` | `1`: leave dyld's `dyld_shared_cache_some_image_overridden` answer alone (by default Sable makes it 0, so Swift and ObjC use the cache's tables; darwin/cacheopt.rs) |
 | `SABLE_SIM_CACHE` | writable directory for the TPIDRRO rewrite index and the prefetch lists. `sable runtime import` fills the index (`sable sim --index-patches DIR CACHE_FILE...`); without it the first launch scans the 2 GB cache text once and later launches reuse the list |
 | `SABLE_SIM_HOME` | the simulated device's home (`HOME`, `CFFIXED_USER_HOME`, `TMPDIR`); default `/tmp/sable-sim-home` |
 | `SIMCTL_CHILD_X=v` | passes `X=v` to the guest, as `simctl spawn` does |
@@ -294,6 +295,36 @@ workloop ... gets a thread request but its queue is not enqueued"), like
 XNU's KEVENT_PANIC_ON_NON_ENQUEUED_PROCESS. `tests/kernel.rs` stresses all of
 this with `fixtures/sim/stress/wlstress.c` and `wqstress.c`, and soaks an
 animating app for flat memory (`SABLE_SOAK_SECS=600`).
+
+### Signals
+
+Darwin signals for guest code follow XNU (`signal.rs`).
+- Signal numbers are Darwin's wherever the guest sees them. kill to another
+  process sends the Linux number.
+- Dispositions carry the trampoline libsystem_platform registered with them.
+  Ignored signals are discarded when generated.
+- Each guest thread has a mask, a pending set and an alternate stack.
+  Process-directed signals (kill, ITIMER_REAL alarms) go to a thread that
+  does not block them.
+- A signal is delivered when a Darwin call returns to the guest, from either
+  a Linux signal frame or the direct-call context. The guest's general,
+  FP/SIMD and flag registers go into a Darwin `mcontext64` on its stack (the
+  alternate one with SA_ONSTACK), with a `ucontext` and `siginfo`. The thread
+  enters `_sigtramp` (x0 handler, x1 infostyle, x2 signal, x3 siginfo, x4
+  ucontext, x5 token), which calls the handler and `sigreturn`.
+- A call the signal interrupted restarts with SA_RESTART, or returns EINTR.
+  An interrupted mach_msg returns MACH_RCV_INTERRUPTED and libsystem retries
+  the receive.
+- Another thread is reached with host signal 42 (SIGRTMIN+8). In guest code
+  the handler runs at once. In a blocking call the wait returns (host calls
+  get EINTR, Sable's waits poll) and the call's exit delivers it.
+- sigsuspend, sigpending, sigaltstack and setitimer/getitimer (ITIMER_REAL,
+  fired by the kqueue service thread) are implemented. The default action
+  ends the process with exit status 128 + the Linux signal number.
+
+`fixtures/sim/signal_tool.m` prints what the real Simulator prints. Under
+xjit (x86_64) signals stay pending: delivery needs the translator's frame
+accessors.
 
 ulock (`os_unfair_lock`, `dispatch_once`) maps onto futexes. psynch mutexes
 and condition variables (recursive and error-checking mutexes,
@@ -1015,6 +1046,21 @@ phones at 60 fps (48 with the direct entry) and a c8g.16xlarge 128 (both
 entries), every phone up, at 39–40 MB USS each. The bigger box holds fewer
 phones per vCPU and is not CPU-bound at its limit (about 30% of its time in
 the kernel); details in the evidence file.
+
+Later on the same day
+([evidence/lab/2026-11-30-zygote-launch-density-4xlarge.md](../evidence/lab/2026-11-30-zygote-launch-density-4xlarge.md)):
+
+- **Swift's conformance scan.** dyld_sim reported the shared cache as
+  overridden, because Sable's own libsystem images take paths the iOS 27
+  cache lists. libswiftCore then scanned all 118,699 cache conformance
+  records on every lookup it had not cached. Sable now makes
+  `dyld_shared_cache_some_image_overridden` answer 0 before the
+  initializers (darwin/cacheopt.rs): a warm SandboxDemo fork takes 0.222 s,
+  down from 0.260 s.
+- **Frame copies.** Writing frames into the /dev/shm ring with pwrite was
+  15.5% of a busy host's CPU. The ring is now mapped and copied into, with 2
+  slots instead of 4. A c8g.4xlarge holds 52 animating SandboxDemo phones
+  at 60 fps (48 before), with tap→frame p99 27 ms at N=48.
 
 Against the bar: warm launch is met (0.091 s and 0.261 s forked; 0.271 s for
 SandboxDemo through MCP with its screenshot, 0.250 s with the direct entry).

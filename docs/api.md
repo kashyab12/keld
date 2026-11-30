@@ -62,7 +62,7 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `DELETE /v1/devices/{d}/apps/{bundle}` | | |
 | `POST /v1/devices/{d}/apps/{bundle}/launch` | | `{"pid", "frames", "log"}` after the first frame |
 | `POST /v1/devices/{d}/apps/{bundle}/terminate`, `/v1/devices/{d}/terminate` | | `{"exit"}` |
-| `POST /v1/devices/{d}/tap` | `{"x", "y", "screenshot"?, "format"?}` | `{"frame", "frames_presented", "settled", "screenshot"?}` |
+| `POST /v1/devices/{d}/tap` | `{"x", "y", "settle"?, "screenshot"?, "format"?}` | `{"frame", "frames_presented", "settled", "latency_ms", "screenshot"?}`; `settle: false` returns at the first frame after touch-down; `latency_ms` is touch-down to that frame |
 | `POST /v1/devices/{d}/long_press` | `{"x", "y", "duration_ms"?}` | as tap |
 | `POST /v1/devices/{d}/swipe` | `{"start_x", "start_y", "end_x", "end_y", "duration_ms"?}` (300) | as tap; eases out and rests before lifting (no momentum) |
 | `POST /v1/devices/{d}/pinch` | `{"x", "y", "scale", "duration_ms"?}` (500): two fingers from 100 points apart to 100*scale | as tap |

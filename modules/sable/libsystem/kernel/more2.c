@@ -247,8 +247,7 @@ EXPORT int work_interval_notify(void *interval, uint64_t start, uint64_t finish,
     return -1;
   }
   TOUCH(interval);
-  errno = EINVAL;
-  return -1;
+  return 0; /* a scheduler hint: accepted */
 }
 EXPORT int work_interval_notify_simple(void *interval, uint64_t start, uint64_t deadline, uint64_t next_start) {
   return work_interval_notify(interval, start, 0, deadline, next_start, 0);

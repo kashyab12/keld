@@ -30,6 +30,7 @@ const FIXTURES: &[&str] = &[
     "store_tool",
     "kevent_tool",
     "mach_ports_tool",
+    "signal_tool",
 ];
 
 fn env_dir(name: &str) -> Option<PathBuf> {

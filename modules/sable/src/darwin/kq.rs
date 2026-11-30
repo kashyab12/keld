@@ -611,11 +611,7 @@ fn fd_ready(fd: u64, write: bool) -> Option<(i64, bool)> {
 /// How many periods of a timer due at `d` have passed by `now` (1 for a
 /// one-shot).
 fn timer_count(n: &Knote, d: u64, now: u64) -> u64 {
-    if n.period_ns > 0 {
-        1 + (now - d) / n.period_ns
-    } else {
-        1
-    }
+    1 + (now - d).checked_div(n.period_ns).unwrap_or(0)
 }
 
 fn ready(n: &Knote, now: u64) -> Option<Kev> {
@@ -738,6 +734,9 @@ fn service() {
         let s = g.as_mut().unwrap();
         let mut wait = std::time::Duration::from_millis(500);
         if let Some(d) = super::mach::fire_timers() {
+            wait = wait.min(d);
+        }
+        if let Some(d) = super::signal::tick() {
             wait = wait.min(d);
         }
         if super::thread::wq_tick() {

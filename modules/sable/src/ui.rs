@@ -349,9 +349,61 @@ pub struct FrameRing {
     pub height: u64,
     /// Dirty row ranges [y0, y1) of the last `slots` frames (present_rows).
     pub recent_rows: std::collections::VecDeque<(u64, u64)>,
+    /// The whole file mapped shared (address, length), so frames are copied
+    /// into it with memcpy. With pwrite the kernel's user copy and per-page
+    /// locking were 15% of a busy host's CPU at 48 animating apps. 0 if the
+    /// mapping failed: then pwrite.
+    map: (usize, usize),
 }
 pub const RING_HEADER: u64 = 4096;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn mmap(
+        addr: *mut std::ffi::c_void,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        off: i64,
+    ) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+}
+
+impl Drop for FrameRing {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.map.0 != 0 {
+            unsafe { munmap(self.map.0 as *mut std::ffi::c_void, self.map.1) };
+        }
+    }
+}
+
 impl FrameRing {
+    /// Copy `bytes` to file offset `at`: into the mapping, else with pwrite.
+    fn put(&self, at: u64, bytes: &[u8]) -> Result<()> {
+        if self.map.0 != 0 && at as usize + bytes.len() <= self.map.1 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (self.map.0 + at as usize) as *mut u8,
+                    bytes.len(),
+                )
+            };
+            return Ok(());
+        }
+        std::os::unix::fs::FileExt::write_all_at(&self.file, bytes, at).map_err(|e| e.to_string())
+    }
+    /// Publish slot `slot`'s frame number, after its pixels.
+    fn put_seq(&self, slot: u32, n: u32) -> Result<()> {
+        let at = 64 + 8 * slot as usize;
+        if self.map.0 != 0 {
+            let p = (self.map.0 + at) as *const std::sync::atomic::AtomicU64;
+            unsafe { (*p).store(n as u64, std::sync::atomic::Ordering::Release) };
+            return Ok(());
+        }
+        self.put(at as u64, &(n as u64).to_le_bytes())
+    }
     pub fn create(path: &str, notify: std::fs::File, slots: u32, sha_every: u32) -> Result<Self> {
         Self::create_sized(path, notify, slots, sha_every, WIDTH, HEIGHT)
     }
@@ -381,6 +433,20 @@ impl FrameRing {
             header.extend_from_slice(&v.to_le_bytes());
         }
         std::os::unix::fs::FileExt::write_all_at(&file, &header, 0).map_err(|e| e.to_string())?;
+        let len = (RING_HEADER + slots as u64 * width * 4 * height) as usize;
+        #[cfg(unix)]
+        let map = {
+            use std::os::fd::AsRawFd;
+            // PROT_READ | PROT_WRITE, MAP_SHARED
+            let p = unsafe { mmap(std::ptr::null_mut(), len, 3, 1, file.as_raw_fd(), 0) };
+            if p as isize == -1 {
+                (0, 0)
+            } else {
+                (p as usize, len)
+            }
+        };
+        #[cfg(not(unix))]
+        let map = (0, 0);
         Ok(Self {
             file,
             notify,
@@ -389,6 +455,7 @@ impl FrameRing {
             width,
             height,
             recent_rows: std::collections::VecDeque::new(),
+            map,
         })
     }
     /// Publish frame `n` (1-based) of which only rows [y0, y1) changed since
@@ -397,7 +464,6 @@ impl FrameRing {
     /// changed in any frame since then are rewritten (one write); the other
     /// rows in the slot are already current.
     pub fn present_rows(&mut self, n: u32, frame: &[u8], y0: u64, y1: u64) -> Result<()> {
-        use std::os::unix::fs::FileExt;
         let (y0, y1) = (y0.min(self.height), y1.min(self.height));
         self.recent_rows.push_back((y0, y1));
         while self.recent_rows.len() > self.slots as usize {
@@ -417,13 +483,9 @@ impl FrameRing {
         let err = |e: std::io::Error| e.to_string();
         if hi > lo {
             let at = RING_HEADER + slot as u64 * row * self.height + lo * row;
-            self.file
-                .write_all_at(&frame[(lo * row) as usize..(hi * row) as usize], at)
-                .map_err(err)?;
+            self.put(at, &frame[(lo * row) as usize..(hi * row) as usize])?;
         }
-        self.file
-            .write_all_at(&(n as u64).to_le_bytes(), 64 + 8 * slot as u64)
-            .map_err(err)?;
+        self.put_seq(slot, n)?;
         let mut line = format!("{n} {slot}");
         if self.sha_every != 0 && n.is_multiple_of(self.sha_every) {
             line = format!("{line} {}", hex(&sha256(frame)));
@@ -433,14 +495,11 @@ impl FrameRing {
     }
     /// Publish frame `n` (1-based); `pixels` is exactly width * 4 * height bytes.
     pub fn present(&mut self, n: u32, pixels: &[u8]) -> Result<()> {
-        use std::os::unix::fs::FileExt;
         let slot = (n - 1) % self.slots;
         let at = RING_HEADER + slot as u64 * self.width * 4 * self.height;
         let err = |e: std::io::Error| e.to_string();
-        self.file.write_all_at(pixels, at).map_err(err)?;
-        self.file
-            .write_all_at(&(n as u64).to_le_bytes(), 64 + 8 * slot as u64)
-            .map_err(err)?;
+        self.put(at, pixels)?;
+        self.put_seq(slot, n)?;
         let mut line = format!("{n} {slot}");
         if self.sha_every != 0 && n.is_multiple_of(self.sha_every) {
             line = format!("{line} {}", hex(&sha256(pixels)));
