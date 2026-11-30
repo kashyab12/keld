@@ -159,7 +159,6 @@ _gethostuuid bsd 142
 _getpeername bsd 31
 _getpgid bsd 151
 _getpgrp bsd 81
-_getpid bsd 20
 _getppid bsd 39
 _getpriority bsd 100
 _getrlimit bsd 194
@@ -209,7 +208,6 @@ _mach_port_request_notification mach 77
 _mach_port_type mach 76
 _mach_port_unguard mach 42
 _mach_reply_port mach 26
-_mach_timebase_info mach 89
 _mach_timebase_info_trap mach 89
 _mach_vm_allocate mach 10
 _mach_vm_deallocate mach 12
@@ -344,3 +342,4 @@ _write$NOCANCEL bsd 397
 _writev bsd 121
 _writev$NOCANCEL bsd 412
 _terminate_with_payload bsd 520
+___getpid bsd 20

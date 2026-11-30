@@ -28,11 +28,17 @@ LDFLAGS="-arch arm64 -platform_version ios-simulator 17.0 17.0 -dylib -current_v
   -compatibility_version 1.0 -fixup_chains"
 
 # Syscall and trap stubs from the table
-awk '
+TRACE=${SABLE_LIBSYSTEM_TRACE:-0}
+awk -v trace="$TRACE" '
   /^#/ || NF < 3 { next }
   {
     sym = $1; kind = $2; n = $3
     printf "\t.globl \"%s\"\n\t.p2align 2\n\"%s\":\n", sym, sym
+    if (trace == 1) {
+      printf "\tstp\tx29, x30, [sp, #-80]!\n\tmov\tx29, sp\n\tstp\tx0, x1, [sp, #16]\n\tstp\tx2, x3, [sp, #32]\n"
+      printf "\tstp\tx4, x5, [sp, #48]\n\tstp\tx6, x7, [sp, #64]\n\tadr\tx0, \"%s\"\n\tbl\t___sable_trace\n", sym
+      printf "\tldp\tx0, x1, [sp, #16]\n\tldp\tx2, x3, [sp, #32]\n\tldp\tx4, x5, [sp, #48]\n\tldp\tx6, x7, [sp, #64]\n\tldp\tx29, x30, [sp], #80\n"
+    }
     if (kind == "bsd") {
       printf "\tmov\tx16, #%d\n\tsvc\t#0x80\n\tb.cs\t1f\n\tret\n1:\tb\t___sable_cerror\n", n
     } else {
@@ -45,10 +51,18 @@ awk '
 build() { # name sources... -- ld args
   name=$1; shift
   objs=""
+  extra=""
+  if [ "$TRACE" = 1 ]; then
+    extra="-finstrument-functions -DSABLE_LIB=\"${name#libsystem_}\""
+    o="$OBJ/$name-trace.o"
+    # shellcheck disable=SC2086
+    $CC $CFLAGS "-DSABLE_LIB=\"${name#libsystem_}\"" -c $SRC/include/sable_trace.c -o "$o"
+    objs="$o"
+  fi
   while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     o="$OBJ/$name-$(basename "$1").o"
     # shellcheck disable=SC2086
-    $CC $CFLAGS -c "$1" -o "$o"
+    $CC $CFLAGS $extra -c "$1" -o "$o"
     objs="$objs $o"
     shift
   done

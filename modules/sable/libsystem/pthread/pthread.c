@@ -197,7 +197,10 @@ EXPORT int __pthread_init(const void *funcs, const char *envp[], const char *app
   if (v) G.ptr_munge = parse_hex(v, NULL);
   self->sig = PTHREAD_SIG;
   self->flags = F_MAIN;
-  self->kport = (mach_port_t)trap(TRAP_thread_self, 0);
+  /* the kernel names the main thread's port in the apple strings */
+  v = apple_value(apple, "th_port");
+  self->kport = v ? (mach_port_t)parse_hex(v, NULL) : 0;
+  if (!self->kport) self->kport = (mach_port_t)trap(TRAP_thread_self, 0);
   self->tsd[TSD_MACH_THREAD_SELF] = (void *)(uintptr_t)self->kport;
   thread_tsd_init(self);
   self->guardsize = PAGE16K;

@@ -59,7 +59,6 @@ EXPORT void __libkernel_init(const void *funcs, const char *envp[],
     vm_kernel_page_size = 1ul << shift;
     vm_kernel_page_mask = vm_kernel_page_size - 1;
   }
-  (void)task_get_special_port(mach_task_self_, 4 /* TASK_BOOTSTRAP_PORT */, &bootstrap_port);
 }
 EXPORT void __libkernel_init_late(const void *funcs) { (void)funcs; }
 EXPORT void __libkernel_init_after_boot_tasks(const void *funcs) { (void)funcs; }
@@ -76,7 +75,46 @@ EXPORT mach_port_t mach_host_self(void) { return (mach_port_t)trap(TRAP_host_sel
 EXPORT mach_port_t mach_thread_self(void) { return (mach_port_t)trap(TRAP_thread_self, 0); }
 EXPORT mach_port_t mach_task_self(void) { return mach_task_self_; }
 
+/* ---- process id, cached until fork ---- */
+
+static volatile pid_t current_pid;
+pid_t __getpid(void);
+EXPORT pid_t getpid(void) {
+  pid_t p = current_pid;
+  if (likely(p > 0)) return p;
+  p = __getpid();
+  if (p > 0) current_pid = p;
+  return p;
+}
+/* pid_t __fork(void): x1 is 1 in the child */
+EXPORT pid_t __fork(void) {
+  struct sys_ret r = sys0(2);
+  if (r.err) {
+    errno = r.err;
+    return -1;
+  }
+  if (r.v1) {
+    current_pid = 0;
+    return 0;
+  }
+  return (pid_t)r.v;
+}
+
 /* ---- time ---- */
+
+/* the timebase never changes: ask the kernel once */
+struct timebase { uint32_t numer, denom; };
+static struct timebase timebase;
+EXPORT kern_return_t mach_timebase_info(struct timebase *tb) {
+  if (unlikely(!timebase.denom)) {
+    struct timebase t;
+    kern_return_t kr = trap(89, &t);
+    if (kr) return kr;
+    timebase = t;
+  }
+  *tb = timebase;
+  return KERN_SUCCESS;
+}
 
 static inline uint64_t cntvct(void) {
   uint64_t v;

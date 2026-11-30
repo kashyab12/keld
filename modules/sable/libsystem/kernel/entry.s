@@ -15,18 +15,6 @@ _pipe:
 	ret
 1:	b	___sable_cerror
 
-// pid_t __fork(void): x1 is 1 in the child
-	.globl ___fork
-	.p2align 2
-___fork:
-	mov	x16, #2
-	svc	#0x80
-	b.cs	1f
-	cbz	x1, 2f
-	mov	x0, #0
-2:	ret
-1:	b	___sable_cerror
-
 // int __gettimeofday(struct timeval *, struct timezone *): the kernel fills
 // the timeval, or (older convention) returns seconds and microseconds in
 // x0/x1.
