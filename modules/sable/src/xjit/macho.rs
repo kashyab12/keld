@@ -29,7 +29,7 @@ fn map(m: &mut Mapping, addr: u64, len: usize) -> Result<(), String> {
 }
 
 /// Run the image; returns (exit status, stdout).
-pub fn run(image: &Image, budget: u64) -> Result<(u8, Vec<u8>), String> {
+pub fn run(image: &Image, budget: u64) -> Result<(u8, Vec<u8>, String), String> {
     if image.startup.is_some() || image.objc.is_some() || !image.tls.is_empty() {
         return Err("xjit runs only freestanding Mach-O fixtures (no startup/ObjC/TLS)".into());
     }
@@ -54,10 +54,23 @@ pub fn run(image: &Image, budget: u64) -> Result<(u8, Vec<u8>), String> {
         ..State::default()
     };
     let mut out = Vec::new();
+    let mut syscalls = 0u64;
     loop {
         match jit.run(&mut st)? {
-            Exit::Svc(_) => match st.x[16] {
-                1 => return Ok((st.x[0] as u8, out)),
+            Exit::Svc(_) => match {
+                syscalls += 1;
+                st.x[16]
+            } {
+                1 => {
+                    let summary = format!(
+                        "instructions={} syscalls={} exit={} x9={}",
+                        budget - st.remaining,
+                        syscalls,
+                        st.x[0] as u8,
+                        st.x[9]
+                    );
+                    return Ok((st.x[0] as u8, out, summary));
+                }
                 4 => {
                     let (fd, buf, len) = (st.x[0], st.x[1], st.x[2] as usize);
                     if fd != 1 && fd != 2 || len > 1 << 20 {

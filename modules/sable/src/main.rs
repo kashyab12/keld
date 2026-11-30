@@ -103,10 +103,11 @@ fn execute() -> Result<u8> {
                 .transpose()
                 .map_err(|e| e.to_string())?
                 .unwrap_or(100_000_000);
-            let (code, out) = sable::xjit::macho::run(&image, budget)?;
+            let (code, out, summary) = sable::xjit::macho::run(&image, budget)?;
             std::io::stdout()
                 .write_all(&out)
                 .map_err(|e| e.to_string())?;
+            eprintln!("{summary}");
             Ok(code)
         }
         "run" => {
