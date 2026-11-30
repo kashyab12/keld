@@ -359,9 +359,10 @@ impl DirtyRect {
 /// File layout (little endian): a 4096-byte header, then `slots` frames of
 /// HEIGHT * STRIDE bytes. Header: b"SABLRING", u32 version (1), width, height,
 /// stride, slots; at offset 64 + 8 * k, u64 number of the frame now in slot k.
-/// Frame n goes to slot (n - 1) % slots: pixels first, then the slot's frame
-/// number, then one line "n slot [sha256]\n" on the notify pipe. A reader that
-/// sees the slot number unchanged before and after copying has a whole frame.
+/// Frame n goes to slot (n - 1) % slots. Zero marks a slot being written.
+/// After copying the pixels, the writer publishes n and writes one line
+/// "n slot [sha256]\n" on the notify pipe. A reader checks for the same
+/// nonzero frame number before and after copying.
 /// The SHA-256 is computed only for every `sha_every`-th frame (0: never).
 pub struct FrameRing {
     pub file: std::fs::File,
@@ -372,6 +373,7 @@ pub struct FrameRing {
     pub height: u64,
     /// Damage since the next slot was last published.
     recent: std::collections::VecDeque<DirtyRect>,
+    last_published: Option<u32>,
     /// The whole file mapped shared (address, length), so frames are copied
     /// into it with memcpy. With pwrite the kernel's user copy and per-page
     /// locking were 15% of a busy host's CPU at 48 animating apps. 0 if the
@@ -478,6 +480,7 @@ impl FrameRing {
             width,
             height,
             recent: std::collections::VecDeque::new(),
+            last_published: None,
             map,
         })
     }
@@ -506,11 +509,24 @@ impl FrameRing {
         if n == 0 || frame.len() as u64 != self.width * 4 * self.height {
             return Err("invalid frame number or pixel buffer size".into());
         }
-        let rect = DirtyRect {
-            x0: x0.min(x1).min(self.width),
-            x1: x1.min(self.width),
-            y0: y0.min(y1).min(self.height),
-            y1: y1.min(self.height),
+        // Damage is relative to the preceding frame. After a gap or a failed
+        // write, seed the history with full damage until every slot is current.
+        let full = DirtyRect {
+            x0: 0,
+            x1: self.width,
+            y0: 0,
+            y1: self.height,
+        };
+        let rect = if self.last_published.take() == Some(n - 1) {
+            DirtyRect {
+                x0: x0.min(x1).min(self.width),
+                x1: x1.min(self.width),
+                y0: y0.min(y1).min(self.height),
+                y1: y1.min(self.height),
+            }
+        } else {
+            self.recent.clear();
+            full
         };
         if self.recent.len() == self.slots as usize {
             self.recent.pop_front();
@@ -518,23 +534,24 @@ impl FrameRing {
         self.recent.push_back(rect);
         let slot = (n - 1) % self.slots;
         let base = RING_HEADER + slot as u64 * self.width * 4 * self.height;
-        if n <= self.slots {
-            self.put(base, frame)?;
-        } else {
-            let rects = self.recent.iter().copied().filter(|r| r.area() != 0);
-            if let Some(bounds) = rects.clone().reduce(DirtyRect::union_bounds) {
-                // Nearby animation frames overlap. Distant updates (e.g. a tap)
-                // can leave a large gap. Choose the smaller amount to copy.
-                if bounds.area() <= rects.clone().map(DirtyRect::area).sum::<u64>() {
-                    self.copy_rect(base, frame, bounds)?;
-                } else {
-                    for r in rects {
-                        self.copy_rect(base, frame, r)?;
-                    }
+        // A reader can still be copying the old frame. Invalidate its tag
+        // before changing pixels, including when this copy takes several rows.
+        self.put_seq(slot, 0)?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        let rects = self.recent.iter().copied().filter(|r| r.area() != 0);
+        if let Some(bounds) = rects.clone().reduce(DirtyRect::union_bounds) {
+            // Nearby animation frames overlap. Distant updates (e.g. a tap)
+            // can leave a large gap. Choose the smaller amount to copy.
+            if bounds.area() <= rects.clone().map(DirtyRect::area).sum::<u64>() {
+                self.copy_rect(base, frame, bounds)?;
+            } else {
+                for r in rects {
+                    self.copy_rect(base, frame, r)?;
                 }
             }
         }
         self.put_seq(slot, n)?;
+        self.last_published = Some(n);
         let mut line = format!("{n} {slot}");
         if self.sha_every != 0 && n.is_multiple_of(self.sha_every) {
             line = format!("{line} {}", hex(&sha256(frame)));
@@ -687,7 +704,10 @@ mod tests {
             .into_iter()
             .enumerate()
             {
-                let n = i as u32 + 1;
+                let n = i as u32 + 1 + u32::from(i >= 10);
+                if i == 10 {
+                    frame.fill(90);
+                }
                 for y in y0..y1.min(h) {
                     for x in x0..x1.min(w) {
                         let at = ((y * w + x) * 4) as usize;
