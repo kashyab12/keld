@@ -193,6 +193,26 @@ mk_timers, `mach_vm_*` (allocate, deallocate, protect, map, remap, region,
 read), `task_threads` and `thread_get_state` (another thread's PC sampled with
 SIGUSR2, for libobjc's cache collector) are implemented.
 
+Port rights follow XNU (`ports.rs`) for receive rights the guest allocates
+(`mach_port_allocate`, `construct`, `mach_reply_port`). Every send right to
+those is made by this task, so the counts are exact:
+- send and dead-name user references, kept through deallocate, mod_refs,
+  insert_right, extract_right and message dispositions (send rights in queued
+  messages count until received);
+- send-once rights as names of their own;
+- when a receive right dies, its send rights become dead names and dead-name
+  requests are notified;
+- no-senders and send-once notifications;
+- port-set status;
+- queue limits set with MPO_QLIMIT or MACH_PORT_LIMITS_INFO: senders wait,
+  or get MACH_SEND_TIMED_OUT.
+
+Kernel and service ports get rights from places Sable does not count (MIG
+replies, bootstrap lookups, `mach_thread_self`), and libdispatch treats a
+failed `mach_port_deallocate` as a crash, so operations on them stay lenient.
+`fixtures/sim/mach_ports_tool.m` and `kevent_tool.m` print what the real
+Simulator prints.
+
 ### Threads, libdispatch and kqueue
 
 `bsdthread_create` and every workqueue thread are real host threads entering

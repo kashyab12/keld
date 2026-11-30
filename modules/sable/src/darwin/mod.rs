@@ -37,6 +37,7 @@ pub mod loader;
 pub mod mach;
 pub mod mem;
 pub mod names;
+pub mod ports;
 pub mod prefetch;
 pub mod prof;
 pub mod services;

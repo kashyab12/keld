@@ -1,0 +1,45 @@
+allocate: receive=1 send=0 send_once=0 dead=0
+two sends: receive=1 send=2 send_once=0 dead=0
+two sends: type kr=0 receive send 
+deallocate send kr=0
+one send: receive=1 send=1 send_once=0 dead=0
+mod_refs send -5 kr=18
+send kr=0
+receive kr=0 id=100 size=24
+receive empty kr=0x10004003
+request dead-name kr=0 prev=0
+destroy receive kr=0
+after receive destroyed: type kr=0 dead 
+after receive destroyed: receive=0 send=0 send_once=0 dead=2
+send to dead name kr=0x10000003
+dead-name notification kr=0 id=72
+deallocate dead name kr=0
+dead name deallocated: type kr=0 dead 
+request no-senders kr=0
+no notification yet kr=0x10004003
+no-senders notification kr=0 id=70
+receive only: type kr=0 receive 
+make send-once kr=0 type=18
+send-once: receive=0 send=0 send_once=1 dead=0
+deallocate send-once kr=0
+send-once notification kr=0 id=71
+set: type kr=0 set 
+insert a->s1 kr=0
+insert b->s1 kr=0
+insert a->s2 kr=0
+insert a->s1 again kr=11
+s1 members kr=0 count=2
+receive on s1 kr=0 id=200 from_b=1
+receive on s2 (a only) kr=0x10004003
+extract b from s2 kr=12
+extract b from s1 kr=0
+receive on s1 after extract kr=0x10004003
+receive on b kr=0 id=201
+s1 after a destroyed kr=0 count=0
+destroy set kr=0
+set destroyed: type kr=15 
+qlimit 1 kr=0
+send 1 kr=0
+send 2 kr=0x10000004
+status kr=0 msgcount=1 qlimit=1 srights=1
+invalid name kr=15
