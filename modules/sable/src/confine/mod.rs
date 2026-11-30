@@ -117,6 +117,10 @@ impl Spec {
 /// Paths every engine process reads: devices, CPU topology (glibc's
 /// sysconf, Rust's available_parallelism), and the cgroup limits.
 fn common(rules: &mut landlock::Rules) {
+    // Directory listing everywhere (names only, no file contents): Darwin
+    // code opens "/" and other directories as the Simulator allows, and
+    // Landlock cannot allow one directory without those beneath it.
+    rules.add("/", landlock::READ_DIR);
     for d in ["/dev/null", "/dev/zero"] {
         rules.add(d, landlock::DEV);
     }
