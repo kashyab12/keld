@@ -6,7 +6,9 @@ linux/arm64 and linux/amd64. It contains no Apple files.
 
 ```sh
 docker buildx build --platform linux/arm64,linux/amd64 -t sable .
-docker run -d -p 127.0.0.1:7480:7480 -e SABLE_TOKEN=change-me -v sable-data:/data sable
+docker run -d --name sable -p 127.0.0.1:7480:7480 -v sable-data:/data sable
+docker exec sable sable demo          # the CLI inside reads /data/token
+docker exec sable cat /data/token     # for clients outside the container
 ```
 
 ## What it needs from the host
@@ -23,8 +25,11 @@ docker run -d -p 127.0.0.1:7480:7480 -e SABLE_TOKEN=change-me -v sable-data:/dat
   more.
 - **State** lives in `SABLE_HOME` (`/data` in the image): devices, installed
   apps, logs, imported runtimes.
-- **Network.** One TCP port (7480). Off loopback the daemon requires a bearer
-  token.
+- **Network.** One TCP port (7480). Off loopback the daemon refuses to start
+  without a bearer token. The image's default command generates one into
+  `/data/token`; set `SABLE_TOKEN` (16+ characters) to choose your own.
+  Clients on another host must upload apps, because path installs are
+  loopback-only. See [security.md](security.md).
 
 ## Apple's runtime: mount or import at first start, never bake
 
@@ -37,8 +42,14 @@ docker run -d -v "/path/to/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot":/
   -v /path/to/hostlib:/sim/hostlib:ro -e SABLE_TOKEN=... sable
 docker exec <ctr> sable runtime import /sim/root --reference --host-libs /sim/hostlib --accept-apple-license
 
-# Or copy into the /data volume once:
+# Or copy into the /data volume once (iOS 27.2: 16.6 GB in 227 s on this Mac's
+# arm64 Docker; a few root-only private/var databases are skipped and recorded):
 docker exec <ctr> sable runtime import /mnt/iOS.simruntime --host-libs /mnt/hostlib --accept-apple-license
+
+# Or from an Xcode .xip that bundles a runtime. Sable reads xar, pbzx and cpio
+# itself and needs only xz (in the image). Only RuntimeRoot is written: a 7.6 GB
+# archive took 95 s.
+docker exec <ctr> sable runtime import /mnt/Xcode.xip --host-libs /mnt/hostlib --accept-apple-license
 ```
 
 `hostlib` holds `libsystem_kernel.dylib`, `libsystem_platform.dylib` and

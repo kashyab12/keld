@@ -11,7 +11,23 @@ static PORTS: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
 
 const PROVIDED: &[&str] = &["com.apple.backboard.display.services"];
 
+/// Services a UIKit app needs a connection object for, but whose messages
+/// can go unanswered for a first frame (backboardd's HID event delivery,
+/// the keyboard manager).
+const SINKS: &[&str] = &[
+    "com.apple.backboard.hid-services.xpc",
+    "com.apple.UIKit.KeyboardManagement.hosted",
+];
+
 pub fn lookup(name: &str) -> Option<u32> {
+    if SINKS.contains(&name) {
+        let mut g = PORTS.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        return Some(
+            *m.entry(name.to_string())
+                .or_insert_with(|| mach::new_port(Kind::Sink(name.to_string()))),
+        );
+    }
     if !PROVIDED.contains(&name) {
         return None;
     }

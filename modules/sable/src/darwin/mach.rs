@@ -19,6 +19,7 @@ pub const KERN_NOT_SUPPORTED: u32 = 46;
 pub const KERN_INVALID_NAME: u32 = 15;
 pub const KERN_INVALID_RIGHT: u32 = 17;
 pub const KERN_OPERATION_TIMED_OUT: u32 = 49;
+pub const KERN_NOT_IN_SET: u32 = 12;
 pub const MACH_SEND_INVALID_DEST: u32 = 0x1000_0003;
 pub const MACH_RCV_TIMED_OUT: u32 = 0x1000_4003;
 pub const MACH_RCV_INVALID_NAME: u32 = 0x1000_4002;
@@ -45,6 +46,13 @@ pub enum Kind {
     Bootstrap,
     /// A system service Sable provides in-process (services.rs).
     Service(String),
+    /// A listener that accepts connections and drops every message: for
+    /// system services a UIKit app must be able to connect to but that
+    /// Sable does not implement yet (services.rs SINKS).
+    Sink(String),
+    /// A connection accepted by a Sink: requests carrying a reply port get an
+    /// empty XPC dictionary back, so synchronous calls return (with nothing).
+    SinkPeer(String),
     DeadName,
 }
 
@@ -52,7 +60,8 @@ pub struct Port {
     pub kind: Kind,
     pub queue: VecDeque<Vec<u8>>,
     pub context: u64,
-    pub set: Option<u32>,
+    /// Port sets this port belongs to (a port may be in several).
+    pub sets: Vec<u32>,
     pub seqno: u32,
     pub timer_gen: u64,
 }
@@ -83,7 +92,7 @@ impl Port {
             kind,
             queue: VecDeque::new(),
             context: 0,
-            set: None,
+            sets: Vec::new(),
             seqno: 0,
             timer_gen: 0,
         }
@@ -182,7 +191,18 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             wr32(a[2], new_port(kind));
             kr(KERN_SUCCESS)
         }
-        18 | 21 | 41 | 42 => kr(KERN_SUCCESS), // deallocate / insert_right / guard / unguard
+        18 | 21 => kr(KERN_SUCCESS), // deallocate / insert_right
+        41 | 42 => {
+            // mach_port_guard(task, name, guard, strict) sets the port's context to the
+            // guard (libdispatch keeps its reply bookkeeping there); unguard clears it
+            let ctx = if n == 41 { a[2] } else { 0 };
+            with(|s| {
+                if let Some(p) = s.ports.get_mut(&(a[1] as u32)) {
+                    p.context = ctx;
+                }
+            });
+            kr(KERN_SUCCESS)
+        }
         19 => {
             // mach_port_mod_refs(task, name, right, delta)
             if a[2] == 1 && (a[3] as i32) < 0 {
@@ -190,9 +210,13 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             }
             kr(KERN_SUCCESS)
         }
-        20 => kr(move_member(a[1] as u32, a[2] as u32)),
-        22 => kr(move_member(a[1] as u32, a[2] as u32)),
-        23 => kr(move_member(a[1] as u32, 0)),
+        20 => kr(set_membership(a[1] as u32, a[2] as u32, Membership::Move)),
+        22 => kr(set_membership(a[1] as u32, a[2] as u32, Membership::Insert)),
+        23 => kr(set_membership(
+            a[1] as u32,
+            a[2] as u32,
+            Membership::Extract,
+        )),
         24 => {
             // mach_port_construct(task, options*, context, *name)
             let flags = rd32(a[1]);
@@ -254,11 +278,29 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             );
             kr(KERN_SUCCESS)
         }
+        44 | 45 => {
+            // task_name_for_pid / task_for_pid: only this process exists
+            if a[1] as i32 == unsafe { sys::getpid() } {
+                wr32(a[2], TASK);
+                kr(KERN_SUCCESS)
+            } else {
+                kr(KERN_FAILURE)
+            }
+        }
         46 => {
             wr32(a[1], unsafe { sys::getpid() } as u32);
             kr(KERN_SUCCESS)
         }
         47 => {
+            if std::env::var("SABLE_BT_BOOTSTRAP").is_ok()
+                && a[1] & 1 != 0
+                && (a[3] as u32) == BOOTSTRAP
+            {
+                super::log(&format!(
+                    "bootstrap request{}",
+                    super::backtrace(frame.x(29), 30)
+                ));
+            }
             if super::TRACE_BT.load(std::sync::atomic::Ordering::Relaxed) && a[1] & 1 != 0 {
                 super::log(&format!(
                     "mach_msg2 send from {}{}",
@@ -266,11 +308,25 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                     super::backtrace(frame.x(29), 30)
                 ));
             }
-            msg2(a)
+            let r = msg2(a);
+            if let Ret::Raw(v) = r {
+                if v & 0xffff_0000 == 0x1000_0000
+                    && a[1] & 1 != 0
+                    && std::env::var("SABLE_BT_FAILED_SENDS").is_ok()
+                {
+                    super::log(&format!(
+                        "send failed {v:#x}{}",
+                        super::backtrace(frame.x(29), 30)
+                    ));
+                }
+            }
+            r
         }
         50 => {
+            // a fresh special reply port if this thread's was destroyed
             let p = super::cur(|t| t.special_reply);
-            let p = if p == 0 {
+            let alive = p != 0 && with(|s| s.ports.contains_key(&p));
+            let p = if !alive {
                 let p = new_port(Kind::Receive);
                 super::cur(|t| t.special_reply = p);
                 p
@@ -303,7 +359,7 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             // mach_port_type(task, name, *type)
             let t = with(|s| s.ports.get(&(a[1] as u32)).map(|p| p.kind.clone()));
             let ty = match t {
-                Some(Kind::Receive) | Some(Kind::Timer) => 0x0003_0000u32, // RECEIVE | SEND
+                Some(Kind::Receive) | Some(Kind::Timer) | Some(Kind::SinkPeer(_)) => 0x0003_0000u32, // RECEIVE | SEND
                 Some(Kind::PortSet(_)) => 0x0008_0000,
                 Some(Kind::DeadName) => 0x0010_0000,
                 Some(_) => 0x0001_0000,
@@ -415,33 +471,56 @@ fn destroy(name: u32) {
     MSG_CV.notify_all();
 }
 
-fn move_member(member: u32, set: u32) -> u32 {
+#[derive(Clone, Copy, PartialEq)]
+enum Membership {
+    /// mach_port_insert_member: add to `set`, keeping other sets
+    Insert,
+    /// mach_port_extract_member: leave `set` only
+    Extract,
+    /// mach_port_move_member: leave every set, then join `set` (0: none)
+    Move,
+}
+
+fn set_membership(member: u32, set: u32, op: Membership) -> u32 {
     with(|s| {
-        if let Some(old) = s.ports.get(&member).and_then(|p| p.set) {
+        let Some(current) = s.ports.get(&member).map(|p| p.sets.clone()) else {
+            return KERN_INVALID_NAME;
+        };
+        if set != 0 && !matches!(s.ports.get(&set).map(|p| &p.kind), Some(Kind::PortSet(_))) {
+            return KERN_INVALID_RIGHT;
+        }
+        let leave: Vec<u32> = match op {
+            Membership::Insert => vec![],
+            Membership::Extract => {
+                if !current.contains(&set) {
+                    return KERN_NOT_IN_SET;
+                }
+                vec![set]
+            }
+            Membership::Move => current.clone(),
+        };
+        for old in &leave {
             if let Some(Port {
                 kind: Kind::PortSet(m),
                 ..
-            }) = s.ports.get_mut(&old)
+            }) = s.ports.get_mut(old)
             {
                 m.retain(|x| *x != member);
             }
         }
-        if set != 0 {
-            match s.ports.get_mut(&set) {
-                Some(Port {
-                    kind: Kind::PortSet(m),
-                    ..
-                }) => m.push(member),
-                _ => return KERN_INVALID_RIGHT,
+        let mut sets: Vec<u32> = current.into_iter().filter(|x| !leave.contains(x)).collect();
+        if op != Membership::Extract && set != 0 && !sets.contains(&set) {
+            if let Some(Port {
+                kind: Kind::PortSet(m),
+                ..
+            }) = s.ports.get_mut(&set)
+            {
+                m.push(member);
             }
+            sets.push(set);
         }
-        match s.ports.get_mut(&member) {
-            Some(p) => {
-                p.set = if set == 0 { None } else { Some(set) };
-                KERN_SUCCESS
-            }
-            None => KERN_INVALID_NAME,
-        }
+        s.ports.get_mut(&member).unwrap().sets = sets;
+        KERN_SUCCESS
     })
 }
 
@@ -672,6 +751,46 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
             0
         }
         Kind::PortSet(_) | Kind::DeadName => MACH_SEND_INVALID_DEST,
+        Kind::Sink(name) => {
+            // XPC check-in: receive rights the client moves to "the server" become our peers
+            if bits & 0x8000_0000 != 0 && m.len() >= 28 {
+                let count = u32::from_le_bytes(m[24..28].try_into().unwrap()) as usize;
+                for k in 0..count {
+                    let o = 28 + k * 12;
+                    if o + 12 <= m.len() && m[o + 11] == 0 && m[o + 10] == 16 {
+                        let port = u32::from_le_bytes(m[o..o + 4].try_into().unwrap());
+                        with(|s| {
+                            if let Some(p) = s.ports.get_mut(&port) {
+                                p.kind = Kind::SinkPeer(name.clone());
+                            }
+                        });
+                    }
+                }
+            }
+            crate::trace!("sink {name}: accepted message id {id:#x}");
+            0
+        }
+        Kind::SinkPeer(name) => {
+            crate::trace!("sink peer {name}: request id {id:#x}, reply port {local:#x}");
+            // only XPC messages-with-reply (id 0x40000000) are requests
+            if local != 0 && id == 0x4000_0000 {
+                let mut r = vec![0u8; 24];
+                r[0..4].copy_from_slice(&18u32.to_le_bytes()); // PORT_SEND_ONCE as the receiver sees it
+                r[12..16].copy_from_slice(&local.to_le_bytes());
+                r[20..24].copy_from_slice(&0x2000_0000u32.to_le_bytes());
+                r.extend(super::launchd::encode(&super::launchd::Val::Dict(vec![])));
+                let len = r.len() as u32;
+                r[4..8].copy_from_slice(&len.to_le_bytes());
+                with(|s| {
+                    if let Some(p) = s.ports.get_mut(&local) {
+                        p.queue.push_back(r);
+                    }
+                });
+                MSG_CV.notify_all();
+                super::kq::poke();
+            }
+            0
+        }
         Kind::Bootstrap => {
             if let Some(r) = super::launchd::handle(&m) {
                 if local != 0 {
@@ -987,7 +1106,11 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
         }
         3226 => {
             let (member, set) = (u32_at(m, b), u32_at(m, b + 4));
-            reply_simple(move_member(member, set))
+            reply_simple(set_membership(member, set, Membership::Insert))
+        }
+        3227 => {
+            let (member, set) = (u32_at(m, b), u32_at(m, b + 4));
+            reply_simple(set_membership(member, set, Membership::Extract))
         }
         3228 => {
             let name = u32_at(m, b);
@@ -1058,6 +1181,12 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
             reply_port(new_port(Kind::Service("IOKit".into())), 17)
         }
         4813 => vm_remap(m),
+        4807 => {
+            // mach_vm_copy(target, source_address, size, dest_address)
+            let (src, size, dst) = (u64_at(m, b), u64_at(m, b + 8), u64_at(m, b + 16));
+            unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, size as usize) };
+            reply_simple(0)
+        }
         3402 => {
             // task_threads -> OOL array of thread ports (every guest thread)
             let ports: Vec<u32> = with(|s| {
@@ -1171,6 +1300,8 @@ fn kind_name(k: &Kind) -> &'static str {
         Kind::Clock => "clock",
         Kind::Bootstrap => "bootstrap",
         Kind::Service(_) => "service",
+        Kind::Sink(_) => "sink",
+        Kind::SinkPeer(_) => "sink-peer",
         _ => "port",
     }
 }

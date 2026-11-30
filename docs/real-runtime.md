@@ -14,10 +14,13 @@ Status (iOS 27.2 runtime 24B8117, Docker linux/arm64 on an Apple-silicon Mac):
 - Milestone 1 is done. Two unmodified command-line tools that use the real
   Foundation print exactly what the real Simulator prints
   (`scripts/real-runtime.sh`, `tests/real_runtime.rs`).
-- Milestone 2 is in progress. The Xcode-template UIKit app and the SwiftUI
-  SandboxDemo get through `UIApplicationMain`'s preparations and wait in
-  `GSEventRunModal` for FrontBoard to give them a scene. No frame is rendered
-  yet. See "Milestone 2" below.
+- Milestone 2: the Xcode-template UIKit app and the SwiftUI SandboxDemo get
+  a real `UIWindowScene` through FrontBoard's local workspace, lay out, and
+  render on the CPU into Sable's frame ring at the device's screen size.
+  Below the status bar their frames match real Simulator screenshots pixel
+  for pixel except where noted. Taps from Sable's `--input` go through
+  UIKit's own HID event path; SandboxDemo's counter changes exactly as on
+  the Simulator. See "Milestone 2" below.
 
 ## Running
 
@@ -29,7 +32,41 @@ scripts/build-sim-apps.sh OUT_DIR       # UIKitTemplate.app and SandboxDemo.app
 # inside linux/arm64 (the runtime root mounted read-only)
 SABLE_SIM_HOST_LIBS=/sim/hostlib SABLE_SIM_CACHE=/sim/cache \
   sable sim --root /sim/root /path/to/tool [args]
+
+# an app, with the agent, a frame ring and touch input
+sable sim --root /sim/root --device-type "/sim/iPhone 18 Pro.simdevicetype" \
+  --agent /sim/agent/libSableAgent.dylib \
+  --frame-ring /run/app.ring --frame-notify /run/app.notify --input /run/app.input \
+  /apps/SandboxDemo.app/SandboxDemo
+
+scripts/build-sim-agent.sh OUT_DIR        # libSableAgent.dylib (built on the Mac, stays there)
+scripts/frame-tool.py png F.bgra W H OUT.png | diff A.png B.png [--rows=Y0:Y1] | ring RING DIR
+scripts/density.sh --device UDID APP.app N   # N copies in linux/arm64 Docker: launch, CPU, memory
 ```
+
+`sable sim` options for apps:
+
+| option | meaning |
+|---|---|
+| `--device-type DIR.simdevicetype` | the CoreSimulator device type; MobileGestalt answers (corner radius, home button type, ...) come from its `capabilities.plist`, as on the Simulator |
+| `--agent DYLIB` | insert Sable's agent (FrontBoard scene, CPU frames, input); the guest sees `SABLE_AGENT_HOST` |
+| `--frame-ring F --frame-notify FIFO [--frame-slots N]` | shared-memory frame ring sized to the app's screen; one `frame slot` line per presented frame on the FIFO |
+| `--frames DIR` | without a ring: `NNNN.bgra` (BGRA8 premultiplied sRGB) plus `NNNN.txt` (`W H`) |
+| `--input FIFO` | JSON lines `{"type":"touch","phase":"began"\|"ended","x":X,"y":Y}` in points, or `{"type":"quit"}` |
+
+The agent reads `SABLE_SCREEN_WIDTH`/`HEIGHT`/`SCALE` (pixels, default
+1206×2622@3), `SABLE_SAFE_TOP`/`BOTTOM`, `SABLE_PERIPHERY_TOP`,
+`SABLE_STATUS_BAR_HEIGHT`, `SABLE_HOME_AFFORDANCE_ALLOWANCE`,
+`SABLE_CORNER_RADIUS`, `SABLE_REFRESH_RATE` (pass them with `SIMCTL_CHILD_`);
+the defaults are the iPhone 18 Pro values read from the real Simulator.
+Debugging: `SABLE_AGENT_DUMP=1` (scene settings, screen, view hierarchy at
+the first frame), `SABLE_AGENT_STATS=1` (renders and render time every 10 s),
+`SABLE_AGENT_LOG_EVENTS=1` (touches as UIKit dispatches them). On the real
+Simulator, for comparisons, the same dylib only observes:
+`SABLE_AGENT_PROBE=1` logs the scene settings and view hierarchy (and with
+`SABLE_AGENT_PROBE_OUT=f` saves the settings as a profile that
+`SABLE_SCENE_PROFILE=f` replays under Sable), `SABLE_AGENT_INPUT=f.jsonl`
+replays touches through the same event path.
 
 Environment:
 
@@ -370,61 +407,227 @@ Known deviations, all deliberate for now:
 Apps (`scripts/build-sim-apps.sh`): `UIKitTemplate`, Xcode's iOS App template
 (UIKit, storyboards compiled with `ibtool`; sources in
 `fixtures/sim/apps/UIKitTemplate`), and `SandboxDemo`, the SwiftUI demo from
-Verbiflow/iphone-sandbox (fetched with `gh`, not vendored). Both launch on the
-real Simulator.
+Verbiflow/iphone-sandbox (fetched with `gh`, not vendored). Both are
+unmodified.
 
-How far they get under Sable: dyld_sim loads every image (UIKit pulls in
-about 600 from the cache). libSystem, libobjc, Swift, Foundation, UIKitCore
-and SwiftUI initialise. `UIApplicationMain` runs its preparations
-(`BKSDisplayServicesStart` succeeds against Sable's display services; IOKit
-and the HID/frontboard lookups fail softly), and then the main thread waits in
-`GSEventRunModal` → `CFRunLoopRun` with the workqueue idle. Nothing crashes;
-the app is waiting for FrontBoard to create its scene. No `UIWindowScene`
-exists, so the scene delegate, `viewDidLoad` and SwiftUI's body never run.
+### The agent
 
-Services the apps look up (bootstrap inventory): `com.apple.backboard.display.services`
-(provided), `com.apple.frontboard.systemappservices`, `com.apple.CARenderServer`,
-`com.apple.iohideventsystem`, `com.apple.logd`, `com.apple.diagnosticd`,
-`com.apple.system.notification_center`, plus the IOKit main port.
+On the Simulator, SpringBoard (FrontBoard), runningboardd, backboardd and the
+render server give an app its scene, its display, its input and its pixels.
+Sable's agent (`modules/sable/agent/SableAgent.m`, original code, inserted
+with `--agent`) plays their part inside the app process, using the app's own
+frameworks:
 
-Ranked blockers to a first rendered frame (CPU only):
+- **Scene.** `FBSceneManager` (FrontBoard's local workspace) creates one
+  foreground `UIApplicationSceneSpecification` scene for the app itself, with
+  the device's scene settings (frame, safe areas, periphery, status bar
+  height, corner radius, light style). `createSceneWithDefinition:` activates
+  it and FrontBoard's local client hands it to
+  `-[UIApplication workspace:didCreateScene:]`: the real `UIWindowScene`, scene
+  delegate, `viewDidLoad` and SwiftUI body all run.
+- **Process identity.** Without runningboardd `+[RBSProcessHandle currentProcess]`
+  is an inert handle (pid -1) that FrontBoard rejects; the agent builds this
+  process's handle (pid, embedded-application identity, audit token).
+- **Display.** A `FBSDisplayConfiguration` with the identity of the device's
+  built-in main display (type main, id 1: a virtual display makes UIKit
+  treat the screen as external and rectangular), made UIKit's main screen.
+  The launch display context SpringBoard would send
+  (`UISDisplayContext`: safe areas, `homeAffordanceOverlayAllowance`, artwork
+  subtype) answers `-[UIScreen _displayInfoProvider]`; UIKit sizes the tab bar
+  from it. The display corner radius comes from the device type
+  (`--device-type`) or `SABLE_CORNER_RADIUS`.
+- **Rendering.** `CARenderServer` stays unprovided; remote `CAContext`s
+  become local ones. Frames come from QuartzCore's own compositor, the
+  render server's `CA::OGL` renderer, running on its CPU backend
+  (`CA::OGL::SWContext`, `kCARenderSoftwareCallbacks`):
+  - A `CARenderer` made with `_initWithOptions:` gets a software context from
+    `CARenderOGLNew(&kCARenderSoftwareCallbacks, …)`.
+  - The frame buffer is its destination (`CARenderSoftwareSetDestination`).
+    Feature bits 0 and 1 make rows and textures top-down.
+  - It renders a display context of the agent's own, as the system
+    compositor does: a root layer scaling points to pixels hosts the app
+    window's context through a `CALayerHost`.
+  - `updateBounds` is the region that changed since the last frame. Only
+    that region is rendered, presented, and rewritten in the frame ring.
+  - Animations run in the compositor, so the next frame is scheduled at
+    `CARenderUpdateGetNextTime`, on the display's frame grid. An idle app
+    renders nothing.
+  - `SABLE_RENDERER=cg` falls back to `-[CALayer renderInContext:]`
+    (CoreGraphics, with no backdrops or glass).
+- **Display links.** No render server means no `CADisplay` and no vsync. The
+  agent's `CADisplayLink` subclass ticks from a run-loop timer at the refresh
+  rate (parked while paused) and asks for a frame after each tick, so
+  animations on any thread (SwiftUI's AsyncRenderer) are shown to their end.
+- **Input.** Each touch from `--input` becomes an IOHIDEvent digitizer event
+  (hand plus finger, display integrated, aimed at the key window's context)
+  enqueued with `-[UIApplication _enqueueHIDEvent:]`: UIKit's event fetcher,
+  `UIEventDispatcher`, hit testing, gesture recognizers and controls handle it
+  as a finger from backboardd.
 
-1. **A scene from FrontBoard.** UIKit asks `com.apple.frontboard.systemappservices`
-   (FBSWorkspace over BSServiceConnection/XPC) for its scene and waits.
-   This is the next piece of work. Smallest path: a Sable-provided FrontBoard
-   stand-in in `services.rs` that implements the FBSWorkspace endpoint for one
-   foreground scene with fixed settings (screen size, scale, orientation,
-   foreground/active), using the XPC wire codec Sable already has. Running
-   the real SpringBoard (which hosts FrontBoard) under Sable is much larger
-   and needs multi-process Mach.
-2. **Rendering without CARenderServer, in-process.** On the real Simulator,
-   UIKit gets a remote CAContext from backboardd's render server, which
-   renders with Metal. Linux has no GPU, so `CARenderer`/Metal is out. UIKit
-   already has a local-CAContext path (`UIKIT_DID_NOT_RECEIVE_A_LOCAL_CACONTEXT…`).
-   Proposed: leave `com.apple.CARenderServer` unprovided so the app's layers
-   stay in a local context, and render the key window's layer tree on the CPU
-   with `-[CALayer renderInContext:]` (CoreGraphics) from a small Sable agent
-   dylib inserted with `DYLD_INSERT_LIBRARIES`. The agent observes the
-   CATransaction commit and writes frames into Sable's existing shared-memory
-   frame ring. The app binary stays unmodified.
-3. **HID** (`com.apple.iohideventsystem`, BKSHIDEventDeliveryManager): needed
-   for input, not for the first frame.
-4. **Kernel semantics the scene/XPC path will hit next:** port-right
-   reference counts with dead-name/no-senders notifications (XPC connection
-   lifetime), signal delivery, vouchers.
-5. **Real daemons instead of stand-ins** (backboardd, cfprefsd, logd,
-   launchd_sim): needs Mach IPC across Sable processes (a port-namespace
-   broker) and `posix_spawn`. Not on the critical path for an in-process first
-   frame.
+The agent talks to Sable with `svc #0x80`, `x16 = 0x0AB20000 + n`:
+`0` present(pixels, w, h, stride), `1` wait_event(record), `2` log(cstring)
+(`darwin/agent.rs`). Kernel pieces milestone 2 needed: sink ports for the
+BackBoard HID and keyboard XPC services (check-in accepted, synchronous
+requests answered with an empty reply), Mach port contexts, task_for_pid(self),
+`mach_vm_copy`, EV_CLEAR workloop thread requests, launchd's "no such service"
+(113), and port sets: a port may be in several sets (CFRunLoop puts its wakeup
+port in every mode's set; with move semantics a second mode silently broke
+cross-thread `CFRunLoopWakeUp`).
+
+### Results
+
+Gate: Sable's first frame against a real Simulator screenshot of the same app
+on the same device type (iPhone 18 Pro, 1206×2622, both sRGB, compared per
+pixel on each channel with `scripts/frame-tool.py diff`):
+
+| app | region | identical | within 2 | within 8 | mean abs diff |
+|---|---|---|---|---|---|
+| UIKitTemplate | full frame | 99.7862% | 99.7874% | 99.7896% | 0.471/255 |
+| UIKitTemplate | below the status bar (rows 162..2622) | 100.0000% | 100% | 100% | 0 |
+| SandboxDemo | full frame | 92.3843% | 95.9672% | 97.9143% | 4.072/255 |
+| SandboxDemo | content (rows 162..2373) | 99.7119% | 99.8565% | 99.8688% | 0.0316/255 |
+
+What differs, and why:
+
+- Rows 0..162 (status bar, Dynamic Island): SpringBoard's UI, not part of an
+  app's frame.
+- SandboxDemo rows 2373..2622: the floating tab bar's liquid-glass platter and
+  its items. `renderInContext:` does not draw `CABackdropLayer` or glass
+  materials; the tab bar's frame (0 791; 402 83) matches the device.
+- SandboxDemo, 3,498 pixels in rows 1261..1434: the edges of the −/+ capsule
+  buttons. CoreGraphics draws continuous-corner capsules with small flat
+  spots where the curve meets the sides.
+
+Input gate: a tap on SandboxDemo's "+" at (251, 449) pt, through Sable's
+`--input`, and the same touch on the real Simulator (replayed in the app
+with `SABLE_AGENT_INPUT`, the same event path), compared in the content
+region (rows 162..2373): before the tap 99.7119% identical, after it 99.7119%
+identical (mean abs diff 0.0316/255); the counter goes from 0 to 1 on both,
+and on both the touch-down highlights the button before the touch-up.
+
+### Cost: N copies in linux/arm64 Docker
+
+`scripts/density.sh --device UDID SandboxDemo.app N` runs N SandboxDemo
+instances in one container (OrbStack's Linux 7.0 arm64 VM: 14 CPUs, 7.8 GB),
+each with its own frame ring and input FIFO. It measures:
+
+- launch: spawn to the first frame
+- idle CPU: over 20 s, starting 30 s after the last first frame
+- CPU per presented frame: during 10 taps, 1 s apart, each animating the
+  button and the counter
+- memory: `smaps_rollup` after the idle period
+
+The Mac was shared and heavily loaded throughout (load average 40 to 420,
+mostly other work), so the times are upper bounds.
+
+| N | launch (median) | idle CPU per app | CPU per frame | RSS per app | PSS per app | USS per app | PSS, all apps |
+|---|---|---|---|---|---|---|---|
+| 1 | 9.3 s | 0.2% | 118 ms | 187 MB | 186 MB | 185 MB¹ | 181 MB |
+| 4 | 6.2 s | 0.0% | 69 ms | 131 MB | 71 MB | 51 MB | 279 MB |
+| 8 | 9.5 s | 0.03% | 113 ms | 222 MB | 72.5 MB | 51 MB | 567 MB |
+| 4, 1× (402×874) | 8.6 s | 0.0% | 12 ms | 239 MB | 82 MB | 30 MB | 321 MB |
+
+¹ With one instance the framework pages it maps are counted as private
+clean; only 49 MB of it is private dirty.
+
+**What's shared.** The dyld shared cache and the runtime's files are file
+mappings. Their clean pages live once in the page cache and are shared by
+every instance mapping the same file, even across containers, because the
+runtime is bind-mounted read-only. The TPIDRRO_EL0 rewrite dirties only the
+pages it changes. The 2 GB cache text has one such word, about 4.7 MB
+private per instance in total. Each app's private memory is about 51 MB,
+including two 12.6 MB frame buffers at 3×.
+
+**The real Simulator on the same Mac**, one booted iPhone 18 Pro running
+SandboxDemo:
+- 192 processes (launchd_sim and its daemons)
+- 2,322 MB dirty memory (`footprint` TOTAL)
+- 2.7% of a core when idle
+
+**What dominates.** CPU rendering: `renderInContext:` of the full window at
+3× costs 69–118 ms of CPU per presented frame on this loaded machine, so a
+60 fps animation would need several cores. At 1× it costs 12 ms. Idle apps
+cost nothing.
+
+Two bugs found while measuring, both fixed:
+- Cache maintenance after patching ran over the whole 2 GB cache text,
+  faulting all of it in on every launch (1.77 GB RSS per app).
+- Rendering from the run loop left an implicit CATransaction open, which
+  kept the app at 100% of a core while idle.
+
+Still to do for density: render only damaged regions, cap the frame rate, and
+choose the output scale per client.
+
+### Rendering cost (QuartzCore's compositor on the CPU)
+
+SandboxDemo at 1206×2622 on this Mac, frame ring, timed under
+`~/.sable-bench.lock` (load average 25–100 during these runs). Commit
+6659763.
+
+| Workload | Render per frame (median / p99) | Presented fps | CPU |
+|---|---|---|---|
+| "+" button taps (dirty 252×174 px) | 1.2 / 5.1 ms (`renderInContext:`: 23.7 ms) | follows the taps | |
+| Small compositor animation | 0.4 / 1.7 ms | 52 | 11% of a core |
+| Full-screen opacity animation at 3× | 14–16 / 47–55 ms | 33–34 | |
+| Same at 2× (804×1748) | 8.8 ms | | |
+| Same at 1× (402×874) | 4.4 ms | | |
+
+Pixels against the Simulator, with this renderer:
+
+| App | Region | Identical | Mean abs diff |
+|---|---|---|---|
+| UIKitTemplate | below the status bar | 100% | 0 |
+| SandboxDemo | content | 99.78% | 0.035/255 (`renderInContext:`: 99.71%) |
+| SandboxDemo | tab bar rows 2373..2622 | 24.8% (within 8: 90.8%) | 17.4/255 (`renderInContext:`: 37.6/255) |
+
+In the tab bar, the selected-item glass lens is drawn but the glass platter
+and the tab items are not yet. The status bar is SpringBoard's and isn't
+drawn.
+
+Known issue found while measuring: tapping a tab in SandboxDemo under Sable
+sends UIKit's update sequence into a layout loop on the main thread. It never
+sleeps or presents again. This happens with both renderers.
+
+### Against the bar (docs/bar.md)
+
+Measured with commit 99b8c38 on the shared Mac (load average 250–660 during
+these runs, mostly other work). Times are upper bounds. Cold means the VM's
+page cache was dropped first.
+
+| Target | Bar | Measured | Status |
+|---|---|---|---|
+| Cold start to first frame | < 1 s | UIKitTemplate 2.86 s, SandboxDemo 1.41 s | not met |
+| Warm launch | < 300 ms | SandboxDemo 0.58 s, UIKitTemplate 1.19 s (best runs 0.39–0.5 s) | not met |
+| Frame rate under continuous input | ≥ 60 fps | not measured: no drag input yet. A changed 3× frame renders in 21–23 ms, which caps it near 45 fps on one core | not met |
+| Tap → changed frame, p99 | < 16 ms | N=1: p50 46 ms, p99 143 ms; N=8: p50 53 ms, p99 1.39 s | not met |
+| Private memory per instance | < 100 MB | USS 49–51 MB (PSS 75 MB at N=8) | met |
+| Pixels vs the real Simulator | small, explained | 99.71% identical in the content area, 100% for UIKitTemplate; differences explained above | met |
+
+Where launch time goes, warm: dyld_sim mapping and binding about 0.3–0.8 s,
+then `UIApplicationMain` about 0.05–0.1 s, scene creation 0.07–0.2 s, and
+the first render 0.02–0.13 s. Before the CADisplay fix, 5 s of every launch
+was QuartzCore polling for a render server that isn't there.
 
 ## Not verified
 
 - Only the iOS 27.2 (24B8117) runtime, only OrbStack's Linux 7.0 arm64 VM on
   an M3 Max. Nothing ran on Graviton or any non-Apple host. Whether to run
   Apple's runtime on non-Apple servers is a licensing decision, not made here.
-- No frame is rendered yet; milestone 2 is partial.
-- Launch time was not profiled. On this heavily loaded Mac a UIKit launch to
-  the run loop took 6–25 s; the two Foundation tools together take about 3 s
-  in the test.
+- The real-Simulator side of the input comparison injects the touch inside
+  the app (the same `_enqueueHIDEvent:` path), not through Simulator.app's
+  window: there is no `simctl` tap.
+- Only touches (began/ended at one point); no moves, multi-touch, keyboard
+  or scrolling yet.
+- System UI (status bar, home indicator, alerts from SpringBoard) is not
+  drawn; glass and backdrop materials are not rendered.
+- Launch and CPU numbers come from a heavily loaded shared Mac; they were
+  not repeated on a quiet machine or on Graviton.
+- The three macOS host libraries (`libsystem_kernel`, `libsystem_platform`,
+  `libsystem_pthread`) come from macOS, not from the simulator runtime. A
+  Linux-only host needs them supplied too, or replaced by Sable's own
+  implementation.
+- Runtime versions: `sable sim` reads `SystemVersion.plist` and refuses
+  runtimes other than iOS 27 unless `SABLE_ALLOW_UNTESTED_RUNTIME=1` is set.
+  Only 27.2 (24B8117) was run.
 - The interpreter and JIT engines do not run simulator binaries; `sable sim`
   is native only.

@@ -17,7 +17,7 @@ use std::time::Duration;
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub const RENDER_GAP: &str = "the real iOS runtime backend runs your app through UIApplicationMain, but does not render frames or accept input yet (FrontBoard scene handoff is in progress: docs/real-runtime.md, Milestone 2)";
+pub const RENDER_GAP: &str = "the real iOS runtime backend runs your app through UIApplicationMain, but does not render frames or accept input yet (the FrontBoard scene handoff is in progress: Milestone 2 in `sable docs real-runtime`)";
 
 struct Device {
     record: Json,
@@ -56,7 +56,7 @@ pub fn capabilities(kind: &str) -> Json {
     let yes = || Json::obj().set("supported", true);
     let no = |why: &str| Json::obj().set("supported", false).set("reason", why);
     if kind == "profile" {
-        let touch_only = "the sable-profile runtime delivers touch began/ended only; touch moves need the real iOS runtime backend, which does not render yet";
+        let touch_only = "the sable-profile runtime delivers touch began and ended only, with no touch moves; tap and long_press work. Neither runtime supports swipes yet";
         Json::obj()
             .set("launch", yes())
             .set("terminate", yes())
@@ -139,10 +139,31 @@ pub struct AppInfo {
     pub info: Json,
 }
 
+/// A regular file directly inside the bundle (not a symlink), at most `limit` bytes.
+fn bundle_file(bundle: &Path, name: &str, limit: u64) -> Result<PathBuf, ApiError> {
+    let path = bundle.join(name);
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+        ApiError::invalid(format!("{} has no {name} ({e})", bundle.display()))
+            .hint("an .app bundle holds Info.plist and the executable named by CFBundleExecutable at its top level")
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ApiError::invalid(format!(
+            "{name} in {} must be a regular file, not a link or directory",
+            bundle.display()
+        )));
+    }
+    if meta.len() > limit {
+        return Err(ApiError::invalid(format!(
+            "{name} is {} bytes (limit {limit})",
+            meta.len()
+        )));
+    }
+    Ok(path)
+}
+
 pub fn read_app(bundle: &Path) -> Result<AppInfo, ApiError> {
-    let plist_path = bundle.join("Info.plist");
-    let bytes = std::fs::read(&plist_path)
-        .map_err(|e| ApiError::invalid(format!("{} has no Info.plist ({e})", bundle.display())))?;
+    let plist_path = bundle_file(bundle, "Info.plist", 1 << 20)?;
+    let bytes = std::fs::read(&plist_path).map_err(ApiError::internal)?;
     let info = crate::plist::parse(&bytes)
         .map_err(|e| ApiError::invalid(format!("{}: {e}", plist_path.display())))?;
     let bundle_id = info
@@ -161,13 +182,25 @@ pub fn read_app(bundle: &Path) -> Result<AppInfo, ApiError> {
     let exe_name = info
         .str("CFBundleExecutable")
         .ok_or_else(|| ApiError::invalid("Info.plist has no CFBundleExecutable"))?;
-    if exe_name.contains('/') {
-        return Err(ApiError::invalid("CFBundleExecutable must be a file name"));
+    if exe_name.is_empty() || exe_name.contains('/') || exe_name.starts_with('.') {
+        return Err(ApiError::invalid(
+            "CFBundleExecutable must be a plain file name",
+        ));
     }
-    let executable = bundle.join(exe_name);
-    let head = std::fs::read(&executable)
-        .map(|b| b[..b.len().min(8)].to_vec())
-        .map_err(|e| ApiError::invalid(format!("{}: {e}", executable.display())))?;
+    let executable = bundle_file(bundle, exe_name, 4 << 30)?;
+    let mut head = [0u8; 8];
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(&executable).map_err(ApiError::internal)?;
+        let n = f.read(&mut head).map_err(ApiError::internal)?;
+        if n < 8 {
+            return Err(ApiError::invalid(format!(
+                "{} is not a Mach-O executable",
+                executable.display()
+            )));
+        }
+    }
+    let head = head.to_vec();
     match head.get(..4) {
         Some([0xcf, 0xfa, 0xed, 0xfe]) => {
             if head.get(4..8) != Some(&[0x0c, 0, 0, 0x01]) {
@@ -199,6 +232,111 @@ pub fn read_app(bundle: &Path) -> Result<AppInfo, ApiError> {
         path: bundle.to_path_buf(),
         info,
     })
+}
+
+/// What the sable-profile runtime needs from Info.plist: a scene manifest naming
+/// the scene delegate (the only launch path its UIKit subset implements).
+pub fn profile_problem(info: &Json) -> Option<String> {
+    let delegate = info
+        .get("UIApplicationSceneManifest")
+        .and_then(|m| m.get("UISceneConfigurations"))
+        .and_then(|c| c.get("UIWindowSceneSessionRoleApplication"))
+        .and_then(|r| r.as_array().first().cloned())
+        .and_then(|first| first.str("UISceneDelegateClassName").map(str::to_string));
+    match delegate {
+        Some(_) => None,
+        None => Some(
+            "Info.plist has no UIApplicationSceneManifest naming a UISceneDelegateClassName; the sable-profile runtime launches only scene-based apps written against Sable's UIKit subset".into(),
+        ),
+    }
+}
+
+/// Install names of the dylibs a thin arm64 Mach-O links (LC_LOAD_DYLIB,
+/// LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB). Empty when it cannot be read.
+pub fn linked_libraries(executable: &Path) -> Vec<String> {
+    let Ok(data) = std::fs::read(executable) else {
+        return Vec::new();
+    };
+    let u32at = |at: usize| {
+        data.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    if u32at(0) != Some(0xfeed_facf) {
+        return Vec::new();
+    }
+    let (Some(ncmds), Some(size)) = (u32at(16), u32at(20)) else {
+        return Vec::new();
+    };
+    let end = (32 + size as usize).min(data.len());
+    let mut at = 32;
+    let mut out = Vec::new();
+    for _ in 0..ncmds.min(4096) {
+        let (Some(cmd), Some(len)) = (u32at(at), u32at(at + 4)) else {
+            break;
+        };
+        let len = len as usize;
+        if len < 8 || at + len > end {
+            break;
+        }
+        if matches!(cmd, 0xc | 0x8000_0018 | 0x8000_001f)
+            && let Some(off) = u32at(at + 8)
+            && let Some(bytes) = data.get(at + off as usize..at + len)
+        {
+            let name = bytes.split(|b| *b == 0).next().unwrap_or(&[]);
+            out.push(String::from_utf8_lossy(name).into_owned());
+        }
+        at += len;
+    }
+    out
+}
+
+fn real_runtime_advice() -> &'static str {
+    if crate::store::sim_backend_available() {
+        "This host (Linux arm64) can run Apple's runtime: copy the iOS .simruntime and /usr/lib/system/libsystem_{kernel,platform,pthread}.dylib from a Mac, then `sable runtime import RUNTIME --host-libs DIR --accept-apple-license`, `sable device create ios --runtime ID` and `sable run APP -d ios`. Apps reach their run loop there but do not render yet."
+    } else {
+        "Apple's runtime runs only on Linux arm64 hosts, so on this host only Sable's UIKit subset is available."
+    }
+}
+
+/// Why the sable-profile runtime cannot launch `app`, and what to do: the
+/// most basic problem first (not a UI app at all, then no scene manifest).
+pub fn profile_diagnosis(app: &AppInfo) -> Option<(String, String)> {
+    let libs = linked_libraries(&app.executable);
+    let links = |needle: &str| libs.iter().any(|l| l.contains(needle));
+    let exe = app
+        .executable
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("?");
+    if !links("UIKit") && !links("SwiftUI") {
+        let linked = if libs.is_empty() {
+            "nothing".to_string()
+        } else {
+            libs.join(", ")
+        };
+        return Some((
+            format!(
+                "its executable {exe} (CFBundleExecutable) links neither UIKit nor SwiftUI (it links {linked}), so it is not an iOS UI app"
+            ),
+            format!(
+                "check that this bundle is your app's simulator build and that CFBundleExecutable names the app's executable; `sable inspect {}` shows what the file is",
+                app.executable.display()
+            ),
+        ));
+    }
+    let problem = profile_problem(&app.info)?;
+    let hint = if links("SwiftUI") || links("libswift") {
+        format!(
+            "It is a Swift app, which Sable's UIKit subset cannot run. {}",
+            real_runtime_advice()
+        )
+    } else {
+        format!(
+            "If it was written against Sable's UIKit subset, add a scene manifest (`sable docs firstframe`). Otherwise it needs Apple's iOS runtime. {}",
+            real_runtime_advice()
+        )
+    };
+    Some((problem, hint))
 }
 
 fn app_json(a: &AppInfo) -> Json {
@@ -304,12 +442,19 @@ impl Daemon {
                 let pick = if booted.len() == 1 { booted } else { all };
                 match pick.as_slice() {
                     [one] => Ok((*one).clone()),
-                    [] => Err(ApiError::not_found(
-                        "no devices yet: create one (sable device create, or start_phone)",
+                    [] => Err(ApiError::not_found("no devices yet").hint(
+                        "start one: `sable demo` or `sable run My.app` (MCP: start_phone, then install_app and launch_app)",
                     )),
-                    _ => Err(ApiError::invalid(
-                        "several devices exist: say which one (--device NAME, or the phone argument)",
-                    )),
+                    many => {
+                        let names: Vec<&str> = many
+                            .iter()
+                            .filter_map(|id| devices.get(*id).and_then(|d| d.record.str("name")))
+                            .collect();
+                        Err(ApiError::invalid("several devices exist: say which one").hint(format!(
+                            "pass --device NAME (MCP: the phone argument); devices: {}",
+                            names.join(", ")
+                        )))
+                    }
                 }
             }
         }
@@ -468,15 +613,18 @@ impl Daemon {
         let bundle = if meta.is_dir() {
             source.to_path_buf()
         } else {
-            let data = std::fs::read(source).map_err(ApiError::internal)?;
-            if !data.starts_with(b"PK") {
+            let file = std::fs::File::open(source).map_err(ApiError::internal)?;
+            let mut magic = [0u8; 2];
+            use std::os::unix::fs::FileExt;
+            let _ = file.read_exact_at(&mut magic, 0);
+            if &magic != b"PK" {
                 return Err(ApiError::invalid(format!(
                     "{} is neither an .app directory nor a .zip/.ipa archive",
                     source.display()
                 )));
             }
             std::fs::create_dir_all(work).map_err(ApiError::internal)?;
-            crate::zip::extract(&data, work).map_err(ApiError::invalid)?;
+            crate::zip::extract_file(&file, work).map_err(ApiError::invalid)?;
             find_app_dir(work)
                 .ok_or_else(|| ApiError::invalid("the archive holds no .app bundle"))?
         };
@@ -492,7 +640,18 @@ impl Daemon {
         let _ = std::fs::remove_dir_all(&dest);
         store::copy_tree(&bundle, &dest, &|_| false).map_err(ApiError::internal)?;
         let installed = read_app(&dest)?;
-        Ok(app_json(&installed).set("installed", true))
+        let mut out = app_json(&installed).set("installed", true);
+        if self.device_kind(id)?.0 == "profile"
+            && let Some((problem, hint)) = profile_diagnosis(&installed)
+        {
+            out = out.set(
+                "warnings",
+                vec![format!(
+                    "launching it on this device will fail: {problem}. {hint}"
+                )],
+            );
+        }
+        Ok(out)
     }
 
     pub fn install_bytes(&self, id: &str, data: &[u8]) -> Result<Json, ApiError> {
@@ -519,6 +678,18 @@ impl Daemon {
         }
         out.sort_by(|a, b| a.bundle_id.cmp(&b.bundle_id));
         out
+    }
+
+    /// Append a line to the device log (what `sable logs` shows).
+    fn log_line(&self, id: &str, line: &str) {
+        let path = self.paths.device(id).join("logs/app.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
     }
 
     pub fn list_apps(&self, id: &str) -> Result<Json, ApiError> {
@@ -568,6 +739,19 @@ impl Daemon {
         let (kind, record) = self.device_kind(id)?;
         require(&capabilities(&kind), "launch")?;
         let app = self.find_installed(id, bundle)?;
+        if kind == "profile"
+            && let Some((problem, hint)) = profile_diagnosis(&app)
+        {
+            let message = format!(
+                "{} cannot launch on the sable-profile runtime: {problem}. Nothing was started, and the app stays installed (remove it with `sable app uninstall {}`, MCP uninstall_app)",
+                app.bundle_id, app.bundle_id
+            );
+            self.log_line(
+                id,
+                &format!("[sabled] launch {} refused: {problem}", app.bundle_id),
+            );
+            return Err(ApiError::app_failed(message).hint(hint));
+        }
         if !self
             .devices
             .lock()
@@ -674,11 +858,19 @@ impl Daemon {
             0
         };
         if let Some(status) = inst.exited() {
-            return Err(ApiError::app_failed(format!(
+            let mut err = ApiError::app_failed(format!(
                 "{} exited during launch ({status}). Last log lines:\n{}",
                 app.bundle_id,
                 instance::log_tail(&log, 6)
-            )));
+            ));
+            if kind == "profile" {
+                err = err.hint(format!(
+                    "the lines above are the engine's reason: usually the app uses UIKit beyond Sable's subset. {} (The app stays installed: `sable app uninstall {}`, MCP uninstall_app.)",
+                    real_runtime_advice(),
+                    app.bundle_id
+                ));
+            }
+            return Err(err);
         }
         let mut out = Json::obj()
             .set("bundle_id", app.bundle_id.as_str())
@@ -733,14 +925,17 @@ impl Daemon {
             )
         })?;
         if let Some(status) = app.exited() {
+            let hint = if status.contains("stopped") {
+                "launch it again: `sable app launch BUNDLE_ID` (MCP: launch_app)"
+            } else {
+                "it exited on its own: read `sable logs` (MCP: get_logs) first, because relaunching an app that failed fails the same way"
+            };
             return Err(ApiError::new(
                 409,
                 "no_app",
-                format!(
-                    "{} is not running ({status}); launch it again",
-                    app.bundle_id
-                ),
-            ));
+                format!("{} is not running ({status})", app.bundle_id),
+            )
+            .hint(hint));
         }
         Ok(app)
     }
@@ -840,12 +1035,31 @@ impl Daemon {
         )))
     }
 
-    pub fn logs(&self, id: &str, tail: usize) -> Result<String, ApiError> {
+    /// The device log: from the most recent launch (or all of it), newest
+    /// `tail` lines. The engine's exit counters are labelled.
+    pub fn logs(&self, id: &str, tail: usize, all: bool) -> Result<String, ApiError> {
         self.device_kind(id)?;
         let path = self.paths.device(id).join("logs/app.log");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().collect();
-        Ok(lines[lines.len().saturating_sub(tail)..].join("\n"))
+        let mut lines: Vec<&str> = text.lines().collect();
+        if !all
+            && let Some(start) = lines
+                .iter()
+                .rposition(|l| l.starts_with("[sabled] launch "))
+        {
+            lines.drain(..start);
+        }
+        let shown: Vec<String> = lines[lines.len().saturating_sub(tail)..]
+            .iter()
+            .map(|l| {
+                if l.starts_with("instructions=") && l.contains(" syscalls=") {
+                    format!("[engine] guest finished: {l}")
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect();
+        Ok(shown.join("\n"))
     }
 
     /// `sable run`: make sure a device exists and is booted, install, launch.
@@ -936,7 +1150,10 @@ pub fn encode(
         "png" => Ok((codec::png_from_bgra(&points, w, h), "image/png")),
         "jpeg" | "jpg" => Ok((codec::jpeg_from_bgra(&points, w, h, quality), "image/jpeg")),
         "raw" | "bgra" => Ok((points, "application/octet-stream")),
-        _ => Err(ApiError::invalid("format must be png, jpeg or raw")),
+        _ => Err(
+            ApiError::invalid(format!("format must be png, jpeg or raw, not {format:?}"))
+                .hint("png is exact; jpeg is smaller; raw is BGRA8 bytes, 4 per pixel, row by row"),
+        ),
     }
 }
 
@@ -957,29 +1174,89 @@ pub struct ServeOptions {
     pub token: Option<String>,
 }
 
-fn is_loopback(addr: &str) -> bool {
-    addr.starts_with("127.") || addr.starts_with("localhost:") || addr.starts_with("[::1]")
+/// Connections served at once; more get 503 instead of a thread each.
+const MAX_CONNECTIONS: usize = 256;
+
+/// Does `listen` bind only loopback? Resolves names (`localhost:7480`).
+pub fn is_loopback(listen: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    match listen.to_socket_addrs() {
+        Ok(addrs) => {
+            let addrs: Vec<_> = addrs.collect();
+            !addrs.is_empty() && addrs.iter().all(|a| a.ip().is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Pick the bearer token. Loopback needs none. Any other bind needs one: from
+/// --token/SABLE_TOKEN (at least 16 characters), or `--token generate`, which
+/// writes a random one to $SABLE_HOME/token. Without one the bind is refused.
+pub fn choose_token(
+    paths: &Paths,
+    listen: &str,
+    given: Option<String>,
+) -> Result<Option<String>, String> {
+    // SABLE_TOKEN wins over `--token generate` (the container's default).
+    let env = std::env::var("SABLE_TOKEN").ok().filter(|t| !t.is_empty());
+    let given = match given {
+        Some(g) if g == "generate" && env.is_some() => env,
+        None => env,
+        g => g,
+    }
+    .filter(|t| !t.is_empty());
+    let token = match given.as_deref() {
+        Some("generate") => {
+            let path = paths.token_file();
+            let t = match std::fs::read_to_string(&path) {
+                Ok(t) if t.trim().len() >= 16 => t.trim().to_string(),
+                _ => {
+                    let t = store::random_hex(16);
+                    std::fs::write(&path, &t).map_err(|e| format!("{}: {e}", path.display()))?;
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                    t
+                }
+            };
+            eprintln!(
+                "sabled: bearer token in {} (clients on this host read it from there)",
+                path.display()
+            );
+            Some(t)
+        }
+        Some(t) => Some(t.to_string()),
+        None => None,
+    };
+    if is_loopback(listen) {
+        return Ok(token);
+    }
+    match token {
+        None => Err(format!(
+            "refusing to listen on {listen} without a bearer token: anyone who can reach it could run code on this host.\n\
+             Set SABLE_TOKEN (16+ characters) or pass --token generate (writes one to {}), or listen on 127.0.0.1.",
+            paths.token_file().display()
+        )),
+        Some(t) if t.len() < 16 => Err(format!(
+            "the bearer token for {listen} is too short ({} characters): use 16 or more, or --token generate",
+            t.len()
+        )),
+        Some(t) => Ok(Some(t)),
+    }
 }
 
 pub fn serve(paths: Paths, o: ServeOptions) -> Result<(), String> {
     paths.ensure()?;
-    let mut token = o
-        .token
-        .or_else(|| std::env::var("SABLE_TOKEN").ok())
-        .filter(|t| !t.is_empty());
-    if token.is_none() && !is_loopback(&o.listen) {
-        let t = store::random_hex(16);
-        let path = paths.token_file();
-        std::fs::write(&path, &t).map_err(|e| e.to_string())?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        eprintln!(
-            "sabled: listening beyond loopback, so requests need a bearer token; it is in {} (set SABLE_TOKEN to choose one)",
-            path.display()
-        );
-        token = Some(t);
-    }
-    let listener = TcpListener::bind(&o.listen).map_err(|e| format!("listen {}: {e}", o.listen))?;
+    let token = choose_token(&paths, &o.listen, o.token)?;
+    let listener = TcpListener::bind(&o.listen).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            format!(
+                "listen {}: the address is in use. Is sabled already running? (`sable daemon status`; stop it with `sable daemon stop`, or pick another address with SABLE_ADDR)",
+                o.listen
+            )
+        } else {
+            format!("listen {}: {e}", o.listen)
+        }
+    })?;
     let local = listener
         .local_addr()
         .map_err(|e| e.to_string())?
@@ -996,29 +1273,53 @@ pub fn serve(paths: Paths, o: ServeOptions) -> Result<(), String> {
             .set("started_at", store::now_unix()),
     )?;
     eprintln!(
-        "sabled {} listening on http://{local} (home {})",
+        "sabled {} listening on http://{local} (home {}){}",
         store::VERSION,
-        paths.home.display()
+        paths.home.display(),
+        if daemon.token.is_some() {
+            "; bearer token required"
+        } else {
+            ""
+        }
     );
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
-        let d = Arc::clone(&daemon);
-        std::thread::spawn(move || handle(&d, stream));
+        let Ok(mut stream) = conn else { continue };
+        use std::sync::atomic::Ordering;
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            let e = ApiError::new(503, "busy", "too many open connections")
+                .hint("retry shortly; close idle streams");
+            let _ = http::respond(
+                &mut stream,
+                503,
+                "application/json",
+                &[],
+                e.json().to_string().as_bytes(),
+            );
+            continue;
+        }
+        let (d, active) = (Arc::clone(&daemon), Arc::clone(&active));
+        std::thread::spawn(move || {
+            handle(&d, stream);
+            active.fetch_sub(1, Ordering::SeqCst);
+        });
     }
     Ok(())
 }
 
 fn handle(d: &Arc<Daemon>, mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let req = match http::read_request(&stream) {
+    let spool = d.paths.home.join("spool");
+    let req = match http::read_request(&stream, Some(&spool)) {
         Ok(r) => r,
         Err(e) => {
+            let err = ApiError::new(e.status, "bad_request", e.message);
             let _ = http::respond(
                 &mut stream,
-                400,
+                e.status,
                 "application/json",
                 &[],
-                ApiError::invalid(e).json().to_string().as_bytes(),
+                err.json().to_string().as_bytes(),
             );
             return;
         }
@@ -1031,8 +1332,9 @@ fn handle(d: &Arc<Daemon>, mut stream: TcpStream) {
         Err(ApiError::new(
             401,
             "unauthorized",
-            "missing or wrong bearer token (Authorization: Bearer $SABLE_TOKEN)",
-        ))
+            "missing or wrong bearer token",
+        )
+        .hint("send Authorization: Bearer $SABLE_TOKEN (on the daemon's host the CLI reads $SABLE_HOME/token)"))
     };
     let status = match result {
         Ok(Some(Reply::Json(status, body))) => {
@@ -1102,6 +1404,13 @@ pub enum Reply {
 }
 
 fn body_json(req: &Request) -> Result<Json, ApiError> {
+    if req.body_file.is_some() {
+        return Err(ApiError::new(
+            413,
+            "too_large",
+            format!("JSON bodies are limited to {} bytes", http::limits::BODY),
+        ));
+    }
     if req.body.is_empty() {
         return Ok(Json::obj());
     }
@@ -1112,6 +1421,17 @@ fn body_json(req: &Request) -> Result<Json, ApiError> {
         return Err(ApiError::invalid("body must be a JSON object"));
     }
     Ok(v)
+}
+
+/// Requests that name a file on the daemon's host (install from a path,
+/// runtime import, run) are accepted only from loopback peers: a remote client
+/// uploads the bundle instead. SABLE_ALLOW_REMOTE_PATHS=1 lifts this.
+pub fn local_paths(req: &Request) -> Result<(), ApiError> {
+    if req.local_peer || std::env::var("SABLE_ALLOW_REMOTE_PATHS").as_deref() == Ok("1") {
+        return Ok(());
+    }
+    Err(ApiError::new(403, "forbidden", "only clients on the daemon's own host may name paths on it")
+        .hint("upload the app instead: POST /v1/devices/{d}/apps with a .zip or .ipa body (Content-Type: application/zip)"))
 }
 
 fn need_num(body: &Json, key: &str) -> Result<f64, ApiError> {
@@ -1183,6 +1503,7 @@ fn route(
         }
         ("GET", ["v1", "runtimes"]) => ok(Json::Arr(runtime::list(&d.paths))),
         ("POST", ["v1", "runtimes", "import"]) => {
+            local_paths(req)?;
             let b = body_json(req)?;
             let o = runtime::ImportOptions {
                 path: PathBuf::from(
@@ -1204,6 +1525,7 @@ fn route(
             Ok(Some(Reply::Json(201, dev)))
         }
         ("POST", ["v1", "run"]) => {
+            local_paths(req)?;
             let b = body_json(req)?;
             let path = b
                 .str("path")
@@ -1221,7 +1543,10 @@ fn route(
                 ("GET", ["apps"]) => ok(d.list_apps(id)?),
                 ("POST", ["apps"]) => {
                     let ct = req.header("content-type").unwrap_or("");
-                    if ct.starts_with("application/json") || req.body.is_empty() {
+                    if let Some(file) = &req.body_file {
+                        ok(d.install(id, file)?)
+                    } else if ct.starts_with("application/json") || req.body.is_empty() {
+                        local_paths(req)?;
                         let b = body_json(req)?;
                         let path = b.str("path").ok_or_else(|| {
                             ApiError::invalid("send {\"path\": \"/path/on/daemon/host/My.app\"} or upload a .zip/.ipa body")
@@ -1286,7 +1611,8 @@ fn route(
                 }
                 ("GET", ["logs"]) => {
                     let tail = req.q("tail").and_then(|t| t.parse().ok()).unwrap_or(200);
-                    let text = d.logs(id, tail)?;
+                    let all = matches!(req.q("all"), Some("1" | "true"));
+                    let text = d.logs(id, tail, all)?;
                     if matches!(req.q("follow"), Some("1" | "true")) {
                         follow_logs(&d.paths.device(id).join("logs/app.log"), &text, stream);
                         return Ok(None);
@@ -1413,54 +1739,9 @@ fn follow_logs(path: &Path, initial: &str, stream: &mut TcpStream) {
 // ------------------------------------------------------------------ WebSocket
 
 fn ws_send(stream: &Mutex<TcpStream>, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
-    let mut head = vec![0x80 | opcode];
-    match payload.len() {
-        n if n < 126 => head.push(n as u8),
-        n if n < 65536 => {
-            head.push(126);
-            head.extend((n as u16).to_be_bytes());
-        }
-        n => {
-            head.push(127);
-            head.extend((n as u64).to_be_bytes());
-        }
-    }
     let mut s = stream.lock().unwrap();
-    s.write_all(&head)?;
-    s.write_all(payload)?;
+    s.write_all(&crate::ws::frame(opcode, payload))?;
     s.flush()
-}
-
-fn ws_read(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
-    let mut h = [0u8; 2];
-    stream.read_exact(&mut h)?;
-    let opcode = h[0] & 0x0f;
-    let masked = h[1] & 0x80 != 0;
-    let mut len = (h[1] & 0x7f) as u64;
-    if len == 126 {
-        let mut b = [0u8; 2];
-        stream.read_exact(&mut b)?;
-        len = u16::from_be_bytes(b) as u64;
-    } else if len == 127 {
-        let mut b = [0u8; 8];
-        stream.read_exact(&mut b)?;
-        len = u64::from_be_bytes(b);
-    }
-    if len > 1 << 20 {
-        return Err(std::io::Error::other("websocket message too large"));
-    }
-    let mut mask = [0u8; 4];
-    if masked {
-        stream.read_exact(&mut mask)?;
-    }
-    let mut payload = vec![0u8; len as usize];
-    stream.read_exact(&mut payload)?;
-    if masked {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i % 4];
-        }
-    }
-    Ok((opcode, payload))
 }
 
 /// Binary messages carry JPEG frames (PNG with ?format=png). Text messages
@@ -1476,9 +1757,10 @@ fn websocket(
     let key = req
         .header("sec-websocket-key")
         .ok_or_else(|| ApiError::invalid("not a WebSocket upgrade (no Sec-WebSocket-Key)"))?;
-    let accept = codec::base64(&codec::sha1(
-        format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
-    ));
+    if key.len() > 64 {
+        return Err(ApiError::invalid("Sec-WebSocket-Key is too long"));
+    }
+    let accept = crate::ws::accept_key(key);
     let head = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );
@@ -1502,7 +1784,7 @@ fn websocket(
             Arc::clone(&closed),
         );
         std::thread::spawn(move || {
-            while let Ok((op, payload)) = ws_read(&mut reader) {
+            while let Ok((op, payload)) = crate::ws::read_client_frame(&mut reader) {
                 match op {
                     0x8 => break,
                     0x9 => {

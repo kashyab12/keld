@@ -134,9 +134,53 @@ def disassemble(c, addr, n):
             ins = re.sub(r"0x([0-9a-f]{9,})", lambda k: f"{k.group(0)}[{c.lookup(int(k.group(1), 16)) or ''}]", m.group(2))
             print(f"{a:#x} {c.lookup(a) or '':<48} {ins}")
 
+def cfstring(c, a):
+    d = c.read(a, 32)
+    if not d:
+        return None
+    _isa, _fl, ptr, ln = struct.unpack("<QQQQ", d)
+    p = ptr & 0xFFFFFFFFF
+    if p < 0x100000000:
+        p += 0x1C0000000
+    s = c.read(p, min(ln, 400)) if 0 < ln < 4096 else None
+    return s.decode(errors="replace") if s else None
+
+
+def assertion(c, pc):
+    """Print the NSString/C-string literals a (cold) assertion path loads."""
+    img = c.image(pc)
+    syms = c.symbols(img)
+    start = max(a for a, _ in syms if a <= pc)
+    code = c.read(start, pc - start + 8)
+    regs = {}
+    for i in range(0, len(code) - 3, 4):
+        w = struct.unpack_from("<I", code, i)[0]
+        a = start + i
+        if (w & 0x9F000000) == 0x90000000:  # adrp
+            rd = w & 31
+            imm = ((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            regs[rd] = (a & ~0xFFF) + (imm << 12)
+        elif (w & 0xFFC00000) == 0x91000000:  # add imm
+            rd, rn, imm = w & 31, (w >> 5) & 31, (w >> 10) & 0xFFF
+            if rn in regs:
+                t = regs[rn] + imm
+                cf = cfstring(c, t)
+                raw = c.read(t, 200)
+                cstr = raw.split(b"\0")[0].decode(errors="replace") if raw else ""
+                print(f"  x{rd} = {t:#x}: {cf!r} / {cstr[:160]!r}")
+                regs[rd] = t
+
+
 def main():
     root = sys.argv[1]
     c = Cache(root)
+    if sys.argv[2] == "--assert":
+        for a in sys.argv[3:]:
+            print(a, c.lookup(int(a, 16)))
+            assertion(c, int(a, 16))
+        return
     if sys.argv[2] == "--dis":
         disassemble(c, int(sys.argv[3], 16), int(sys.argv[4]) if len(sys.argv) > 4 else 40)
         return
