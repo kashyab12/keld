@@ -26,7 +26,10 @@ fn main() {
 }
 
 fn execute() -> Result<u8> {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
     {
         let all: Vec<String> = std::env::args().collect();
         if all.get(1).map(String::as_str) == Some("sim") {
@@ -131,7 +134,7 @@ fn execute() -> Result<u8> {
             let prepared = Prepared::with_engine(&image, engine)?;
             let result = match (plist, input, frames) {
                 (None, None, None) => {
-                    sandbox(engine)?;
+                    sandbox(engine, None)?;
                     prepared.run(budget)?
                 }
                 (Some(plist), Some(input), Some(frames)) => {
@@ -159,7 +162,7 @@ fn execute() -> Result<u8> {
                         events: Vec::new(),
                         ring,
                     };
-                    sandbox(engine)?;
+                    sandbox(engine, Some(&host.frames))?;
                     prepared.run_ui(budget, &mut host)?
                 }
                 _ => return Err("--info-plist, --input and --frames go together".into()),
@@ -227,18 +230,26 @@ fn execute() -> Result<u8> {
     }
 }
 
-/// Native runs confine the process once every input is open and the image is
-/// mapped (one guest per process). SABLE_SECCOMP=off disables it for debugging.
-fn sandbox(engine: Engine) -> Result<()> {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if engine == Engine::Native && std::env::var("SABLE_SECCOMP").as_deref() != Ok("off") {
-        sable::native::sandbox::install()?;
+/// Interp and native runs confine the process once every input is open and
+/// the image is mapped (one guest per process): see native/sandbox.rs.
+/// SABLE_SANDBOX=off (or SABLE_SECCOMP=off) disables it for debugging.
+fn sandbox(engine: Engine, frames: Option<&std::path::Path>) -> Result<()> {
+    // arm64: interp and native; x86_64: interp and jit (xjit confines itself
+    // once its code cache exists, xjit/macho.rs)
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    if (cfg!(target_arch = "x86_64") || engine != Engine::Jit)
+        && std::env::var("SABLE_SECCOMP").as_deref() != Ok("off")
+    {
+        sable::confine::profile::install(frames)?;
         if std::env::var("SABLE_SECCOMP").as_deref() == Ok("selftest") {
             // A syscall outside the allowlist: the filter must kill us (exit 159).
             std::fs::create_dir("/tmp/sable-seccomp-selftest").map_err(|e| e.to_string())?;
             return Err("seccomp allowed mkdirat".into());
         }
     }
-    let _ = engine;
+    let _ = (engine, frames);
     Ok(())
 }

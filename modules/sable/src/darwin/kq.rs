@@ -149,6 +149,8 @@ struct Kq {
     /// The thread request is EV_CLEAR: delivered once per attach/touch.
     request_active: bool,
     servicer: bool,
+    /// The servicer's Linux tid once a thread has taken the delivery (0 before).
+    servicer_tid: i32,
     sync: HashMap<u64, Sync>,
 }
 
@@ -239,10 +241,48 @@ fn matches(n: &Knote, c: &Kev) -> bool {
 }
 
 /// EVFILT_WORKLOOP changes. Returns (error, block_until_woken_ident).
+const NOTE_WL_IGNORE_ESTALE: u32 = 0x100;
+const EV_EXTIDX_WL_ADDR: usize = 1;
+const EV_EXTIDX_WL_MASK: usize = 2;
+const EV_EXTIDX_WL_VALUE: usize = 3;
+const ESTALE: i32 = 70;
+
 fn apply_workloop(kq: &mut Kq, c: &Kev) -> (i32, Option<u64>) {
     let del = c.flags & EV_DELETE != 0;
     if c.fflags & NOTE_WL_SYNC_IPC != 0 {
         return (0, None);
+    }
+    // XNU (filt_wlupdate) applies a workloop change only if the queue state
+    // word libdispatch names still holds the value the change was made for:
+    // (*ext[ADDR] & ext[MASK]) == (ext[VALUE] & ext[MASK]), read under the
+    // workloop lock.
+    // Otherwise the change is stale: ESTALE, or silently dropped with
+    // NOTE_WL_IGNORE_ESTALE. Arming a stale thread request makes libdispatch
+    // service a workloop it no longer has enqueued ("Invalid wlh state").
+    // A wake is never refused: dropping one leaves its waiter blocked for
+    // good (dispatch_async_and_wait stuck in _dispatch_event_loop_wait_for_ownership).
+    // A refused thread request or wait is safe: libdispatch rereads its state.
+    let addr = c.ext[EV_EXTIDX_WL_ADDR];
+    if addr != 0 && c.fflags & NOTE_WL_SYNC_WAKE == 0 {
+        let now = unsafe { std::ptr::read_volatile(addr as *const u64) };
+        let mask = c.ext[EV_EXTIDX_WL_MASK];
+        if now & mask != c.ext[EV_EXTIDX_WL_VALUE] & mask {
+            crate::trace!(
+                "kq: stale workloop change {:#x} on {:#x}: state {now:#x}, expected {:#x} under {:#x}",
+                c.fflags,
+                c.ident,
+                c.ext[EV_EXTIDX_WL_VALUE],
+                mask
+            );
+            return (
+                if c.fflags & NOTE_WL_IGNORE_ESTALE != 0 {
+                    0
+                } else {
+                    ESTALE
+                },
+                None,
+            );
+        }
     }
     if c.fflags & NOTE_WL_THREAD_REQUEST != 0 {
         if del {
@@ -269,11 +309,14 @@ fn apply_workloop(kq: &mut Kq, c: &Kev) -> (i32, Option<u64>) {
     }
     if c.fflags & NOTE_WL_SYNC_WAKE != 0 {
         // wake the waiter whose ident this is (or pre-wake it)
+        // A wake that arrives before its wait (the drainer ran the item first)
+        // is kept until that wait consumes it, even with EV_DELETE: dropping it
+        // left dispatch_async_and_wait blocked for good. A wake nobody waits
+        // for again only makes a later wait on the same ident return early,
+        // and libdispatch rechecks ownership after every wait.
         let st = kq.sync.entry(c.ident).or_default();
         st.woken = true;
-        if del && !st.waiting {
-            kq.sync.remove(&c.ident);
-        }
+        let _ = del;
         return (0, None);
     }
     (0, None)
@@ -538,6 +581,7 @@ fn service() {
             evs.extend(collect(kq, 16 - evs.len(), 0, |_| true));
             if !evs.is_empty() {
                 kq.servicer = true;
+                kq.servicer_tid = 0;
                 deliveries.push((*id, evs));
             } else {
                 let (d, fds) = next_deadline(kq);
@@ -568,6 +612,17 @@ fn service() {
 }
 
 /// A workloop servicer returned (WQOPS_THREAD_WORKLOOP_RETURN) with its changes.
+/// A workqueue thread took the delivery for workloop `id`.
+pub fn servicer_started(id: i64, tid: i32) {
+    with(|s| {
+        if let Some(kq) = s.kqs.get_mut(&id) {
+            if kq.servicer && kq.servicer_tid == 0 {
+                kq.servicer_tid = tid;
+            }
+        }
+    });
+}
+
 pub fn workloop_return(id: i64, list: u64, n: usize) {
     crate::trace!("kq: servicer returned from workloop {id:#x} with {n} changes");
     let changes: Vec<Kev> = if list == 0 {
@@ -582,7 +637,13 @@ pub fn workloop_return(id: i64, list: u64, n: usize) {
             for c in &changes {
                 apply(kq, c);
             }
-            kq.servicer = false;
+            // only the current servicer ends servicing: one that blocked in
+            // a sync wait gave it up (see kevent_id)
+            let me = unsafe { super::sys::gettid() };
+            if kq.servicer_tid == me || kq.servicer_tid == 0 {
+                kq.servicer = false;
+                kq.servicer_tid = 0;
+            }
         }
     });
     poke();
@@ -612,6 +673,16 @@ pub fn kevent_id(a: &[u64; 8]) -> Ret {
             };
             if let Some(w) = wait {
                 waits.push(w);
+                // The workloop's own servicer waiting for ownership of one of
+                // its queues stops servicing it, so a thread request for the
+                // queue it waits on can go to another thread (otherwise both
+                // wait for each other: dispatch_async_and_wait from inside a
+                // workloop's drain never returned).
+                let me = unsafe { super::sys::gettid() };
+                if kq.servicer && kq.servicer_tid == me {
+                    kq.servicer = false;
+                    kq.servicer_tid = 0;
+                }
             }
             if (err != 0 || c.flags & EV_RECEIPT != 0) && out.len() < nevents {
                 out.push(Kev {
@@ -700,7 +771,7 @@ pub fn workq_changes(list: u64, n: usize) {
 
 pub fn create() -> Ret {
     // reserve a real descriptor number for the kqueue (an eventfd nobody reads)
-    match sys::call(19, [0, 0x80000, 0, 0, 0, 0]) {
+    match sys::call(sys::nr::EVENTFD2, [0, 0x80000, 0, 0, 0, 0]) {
         Ok(fd) => {
             with(|s| s.kqs.insert(fd as i64, Kq::default()));
             Ret::Ok(fd)

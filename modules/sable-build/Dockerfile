@@ -11,11 +11,13 @@ COPY modules ./modules
 RUN cargo build --release --bin sable && cp target/release/sable /sable
 
 FROM swift:6.4.3-bookworm AS tools
-# OpenAppleMacros (MIT): open SwiftUIMacros/PreviewsMacros/FoundationModelsMacros.
+# OpenAppleMacros (MIT): open SwiftUIMacros/PreviewsMacros/FoundationModelsMacros, plus
+# SwiftDataMacros (@Model, @ModelActor, #Index, #Unique) from patches/openapplemacros-swiftdata.patch.
 COPY modules/sable-build/tools/patches /patches
 RUN git clone https://github.com/xtool-org/OpenAppleMacros /oam && cd /oam && \
     git checkout b29af51df1f1d6d4168c73955ad247ca1d1866ad && \
     git apply /patches/openapplemacros-entry-optional.patch && \
+    git apply /patches/openapplemacros-swiftdata.patch && \
     swift build -c release --product OpenAppleMacrosServer --static-swift-stdlib && \
     cp "$(swift build -c release --show-bin-path)/OpenAppleMacrosServer" /OpenAppleMacrosServer && \
     for m in $(ls -d Sources/*Macros | xargs -n1 basename); do echo $m >> /macro-modules; done
@@ -23,6 +25,7 @@ COPY modules/sable-build/tools /tools
 # patches/: fixes to pinned dependencies, applied to the resolved checkouts.
 RUN cd /tools && swift package resolve && \
     patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-color-rendition.patch && \
+    patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-data-sets.patch && \
     swift build -c release --product sable-actool --static-swift-stdlib && \
     cp "$(swift build -c release --show-bin-path)/sable-actool" /sable-actool
 

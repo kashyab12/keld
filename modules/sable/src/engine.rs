@@ -673,6 +673,28 @@ pub struct Outcome {
     pub memory: Memory,
 }
 
+/// The guest's environment: `SABLE_GUEST_NAME=value` host variables as
+/// `NAME=value`, and with SABLE_SECURITY_TEST_LEAK=1 the address of glibc's
+/// `syscall` (SABLE_LEAK_SYSCALL), which the sandbox tests hand to their
+/// exploit fixture as a stand-in for an info leak. Empty by default.
+fn guest_env() -> Vec<String> {
+    let mut env: Vec<String> = std::env::vars()
+        .filter_map(|(k, v)| k.strip_prefix("SABLE_GUEST_").map(|k| format!("{k}={v}")))
+        .collect();
+    #[cfg(target_os = "linux")]
+    if std::env::var("SABLE_SECURITY_TEST_LEAK").as_deref() == Ok("1") {
+        unsafe extern "C" {
+            fn syscall(n: i64, ...) -> i64;
+        }
+        env.push(format!(
+            "SABLE_LEAK_SYSCALL={:#x}",
+            syscall as *const () as usize
+        ));
+    }
+    env.sort();
+    env
+}
+
 fn syscall(
     cpu: &mut Cpu,
     memory: &Memory,
@@ -753,10 +775,15 @@ struct Arguments {
 impl Process {
     fn arguments(&mut self, header: u64) -> Result<Arguments> {
         let base = STACK_BASE + STACK_SIZE as u64 - 4096;
+        let env = guest_env();
         let args = Arguments {
             sp: base,
             argv: base + 0x100,
-            envp: base + 0x120,
+            envp: if env.is_empty() {
+                base + 0x120
+            } else {
+                base + 0x280
+            },
             apple: base + 0x130,
             vars: base + 0x140,
         };
@@ -764,9 +791,21 @@ impl Process {
         self.memory
             .write(base + 0x220, b"executable_path=sable\0")?;
         self.memory.write(base + 0x180, &1u32.to_le_bytes())?;
+        let mut envp = vec![];
+        let mut at = base + 0x300;
+        for e in env.iter().take(15) {
+            let b = format!("{e}\0");
+            if at + b.len() as u64 > base + 0xf00 {
+                break;
+            }
+            self.memory.write(at, b.as_bytes())?;
+            envp.push(at);
+            at += b.len() as u64;
+        }
+        envp.push(0);
         for (address, values) in [
             (args.argv, vec![base + 0x200, 0]),
-            (args.envp, vec![0]),
+            (args.envp, envp),
             (args.apple, vec![base + 0x220, 0]),
             (base + 0x188, vec![args.argv]),
             (base + 0x190, vec![args.envp]),
@@ -947,6 +986,13 @@ impl<'a> Prepared<'a> {
                 return Err("main returned with unbalanced SP".into());
             }
             return process.finish(exit, exited.is_some());
+        }
+        if !guest_env().is_empty() {
+            // a freestanding entry gets argc, argv and envp only when there
+            // is an environment to give it (guest_env)
+            let args = process.arguments(0)?;
+            process.cpu.sp = args.sp;
+            process.cpu.x[..3].copy_from_slice(&[1, args.argv, args.envp]);
         }
         let exit = self
             .drive(&mut process, None, &mut host)?

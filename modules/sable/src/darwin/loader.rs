@@ -221,6 +221,7 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     let exe_path = exe_path.to_string_lossy().into_owned();
     let exe_bytes = std::fs::read(&exe_path).map_err(|e| format!("{exe_path}: {e}"))?;
     let exe = parse(&exe_bytes)?;
+    super::prefetch::start(root, &runtime.build, &exe_path);
     if exe.filetype != 2 {
         return Err("not an MH_EXECUTE".into());
     }
@@ -235,14 +236,12 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     let dyld = parse(&dyld_bytes)?;
     let entry = dyld.unixthread_pc.ok_or("dyld_sim has no LC_UNIXTHREAD")?;
 
-    // Snapshot the host's executable mappings before any guest code exists:
-    // only those may make real Linux syscalls.
+    // Snapshot the host's executable mappings before any guest image is
+    // mapped: only those may make real Linux syscalls (confine/sim.rs).
     trap::install_altstack();
     trap::install_handlers();
     super::prof::arm();
-    if std::env::var("SABLE_SECCOMP").as_deref() != Ok("off") {
-        trap::install_seccomp()?;
-    }
+    crate::confine::sim::snapshot();
     commpage::map()?;
     // Darwin's __PAGEZERO: keep the low 4 GiB unmapped for the guest.
     unsafe {
@@ -410,6 +409,8 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     regs.sp = sp;
     regs.pc = boot;
     regs.tpidr = tsd;
+    // Confine the process (docs/security.md) before the first guest instruction.
+    crate::confine::sim::confine(root, &exe_path)?;
     crate::trace!("entering dyld_sim");
     super::prof::mark("enter dyld_sim");
     trap::enter(&regs)

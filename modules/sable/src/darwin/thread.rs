@@ -92,6 +92,7 @@ pub fn guest_tids() -> Vec<i32> {
 /// In a forked child: only the calling (main) thread exists, with a new
 /// Linux thread id.
 pub fn after_fork() {
+    trap::after_fork();
     let tid = unsafe { sys::gettid() };
     *TIDS.lock().unwrap() = vec![tid];
     super::cur(|t| t.linux_tid = tid);
@@ -137,6 +138,9 @@ fn spawn_guest(regs: GuestRegs, port: u32, workq: bool, stack: (u64, u64), servi
                 t.servicing = servicing;
                 t.manager = regs.x[4] & 0x0010_0000 != 0;
             });
+            if servicing != 0 {
+                super::kq::servicer_started(servicing, unsafe { sys::gettid() });
+            }
             if let Some(Some(mach::Port {
                 kind: mach::Kind::Thread(tid),
                 ..
@@ -316,6 +320,9 @@ fn wq_park(frame: &mut Frame) -> Ret {
         t.servicing = item.kqid;
         t.manager = item.flags & 0x0010_0000 != 0;
     });
+    if item.kqid != 0 {
+        super::kq::servicer_started(item.kqid, unsafe { sys::gettid() });
+    }
     let (port, stack_lo) = super::cur(|t| (t.port, t.stack.0));
     let r = wq_regs(stack_lo, port, &item);
     for i in 0..6 {

@@ -66,7 +66,7 @@ def pct(v, q):
 class App:
     """One `sable sim` instance with its own frame ring and input FIFO."""
 
-    def __init__(self, a, app, work, i, env_extra=None):
+    def __init__(self, a, app, work, i, env_extra=None, prefix=None):
         self.dir = os.path.join(work, f'{os.path.basename(app)}-{i}')
         os.makedirs(self.dir, exist_ok=True)
         self.ring, self.notify, self.input = (os.path.join(self.dir, n) for n in ('ring', 'notify', 'input'))
@@ -88,7 +88,7 @@ class App:
         self.frames, self.frame_times, self.taps = 0, [], []
         self.first = None
         self.t0 = time.monotonic()
-        self.proc = subprocess.Popen(cmd, env=env, stdout=self.log, stderr=subprocess.STDOUT)
+        self.proc = subprocess.Popen((prefix or []) + cmd, env=env, stdout=self.log, stderr=subprocess.STDOUT)
         self.fd = None
         threading.Thread(target=self._frames, daemon=True).start()
         threading.Thread(target=self._open, daemon=True).start()
@@ -108,7 +108,10 @@ class App:
 
     def send(self, **ev):
         if self.fd is not None:
-            os.write(self.fd, (json.dumps(ev) + '\n').encode())
+            try:
+                os.write(self.fd, (json.dumps(ev) + '\n').encode())
+            except OSError:  # the app exited (crash): stop sending, the caller counts it
+                self.fd = None
 
     def tap(self, x, y, hold=0.03):
         self.taps.append(time.monotonic())
