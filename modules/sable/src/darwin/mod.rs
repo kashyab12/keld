@@ -24,6 +24,7 @@ pub mod agent;
 pub mod bplist;
 pub mod bsd;
 pub mod commpage;
+#[cfg(target_arch = "aarch64")]
 pub mod direct;
 pub mod dyldcache;
 pub mod helpers;
@@ -40,6 +41,11 @@ pub mod services;
 pub mod socket;
 pub mod sys;
 pub mod thread;
+#[cfg(target_arch = "aarch64")]
+pub mod trap;
+/// x86-64: the same interface over xjit (guest code is translated).
+#[cfg(target_arch = "x86_64")]
+#[path = "trap_xjit.rs"]
 pub mod trap;
 pub mod zygote;
 
@@ -250,7 +256,10 @@ pub fn write_inventory() {
 
 pub fn exit(code: i32) -> ! {
     prof::dump("exit");
+    #[cfg(target_arch = "aarch64")]
     direct::report();
+    #[cfg(target_arch = "x86_64")]
+    crate::xjit::helper_report();
     zygote::report_exit(code);
     write_inventory();
     unsafe { sys::_exit(code) }

@@ -138,6 +138,9 @@ impl Tr<'_> {
 
     /// Returns false if `w` has no native translation (caller uses the helper).
     pub(super) fn simd_fp_native(&mut self, w: u32, live: bool) -> bool {
+        if self.int_native(w) {
+            return true;
+        }
         if w & 0x5f00_0000 == 0x1e00_0000 && w & (1 << 21) != 0 {
             return self.scalar_fp(w, live);
         }

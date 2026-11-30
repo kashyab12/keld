@@ -4,8 +4,8 @@
   "instance_type": "c7i.4xlarge",
   "usd_per_hour": 0.714,
   "region": "us-east-2",
-  "commit": "c7f9b60a16a7",
-  "measured_at": "2026-11-30T03:52:06+00:00"
+  "commit": "3af634ea0bab29e59207458950b1b603fde17990",
+  "measured_at": "2026-11-30T07:47:47+00:00"
  },
  "result": {
   "host": {
@@ -14,17 +14,17 @@
    "cpus": 16,
    "mem_gb": 30.8,
    "loadavg_start": [
-    "0.08",
-    "0.22",
-    "0.18"
+    "0.43",
+    "0.45",
+    "0.82"
    ],
    "page_size": 4096,
    "runtime": "24B8117",
    "cpu": "Intel(R) Xeon(R) Platinum 8488C",
    "loadavg_end": [
-    "0.08",
-    "0.22",
-    "0.18"
+    "16.21",
+    "18.04",
+    "8.65"
    ]
   },
   "device": "iPhone 18 Pro",
@@ -33,30 +33,113 @@
    {
     "app": "SandboxDemo",
     "cold_launch_s": {
-     "runs": [],
-     "median": null
+     "runs": [
+      9.363,
+      9.236,
+      9.067
+     ],
+     "median": 9.236
     },
     "warm_launch_s": {
-     "runs": [],
-     "median": null,
-     "best": null
+     "runs": [
+      3.903,
+      3.885,
+      3.886,
+      3.899,
+      3.881
+     ],
+     "median": 3.886,
+     "best": 3.881
     },
-    "launch_failure_tail": "sable: No such file or directory (os error 2)\n",
-    "error": "no first frame: sable: No such file or directory (os error 2)\n"
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2373
+     ],
+     "identical_pct": 99.7794,
+     "within8_pct": 99.8744,
+     "mean_abs": 0.0347
+    },
+    "idle_cpu_pct": 4.8,
+    "memory": {
+     "rss_mb": 601.0,
+     "pss_mb": 506.6,
+     "uss_mb": 414.3,
+     "private_dirty_mb": 129.9
+    },
+    "tap_to_frame_ms": {
+     "n": 40,
+     "p50": 16.5,
+     "p99": 147.1,
+     "max": 147.1
+    },
+    "fps_continuous": {
+     "fps": 7.7,
+     "input_rate_hz": 30,
+     "cpu_pct": 101.6
+    },
+    "fps_animation_small": {
+     "fps": 57.0,
+     "cpu_pct": 20.3
+    },
+    "fps_animation_full": {
+     "fps": 2.4,
+     "cpu_pct": 100.1
+    }
    },
    {
     "app": "UIKitTemplate",
     "cold_launch_s": {
-     "runs": [],
-     "median": null
+     "runs": [
+      5.092,
+      5.408,
+      5.521
+     ],
+     "median": 5.408
     },
     "warm_launch_s": {
-     "runs": [],
-     "median": null,
-     "best": null
+     "runs": [
+      1.44,
+      1.432,
+      1.435,
+      1.425,
+      1.431
+     ],
+     "median": 1.432,
+     "best": 1.425
     },
-    "launch_failure_tail": "sable: No such file or directory (os error 2)\n",
-    "error": "no first frame: sable: No such file or directory (os error 2)\n"
+    "frame_size": [
+     1206,
+     2622
+    ],
+    "pixels_vs_simulator": {
+     "rows": [
+      162,
+      2622
+     ],
+     "identical_pct": 100.0,
+     "within8_pct": 100.0,
+     "mean_abs": 0.0
+    },
+    "idle_cpu_pct": 1.4,
+    "memory": {
+     "rss_mb": 353.7,
+     "pss_mb": 308.5,
+     "uss_mb": 265.2,
+     "private_dirty_mb": 58.6
+    },
+    "fps_animation_small": {
+     "fps": 58.6,
+     "cpu_pct": 4.5
+    },
+    "fps_animation_full": {
+     "fps": 36.1,
+     "cpu_pct": 100.2
+    }
    }
   ],
   "density": {
@@ -64,15 +147,111 @@
    "rows": [
     {
      "n": 1,
-     "launched": 0,
-     "all_first_frames_s": 0.02,
-     "launch_s_median": null,
-     "crashed": [
-      "SandboxDemo.app-d1-0: no first frame"
-     ]
+     "launched": 1,
+     "all_first_frames_s": 5.19,
+     "launch_s_median": 5.18,
+     "fps_median": 31.1,
+     "fps_min": 31.1,
+     "tap_ms_p50": 19.7,
+     "tap_ms_p99": 289.9,
+     "cpu_pct_per_app": 93.3,
+     "pss_mb_median": 523.2,
+     "uss_mb_median": 423.7,
+     "pss_mb_total": 523.2,
+     "mem_available_drop_mb": 240.9,
+     "loadavg": [
+      "0.72",
+      "0.58",
+      "0.79"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 4,
+     "launched": 4,
+     "all_first_frames_s": 4.08,
+     "launch_s_median": 4.055,
+     "fps_median": 30.3,
+     "fps_min": 29.9,
+     "tap_ms_p50": 22.0,
+     "tap_ms_p99": 303.7,
+     "cpu_pct_per_app": 94.8,
+     "pss_mb_median": 310.15,
+     "uss_mb_median": 139.05,
+     "pss_mb_total": 1241.8,
+     "mem_available_drop_mb": 1029.0,
+     "loadavg": [
+      "1.05",
+      "0.66",
+      "0.82"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 16,
+     "launched": 16,
+     "all_first_frames_s": 8.05,
+     "launch_s_median": 7.952,
+     "fps_median": 10.2,
+     "fps_min": 9.7,
+     "tap_ms_p50": 83.6,
+     "tap_ms_p99": 1901.9,
+     "cpu_pct_per_app": 99.7,
+     "pss_mb_median": 252.8,
+     "uss_mb_median": 135.4,
+     "pss_mb_total": 4045.3,
+     "mem_available_drop_mb": 3994.3,
+     "loadavg": [
+      "4.74",
+      "1.52",
+      "1.10"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 32,
+     "launched": 32,
+     "all_first_frames_s": 16.96,
+     "launch_s_median": 16.179,
+     "fps_median": 2.6,
+     "fps_min": 1.3,
+     "tap_ms_p50": 299.6,
+     "tap_ms_p99": 5125.9,
+     "cpu_pct_per_app": 52.1,
+     "pss_mb_median": 242.64999999999998,
+     "uss_mb_median": 134.2,
+     "pss_mb_total": 7772.0,
+     "mem_available_drop_mb": 7874.4,
+     "loadavg": [
+      "16.13",
+      "4.78",
+      "2.21"
+     ],
+     "crashed": []
+    },
+    {
+     "n": 64,
+     "launched": 64,
+     "all_first_frames_s": 35.39,
+     "launch_s_median": 33.534,
+     "fps_median": 0.1,
+     "fps_min": 0.0,
+     "tap_ms_p50": 2004.7,
+     "tap_ms_p99": 9032.1,
+     "cpu_pct_per_app": 25.3,
+     "pss_mb_median": 238.3,
+     "uss_mb_median": 140.3,
+     "pss_mb_total": 15434.7,
+     "mem_available_drop_mb": 15679.9,
+     "loadavg": [
+      "40.78",
+      "14.59",
+      "5.89"
+     ],
+     "crashed": []
     }
    ],
-   "max_n_30fps": 0,
+   "max_n_30fps": 4,
    "max_n_60fps": 0
   }
  }

@@ -771,7 +771,7 @@ pub fn workq_changes(list: u64, n: usize) {
 
 pub fn create() -> Ret {
     // reserve a real descriptor number for the kqueue (an eventfd nobody reads)
-    match sys::call(19, [0, 0x80000, 0, 0, 0, 0]) {
+    match sys::call(sys::nr::EVENTFD2, [0, 0x80000, 0, 0, 0, 0]) {
         Ok(fd) => {
             with(|s| s.kqs.insert(fd as i64, Kq::default()));
             Ret::Ok(fd)

@@ -329,6 +329,7 @@ pub fn unmap(addr: u64, len: u64) -> Result<(), i32> {
         return Err(sys::errno());
     }
     space.forget(addr, len);
+    super::trap::code_changed(addr, len);
     Ok(())
 }
 
@@ -341,6 +342,14 @@ pub static PATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// The range must be writable. Results for file mappings are cached on disk
 /// (keyed by path, size, mtime and range) so the 2 GB simulator cache text is
 /// scanned once, not on every launch.
+/// Under xjit nothing is rewritten (the translator reads TPIDRRO_EL0 from its
+/// state); new code at this range only drops stale translations.
+#[cfg(target_arch = "x86_64")]
+pub fn patch_exec(addr: u64, len: u64, _path: Option<&str>, _off: u64) {
+    super::trap::code_changed(addr, len);
+}
+
+#[cfg(target_arch = "aarch64")]
 pub fn patch_exec(addr: u64, len: u64, path: Option<&str>, off: u64) {
     let key = path.and_then(|p| {
         let md = std::fs::metadata(p).ok()?;
@@ -406,5 +415,6 @@ pub fn patch_exec(addr: u64, len: u64, path: Option<&str>, off: u64) {
     }
     PATCHED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     // SABLE_TRAP=direct: svc sites become branches to islands (direct.rs)
+    #[cfg(target_arch = "aarch64")]
     super::direct::rewrite(addr, len);
 }

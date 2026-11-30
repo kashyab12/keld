@@ -242,6 +242,7 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     trap::install_handlers();
     super::prof::arm();
     crate::confine::sim::snapshot();
+    #[cfg(target_arch = "aarch64")]
     super::direct::init();
     commpage::map()?;
     // Darwin's __PAGEZERO: keep the low 4 GiB unmapped for the guest.
