@@ -28,7 +28,39 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Tagged guest pointers in translated code fault on x86-64; xjit redoes them.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn install_tbi_handler() {
+    unsafe extern "C" {
+        fn sigaction(sig: i32, act: *const u8, old: *mut u8) -> i32;
+    }
+    extern "C" fn handler(_sig: i32, info: *mut u8, uc: *mut u8) {
+        // SAFETY: kernel-provided siginfo/ucontext.
+        if !unsafe { sable::xjit::tbi_fixup(info, uc) } {
+            eprintln!("oracle_batch: fault in translated code");
+            std::process::exit(139);
+        }
+    }
+    #[repr(C)]
+    struct Act {
+        handler: usize,
+        mask: [u64; 16],
+        flags: i32,
+        restorer: usize,
+    }
+    let act = Act {
+        handler: handler as *const () as usize,
+        mask: [0; 16],
+        flags: 4 | 0x4000_0000, // SA_SIGINFO | SA_NODEFER
+        restorer: 0,
+    };
+    // SAFETY: installing a handler for SIGSEGV.
+    unsafe { sigaction(11, &act as *const Act as *const u8, std::ptr::null_mut()) };
+}
+
 fn main() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    install_tbi_handler();
     let mode = std::env::args().nth(1).unwrap_or_default();
     let jit = mode == "jit";
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

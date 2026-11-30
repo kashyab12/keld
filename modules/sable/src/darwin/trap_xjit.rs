@@ -257,15 +257,9 @@ extern "C" fn signal(sig: i32, info: *mut u8, uc: *mut u8) {
     if sig == sys::SIGSEGV && code == 128 {
         // A tagged (top-byte) guest pointer reached a translated access: arm64
         // EL0 ignores the top byte, x86-64 raises #GP. Redo that one access.
-        let cur = CURRENT.with(|c| c.get());
         RETRYING.with(|r| r.set(true));
-        let ok = match JIT.get() {
-            Some(j) if !cur.is_null() && j.in_code(greg(uc, REG_RIP)) => {
-                // SAFETY: this thread's ucontext gregs and its live state.
-                unsafe { j.retry_untagged(uc.add(GREGS) as *mut u64, &mut *cur) }
-            }
-            _ => false,
-        };
+        // SAFETY: the kernel's siginfo/ucontext for this signal.
+        let ok = unsafe { crate::xjit::tbi_fixup(info, uc) };
         RETRYING.with(|r| r.set(false));
         if ok {
             return;

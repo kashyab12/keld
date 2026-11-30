@@ -319,6 +319,33 @@ mod runtime {
         }
     }
 
+    thread_local! {
+        /// The state and translator this thread is running guest code with.
+        static CURRENT: std::cell::Cell<(*mut State, *const Jit)> =
+            const { std::cell::Cell::new((std::ptr::null_mut(), std::ptr::null())) };
+    }
+
+    /// From a SIGSEGV handler: if this thread faulted in translated code on a
+    /// non-canonical address (a guest pointer with a tag in its top byte,
+    /// which arm64 EL0 ignores), redo that guest access and resume. Returns
+    /// whether the fault was handled.
+    ///
+    /// # Safety
+    /// `info` and `uc` are the handler's siginfo and ucontext.
+    pub unsafe fn tbi_fixup(info: *const u8, uc: *mut u8) -> bool {
+        // si_code SI_KERNEL (128): a general-protection fault
+        if info.is_null() || unsafe { *(info.add(8) as *const i32) } != 128 {
+            return false;
+        }
+        let (st, jit) = CURRENT.with(|c| c.get());
+        if st.is_null() || jit.is_null() {
+            return false;
+        }
+        // SAFETY: set by Jit::run on this thread, live while guest code runs;
+        // gregs start at offset 40 of the x86-64 ucontext.
+        unsafe { (*jit).retry_untagged(uc.add(40) as *mut u64, &mut *st) }
+    }
+
     /// Exit reasons returned in EAX by generated code.
     pub(crate) mod reason {
         pub const NEXT: u32 = 1;
@@ -896,6 +923,13 @@ mod runtime {
 
         pub fn run(&self, state: &mut State) -> Result<Exit, String> {
             Self::ensure_shadow(state)?;
+            let prev = CURRENT.with(|c| c.replace((state as *mut State, self as *const Jit)));
+            let r = self.run_owned(state);
+            CURRENT.with(|c| c.set(prev));
+            r
+        }
+
+        fn run_owned(&self, state: &mut State) -> Result<Exit, String> {
             let mut table: Vec<[u64; 2]>;
             let own_table = state.ibtc.is_null();
             if own_table {

@@ -282,6 +282,23 @@ fn helper_class(w: u32) -> u32 {
     }
 }
 
+fn in_helper_range(pc: u64) -> bool {
+    static R: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let (lo, hi) = *R.get_or_init(|| {
+        std::env::var("SABLE_XJIT_HELPER_RANGE")
+            .ok()
+            .and_then(|v| {
+                let (a, b) = v.split_once('-')?;
+                Some((
+                    u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()?,
+                    u64::from_str_radix(b.trim_start_matches("0x"), 16).ok()?,
+                ))
+            })
+            .unwrap_or((0, u64::MAX))
+    });
+    pc >= lo && pc < hi
+}
+
 fn helper_classes() -> u32 {
     static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *M.get_or_init(|| {
@@ -893,7 +910,7 @@ impl Tr<'_> {
             self.helper();
             return false;
         }
-        if !ends_block(w) && helper_class(w) & helper_classes() != 0 {
+        if !ends_block(w) && helper_class(w) & helper_classes() != 0 && in_helper_range(self.pc) {
             // Diagnostic: SABLE_XJIT_HELPER_CLASSES routes classes to the helper.
             self.helper();
             return false;

@@ -218,6 +218,51 @@ def special_cases(rng, out):
         add([0x94000003, 0x91000529, 0x14000004,              # bl f; add x9; b end
              0x1000005e, 0xd65f03c0, 0x9100054a], 'call_return_mismatch')  # f: adr x30, +8; ret -> skips to add x10
 
+    # Tagged base pointers (top-byte ignore): single and pair accesses, all
+    # modes, mixed with ALU uses of the data registers.
+    for _ in range(400):
+        words = []
+        for _ in range(rng.randrange(2, 7)):
+            k = rng.randrange(5)
+            t, t2 = rng.choice([0, 1, 9, 10, 19, 21, 29, 30]), rng.choice([2, 11, 12, 13, 22, 23])
+            if k == 0:
+                words.append(0xf9400000 | rng.randrange(8) << 10 | 20 << 5 | t)  # ldr x, [x20, #imm]
+            elif k == 1:
+                words.append(0xf9000000 | rng.randrange(8) << 10 | 20 << 5 | t)  # str
+            elif k == 2:
+                words.append(0x28000000 | 2 << 30 | rng.choice([1, 2, 3]) << 23 | rng.randrange(2) << 22 | (rng.choice([-2, 0, 2]) & 127) << 15 | t2 << 10 | 20 << 5 | t)
+            elif k == 3:
+                words.append(0x38400000 | 0 << 30 | (rng.randrange(-8, 8) & 511) << 12 | rng.choice([0, 1, 3]) << 10 | 20 << 5 | t)  # ldrb unscaled/post/pre
+            else:
+                words.append(0x8b000000 | t2 << 16 | t << 5 | rng.choice([3, 4, 5]))
+        add(words, 'tbi_tagged_base')
+        out[-1]['x'][20] = (DATA + 128) | rng.choice([0x5a, 0x01, 0x80, 0xff]) << 56
+
+    # Integer pairs in sequences: random data registers (incl. the base and
+    # XZR), offset/pre/post, 32/64-bit and LDPSW, mixed with ALU uses so the
+    # registers become block-local in production mode.
+    for _ in range(600):
+        words = []
+        for _ in range(rng.randrange(3, 9)):
+            k = rng.randrange(4)
+            if k < 3:
+                opc = rng.choice([0, 1, 2])
+                load = rng.randrange(2) if opc != 1 else 1
+                mode = rng.choice([1, 2, 3])
+                base = rng.choice([20, 20, 20, 31])
+                imm = rng.choice([-4, -2, 0, 1, 2, 3])
+                t, t2 = rng.randrange(32), rng.randrange(32)
+                if load and t == t2:
+                    t2 = (t + 1) % 32
+                if mode != 2 and base != 31 and (t == base or t2 == base):
+                    t = rng.choice([0, 9, 10, 11])
+                    t2 = rng.choice([12, 13, 19])
+                words.append(0x28000000 | opc << 30 | mode << 23 | load << 22 | (imm & 127) << 15 | t2 << 10 | base << 5 | t)
+            else:
+                d, n, m = rng.choice([0, 1, 9, 10, 11, 12, 13, 19, 21]), rng.choice([0, 1, 9, 10, 11, 12, 13, 19, 21]), rng.choice([0, 1, 9, 10, 11, 12, 13, 19, 21])
+                words.append(0x8b000000 | m << 16 | n << 5 | d)
+        add(words, 'pair_sequences')
+
     # Flag fusion sequences: setter followed by consumer, and setter, store, consumer.
     for _ in range(400):
         a, b = rng.randrange(31), rng.randrange(31)
@@ -353,6 +398,7 @@ def main():
     p.add_argument('--seed', type=int, default=0x5ab1e)
     p.add_argument('--output', type=Path, default=Path('artifacts/xjit-oracle.json'))
     p.add_argument('--only', default='')
+    p.add_argument('--self-check', default='', help='reference engine instead of Unicorn (e.g. xjit-interp), for what Unicorn lacks (TBI)')
     o = p.parse_args()
     started = time.monotonic()
     cases = [c for c in corpus(o.seed, o.per_group) if not o.only or c['kind'].startswith(o.only)]
@@ -386,7 +432,11 @@ def main():
         return None
     unimplemented = {}
     cases = [c for c in cases if classify(c) != 'unallocated']
-    for c, e in zip(cases, [model_fixups(c, e) if isinstance(e, dict) else e for c, e in zip(cases, evaluate(cases))]):
+    if o.self_check:
+        evaluated = [dict(x=None)] * len(cases)  # filled from the reference engine below
+    else:
+        evaluated = [model_fixups(c, e) if isinstance(e, dict) else e for c, e in zip(cases, evaluate(cases))]
+    for c, e in zip(cases, evaluated):
         if e is None or e == 'crash':
             key = c['kind'] + (' (unicorn crash)' if e == 'crash' else '')
             dropped[key] = dropped.get(key, 0) + 1
@@ -397,6 +447,11 @@ def main():
     for c in kept:
         payload.extend(struct.pack('<I33Q', len(c['words']), *c['x'], c['sp'], c['nzcv']) + oracle.vbytes(c) +
                        struct.pack('<2Q', c['fpcr'], c['fpsr']) + struct.pack('<' + 'I' * len(c['words']), *c['words']) + c['data'] + c['stack'])
+    if o.self_check:
+        rr = subprocess.run([o.binary, o.self_check], input=bytes(payload), capture_output=True, timeout=3600)
+        expected = [json.loads(line) for line in rr.stdout.splitlines()]
+        for x in expected:
+            x.pop('id')
     r = subprocess.run([o.binary, o.engine], input=bytes(payload), capture_output=True, timeout=3600)
     if r.returncode:
         done = len(r.stdout.splitlines())
@@ -409,9 +464,9 @@ def main():
     passed, failed, failures = {}, {}, []
     for c, e, a in zip(kept, expected, actual):
         a.pop('id')
-        if o.engine == 'xjit-perf':
+        if o.engine == 'xjit-perf' or o.self_check:
             e = dict(e)
-            e.pop('instructions')
+            e.pop('instructions', None)
             a.pop('instructions', None)
         if a == e:
             passed[c['kind']] = passed.get(c['kind'], 0) + 1
