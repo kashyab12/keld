@@ -221,7 +221,7 @@ draw. Inside, the differences are:
    - UIKit dispatches the tap's touch-down and touch-up in both apps, and
      SandboxDemo's frame changes.
 
-Result: passes (2 tests; the scan covered 28,070 files outside the runtime). In
+Result: passes (2 tests, on commit 2d0818c; the scan covered 28,485 files outside the runtime). In
 20 back-to-back runs of each of the three tools, every output was correct.
 Sable's kernel-call counts for `foundation_tool` match those with Apple's
 libraries, except for the `mach_msg` trap kind, the join semaphore and
