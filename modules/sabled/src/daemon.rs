@@ -2533,6 +2533,9 @@ fn route(
 /// Encoded images of the screen whenever it changes: a new app frame, or
 /// (with touches drawn) a finger moving or a lifted finger's circle fading.
 /// `emit` returns false to stop.
+/// Receives (image BGRA, width, height, changed region, frame number); false stops.
+type LiveEmit<'a> = dyn FnMut(&[u8], usize, usize, Option<crate::frame::PxRect>, u64) -> bool + 'a;
+
 /// Live images of a phone as `look` asks, rendered incrementally: `emit`
 /// gets the whole current image (BGRA), its size, the region that changed
 /// since the last call (None: anywhere) and the frame number, only when
@@ -2545,7 +2548,7 @@ fn live_images(
     opaque: bool,
     fps: f64,
     stop: &dyn Fn() -> bool,
-    emit: &mut dyn FnMut(&[u8], usize, usize, Option<crate::frame::PxRect>, u64) -> bool,
+    emit: &mut LiveEmit,
 ) {
     let (mut last_frame, mut last_seq) = (0u64, 0u64);
     let mut was_animating = false;
