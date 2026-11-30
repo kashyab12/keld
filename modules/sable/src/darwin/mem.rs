@@ -405,4 +405,6 @@ pub fn patch_exec(addr: u64, len: u64, path: Option<&str>, off: u64) {
         n += 1;
     }
     PATCHED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    // SABLE_TRAP=direct: svc sites become branches to islands (direct.rs)
+    super::direct::rewrite(addr, len);
 }

@@ -24,6 +24,7 @@ pub mod agent;
 pub mod bplist;
 pub mod bsd;
 pub mod commpage;
+pub mod direct;
 pub mod dyldcache;
 pub mod helpers;
 pub mod hostlibs;
@@ -249,6 +250,7 @@ pub fn write_inventory() {
 
 pub fn exit(code: i32) -> ! {
     prof::dump("exit");
+    direct::report();
     zygote::report_exit(code);
     write_inventory();
     unsafe { sys::_exit(code) }
