@@ -382,7 +382,7 @@ pub fn host_code_ranges() -> Vec<(u64, u64)> {
 ///
 /// # Safety
 /// `info` is the `siginfo_t` of a SIGSYS being handled.
-pub unsafe fn refused_host_call(info: *const u8, set_x0: impl FnOnce(u64)) -> bool {
+pub unsafe fn refused_host_call(info: *const u8, args: [u64; 3], set_x0: impl FnOnce(u64)) -> bool {
     let Some(host) = HOST.get() else {
         return false;
     };
@@ -398,7 +398,7 @@ pub unsafe fn refused_host_call(info: *const u8, set_x0: impl FnOnce(u64)) -> bo
     if !host.iter().any(|&(a, b)| pc >= a && pc < b) {
         return false;
     }
-    let mut buf = [0u8; 160];
+    let mut buf = [0u8; 224];
     let mut n = 0;
     let mut put = |s: &[u8]| {
         let k = s.len().min(buf.len() - n);
@@ -417,6 +417,10 @@ pub unsafe fn refused_host_call(info: *const u8, set_x0: impl FnOnce(u64)) -> bo
     put(b" from host code at 0x");
     let mut h = [0u8; 16];
     put(hex(pc, &mut h));
+    for a in args {
+        put(b" 0x");
+        put(hex(a, &mut h));
+    }
     put(b": EPERM\n");
     unsafe {
         crate::darwin::sys::raw(

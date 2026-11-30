@@ -253,7 +253,8 @@ pub fn exit(code: i32) -> ! {
 /// A host call the sandbox refused (confine/mod.rs): EPERM, logged.
 fn refused(info: *mut u8, frame: &mut trap::Frame) -> bool {
     // SAFETY: info is the siginfo of the SIGSYS being handled
-    unsafe { crate::confine::refused_host_call(info, |v| frame.set_x(0, v)) }
+    let args = [frame.x(0), frame.x(1), frame.x(2)];
+    unsafe { crate::confine::refused_host_call(info, args, |v| frame.set_x(0, v)) }
 }
 
 /// Called from the signal trampoline with host TLS restored. Returns the

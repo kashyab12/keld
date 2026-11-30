@@ -334,7 +334,7 @@ fn real_workloads_make_no_refused_calls() {
                 .success(),
             "mkfifo"
         );
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sable"))
+        let child = Command::new(env!("CARGO_BIN_EXE_sable"))
             .arg("sim")
             .arg("--root")
             .arg(&root)
