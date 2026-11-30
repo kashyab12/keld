@@ -239,10 +239,45 @@ fn matches(n: &Knote, c: &Kev) -> bool {
 }
 
 /// EVFILT_WORKLOOP changes. Returns (error, block_until_woken_ident).
+const NOTE_WL_IGNORE_ESTALE: u32 = 0x100;
+const EV_EXTIDX_WL_ADDR: usize = 1;
+const EV_EXTIDX_WL_MASK: usize = 2;
+const EV_EXTIDX_WL_VALUE: usize = 3;
+const ESTALE: i32 = 70;
+
 fn apply_workloop(kq: &mut Kq, c: &Kev) -> (i32, Option<u64>) {
     let del = c.flags & EV_DELETE != 0;
     if c.fflags & NOTE_WL_SYNC_IPC != 0 {
         return (0, None);
+    }
+    // XNU (filt_wlupdate) applies a workloop change only if the queue state
+    // word libdispatch names still holds the value the change was made for:
+    // (*ext[ADDR] & ext[MASK]) == (ext[VALUE] & ext[MASK]), read under the
+    // workloop lock.
+    // Otherwise the change is stale: ESTALE, or silently dropped with
+    // NOTE_WL_IGNORE_ESTALE. Arming a stale thread request makes libdispatch
+    // service a workloop it no longer has enqueued ("Invalid wlh state").
+    let addr = c.ext[EV_EXTIDX_WL_ADDR];
+    if addr != 0 {
+        let now = unsafe { std::ptr::read_volatile(addr as *const u64) };
+        let mask = c.ext[EV_EXTIDX_WL_MASK];
+        if now & mask != c.ext[EV_EXTIDX_WL_VALUE] & mask {
+            crate::trace!(
+                "kq: stale workloop change {:#x} on {:#x}: state {now:#x}, expected {:#x} under {:#x}",
+                c.fflags,
+                c.ident,
+                c.ext[EV_EXTIDX_WL_VALUE],
+                mask
+            );
+            return (
+                if c.fflags & NOTE_WL_IGNORE_ESTALE != 0 {
+                    0
+                } else {
+                    ESTALE
+                },
+                None,
+            );
+        }
     }
     if c.fflags & NOTE_WL_THREAD_REQUEST != 0 {
         if del {
