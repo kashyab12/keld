@@ -708,7 +708,10 @@ fn runtime_import_copies_only_what_sable_needs() {
     let simruntime = dir.join("iOS 99.0.simruntime");
     let refused = run(&["runtime", "import", simruntime.to_str().unwrap()]);
     assert_eq!(refused.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("Xcode and Apple SDKs Agreement"));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("licensed to you under the Xcode and Apple SDKs")
+    );
     let done = run(&[
         "runtime",
         "import",
@@ -726,7 +729,9 @@ fn runtime_import_copies_only_what_sable_needs() {
     let v = Json::parse(&String::from_utf8_lossy(&done.stdout)).unwrap();
     assert_eq!(v.str("id"), Some("ios-99.0-99a1"));
     assert_eq!(v.bool("ready"), Some(true), "{}", v.pretty());
-    let root = home.join("runtimes/ios-99.0-99a1/root");
+    // One store for every imported Apple asset (runtimes and SDKs).
+    let root = home.join("apple/runtimes/ios-99.0-99a1/root");
+    assert!(home.join("apple/LICENSE-ACCEPTED").is_file());
     assert!(root.join("usr/lib/dyld_sim").is_file());
     assert!(
         root.join("System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64")
@@ -758,6 +763,19 @@ fn runtime_import_copies_only_what_sable_needs() {
         "duplicate import is a conflict"
     );
     assert!(run(&["runtime", "rm", "ios-99.0-99a1"]).status.success());
+    // Acceptance is recorded once and covers later imports.
+    let later = run(&[
+        "runtime",
+        "import",
+        simruntime.to_str().unwrap(),
+        "--host-libs",
+        libs.to_str().unwrap(),
+    ]);
+    assert!(
+        later.status.success(),
+        "{}",
+        String::from_utf8_lossy(&later.stderr)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -73,7 +73,7 @@ const PRODUCT: &[&str] = &[
 /// Is this a product-layer invocation (vs. an engine command)?
 pub fn is_product(args: &[String]) -> bool {
     let Some(cmd) = args.get(1) else { return true };
-    if PRODUCT.contains(&cmd.as_str()) {
+    if PRODUCT.contains(&cmd.as_str()) || crate::ext::for_command(cmd).is_some() {
         return true;
     }
     if cmd == "run" {
@@ -359,11 +359,88 @@ fn device_line(d: &Json) -> String {
     )
 }
 
+/// What `sable run` does: start the daemon if needed, then create/boot a
+/// device, install the app and launch it. Returns the `/v1/run` reply and the
+/// daemon address. Extensions use this for `--run` (e.g. `sable build --run`).
+pub fn run_app_json(
+    paths: &Paths,
+    app: &Path,
+    device: Option<&str>,
+    engine: Option<&str>,
+) -> Result<(Json, String), ApiError> {
+    let c = Client::connect(paths, true)?;
+    let body = Json::obj()
+        .set("path", abs(&app.display().to_string()))
+        .set("device", device)
+        .set("engine", engine);
+    let v = c.call("POST", "/v1/run", Some(body))?;
+    Ok((v, c.addr))
+}
+
+/// `run_app_json` plus `sable run`'s output and exit status.
+pub fn run_app(app: &Path, device: Option<&str>, engine: Option<&str>, json: bool) -> i32 {
+    match run_app_json(&Paths::from_env(), app, device, engine) {
+        Ok((v, addr)) => {
+            if json {
+                println!("{}", v.pretty());
+            } else {
+                println!("{}", run_summary(&v, &addr));
+            }
+            0
+        }
+        Err(e) => {
+            if json {
+                println!("{}", e.json().pretty());
+            } else {
+                eprintln!("sable: {}: {}", e.code, e.message);
+            }
+            if e.code == "not_supported" { 3 } else { 1 }
+        }
+    }
+}
+
+fn run_summary(v: &Json, addr: &str) -> String {
+    let d = v.get("device").cloned().unwrap_or_else(Json::obj);
+    let l = v.get("launch").cloned().unwrap_or_else(Json::obj);
+    let mut s = format!(
+        "{} is running on {} ({}, {} engine, {} backend): pid {}, {} frame(s)\n",
+        l.str("bundle_id").unwrap_or(""),
+        d.str("name").unwrap_or(""),
+        d.str("id").unwrap_or(""),
+        d.str("engine").unwrap_or(""),
+        d.str("backend").unwrap_or(""),
+        l.num("pid").unwrap_or(0.0),
+        l.num("frames").unwrap_or(0.0)
+    );
+    if let Some(n) = l.str("note") {
+        s.push_str(&format!("note: {n}\n"));
+    }
+    s.push_str(&format!(
+        "  sable screenshot shot.png      the screen ({}x{} points)\n  sable tap X Y                  touch\n  sable logs -f                  output\n  http://{addr}/                     live view (click to tap)",
+        d.get("screen").and_then(|s| s.num("width")).unwrap_or(0.0),
+        d.get("screen").and_then(|s| s.num("height")).unwrap_or(0.0),
+    ));
+    s
+}
+
+/// `sable help`: the core usage plus every extension's lines.
+pub fn usage() -> String {
+    let mut u = USAGE.to_string();
+    for e in crate::ext::all() {
+        u.push_str("\n\n");
+        u.push_str(e.usage());
+    }
+    u
+}
+
 pub fn dispatch(args: &[String]) -> i32 {
+    if let Some(e) = args.get(1).and_then(|c| crate::ext::for_command(c)) {
+        return e.run(args);
+    }
     let o = match parse(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("sable: {e}\n\n{USAGE}");
+            eprintln!("sable: {e}\n\n{}", usage());
             return 2;
         }
     };
@@ -408,7 +485,7 @@ fn run(o: &Opts) -> Result<(), Fail> {
     let client = || Client::connect(&paths, true);
     match cmd {
         "help" | "--help" | "-h" => {
-            println!("{USAGE}");
+            println!("{}", usage());
             Ok(())
         }
         "version" | "--version" => {
@@ -544,17 +621,17 @@ fn run(o: &Opts) -> Result<(), Fail> {
                     accept_license: o.switches.iter().any(|s| s == "accept-apple-license"),
                     with_apps: o.switches.iter().any(|s| s == "with-apps"),
                 };
-                if !opts.accept_license
-                    && std::env::var("SABLE_ACCEPT_APPLE_LICENSE").as_deref() != Ok("1")
-                {
+                if !crate::apple::license_accepted(&paths) {
+                    // Shown until accepted once; the acceptance covers every Apple import.
                     eprintln!("{}\n", runtime::LICENSE_NOTICE);
+                }
+                if !opts.accept_license && !crate::apple::license_accepted(&paths) {
                     return Err(Fail::Api(ApiError::new(
                         412,
                         "license_not_accepted",
                         "re-run with --accept-apple-license",
                     )));
                 }
-                eprintln!("{}\n", runtime::LICENSE_NOTICE);
                 if !opts.reference {
                     eprintln!(
                         "copying the runtime into {} (this can take minutes; --reference records its path instead)",
@@ -734,37 +811,13 @@ fn run(o: &Opts) -> Result<(), Fail> {
         }
         "run" => {
             let path = arg(o, 1, "app path (.app, .zip or .ipa)")?;
-            let c = client()?;
-            let body = Json::obj()
-                .set("path", abs(path))
-                .set("device", o.device.clone())
-                .set("engine", o.flags.get("engine").cloned());
-            let v = c.call("POST", "/v1/run", Some(body))?;
-            out(o, &v, |v| {
-                let d = v.get("device").cloned().unwrap_or_else(Json::obj);
-                let l = v.get("launch").cloned().unwrap_or_else(Json::obj);
-                let id = d.str("id").unwrap_or("");
-                let mut s = format!(
-                    "{} is running on {} ({}, {} engine, {} backend): pid {}, {} frame(s)\n",
-                    l.str("bundle_id").unwrap_or(""),
-                    d.str("name").unwrap_or(""),
-                    id,
-                    d.str("engine").unwrap_or(""),
-                    d.str("backend").unwrap_or(""),
-                    l.num("pid").unwrap_or(0.0),
-                    l.num("frames").unwrap_or(0.0)
-                );
-                if let Some(n) = l.str("note") {
-                    s.push_str(&format!("note: {n}\n"));
-                }
-                s.push_str(&format!(
-                    "  sable screenshot shot.png      the screen ({}x{} points)\n  sable tap X Y                  touch\n  sable logs -f                  output\n  http://{}/                     live view (click to tap)",
-                    d.get("screen").and_then(|s| s.num("width")).unwrap_or(0.0),
-                    d.get("screen").and_then(|s| s.num("height")).unwrap_or(0.0),
-                    c.addr
-                ));
-                s
-            });
+            let (v, addr) = run_app_json(
+                &paths,
+                Path::new(path),
+                o.device.as_deref(),
+                o.flags.get("engine").map(String::as_str),
+            )?;
+            out(o, &v, |v| run_summary(v, &addr));
             Ok(())
         }
         "tap" | "long-press" => {
