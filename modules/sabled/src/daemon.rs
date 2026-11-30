@@ -836,6 +836,10 @@ impl Daemon {
                     engine_bin: &engine_bin,
                     root: Path::new(rt.str("root").unwrap_or("")),
                     host_libs: Path::new(rt.str("host_libs").unwrap_or("")),
+                    dyld_cache: rt
+                        .str("dyld_cache")
+                        .filter(|d| !d.is_empty())
+                        .map(Path::new),
                     cache: &rdir.join("cache"),
                     home: &dir.join("data"),
                     executable: &app.executable,
@@ -1512,6 +1516,7 @@ fn route(
                 ),
                 reference: b.bool("reference").unwrap_or(false),
                 host_libs: b.str("host_libs").map(PathBuf::from),
+                dyld_cache: b.str("dyld_cache").map(PathBuf::from),
                 accept_license: b.bool("accept_apple_license").unwrap_or(false),
                 with_apps: b.bool("with_apps").unwrap_or(false),
             };

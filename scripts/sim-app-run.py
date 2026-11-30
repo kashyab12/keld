@@ -66,6 +66,9 @@ def main():
     os.makedirs(fdir, exist_ok=True)
     for f in os.listdir(fdir):
         os.unlink(os.path.join(fdir, f))
+    for f in ("before.png", "after.png", "result.json"):
+        if os.path.exists(os.path.join(a.out, f)):
+            os.unlink(os.path.join(a.out, f))
     fifo = os.path.join(a.out, "input")
     if os.path.exists(fifo):
         os.unlink(fifo)

@@ -20,10 +20,60 @@ pub const HOST_LIBS: [&str; 3] = [
     "libsystem_pthread.dylib",
 ];
 
+const CACHE_FILE: &str = "dyld_sim_shared_cache_arm64";
+const SHIPPED_CACHE: &str = "System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64";
+const CORESIM_CACHES: &str = "/Library/Developer/CoreSimulator/Caches/dyld";
+
+/// iOS 26 and earlier runtimes ship no dyld shared cache: CoreSimulator builds
+/// one on the Mac when a device first boots, at
+/// `/Library/Developer/CoreSimulator/Caches/dyld/<macOS build>/<runtime id>.<build>/`.
+/// Returns the directory to use: the one given, or on a Mac the one
+/// CoreSimulator built for this build. None when the runtime ships its own.
+fn find_dyld_cache(
+    root: &Path,
+    given: Option<&Path>,
+    build: &str,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(d) = given {
+        if d.join(CACHE_FILE).is_file() {
+            return Ok(Some(d.to_path_buf()));
+        }
+        return Err(format!("{}: no {CACHE_FILE} there", d.display()));
+    }
+    if root.join(SHIPPED_CACHE).is_file() {
+        return Ok(None);
+    }
+    let suffix = format!(".{build}");
+    let mut found = None;
+    for host in std::fs::read_dir(CORESIM_CACHES)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for rt in std::fs::read_dir(host.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let p = rt.path();
+            if p.file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(&suffix))
+                && p.join(CACHE_FILE).is_file()
+            {
+                found = Some(p);
+            }
+        }
+    }
+    Ok(found)
+}
+
 pub struct ImportOptions {
     pub path: PathBuf,
     pub reference: bool,
     pub host_libs: Option<PathBuf>,
+    /// The Mac-built dyld shared cache for runtimes that ship none (iOS 26
+    /// and earlier); found under CoreSimulator's cache directory on a Mac.
+    pub dyld_cache: Option<PathBuf>,
     pub accept_license: bool,
     pub with_apps: bool,
 }
@@ -76,6 +126,18 @@ pub fn check(runtime: &Json) -> Result<(), String> {
     let root = Path::new(runtime.str("root").unwrap_or(""));
     if !root.join("usr/lib/dyld_sim").is_file() {
         return Err(format!("{} has no usr/lib/dyld_sim", root.display()));
+    }
+    if !root.join(SHIPPED_CACHE).is_file()
+        && !runtime
+            .str("dyld_cache")
+            .is_some_and(|d| Path::new(d).join(CACHE_FILE).is_file())
+    {
+        return Err(format!(
+            "iOS {} ships no dyld shared cache; re-import with --dyld-cache DIR (on the Mac that built it: {}/*/*.{})",
+            runtime.str("version").unwrap_or("?"),
+            CORESIM_CACHES,
+            runtime.str("build").unwrap_or("?")
+        ));
     }
     let libs = Path::new(runtime.str("host_libs").unwrap_or(""));
     for lib in HOST_LIBS {
@@ -227,6 +289,32 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
             None => missing.push(lib),
         }
     }
+    let dyld_cache = find_dyld_cache(&root, o.dyld_cache.as_deref(), &build).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&dir);
+        ApiError::invalid(e)
+    })?;
+    let needs_cache = !root.join(SHIPPED_CACHE).is_file();
+    let stored_cache = match &dyld_cache {
+        Some(src) if !o.reference => {
+            // the cache files only (a few GB); dyld_sim maps them by name
+            let dst = dir.join("dyldcache");
+            std::fs::create_dir_all(&dst).map_err(ApiError::internal)?;
+            for e in std::fs::read_dir(src)
+                .map_err(ApiError::internal)?
+                .flatten()
+            {
+                let name = e.file_name();
+                if name
+                    .to_string_lossy()
+                    .starts_with("dyld_sim_shared_cache_arm64")
+                {
+                    std::fs::copy(e.path(), dst.join(&name)).map_err(ApiError::internal)?;
+                }
+            }
+            Some(dst)
+        }
+        other => other.clone(),
+    };
     let mut unreadable: Vec<PathBuf> = Vec::new();
     let (stored_root, bytes) = if o.reference {
         (root.clone(), 0)
@@ -263,6 +351,13 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         .set("mode", if o.reference { "reference" } else { "copy" })
         .set("root", stored_root.display().to_string())
         .set("host_libs", dir.join("hostlib").display().to_string())
+        .set(
+            "dyld_cache",
+            stored_cache
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        )
         .set("bytes_copied", bytes)
         .set("imported_at", store::now_unix())
         .set("license", "Apple software under the Xcode and Apple SDKs Agreement; local use only, never redistributed by Sable")
@@ -275,7 +370,16 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
                 .collect::<Vec<_>>(),
         );
     store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
-    let mut out = record.set("ready", missing.is_empty());
+    let no_cache = needs_cache && stored_cache.is_none();
+    let mut out = record.set("ready", missing.is_empty() && !no_cache);
+    if no_cache {
+        out = out.set(
+            "problem",
+            format!(
+                "iOS {product} ships no dyld shared cache: boot a Simulator device on it once on a Mac, then re-import with --dyld-cache {CORESIM_CACHES}/<macOS build>/<runtime id>.{build}"
+            ),
+        );
+    }
     if !missing.is_empty() {
         out = out.set(
             "problem",

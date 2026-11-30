@@ -164,8 +164,13 @@ fn shared_cache_dir(root: &str, version: &str, build: &str) -> Result<String, St
     ))
 }
 
-/// iOS runtime major versions Sable has been verified with.
-const TESTED_MAJORS: &[u32] = &[27];
+/// iOS runtime versions (major, minor) in the tested matrix
+/// (docs/support-matrix.md, "Runtime versions"). Others are refused unless
+/// SABLE_ALLOW_UNTESTED_RUNTIME is set. Behaviour that differs between them
+/// is chosen by probes, never by version: the dyld cache's location and its
+/// file identities (`shared_cache_dir`, dyldcache.rs), MIG routine numbers
+/// and initializers (the agent).
+pub const TESTED: &[(u32, u32)] = &[(26, 5), (27, 0), (27, 1), (27, 2)];
 
 pub fn runtime_version(root: &str) -> Result<RuntimeVersion, String> {
     let path = format!("{root}/System/Library/CoreServices/SystemVersion.plist");
@@ -188,16 +193,16 @@ pub fn runtime_version(root: &str) -> Result<RuntimeVersion, String> {
             "{path}: {name} {version} is not an iOS runtime; sable sim runs iOS Simulator runtimes"
         ));
     }
-    let major: u32 = version
-        .split('.')
-        .next()
-        .and_then(|m| m.parse().ok())
-        .unwrap_or(0);
-    if !TESTED_MAJORS.contains(&major) && std::env::var_os("SABLE_ALLOW_UNTESTED_RUNTIME").is_none()
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    if !TESTED.contains(&(major, minor))
+        && std::env::var_os("SABLE_ALLOW_UNTESTED_RUNTIME").is_none()
     {
+        let tested: Vec<String> = TESTED.iter().map(|(a, b)| format!("{a}.{b}")).collect();
         return Err(format!(
-            "iOS {version} ({build}) is not a runtime Sable has been tested with (iOS {TESTED_MAJORS:?}); \
-             set SABLE_ALLOW_UNTESTED_RUNTIME=1 to try it anyway"
+            "iOS {version} ({build}) is not a runtime Sable has been tested with (iOS {}); \
+             set SABLE_ALLOW_UNTESTED_RUNTIME=1 to try it anyway",
+            tested.join(", ")
         ));
     }
     let shared_cache = shared_cache_dir(root, &version, &build)?;

@@ -46,7 +46,7 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `GET /v1/health` | | `{"ok": true}` |
 | `GET /v1/info` | | host, engines, backends and their capabilities |
 | `GET /v1/runtimes` | | built-in `sable-profile` plus imported runtimes, each with `ready` |
-| `POST /v1/runtimes/import` | `{"path", "reference"?, "host_libs"?, "with_apps"?, "accept_apple_license": true}` | the runtime record |
+| `POST /v1/runtimes/import` | `{"path", "reference"?, "host_libs"?, "dyld_cache"?, "with_apps"?, "accept_apple_license": true}` | the runtime record |
 | `DELETE /v1/runtimes/{id}` | | |
 | `GET /v1/devices` | | devices with `state`, `screen`, `capabilities`, `app` |
 | `POST /v1/devices` | `{"name"?, "runtime"?, "engine"?}` | the device (201) |

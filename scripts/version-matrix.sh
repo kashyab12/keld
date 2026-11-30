@@ -86,7 +86,7 @@ if [ "$SKIP_M1" = 0 ]; then
 fi
 
 # 2. the real Simulator
-[ -f "$WORK/agent/libSableAgent.dylib" ] || scripts/build-sim-agent.sh "$WORK/agent" >/dev/null
+scripts/build-sim-agent.sh "$WORK/agent" >/dev/null
 [ -d "$WORK/apps/SandboxDemo.app" ] || scripts/build-sim-apps.sh "$WORK/apps" >/dev/null
 cp /usr/lib/system/libsystem_kernel.dylib /usr/lib/system/libsystem_platform.dylib \
    /usr/lib/system/libsystem_pthread.dylib "$WORK/hostlib/"
@@ -97,6 +97,10 @@ PT_W=$((PW / SCALE)); PT_H=$((PH / SCALE))
 TAP_X=$((PT_W / 2 + 50)); TAP_Y=$((PT_H * 449 / 874))
 printf '{"type":"touch","phase":"began","x":%s,"y":%s}\n{"type":"touch","phase":"ended","x":%s,"y":%s}\n' \
   $TAP_X $TAP_Y $TAP_X $TAP_Y > "$OUT/tap.jsonl"
+shot() { # file: the main display (the first, "primary", on a device with several)
+  xcrun simctl io "$DEVICE" screenshot "$1" >/dev/null 2>&1 ||
+    xcrun simctl io "$DEVICE" screenshot --display=1 "$1" >/dev/null 2>&1 || true
+}
 real() { # app bundle-id
   app=$1; bid=$2; d=$OUT/$app; mkdir -p "$d"
   xcrun simctl terminate "$DEVICE" "$bid" >/dev/null 2>&1 || true
@@ -107,11 +111,11 @@ real() { # app bundle-id
   SIMCTL_CHILD_SABLE_AGENT_PROBE_OUT=$d/scene.profile \
     perl -e "alarm 60; exec @ARGV" xcrun simctl launch --console-pty "$DEVICE" "$bid" > "$d/probe.log" 2>&1 || true
   xcrun simctl launch "$DEVICE" "$bid" >/dev/null; sleep 6
-  xcrun simctl io "$DEVICE" screenshot "$d/real-before.png" >/dev/null 2>&1
+  shot "$d/real-before.png"
   xcrun simctl terminate "$DEVICE" "$bid" >/dev/null 2>&1 || true
   SIMCTL_CHILD_DYLD_INSERT_LIBRARIES=$AGENT SIMCTL_CHILD_SABLE_AGENT_INPUT=$OUT/tap.jsonl \
     xcrun simctl launch "$DEVICE" "$bid" >/dev/null; sleep 9
-  xcrun simctl io "$DEVICE" screenshot "$d/real-after.png" >/dev/null 2>&1
+  shot "$d/real-after.png"
   xcrun simctl terminate "$DEVICE" "$bid" >/dev/null 2>&1 || true
 }
 bundle_id() { plutil -extract CFBundleIdentifier raw "$WORK/apps/$1.app/Info.plist"; }

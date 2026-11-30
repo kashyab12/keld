@@ -7,6 +7,9 @@
 //!          pixels (w = 0: the whole frame)
 //!   BASE+1 wait_event(record32*) -> kind (1 began, 2 ended, 3 quit, 0 no input)
 //!   BASE+2 log(cstring)
+//!   BASE+3 mig_routine(name cstring, number): the number this runtime's client
+//!          stub uses for a MIG routine Sable serves (they move between iOS
+//!          versions; the agent reads them from the app's own frameworks)
 //!
 //! Frames go to the shared-memory frame ring (`--frame-ring`/`--frame-notify`,
 //! ui::FrameRing, sized to the app's real screen) or, without a ring, to
@@ -193,6 +196,16 @@ pub fn call(n: u64, frame: &mut Frame) -> Ret {
         2 => {
             log(&format!("agent: {}", read_cstr(a[0])));
             Ret::Raw(0)
+        }
+        3 => {
+            let name = read_cstr(a[0]);
+            match super::services::set_routine(&name, a[1] as u32) {
+                true => Ret::Raw(0),
+                false => {
+                    log(&format!("agent: unknown MIG routine {name}"));
+                    Ret::Raw(u64::MAX)
+                }
+            }
         }
         _ => Ret::Raw(u64::MAX),
     }
