@@ -391,11 +391,13 @@ fn call_inner(i: usize, name: &str, a: &[u64; 8], sarg: u64, frame: &mut Frame) 
         }
         "notifyMonitorOfDyldBeforeInitializers" => {
             super::prof::mark("dyld: before initializers");
+            super::prefetch::checkpoint();
             super::zygote::fork_point(super::zygote::ForkAt::Initializers);
             Ret::Raw(0)
         }
         "notifyMonitorOfMainCalled" => {
             super::prof::mark("dyld: main");
+            super::prefetch::checkpoint();
             super::zygote::fork_point(super::zygote::ForkAt::Main);
             Ret::Raw(0)
         }

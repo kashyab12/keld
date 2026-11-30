@@ -40,8 +40,11 @@ static LIST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static RUNNING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 static DONE_CV: std::sync::Condvar = std::sync::Condvar::new();
 
+static STOP_SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Wait for the prefetch threads (a zygote template forks with one thread).
 pub fn wait() {
+    STOP_SAMPLING.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut g = RUNNING.lock().unwrap();
     while *g > 0 {
         g = DONE_CV.wait(g).unwrap();
@@ -49,6 +52,8 @@ pub fn wait() {
 }
 
 unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
+    fn fork() -> i32;
     fn mincore(addr: *mut std::ffi::c_void, len: usize, vec: *mut u8) -> i32;
 }
 
@@ -80,6 +85,28 @@ fn resident_pages(f: &std::fs::File, off: u64, len: u64) -> Option<Vec<u8>> {
 static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OPENED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// Directories the launch looked something up in (stat, access, open, found
+/// or not): a cold lookup reads the directory and inode blocks from disk,
+/// one at a time; later launches read them first, from 8 threads.
+static DIRS: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// A lookup of an absolute path by the guest, while recording.
+pub fn note_lookup(path: u64) {
+    if !RECORDING.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let p = super::read_cstr(path);
+    if let Some((dir, _)) = p.rsplit_once('/')
+        && dir.starts_with('/')
+    {
+        DIRS.lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .insert(dir.to_string());
+    }
+}
+
 /// A successful open by the guest (absolute paths only, recorded while no
 /// list exists yet).
 pub fn note_open(path: u64) {
@@ -88,6 +115,14 @@ pub fn note_open(path: u64) {
     }
     let p = super::read_cstr(path);
     if p.starts_with('/') {
+        if let Some((dir, _)) = p.rsplit_once('/')
+            && dir.starts_with('/')
+        {
+            DIRS.lock()
+                .unwrap()
+                .get_or_insert_with(Default::default)
+                .insert(dir.to_string());
+        }
         OPENED.lock().unwrap().push(p);
     }
 }
@@ -104,6 +139,22 @@ pub fn start(root: &str, build: &str, exe: &str) {
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
         RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
+        // dyld's own order: what it has touched every 25 ms until it is about
+        // to run initializers, so later launches read in that order
+        *RUNNING.lock().unwrap() += 1;
+        super::thread::spawn_host("prefetch-sample", || {
+            while !STOP_SAMPLING.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if STOP_SAMPLING.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let s = scan();
+                PHASES.lock().unwrap().push(s);
+            }
+            let mut g = RUNNING.lock().unwrap();
+            *g -= 1;
+            DONE_CV.notify_all();
+        });
         return;
     };
     // every recorded range, mapped files and opened files alike, read with
@@ -112,9 +163,16 @@ pub fn start(root: &str, build: &str, exe: &str) {
     // 2.1 s from one thread, and POSIX_FADV_WILLNEED was no faster than one).
     let mut jobs: Vec<(std::sync::Arc<str>, u64, u64)> = vec![];
     let mut cur: Option<std::sync::Arc<str>> = None;
+    // jobs before the first phase after 0: what dyld itself touches
+    let mut phase0 = None;
     for line in text.lines() {
+        if line.starts_with("phase ") && line != "phase 0" && phase0.is_none() {
+            phase0 = Some(jobs.len());
+        }
         if let Some(f) = line.strip_prefix("file ") {
             cur = Some(f.into());
+        } else if let Some(d) = line.strip_prefix("dir ") {
+            jobs.push((d.into(), u64::MAX, 0));
         } else if let Some(f) = line.strip_prefix("open ") {
             jobs.push((f.into(), 0, 2 << 20));
         } else if let (Some(f), Some((o, l))) = (&cur, line.split_once(' ')) {
@@ -123,27 +181,94 @@ pub fn start(root: &str, build: &str, exe: &str) {
             }
         }
     }
+    // A warm page cache (the first recorded mapping ranges resident; with
+    // them, the directories and files) means there is nothing to read.
+    let warm = jobs
+        .iter()
+        .filter(|(_, off, _)| *off != u64::MAX)
+        .filter(|(p, _, _)| !text.contains(&format!("open {p}\n")))
+        .take(8)
+        .all(|(p, off, len)| {
+            std::fs::File::open(&**p)
+                .ok()
+                .and_then(|f| resident_pages(&f, *off, (*len).min(1 << 20)))
+                .is_some_and(|r| r.iter().all(|b| b & 1 != 0))
+        });
+    if warm {
+        // nothing to read: checking every range would only cost CPU, and
+        // with many launches at once it adds up
+        super::prof::mark("prefetch: page cache warm, nothing to read");
+        return;
+    }
+    let phase0 = phase0.unwrap_or(jobs.len());
     let jobs = std::sync::Arc::new(jobs);
+    let p0_done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let t0 = super::prof::now_ns();
-    const THREADS: usize = 8;
-    *RUNNING.lock().unwrap() = THREADS;
-    for _ in 0..THREADS {
+    let env_n = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let threads = env_n("SABLE_SIM_PREFETCH_THREADS", 8).max(1);
+    let chunk = env_n("SABLE_SIM_PREFETCH_CHUNK_KB", 256).max(16) << 10;
+    // A zygote template must fork with one thread: there the reads run in a
+    // helper process instead (the page cache they fill is the same).
+    let helper = super::zygote::serving() && unsafe { fork() } == 0;
+    if super::zygote::serving() && !helper {
+        return;
+    }
+    *RUNNING.lock().unwrap() = threads;
+    for _ in 0..threads {
         let (jobs, next, done, bytes) = (jobs.clone(), next.clone(), done.clone(), bytes.clone());
+        let p0_done = p0_done.clone();
         super::thread::spawn_host("prefetch", move || {
-            let mut buf = vec![0u8; 1 << 20];
+            // the buffer from mmap, not this short-lived thread's own malloc arena
+            let raw = unsafe {
+                sys::mmap(
+                    std::ptr::null_mut(),
+                    chunk,
+                    sys::PROT_READ | sys::PROT_WRITE,
+                    sys::MAP_PRIVATE | sys::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if raw == sys::MAP_FAILED {
+                let mut g = RUNNING.lock().unwrap();
+                *g -= 1;
+                DONE_CV.notify_all();
+                return;
+            }
+            let buf: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(raw as *mut u8, chunk) };
             let mut open: Option<(std::sync::Arc<str>, std::fs::File)> = None;
             loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((path, off, len)) = jobs.get(i) else {
                     break;
                 };
+                if *off == u64::MAX {
+                    // a directory: its blocks, and the inodes of its entries
+                    if let Ok(rd) = std::fs::read_dir(&**path) {
+                        for e in rd.flatten() {
+                            let _ = e.metadata();
+                        }
+                    }
+                    if i < phase0 {
+                        p0_done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
+                    continue;
+                }
                 if open.as_ref().is_none_or(|(p, _)| p != path) {
                     open = std::fs::File::open(&**path).ok().map(|f| (path.clone(), f));
                 }
                 let Some((_, f)) = &open else {
+                    if i < phase0 {
+                        p0_done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
                     continue;
                 };
                 // skip what is already in the page cache (a warm launch reads
@@ -170,14 +295,19 @@ pub fn start(root: &str, build: &str, exe: &str) {
                         }
                     }
                 }
+                if i < phase0 {
+                    p0_done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
             }
-            let last = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == THREADS;
+            unsafe { sys::munmap(raw, chunk) };
+            let last = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == threads;
             {
                 let mut g = RUNNING.lock().unwrap();
                 *g -= 1;
                 DONE_CV.notify_all();
             }
             if last {
+                unsafe { malloc_trim(0) };
                 super::prof::mark(&format!(
                     "prefetch: read {} MB in {:.1} ms",
                     bytes.load(std::sync::atomic::Ordering::Relaxed) >> 20,
@@ -185,6 +315,110 @@ pub fn start(root: &str, build: &str, exe: &str) {
                 ));
             }
         });
+    }
+    if helper {
+        let mut g = RUNNING.lock().unwrap();
+        while *g > 0 {
+            g = DONE_CV.wait(g).unwrap();
+        }
+        unsafe { sys::_exit(0) };
+    }
+    // SABLE_SIM_PREFETCH_WAIT=1: dyld starts once its own phase is read
+    if std::env::var("SABLE_SIM_PREFETCH_WAIT").as_deref() == Ok("1") {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while p0_done.load(std::sync::atomic::Ordering::Acquire) < phase0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+        super::prof::mark("prefetch: dyld's phase read");
+    }
+}
+
+/// At the first frame of a launch with no list yet: record what is resident.
+/// In a zygote template, before it serves: snapshots taken while it built
+/// the rewrite index (it read the whole cache text) are useless; drop them
+/// here, once, rather than have every child carry them.
+pub fn before_fork() {
+    if super::mem::SCANNED.load(std::sync::atomic::Ordering::Relaxed) {
+        RECORDING.store(false, std::sync::atomic::Ordering::Relaxed);
+        PHASES.lock().unwrap().clear();
+        DIRS.lock().unwrap().take();
+        OPENED.lock().unwrap().clear();
+    }
+}
+
+/// In a zygote child: a template made while the list did not exist yet was
+/// recording; once the list exists (the first child wrote it), later children
+/// must not record. The inherited snapshots are left alone, not freed:
+/// freeing them would make their pages this child's own and take time.
+pub fn after_fork() {
+    if let Some(Some(path)) = LIST.get()
+        && std::path::Path::new(path).exists()
+        && RECORDING.swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        std::mem::forget(std::mem::take(&mut *PHASES.lock().unwrap()));
+        std::mem::forget(DIRS.lock().unwrap().take());
+        std::mem::forget(std::mem::take(&mut *OPENED.lock().unwrap()));
+    }
+}
+
+/// File pages present in this process now: file -> page indices (4 KiB).
+fn scan() -> std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> {
+    let regions: Vec<(u64, u64, String, u64)> = {
+        let space = super::mem::SPACE.lock().unwrap();
+        space
+            .regions
+            .iter()
+            .filter_map(|(a, r)| {
+                let p = r.path.as_ref()?;
+                p.starts_with('/')
+                    .then(|| (*a, r.len, p.clone(), r.file_off))
+            })
+            .collect()
+    };
+    let page = 4096u64;
+    let mut by_file: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> =
+        Default::default();
+    let Ok(pagemap) = std::fs::File::open("/proc/self/pagemap") else {
+        return by_file;
+    };
+    for (addr, len, file, off) in regions {
+        let n = len.div_ceil(page) as usize;
+        let mut raw = vec![0u8; n * 8];
+        if pagemap.read_exact_at(&mut raw, addr / page * 8).is_err() {
+            continue;
+        }
+        // bit 63 of each entry: the page is present in this process
+        let set = by_file.entry(file).or_default();
+        for (i, e) in raw.as_chunks::<8>().0.iter().enumerate() {
+            if u64::from_le_bytes(*e) >> 63 != 0 {
+                set.insert(off / page + i as u64);
+            }
+        }
+    }
+    by_file
+}
+
+/// Snapshots taken so far while recording (one per launch phase).
+static PHASES: std::sync::Mutex<
+    Vec<std::collections::BTreeMap<String, std::collections::BTreeSet<u64>>>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// While recording: what this launch has touched by now (dyld about to run
+/// initializers, then main). Later launches read earlier phases first, so
+/// dyld's own pages do not wait behind pages only the first frame needs.
+pub fn checkpoint() {
+    if RECORDING.load(std::sync::atomic::Ordering::Relaxed) {
+        if !STOP_SAMPLING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            // the sampler covers dyld; let it finish its last scan first
+            let mut g = RUNNING.lock().unwrap();
+            while *g > 0 {
+                g = DONE_CV.wait(g).unwrap();
+            }
+        }
+        let s = scan();
+        PHASES.lock().unwrap().push(s);
     }
 }
 
@@ -198,87 +432,74 @@ pub fn record() {
     {
         return;
     }
+    if super::mem::SCANNED.load(std::sync::atomic::Ordering::Relaxed) {
+        // this launch read the whole cache text to build the rewrite index:
+        // what it touched says nothing about a launch; the next one records
+        return;
+    }
     let mut opened = std::mem::take(&mut *OPENED.lock().unwrap());
     opened.sort();
     opened.dedup();
-    let regions: Vec<(u64, u64, String, u64)> = {
-        let space = super::mem::SPACE.lock().unwrap();
-        space
-            .regions
-            .iter()
-            .filter_map(|(a, r)| {
-                let p = r.path.as_ref()?;
-                p.starts_with('/')
-                    .then(|| (*a, r.len, p.clone(), r.file_off))
-            })
-            .collect()
-    };
+    let dirs = DIRS.lock().unwrap().take().unwrap_or_default();
+    let mut phases = std::mem::take(&mut *PHASES.lock().unwrap());
+    phases.push(scan());
     super::thread::spawn_host("prefetch-record", move || {
         let page = 4096u64;
-        let Ok(pagemap) = std::fs::File::open("/proc/self/pagemap") else {
-            return;
-        };
-        let mut by_file: std::collections::BTreeMap<String, Vec<(u64, u64)>> = Default::default();
-        for (addr, len, file, off) in regions {
-            let n = len.div_ceil(page) as usize;
-            let mut raw = vec![0u8; n * 8];
-            if pagemap.read_exact_at(&mut raw, addr / page * 8).is_err() {
-                continue;
-            }
-            // bit 63 of each entry: the page is present in this process
-            let vec: Vec<u8> = raw
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|e| (u64::from_le_bytes(*e) >> 63) as u8)
-                .collect();
-            let ranges = by_file.entry(file).or_default();
-            let mut i = 0;
-            while i < n {
-                if vec[i] & 1 == 0 {
-                    i += 1;
-                    continue;
-                }
-                let s = i;
-                while i < n && vec[i] & 1 != 0 {
-                    i += 1;
-                }
-                ranges.push((off + s as u64 * page, (i - s) as u64 * page));
-            }
-        }
         let mut out = String::new();
         let mut total = 0u64;
+        for d in &dirs {
+            out.push_str(&format!("dir {d}\n"));
+        }
         for p in &opened {
             out.push_str(&format!("open {p}\n"));
         }
-        for (file, mut ranges) in by_file {
-            ranges.sort();
-            let mut merged: Vec<(u64, u64)> = vec![];
-            for (o, l) in ranges {
-                match merged.last_mut() {
-                    Some(last) if o <= last.0 + last.1 + GAP => {
-                        last.1 = last.1.max(o + l - last.0);
+        let gap = std::env::var("SABLE_SIM_PREFETCH_GAP_KB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(GAP, |k| k << 10);
+        let mut seen: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> =
+            Default::default();
+        for (k, snap) in phases.into_iter().enumerate() {
+            out.push_str(&format!("phase {k}\n"));
+            for (file, pages) in snap {
+                let before = seen.entry(file.clone()).or_default();
+                let new: Vec<u64> = pages
+                    .iter()
+                    .copied()
+                    .filter(|p| !before.contains(p))
+                    .collect();
+                before.extend(new.iter().copied());
+                let mut merged: Vec<(u64, u64)> = vec![];
+                for p in new {
+                    let (o, l) = (p * page, page);
+                    match merged.last_mut() {
+                        Some(last) if o <= last.0 + last.1 + gap => {
+                            last.1 = last.1.max(o + l - last.0);
+                        }
+                        _ => merged.push((o, l)),
                     }
-                    _ => merged.push((o, l)),
                 }
-            }
-            if merged.is_empty() {
-                continue;
-            }
-            out.push_str(&format!("file {file}\n"));
-            for (o, l) in merged {
-                total += l;
-                out.push_str(&format!("{o} {l}\n"));
+                if merged.is_empty() {
+                    continue;
+                }
+                out.push_str(&format!("file {file}\n"));
+                for (o, l) in merged {
+                    total += l;
+                    out.push_str(&format!("{o} {l}\n"));
+                }
             }
         }
         let tmp = format!("{path}.{}", unsafe { sys::getpid() });
         if std::fs::write(&tmp, out).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
+        drop(seen);
+        unsafe { malloc_trim(0) };
         super::prof::mark(&format!(
-            "prefetch: recorded {} MB of mappings and {} opened files",
+            "prefetch: recorded {} MB of mappings, {} opened files and {} directories",
             total >> 20,
-            opened.len()
+            opened.len(),
+            dirs.len()
         ));
     });
 }

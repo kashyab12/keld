@@ -528,7 +528,7 @@ impl Daemon {
                 "app",
                 Json::obj()
                     .set("bundle_id", app.bundle_id.as_str())
-                    .set("pid", app.pid)
+                    .set("pid", app.app_pid())
                     .set("running", exited.is_none())
                     .set("exit", exited)
                     .set("frames", app.frames())
@@ -828,7 +828,21 @@ impl Daemon {
         store::copy_tree(&bundle, &dest, &|_| false).map_err(ApiError::internal)?;
         let installed = read_app(&dest)?;
         let mut out = app_json(&installed).set("installed", true);
-        if self.device_kind(id)?.0 == "profile"
+        let (kind, record) = self.device_kind(id)?;
+        if kind != "profile" && self.paths.zygote().is_some() {
+            // build the app's fork-server template now, so its first launch is warm
+            let dir = self.paths.device(id);
+            let _ = self.sim_start(
+                id,
+                &record,
+                &installed,
+                &dir.join("run"),
+                &dir.join("logs").join("prewarm.log"),
+                0,
+                true,
+            );
+        }
+        if kind == "profile"
             && let Some((problem, hint)) = profile_diagnosis(&installed)
         {
             out = out.set(
@@ -922,6 +936,160 @@ impl Daemon {
             .map(|a| a.bundle_id.clone())
     }
 
+    /// With the fork server, real-runtime apps run from one copy per build
+    /// under `$SABLE_HOME/bundles/<hash>/` instead of each phone's own copy:
+    /// the executable's path is part of a template's key (dyld binds the
+    /// process to it), so phones running the same build share one template.
+    /// A bundle is read-only to the app, like on iOS; its data container stays
+    /// per phone. The hash covers every file's path and size and the bytes of
+    /// the executable and Info.plist.
+    fn shared_executable(&self, app: &AppInfo) -> PathBuf {
+        if self.paths.zygote().is_none() {
+            return app.executable.clone();
+        }
+        let Ok(rel) = app.executable.strip_prefix(&app.path) else {
+            return app.executable.clone();
+        };
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut eat = |b: &[u8]| {
+            for x in b {
+                h = (h ^ *x as u64).wrapping_mul(0x100000001b3);
+            }
+        };
+        let mut files = vec![];
+        let mut stack = vec![app.path.clone()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(p),
+                    Ok(_) => files.push(p),
+                    Err(_) => {}
+                }
+            }
+        }
+        files.sort();
+        for f in &files {
+            eat(f
+                .strip_prefix(&app.path)
+                .unwrap_or(f)
+                .as_os_str()
+                .as_encoded_bytes());
+            eat(&std::fs::metadata(f).map_or(0, |m| m.len()).to_le_bytes());
+        }
+        for f in [app.executable.clone(), app.path.join("Info.plist")] {
+            eat(&std::fs::read(&f).unwrap_or_default());
+        }
+        let name = app
+            .path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        let dir = self.paths.home.join("bundles").join(format!("{h:016x}"));
+        let shared = dir.join(&name);
+        if !shared.is_dir() {
+            let tmp = dir.with_extension(format!("tmp-{}", store::random_hex(4)));
+            if store::copy_tree(&app.path, &tmp.join(&name), &|_| false).is_err()
+                || std::fs::create_dir_all(dir.parent().unwrap_or(&dir)).is_err()
+                || std::fs::rename(&tmp, &dir).is_err()
+            {
+                let _ = std::fs::remove_dir_all(&tmp);
+                if !shared.is_dir() {
+                    return app.executable.clone();
+                }
+            }
+        }
+        shared.join(rel)
+    }
+
+    /// Start a real-runtime app on this device, or with `prewarm` only build
+    /// its fork-server template (the same settings, so the same template).
+    #[allow(clippy::too_many_arguments)]
+    fn sim_start(
+        &self,
+        id: &str,
+        record: &Json,
+        app: &AppInfo,
+        run_dir: &Path,
+        log: &Path,
+        seq: u64,
+        prewarm: bool,
+    ) -> Result<Option<Arc<Instance>>, ApiError> {
+        let dir = self.paths.device(id);
+        let engine_bin = store::engine_bin();
+        let executable = self.shared_executable(app);
+        let rid = record.str("runtime").unwrap_or("");
+        let rt =
+            runtime::get(&self.paths, rid).ok_or_else(|| ApiError::not_found("runtime gone"))?;
+        runtime::check(&rt).map_err(|e| ApiError::new(409, "runtime_not_ready", e))?;
+        let rdir = self.paths.runtimes().join(rid);
+        let screen = self.screen_of(record);
+        let agent_path = rt.str("agent").map(PathBuf::from);
+        let dtype = self.type_of(record);
+        let device_type = dtype
+            .as_ref()
+            .map(|t| t.dir.clone())
+            .or_else(|| rt.str("device_type").map(PathBuf::from));
+        let type_env: Vec<(String, String)> = dtype
+            .as_ref()
+            .map(|t| {
+                crate::devicetype::agent_env(t)
+                    .into_iter()
+                    .flat_map(|(k, v)| {
+                        [(format!("SIMCTL_CHILD_{k}"), v.clone()), (k.to_string(), v)]
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ring_path = ring_path(id, seq, run_dir);
+        let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
+            agent: a,
+            device_type: device_type.as_deref(),
+            run_dir,
+            ring_path: ring_path.clone(),
+            width_px: screen.width_px(),
+            height_px: screen.height_px(),
+            scale: screen.scale,
+        });
+        let zygote = self.paths.zygote();
+        // what a template may write besides each launch's own files: every
+        // phone's data and run directories, and this daemon's frame rings. Not
+        // all of SABLE_HOME: a template runs the app's initializers, and
+        // SABLE_HOME holds the token, the runtimes and every installed app.
+        let launch_root = PathBuf::from(format!(
+            "{}:{}",
+            self.paths.devices().display(),
+            ring_root().display()
+        ));
+        let launch = instance::SimLaunch {
+            engine_bin: &engine_bin,
+            root: Path::new(rt.str("root").unwrap_or("")),
+            host_libs: Path::new(rt.str("host_libs").unwrap_or("")),
+            dyld_cache: rt
+                .str("dyld_cache")
+                .filter(|d| !d.is_empty())
+                .map(Path::new),
+            cache: &rdir.join("cache"),
+            home: &dir.join("data"),
+            executable: &executable,
+            log,
+            env: type_env,
+            agent,
+            zygote: zygote.as_deref(),
+            launch_root: Some(&launch_root),
+        };
+        if prewarm {
+            Instance::prewarm_sim(launch);
+            return Ok(None);
+        }
+        Instance::launch_sim(&app.bundle_id, launch)
+            .map(Some)
+            .map_err(ApiError::internal)
+    }
+
     pub fn launch(&self, id: &str, bundle: &str) -> Result<Json, ApiError> {
         let (kind, record) = self.device_kind(id)?;
         require(&self.caps_for(&record), "launch")?;
@@ -1005,58 +1173,8 @@ impl Daemon {
             )
             .map_err(ApiError::internal)?
         } else {
-            let rid = record.str("runtime").unwrap_or("");
-            let rt = runtime::get(&self.paths, rid)
-                .ok_or_else(|| ApiError::not_found("runtime gone"))?;
-            runtime::check(&rt).map_err(|e| ApiError::new(409, "runtime_not_ready", e))?;
-            let rdir = self.paths.runtimes().join(rid);
-            let screen = self.screen_of(&record);
-            let agent_path = rt.str("agent").map(PathBuf::from);
-            let dtype = self.type_of(&record);
-            let device_type = dtype
-                .as_ref()
-                .map(|t| t.dir.clone())
-                .or_else(|| rt.str("device_type").map(PathBuf::from));
-            let type_env: Vec<(String, String)> = dtype
-                .as_ref()
-                .map(|t| {
-                    crate::devicetype::agent_env(t)
-                        .into_iter()
-                        .flat_map(|(k, v)| {
-                            [(format!("SIMCTL_CHILD_{k}"), v.clone()), (k.to_string(), v)]
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let ring_path = ring_path(id, seq, &run_dir);
-            let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
-                agent: a,
-                device_type: device_type.as_deref(),
-                run_dir: &run_dir,
-                ring_path: ring_path.clone(),
-                width_px: screen.width_px(),
-                height_px: screen.height_px(),
-                scale: screen.scale,
-            });
-            Instance::launch_sim(
-                &app.bundle_id,
-                instance::SimLaunch {
-                    engine_bin: &engine_bin,
-                    root: Path::new(rt.str("root").unwrap_or("")),
-                    host_libs: Path::new(rt.str("host_libs").unwrap_or("")),
-                    dyld_cache: rt
-                        .str("dyld_cache")
-                        .filter(|d| !d.is_empty())
-                        .map(Path::new),
-                    cache: &rdir.join("cache"),
-                    home: &dir.join("data"),
-                    executable: &app.executable,
-                    log: &log,
-                    env: type_env,
-                    agent,
-                },
-            )
-            .map_err(ApiError::internal)?
+            self.sim_start(id, &record, &app, &run_dir, &log, seq, false)?
+                .expect("a launch, not a prewarm")
         };
         {
             let mut devices = self.devices.lock().unwrap();
@@ -1091,7 +1209,7 @@ impl Daemon {
         }
         let mut out = Json::obj()
             .set("bundle_id", app.bundle_id.as_str())
-            .set("pid", inst.pid)
+            .set("pid", inst.app_pid())
             .set("backend", inst.backend)
             .set("frames", frames)
             .set("log", log.display().to_string());

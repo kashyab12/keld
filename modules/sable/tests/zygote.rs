@@ -156,8 +156,11 @@ fn forked_launches_are_their_own_processes() {
     let z = ZygoteDir::new("identity");
     let mut seen: Vec<std::collections::HashMap<String, String>> = vec![];
     for i in 0..4 {
+        // each launch has its own data container; they share one template
+        let home = z.0.with_extension(format!("home{i}"));
         let mut c = sim(&root, Some(&z.0));
-        c.arg(&tool).arg(format!("launch{i}")).arg("x");
+        c.env("SABLE_SIM_HOME", &home);
+        c.arg(&tool).arg("launch").arg("x");
         let (code, stdout, stderr) = run(c, 300);
         // identity_tool returns 3: the client exits with the child's status
         assert_eq!(code, Some(3), "launch {i}: stderr:\n{stderr}");
@@ -165,8 +168,26 @@ fn forked_launches_are_their_own_processes() {
         assert_eq!(v["pid"], v["processinfo_pid"], "launch {i}: {stdout}");
         assert_eq!(v["args"], "3", "launch {i}: {stdout}");
         assert_eq!(v["dispatch"], "ok", "launch {i}: {stdout}");
+        let home = home.to_string_lossy();
+        assert_eq!(v["home"], home, "launch {i}: HOME");
+        assert_eq!(v["nshome"], home, "launch {i}: NSHomeDirectory");
+        assert_eq!(v["tmpdir"], format!("{home}/tmp/"), "launch {i}: TMPDIR");
         seen.push(v);
     }
+    let templates = std::fs::read_dir(&z.0)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "sock")
+        })
+        .count();
+    assert_eq!(
+        templates, 1,
+        "launches with different homes should share one template"
+    );
     for key in ["pid", "arc4random", "uuid"] {
         let distinct: HashSet<&String> = seen.iter().map(|v| &v[key]).collect();
         assert_eq!(
@@ -271,4 +292,50 @@ fn apps_render_the_same_first_frame_through_the_zygote() {
         }
         let _ = std::fs::remove_dir_all(&work);
     }
+}
+
+fn socks(d: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(d)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "sock"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn templates_expire_and_stay_under_the_memory_cap() {
+    let (Some(root), Some(bins)) = (env_path("SABLE_SIM_ROOT"), env_path("SABLE_SIM_FIXTURES"))
+    else {
+        return require("the simulator runtime and fixtures");
+    };
+    // idle: a template exits after SABLE_ZYGOTE_IDLE seconds without a launch
+    let z = ZygoteDir::new("idle");
+    let mut c = sim(&root, Some(&z.0));
+    c.env("SABLE_ZYGOTE_IDLE", "2")
+        .arg(bins.join("identity_tool"));
+    let (code, _, stderr) = run(c, 300);
+    assert_eq!(code, Some(3), "stderr:\n{stderr}");
+    assert_eq!(socks(&z.0).len(), 1);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !socks(&z.0).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(socks(&z.0).is_empty(), "the idle template did not exit");
+
+    // cap: with no room for parked memory, a new template stops the older one
+    let z = ZygoteDir::new("cap");
+    for name in ["identity_tool", "foundation_tool"] {
+        let mut c = sim(&root, Some(&z.0));
+        c.env("SABLE_ZYGOTE_MAX_MB", "0").arg(bins.join(name));
+        let (code, _, stderr) = run(c, 300);
+        assert!(
+            code == Some(3) || code == Some(0),
+            "{name}: stderr:\n{stderr}"
+        );
+    }
+    let left = socks(&z.0);
+    assert_eq!(left.len(), 1, "templates left: {left:?}");
 }

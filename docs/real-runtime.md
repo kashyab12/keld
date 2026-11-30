@@ -103,6 +103,10 @@ Environment:
 | `SABLE_PROFILE=FILE` | sample every thread's CPU at 1 kHz until the first frame (or exit) and write the samples with guest stacks; `scripts/sim-profile.py ROOT FILE [--callers FN]` summarizes them |
 | `SABLE_ZYGOTE_PIDFILE=F` | with `--zygote`: write the pid of the process running the app (the forked child) to F |
 | `SABLE_SIM_PREFETCH=0` | do not record or prefetch the runtime ranges a launch touches (see "Cold start from disk") |
+| `SABLE_SIM_PREFETCH_THREADS`, `_CHUNK_KB`, `_GAP_KB`, `_WAIT` | prefetch tuning: reader threads (8), read size (256 KB), merge distance when recording (256 KB), `_WAIT=1` holds dyld until its own phase is read (off; slower) |
+| `SABLE_ZYGOTE=0` | (sabled) launch real-runtime apps without the fork server |
+| `SABLE_ZYGOTE_IDLE=S` | a template exits after S seconds without a launch (1800; 0 never) |
+| `SABLE_ZYGOTE_MAX_MB=M` | parked templates' private dirty memory, at most (512); clients stop the least recently used beyond it |
 | `SABLE_ZYGOTE_FORK_AT=main` | park templates at `main` instead of before the initializers (measurement only: children then share one seeded RNG, see below) |
 | `SABLE_SECCOMP=off` | no syscall allowlist; guest calls are still trapped (debugging only) |
 | `SABLE_SANDBOX=off\|strict` | turn off every sandbox layer, or refuse to run when one cannot be applied ([security.md](security.md)) |
@@ -688,6 +692,33 @@ forwards SIGINT/SIGTERM/SIGHUP, and exits with the child's status. The
 child exits when the proxy goes away. `SABLE_ZYGOTE_PIDFILE` names the
 child for measurement.
 
+The data container is per launch, not per template: a template reserves
+room after HOME, CFFIXED_USER_HOME, TMPDIR and the shared-resources
+variables in the guest environment, and each child writes its own there (and
+sets its own SABLE_SIM_HOME); before the initializers these are only bytes
+on the stack. So launches on different phones of the same app, runtime and
+device type share a template. A template exits after `SABLE_ZYGOTE_IDLE`
+seconds without a launch (default 30 minutes) and writes `KEY.pid` and
+`KEY.used` next to its socket; each client stops the least recently used
+templates beyond `SABLE_ZYGOTE_MAX_MB` of private dirty memory (default 512;
+a parked template holds about 1 MB). `--zygote-prewarm` builds a template
+without launching.
+
+**sabled uses it by default** (`SABLE_ZYGOTE=0` turns it off): every
+real-runtime launch (`sable run`, MCP `launch_app` and `build_and_run`, the
+HTTP API) runs `sable sim --zygote $SABLE_HOME/zygote` (a short directory
+under /tmp when SABLE_HOME is too long for a Unix socket path), installing
+an app builds its template in the background with the launch's own settings,
+and the instance reports and measures the forked app's pid. Apps run from
+one shared copy per build, `$SABLE_HOME/bundles/<hash>/NAME.app` (the hash
+covers every file's path and size and the executable and Info.plist bytes):
+the executable's path is part of a template's key, and each phone's own
+copy would otherwise get its own template. The bundle is read-only to the
+app, as on iOS. For the sandbox's template layer sabled sets
+`SABLE_SANDBOX_LAUNCH_ROOT` to `$SABLE_HOME/devices` and its own ring
+directory under /dev/shm, not all of SABLE_HOME (the token, the runtimes and
+the installed apps stay out of a template's reach).
+
 Why a template per app, and why before the initializers:
 
 - dyld_sim ties a process to its main executable (image 0,
@@ -747,8 +778,28 @@ counts what other processes cached) and the files it opened, in
 ranges that are not already cached, with `pread` from 8 host threads, as
 soon as `sable sim` starts (darwin/prefetch.rs). Parallel reads run at the
 disk's rate: 416 MB in 0.29 s, against 2.1 s from one thread;
-`POSIX_FADV_WILLNEED` was no faster than one thread. A template waits for
-these threads before it forks. `SABLE_SIM_PREFETCH=0` turns it off.
+`POSIX_FADV_WILLNEED` was no faster than one thread. `SABLE_SIM_PREFETCH=0`
+turns it off.
+
+What made the difference after that, SandboxDemo cold on Graviton (none
+4.03 s, ranges in file order 1.03 s):
+
+- Order: the recording launch also snapshots its pages every 25 ms while
+  dyld runs and at `main`, and the list is written phase by phase, so the
+  readers fetch what dyld needs first (0.94 s).
+- File-system metadata: dropping the page cache drops dentries and inodes
+  too, and dyld looks up about 560 path variants in about 450 directories,
+  each a disk round trip. The list now holds those directories; later
+  launches list them and stat their entries from the 8 threads first
+  (0.71 s).
+- Nothing when warm: if the list's first ranges are resident, a launch
+  reads nothing (checking every range cost tens of ms with many launches at
+  once).
+- A template reads in a helper process (the page cache is the same), so it
+  forks as soon as dyld is done. A launch that built the TPIDRRO rewrite
+  index (it read the whole cache text) records nothing; nor do children of a
+  template that did, and children of a recording template stop recording,
+  without freeing what they inherited, once the list exists.
 
 ### Launch fixes found on the lab
 
@@ -828,9 +879,27 @@ frame kept to skip unchanged ones; a hash would do and would save 12 MB).
 The rest is the app's own heap after launch and 4.5 MB of the shared
 cache's `__DATA` that it dirties.
 
-Against the bar: warm launch is met (0.097 s and 0.273 s). Cold start from a
-dropped page cache is met for UIKitTemplate (0.75 s) and on the line for
-SandboxDemo (1.01 s). Private memory per instance (< 100 MB) is met.
+Later, on a clean Graviton (no macOS files, Sable's own libsystem; sable-zygote
+at 7bea54a; [evidence/lab/2026-11-30-zygote-sabled-graviton.md](../evidence/lab/2026-11-30-zygote-sabled-graviton.md)),
+with the phase-ordered and directory prefetch:
+
+| launch to first frame, median of 7 | UIKitTemplate | SandboxDemo | bar |
+|---|---|---|---|
+| plain, page cache dropped | 0.488 s | 0.712 s | < 1 s |
+| through the fork server, no template, page cache dropped | 0.622 s | 0.815 s | < 1 s |
+| plain, runtime in the page cache | 0.378 s | 0.600 s | |
+| warm: forked from a parked template | 0.099 s | 0.269 s | < 300 ms |
+| MCP `launch_app` through sabled (default fork server), with its screenshot | 0.151 s | 0.303 s | |
+| MCP `launch_app` through sabled, `SABLE_ZYGOTE=0` | 0.401 s | 0.628 s | |
+
+Through sabled, 16 phones launching SandboxDemo over MCP at once all came up
+(median 0.46 s with the fork server, 0.89 s without) at 42.3 MB USS per app
+(44.2 MB without), from one template holding 0.9 MB of private dirty memory.
+
+Against the bar: warm launch is met (0.099 s and 0.269 s). Cold start from a
+dropped page cache is met with margin (0.49 s and 0.71 s plain; 0.62 s and
+0.82 s when the launch also builds the template). Private memory per
+instance (< 100 MB) is met.
 
 Still slow: SwiftUI's launch after `main` (Swift's conformance scan, about a
 quarter of a warm launch's CPU, the same on the real Simulator;

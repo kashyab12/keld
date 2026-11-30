@@ -39,6 +39,29 @@ impl Paths {
     pub fn device(&self, id: &str) -> PathBuf {
         self.devices().join(id)
     }
+    /// Where real-runtime launches fork from parked templates
+    /// (`sable sim --zygote`), or None when SABLE_ZYGOTE=0 or not on Linux.
+    /// A template's socket is `DIR/<16 hex>.sock` and Unix socket paths are
+    /// short, so a long SABLE_HOME uses a directory under /tmp instead.
+    pub fn zygote(&self) -> Option<PathBuf> {
+        if !cfg!(target_os = "linux") || std::env::var("SABLE_ZYGOTE").as_deref() == Ok("0") {
+            return None;
+        }
+        let d = self.home.join("zygote");
+        if d.as_os_str().len() + 22 < 104 {
+            return Some(d);
+        }
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(&self.home).map_or(0, |m| m.uid());
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in self.home.as_os_str().as_encoded_bytes() {
+            h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+        }
+        Some(PathBuf::from(format!(
+            "/tmp/sable-zygote-{uid}-{:08x}",
+            h as u32
+        )))
+    }
     pub fn state_file(&self) -> PathBuf {
         self.home.join("sabled.json")
     }

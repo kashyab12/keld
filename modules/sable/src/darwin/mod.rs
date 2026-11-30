@@ -462,6 +462,7 @@ pub fn main(args: &[String]) -> i32 {
     let mut trace = std::env::var("SABLE_TRACE").is_ok_and(|v| v == "1");
     let mut agent_lib: Option<String> = None;
     let mut zygote_dir: Option<String> = None;
+    let mut zygote_prewarm = false;
     // arguments a template is built from, and per-launch settings
     let mut template_args: Vec<String> = vec![];
     let mut launch: Vec<(String, String)> = vec![];
@@ -489,7 +490,10 @@ pub fn main(args: &[String]) -> i32 {
             };
             launch.push((k.into(), abs));
         } else if args[i].starts_with("--")
-            && !matches!(args[i].as_str(), "--zygote" | "--zygote-serve")
+            && !matches!(
+                args[i].as_str(),
+                "--zygote" | "--zygote-serve" | "--zygote-prewarm"
+            )
         {
             template_args.push(args[i].clone());
             if matches!(args[i].as_str(), "--root" | "--device-type" | "--agent") {
@@ -497,6 +501,11 @@ pub fn main(args: &[String]) -> i32 {
             }
         }
         match args[i].as_str() {
+            "--zygote-prewarm" => {
+                // with --zygote: build the template if needed, launch nothing
+                zygote_prewarm = true;
+                i += 1;
+            }
             "--zygote" => {
                 // launch through a fork server for this app (darwin/zygote.rs)
                 zygote_dir = args.get(i + 1).cloned();
@@ -606,7 +615,12 @@ pub fn main(args: &[String]) -> i32 {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_micros());
         launch.push(("t0_us".into(), t0.to_string()));
-        return zygote::client(dir, &template_args, &launch);
+        // the data container is per launch: templates are shared across phones
+        launch.push((
+            "home".into(),
+            std::env::var("SABLE_SIM_HOME").unwrap_or_else(|_| "/tmp/sable-sim-home".into()),
+        ));
+        return zygote::client(dir, &template_args, &launch, zygote_prewarm);
     }
     if rest.is_empty() || root.is_empty() {
         eprintln!(
