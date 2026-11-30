@@ -241,6 +241,30 @@ fn is_call(w: u32) -> bool {
         || w & 0xfe00_0000 == 0xd600_0000 && matches!((w >> 21) & 15, 1 | 9) && (w >> 16) & 31 == 31
 }
 
+/// Diagnostic bisection classes (bit per class) for SABLE_XJIT_HELPER_CLASSES.
+fn helper_class(w: u32) -> u32 {
+    let op0 = (w >> 25) & 0xf;
+    match op0 {
+        0b1000 | 0b1001 => 1,                          // data processing, immediate
+        0b0101 | 0b1101 => 2,                          // data processing, register
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => {
+            if w & (1 << 26) != 0 { 8 } else { 4 }    // loads/stores: SIMD 8, integer 4
+        }
+        0b1010 | 0b1011 => 16,                         // system (non-branch)
+        _ => 32,                                       // FP/AdvSIMD data processing
+    }
+}
+
+fn helper_classes() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("SABLE_XJIT_HELPER_CLASSES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 fn is_cond_branch(w: u32) -> bool {
     w & 0x7e00_0000 == 0x3400_0000
         || w & 0x7e00_0000 == 0x3600_0000
@@ -839,6 +863,11 @@ impl Tr<'_> {
         let live = self.flags_live;
         self.flags_live = false;
         if self.opts.interp_all && !ends_block(w) {
+            self.helper();
+            return false;
+        }
+        if !ends_block(w) && helper_class(w) & helper_classes() != 0 {
+            // Diagnostic: SABLE_XJIT_HELPER_CLASSES routes classes to the helper.
             self.helper();
             return false;
         }
