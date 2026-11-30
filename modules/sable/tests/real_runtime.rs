@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-const FIXTURES: &[&str] = &["foundation_tool", "runloop_tool"];
+const FIXTURES: &[&str] = &["foundation_tool", "runloop_tool", "libsystem_probe"];
 
 fn env_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)

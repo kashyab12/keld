@@ -262,7 +262,7 @@ extern mach_port_t mach_task_self_;
 static size_t pthread_struct_size(void) { return (sizeof(struct pthread_s) + PAGE16K - 1) & ~(PAGE16K - 1); }
 
 HIDDEN struct pthread_attr_impl default_attr = {
-  .sig = PTHREAD_ATTR_SIG, .detached = 0, .inherit = 2 /* PTHREAD_INHERIT_SCHED */,
+  .sig = PTHREAD_ATTR_SIG, .detached = 0, .inherit = 1 /* PTHREAD_INHERIT_SCHED */,
   .policy = 1 /* SCHED_OTHER */, .priority = 31, .stacksize = DEFAULT_STACK_SIZE, .guardsize = PAGE16K,
 };
 
@@ -271,7 +271,7 @@ EXPORT int pthread_create(pthread_t *out, const pthread_attr_t *attr_, void *(*f
   if (attr->sig != PTHREAD_ATTR_SIG) return EINVAL;
   size_t psize = pthread_struct_size();
   size_t guard = attr->stackaddr ? 0 : ((attr->guardsize + PAGE16K - 1) & ~(PAGE16K - 1));
-  size_t stack = attr->stackaddr ? 0 : attr->stacksize;
+  size_t stack = attr->stackaddr ? 0 : attr->stacksize + PTHREAD_T_OFFSET;
   mach_vm_address_t base = 0;
   size_t total = guard + stack + psize;
   kern_return_t kr = mach_vm_map(mach_task_self_, &base, total, PAGE16K - 1, 1 | (VM_MEMORY_STACK << 24), 0, 0, 0,
@@ -507,10 +507,14 @@ EXPORT int pthread_cpu_number_np(size_t *cpu) {
 EXPORT int pthread_setname_np(const char *name) {
   pthread_t self = pthread_self();
   size_t n = name ? sable_strlen(name) : 0;
-  if (n >= MAXTHREADNAMESIZE) return ENAMETOOLONG;
+  /* like Apple's: the kernel decides, and its result is returned as is */
   struct sys_ret r = sys6(SYS_proc_info, 5 /* SETCONTROL */, sys0(20).v /* getpid */, 2 /* SELFSET_THREADNAME */, 0,
                           (long)(name ? name : ""), (long)n);
-  if (r.err) return r.err;
+  if (r.err) {
+    errno = r.err;
+    return -1;
+  }
+  if (n >= MAXTHREADNAMESIZE) n = MAXTHREADNAMESIZE - 1;
   sable_copy(self->name, name ? name : "", n);
   self->name[n] = 0;
   return 0;

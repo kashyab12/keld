@@ -8,6 +8,7 @@
 #define PTHREAD_KEYS_MAX 768
 #define PTHREAD_DYNAMIC_KEY_FIRST 256
 #define DEFAULT_STACK_SIZE (512ul * 1024)
+#define PTHREAD_T_OFFSET (12ul * 1024) /* between the stack and the pthread, as the kernel lays out workqueue threads */
 
 /* signatures of the public opaque types (pthread/pthread_impl.h) */
 #define PTHREAD_SIG 0x54485244L /* 'THRD' */
@@ -68,8 +69,8 @@ typedef struct pthread_s *pthread_t;
 typedef struct { long sig; char opaque[56]; } pthread_attr_t;
 struct pthread_attr_impl {
   long sig;
-  uint32_t detached;  /* 1 PTHREAD_CREATE_DETACHED, 2 JOINABLE (0 means joinable) */
-  uint32_t inherit;
+  uint32_t detached;  /* 1 when PTHREAD_CREATE_DETACHED (2) */
+  uint32_t inherit;   /* PTHREAD_INHERIT_SCHED 1, PTHREAD_EXPLICIT_SCHED 2 */
   uint32_t policy;
   int priority;
   size_t stacksize;

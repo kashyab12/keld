@@ -150,6 +150,7 @@ pub mod nr {
     pub const MMAP: i64 = 222;
     pub const MPROTECT: i64 = 226;
     pub const GETRANDOM: i64 = 278;
+    pub const MEMFD_CREATE: i64 = 279;
     pub const SECCOMP: i64 = 277;
     pub const STATX: i64 = 291;
 }

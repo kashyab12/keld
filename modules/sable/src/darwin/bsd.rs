@@ -237,28 +237,13 @@ pub fn syscall(n: u64, frame: &mut Frame) -> Ret {
     r
 }
 
-/// The three macOS host libraries a simulator process loads from the host's
-/// /usr/lib/system (dyld's "simulator support dylibs") live wherever
-/// SABLE_SIM_HOST_LIBS points; paths to them are redirected there.
+/// Paths to the host libraries dyld_sim loads from /usr/lib/system go to
+/// Sable's own (see hostlibs).
 fn host_lib_path(p: u64) -> Option<u64> {
-    const MAGIC: [&str; 6] = [
-        "/usr/lib/system/libsystem_kernel.dylib",
-        "/usr/lib/system/libsystem_platform.dylib",
-        "/usr/lib/system/libsystem_pthread.dylib",
-        "/usr/lib/system/libsystem_platform_debug.dylib",
-        "/usr/lib/system/libsystem_pthread_debug.dylib",
-        "/usr/lib/system/host/liblaunch_sim.dylib",
-    ];
     if p == 0 {
         return None;
     }
-    let s = read_cstr(p);
-    if !MAGIC.contains(&s.as_str()) {
-        return None;
-    }
-    let dir = std::env::var("SABLE_SIM_HOST_LIBS").ok()?;
-    let name = s.rsplit('/').next().unwrap();
-    let full = format!("{dir}/{name}\0");
+    let full = super::hostlibs::redirect(&read_cstr(p))? + "\0";
     thread_local! { static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
     Some(BUF.with(|b| {
         let mut b = b.borrow_mut();
@@ -818,6 +803,7 @@ fn proc_info(a: &[u64; 8]) -> Ret {
             put(&d)
         }
         (2, 4) => put(&[0u8; 96]), // PROC_PIDTASKINFO
+        (5, 2) if size >= 64 => Ret::Err(63), // ENAMETOOLONG: MAXTHREADNAMESIZE
         (5, 2) => {
             // PROC_INFO_CALL_SETCONTROL / PROC_SELFSET_THREADNAME: name the host thread too
             let name = super::read_cstr(buf);

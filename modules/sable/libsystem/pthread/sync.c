@@ -104,7 +104,8 @@ EXPORT int pthread_mutex_unlock(struct mutex *m) {
   uint32_t self = self_port();
   uint32_t cur = __atomic_load_n(&m->lock, RLX);
   if (owner_of(cur) != owner_of(self)) {
-    if (m->type != MUTEX_NORMAL || cur == 0) return EPERM;
+    if (m->type != MUTEX_NORMAL) return EPERM;
+    if (cur == 0) return 0; /* a normal mutex does not check */
   } else if (m->count) {
     m->count--;
     return 0;

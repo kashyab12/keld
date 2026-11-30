@@ -18,13 +18,13 @@ EXPORT int pthread_attr_destroy(pthread_attr_t *attr) {
 }
 EXPORT int pthread_attr_setdetachstate(pthread_attr_t *attr, int state) {
   CHECK(attr);
-  if (state != 1 && state != 2) return EINVAL;
-  A(attr)->detached = state == 1 ? 1 : 0;
+  if (state != 1 /* JOINABLE */ && state != 2 /* DETACHED */) return EINVAL;
+  A(attr)->detached = state == 2;
   return 0;
 }
 EXPORT int pthread_attr_getdetachstate(const pthread_attr_t *attr, int *state) {
   CHECK(attr);
-  *state = A(attr)->detached == 1 ? 1 : 2;
+  *state = A(attr)->detached ? 2 : 1;
   return 0;
 }
 EXPORT int pthread_attr_setinheritsched(pthread_attr_t *attr, int v) {
