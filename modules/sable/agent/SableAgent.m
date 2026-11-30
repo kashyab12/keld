@@ -634,16 +634,16 @@ static id sable_link_nil(id self, SEL _cmd) { return nil; }
 static Class sable_display_class;
 // The placeholder display answers CADisplay's API itself (its instance has no
 // render-server display behind it): the refresh rate and frame rates are the
-// device's, the display ID is 1, and motion effects use its name to encode
-// the BacklightServices display reference. Other values default to zero, NO or
-// nil, by return type.
+// device's. BacklightServices encodes the display ID, connection seed and
+// name in UIKit's motion-effect reference. Other values default to zero, NO
+// or nil, by return type.
 // CADisplay's "rates" are frame durations in seconds
 static double sable_disp_rate(id self, SEL _cmd) { return 1.0 / env_double("SABLE_REFRESH_RATE", 60); }
 static long sable_disp_one(id self, SEL _cmd) { return 1; }
 static double sable_disp_scale(id self, SEL _cmd) { return env_double("SABLE_SCREEN_SCALE", 3); }
 static unsigned long sable_disp_point_scale(id self, SEL _cmd) { return (unsigned long)env_double("SABLE_SCREEN_SCALE", 3); }
 static long sable_disp_fps(id self, SEL _cmd) { return (long)env_double("SABLE_REFRESH_RATE", 60); }
-static unsigned sable_disp_id(id self, SEL _cmd) { return 1; }
+static unsigned sable_disp_uint_one(id self, SEL _cmd) { return 1; }
 static NSString *sable_disp_name(id self, SEL _cmd) { return sable_main_display_name; }
 static long sable_disp_zero(id self, SEL _cmd, ...) { return 0; }
 static double sable_disp_zero_d(id self, SEL _cmd, ...) { return 0; }
@@ -673,7 +673,7 @@ static void sable_display_answers(Class cls) {
         else if (!strcmp(name, "maximumLogicalScale") || !strcmp(name, "minimumLogicalScale")) imp = (IMP)sable_disp_scale;
         else if (!strcmp(name, "pointScale")) imp = (IMP)sable_disp_point_scale;
         else if (strstr(name, "FramesPerSecond")) imp = (IMP)sable_disp_fps;
-        else if (!strcmp(name, "displayId")) imp = (IMP)sable_disp_id;
+        else if (!strcmp(name, "displayId") || !strcmp(name, "connectionSeed")) imp = (IMP)sable_disp_uint_one;
         else if (!strcmp(name, "name")) imp = (IMP)sable_disp_name;
         else if (strchr("BcCsSiIlLqQ", ret[0]) && ret[1] == 0) imp = (IMP)sable_disp_zero;
         else if ((ret[0] == 'd' || ret[0] == 'f') && ret[1] == 0) imp = (IMP)sable_disp_zero_d;
