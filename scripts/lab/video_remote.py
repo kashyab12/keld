@@ -123,7 +123,11 @@ def cutout(g, d, L, k, ox, oy):
 
 
 class Cell:
-    def __init__(self, i, dev, app, a):
+    def __init__(self, i, dev, app, a, rt=None):
+        rt = rt or f'{APPLE}/runtime'
+        self.rt = rt
+        self.ios = open(f'{rt}/VERSION').read().strip()
+        self.build = open(f'{rt}/BUILD').read().strip()
         name, top, bottom, status, home = dev
         self.d = spec(name)
         self.app = app
@@ -143,11 +147,13 @@ class Cell:
                      'SABLE_SAFE_TOP': top, 'SABLE_SAFE_BOTTOM': bottom, 'SABLE_STATUS_BAR_HEIGHT': status,
                      'SABLE_HOME_AFFORDANCE_ALLOWANCE': home, 'SABLE_CORNER_RADIUS': self.d['radius']}.items():
             env['SIMCTL_CHILD_' + k] = str(v)
+        if os.path.isdir(f'{rt}/dyld-cache'):  # iOS 26 ships no dyld cache: the one CoreSimulator built on the Mac
+            env['SABLE_SIM_DYLD_CACHE'] = f'{rt}/dyld-cache'
         if app.get('animation'):
             env['SIMCTL_CHILD_SABLE_AGENT_TEST_ANIMATION'] = app['animation']
         exe = f'{APPLE}/apps/{app["name"]}.app/' + plistlib.load(open(f'{APPLE}/apps/{app["name"]}.app/Info.plist', 'rb'))['CFBundleExecutable']
         self.log = open(f'{self.dir}/log.txt', 'w')
-        self.proc = subprocess.Popen([a.sable, 'sim', '--root', f'{APPLE}/runtime/RuntimeRoot', '--device-type', f'{APPLE}/devicetypes/{name}.simdevicetype',
+        self.proc = subprocess.Popen([a.sable, 'sim', '--root', f'{rt}/RuntimeRoot', '--device-type', f'{APPLE}/devicetypes/{name}.simdevicetype',
                                       '--agent', f'{APPLE}/agent/libSableAgent.dylib', '--frame-ring', self.ring, '--frame-notify', self.notify,
                                       '--frame-slots', '2', '--input', self.input, exe], env=env, stdout=self.log, stderr=subprocess.STDOUT)
         self.frames = 0
@@ -220,7 +226,7 @@ APPS = [
     {'name': 'UIKitTemplate'},
     {'name': 'SandboxDemo', 'animation': 'small', 'tap': lambda d: (d['w'] / 2 + 50, d['h'] * 449 / 874)},
     {'name': 'UIKitTemplate', 'animation': 'small'},
-    {'name': 'Forecast'},
+    # Forecast is left out: it crashes at launch in its own code (Forecast+0x397c) on every runtime so far
     {'name': 'InputLab'},
 ]
 
@@ -235,13 +241,15 @@ def main():
     ap.add_argument('--render-scale', type=float, default=1, help='Sable renders each screen at this many pixels per point')
     ap.add_argument('--pads', type=int, default=2)
     ap.add_argument('--title', default='')
+    ap.add_argument('--versions', action='store_true', help='cycle the cells through every runtime on the box (/lab/apple/runtime*)')
     ap.add_argument('--out', default='/lab/out/grid.mp4')
     a = ap.parse_args()
     CW, CH = (int(v) for v in a.canvas.split('x'))
     subprocess.run(['rm', '-rf', '/tmp/lab-video'])
     rnd = random.Random(7)
     devs = [PADS[i % len(PADS)] for i in range(a.pads)] + [DEVICES[i % len(DEVICES)] for i in range(a.cells - a.pads)]
-    cells = [Cell(i, dv, APPS[i % len(APPS)], a) for i, dv in enumerate(devs)]
+    rts = sorted(d for d in (os.path.join(APPLE, n) for n in os.listdir(APPLE) if n.startswith('runtime')) if os.path.exists(f'{d}/VERSION')) if a.versions else [f'{APPLE}/runtime']
+    cells = [Cell(i, dv, APPS[i % len(APPS)], a, rts[(i // len(APPS) + i) % len(rts)]) for i, dv in enumerate(devs)]
     t_launch = time.monotonic()
     while time.monotonic() - t_launch < 90 and not all(c.frames or c.proc.poll() is not None for c in cells):
         time.sleep(0.1)
@@ -298,10 +306,10 @@ def main():
     host = f'{os.cpu_count()} vCPUs'
     with open('/proc/cpuinfo') as f:
         cpu = next((l.split(':', 1)[1].strip() for l in f if l.startswith(('model name', 'CPU part'))), '?')
-    runtime = open(f'{APPLE}/runtime/VERSION').read().strip()
-    build = open(f'{APPLE}/runtime/BUILD').read().strip()
+    versions = sorted({(c.ios, c.build) for c in cells}, key=lambda v: [int(x) for x in v[0].split('.')])
+    runtimes = ', '.join(f'{v} ({b})' for v, b in versions)
     title = a.title or f'{n} real iOS apps at once under Sable on one Linux server'
-    sub = f'unmodified Simulator apps, iOS {runtime} ({build}) runtime, {os.uname().machine} Linux, {host}; real frames, real time; circles are the touches sent'
+    sub = f'unmodified Simulator apps on iOS {runtimes}, {os.uname().machine} Linux, {host}; real frames, real time; circles are the touches sent'
     ff = subprocess.Popen(['ffmpeg', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{CW}x{CH}', '-r', str(a.fps), '-i', '-',
                            '-c:v', 'libx264', '-preset', 'medium', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', a.out], stdin=subprocess.PIPE)
     base = Image.new('RGB', (CW, CH), (24, 24, 27))
@@ -318,7 +326,7 @@ def main():
         x = int((CW - in_row * cw) / 2 + col * cw + (cw - art.width) / 2)
         y = int(head_h + r * (CH - head_h) / rows + ((CH - head_h) / rows - label_h - art.height) / 2)
         base.paste(art, (x, y), art)
-        label = f'{c.d["name"]} · iOS {runtime}'
+        label = f'{c.d["name"]} · iOS {c.ios}'
         tw = g.textlength(label, font=font)
         g.text((x + art.width / 2 - tw / 2, y + art.height + 4), label, font=font, fill=(220, 220, 224))
         app = c.app['name'] + (' + animation' if c.app.get('animation') else '')
@@ -355,7 +363,7 @@ def main():
     ff.stdin.close()
     ff.wait()
     print(json.dumps({'out': a.out, 'cells': n, 'failed': failed, 'all_up_s': launched_s, 'seconds': a.seconds, 'canvas': a.canvas,
-                      'render_scale': a.render_scale, 'presented_fps_per_cell': {f'{c.i} {c.d["name"]} {c.app["name"]}': round(fps[c.i], 1) for c in cells},
+                      'render_scale': a.render_scale, 'presented_fps_per_cell': {f'{c.i} {c.d["name"]} iOS {c.ios} {c.app["name"]}': round(fps[c.i], 1) for c in cells},
                       'loadavg_during': load, 'cpu': cpu, 'cpus': os.cpu_count()}, indent=1))
 
 
