@@ -277,6 +277,7 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     let host_home =
         std::env::var("SABLE_SIM_HOME").unwrap_or_else(|_| "/tmp/sable-sim-home".into());
     let _ = std::fs::create_dir_all(format!("{host_home}/tmp"));
+    global_preferences(&host_home);
     let mut env: Vec<String> = vec![
         format!("DYLD_ROOT_PATH={root}"),
         format!("IPHONE_SIMULATOR_ROOT={root}"),
@@ -444,4 +445,37 @@ pub fn entropy() -> u64 {
     let mut v = 0u64;
     unsafe { sys::getentropy(&mut v as *mut u64 as *mut c_void, 8) };
     v
+}
+
+/// A new Simulator device's global preferences: its locale and language
+/// (en_US unless SABLE_LOCALE names another, such as de_DE), written once
+/// into the home when it has none. Without them CoreFoundation fell back to
+/// a region whose weeks start on Monday, and date pickers, number and date
+/// formats differed from the Simulator's.
+fn global_preferences(home: &str) {
+    let dir = format!("{home}/Library/Preferences");
+    let path = format!("{dir}/.GlobalPreferences.plist");
+    if std::path::Path::new(&path).exists() {
+        return;
+    }
+    let locale = std::env::var("SABLE_LOCALE")
+        .ok()
+        .filter(|l| {
+            !l.is_empty()
+                && l.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+        .unwrap_or_else(|| "en_US".into());
+    let language = locale.replace('_', "-");
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n\
+         \t<key>AppleLocale</key>\n\t<string>{locale}</string>\n\
+         \t<key>AppleLanguages</key>\n\t<array>\n\t\t<string>{language}</string>\n\t</array>\n\
+         \t<key>AppleKeyboards</key>\n\t<array>\n\t\t<string>{locale}@sw=QWERTY;hw=Automatic</string>\n\t</array>\n\
+         </dict>\n</plist>\n"
+    );
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(&path, plist);
 }

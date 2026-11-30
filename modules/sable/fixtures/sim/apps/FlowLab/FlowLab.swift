@@ -23,6 +23,7 @@ func at(_ name: String, _ v: UIView) {
 class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         flow("launched")
+        flow("locale \(Locale.current.identifier) firstWeekday \(Calendar.current.firstWeekday) languages \(Locale.preferredLanguages.prefix(1))")
         return true
     }
 }

@@ -711,7 +711,9 @@ static void sable_glass_shape(CALayer *shape) {
     if (!shape || shape.bounds.size.height <= 0) return;
     CGFloat w = shape.bounds.size.width, h = shape.bounds.size.height;
     shape.backgroundColor = [UIColor colorWithWhite:252 / 255.0 alpha:1].CGColor;
-    shape.cornerRadius = MIN(w, h) / 2;
+    // the layer's own corners (an alert's 34 points) where it has them; a
+    // capsule where it has none (the tab bar platter)
+    if (shape.cornerRadius <= 0) shape.cornerRadius = MIN(w, h) / 2;
     shape.cornerCurve = kCACornerCurveContinuous;
     shape.borderWidth = 2 / sable_device().scale;
     shape.borderColor = [UIColor colorWithWhite:0 alpha:0.09].CGColor;
@@ -866,6 +868,23 @@ static void sable_count_install(void) {
             sable_log(m);
         }
     });
+}
+
+// The Simulator's locale: a new device is en_US with en-US first (Sable
+// writes those global preferences, darwin/loader.rs). CoreFoundation under
+// Sable settled the locale before it read them (en_001: weeks start on
+// Monday, other number and date formats), so the agent puts them in the
+// argument domain, as Xcode's App Region and App Language options do, unless
+// the app was launched with its own (-AppleLocale ...). SABLE_LOCALE names
+// another locale.
+static void sable_locale(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *args = [[d volatileDomainForName:NSArgumentDomain] mutableCopy] ?: [NSMutableDictionary dictionary];
+    const char *env = getenv("SABLE_LOCALE");
+    NSString *locale = env && *env ? @(env) : @"en_US";
+    if (!args[@"AppleLocale"]) args[@"AppleLocale"] = locale;
+    if (!args[@"AppleLanguages"]) args[@"AppleLanguages"] = @[ [locale stringByReplacingOccurrencesOfString:@"_" withString:@"-"] ];
+    [d setVolatileDomain:args forName:NSArgumentDomain];
 }
 
 static void sable_display_links(void) {
@@ -2502,6 +2521,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     // before a fatalError). Xcode's console is a terminal: line-buffer, as there.
     setvbuf(stdout, NULL, _IOLBF, 0);
     sable_probe_mig_routines();
+    sable_locale();
     sable_no_dictation();
     sable_hardware_keyboard();
     sable_local_contexts();
