@@ -195,7 +195,8 @@ pub fn getcwd_into(buf: u64, size: u64) -> Result<(), i32> {
 }
 
 pub fn realpath_into(path: u64, out: u64) -> Result<(), i32> {
-    let p = std::ffi::CString::new(read_cstr(path)).map_err(|_| 22)?;
+    let path = read_cstr(path);
+    let p = std::ffi::CString::new(framework_bundle_path(&path).unwrap_or(path)).map_err(|_| 22)?;
     let mut tmp = vec![0u8; 4096];
     let r = unsafe { sys::realpath(p.as_ptr(), tmp.as_mut_ptr() as *mut std::ffi::c_char) };
     if r.is_null() {
@@ -254,13 +255,29 @@ pub fn syscall(n: u64, frame: &mut Frame) -> Ret {
     r
 }
 
-/// Paths to the host libraries dyld_sim loads from /usr/lib/system go to
-/// Sable's own (see hostlibs).
-fn host_lib_path(p: u64) -> Option<u64> {
+/// CoreFoundation opens its localization bundle by the absolute system path,
+/// including during Core Data migrations. Serve the imported runtime's copy.
+fn framework_bundle_path(path: &str) -> Option<String> {
+    let bundle = std::path::Path::new("/System/Library/Frameworks/CoreFoundation.framework");
+    let suffix = std::path::Path::new(path).strip_prefix(bundle).ok()?;
+    if suffix
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    Some(format!(
+        "{}{path}",
+        super::config().root.trim_end_matches('/')
+    ))
+}
+
+fn runtime_path(p: u64) -> Option<u64> {
     if p == 0 {
         return None;
     }
-    let full = super::hostlibs::redirect(&read_cstr(p))? + "\0";
+    let path = read_cstr(p);
+    let full = super::hostlibs::redirect(&path).or_else(|| framework_bundle_path(&path))? + "\0";
     thread_local! { static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
     Some(BUF.with(|b| {
         let mut b = b.borrow_mut();
@@ -299,13 +316,13 @@ fn absent_not_denied(n: u64, a: &[u64; 8], r: Ret) -> Ret {
 pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
     let mut a = *a;
     match n {
-        5 | 398 | 33 | 338 | 340 | 58 => {
-            if let Some(p) = host_lib_path(a[0]) {
+        5 | 398 | 33 | 338 | 340 | 58 | 220 | 216 | 345 | 441 => {
+            if let Some(p) = runtime_path(a[0]) {
                 a[0] = p;
             }
         }
-        463 | 464 | 466 | 469 | 470 | 473 => {
-            if let Some(p) = host_lib_path(a[1]) {
+        463 | 464 | 466 | 469 | 470 | 473 | 476 => {
+            if let Some(p) = runtime_path(a[1]) {
                 a[1] = p;
             }
         }
