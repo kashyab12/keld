@@ -128,8 +128,54 @@ fn span(m: &MachO) -> (u64, u64) {
     (lo, hi)
 }
 
+/// The runtime's version, from its SystemVersion.plist (an XML plist).
+pub struct RuntimeVersion {
+    pub version: String,
+    pub build: String,
+}
+
+/// iOS runtime major versions Sable has been verified with.
+const TESTED_MAJORS: &[u32] = &[27];
+
+pub fn runtime_version(root: &str) -> Result<RuntimeVersion, String> {
+    let path = format!("{root}/System/Library/CoreServices/SystemVersion.plist");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("{path}: {e} (is --root an iOS Simulator RuntimeRoot?)"))?;
+    let value = |key: &str| -> Option<String> {
+        let at = text.find(&format!("<key>{key}</key>"))?;
+        let rest = &text[at..];
+        let start = rest.find("<string>")? + "<string>".len();
+        let end = rest[start..].find("</string>")?;
+        Some(rest[start..start + end].trim().to_string())
+    };
+    let name = value("ProductName").unwrap_or_default();
+    let (Some(version), Some(build)) = (value("ProductVersion"), value("ProductBuildVersion"))
+    else {
+        return Err(format!("{path}: no ProductVersion/ProductBuildVersion"));
+    };
+    if name != "iPhone OS" && name != "iOS" {
+        return Err(format!(
+            "{path}: {name} {version} is not an iOS runtime; sable sim runs iOS Simulator runtimes"
+        ));
+    }
+    let major: u32 = version
+        .split('.')
+        .next()
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(0);
+    if !TESTED_MAJORS.contains(&major) && std::env::var_os("SABLE_ALLOW_UNTESTED_RUNTIME").is_none()
+    {
+        return Err(format!(
+            "iOS {version} ({build}) is not a runtime Sable has been tested with (iOS {TESTED_MAJORS:?}); \
+             set SABLE_ALLOW_UNTESTED_RUNTIME=1 to try it anyway"
+        ));
+    }
+    Ok(RuntimeVersion { version, build })
+}
+
 /// Build the process and jump into dyld_sim. Never returns on success.
 pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, String> {
+    let runtime = runtime_version(root)?;
     let exe_path = std::fs::canonicalize(&argv[0]).map_err(|e| format!("{}: {e}", argv[0]))?;
     let exe_path = exe_path.to_string_lossy().into_owned();
     let exe_bytes = std::fs::read(&exe_path).map_err(|e| format!("{exe_path}: {e}"))?;
@@ -201,8 +247,9 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
         format!("TMPDIR={host_home}/tmp/"),
         format!("IPHONE_SHARED_RESOURCES_DIRECTORY={host_home}"),
         format!("SIMULATOR_SHARED_RESOURCES_DIRECTORY={host_home}"),
-        "SIMULATOR_RUNTIME_VERSION=27.2".into(),
-        "SIMULATOR_RUNTIME_BUILD_VERSION=24B8117".into(),
+        format!("SIMULATOR_RUNTIME_VERSION={}", runtime.version),
+        format!("SIMULATOR_RUNTIME_BUILD_VERSION={}", runtime.build),
+        // the device: defaults are an iPhone 18 Pro; SIMCTL_CHILD_ overrides
         "SIMULATOR_MODEL_IDENTIFIER=iPhone19,2".into(),
         "SIMULATOR_DEVICE_NAME=Sable".into(),
         "SIMULATOR_UDID=00000000-0000-0000-0000-000000005AB1".into(),

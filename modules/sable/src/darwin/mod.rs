@@ -20,6 +20,7 @@
     clippy::needless_range_loop
 )]
 
+pub mod agent;
 pub mod bsd;
 pub mod commpage;
 pub mod helpers;
@@ -304,7 +305,9 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
         t.call_pc = frame.pc();
     });
     let x16 = frame.x(16);
-    let ret = if (helpers::BASE..helpers::BASE + 0x100).contains(&x16) {
+    let ret = if (agent::BASE..agent::BASE + 0x100).contains(&x16) {
+        agent::call(x16 - agent::BASE, frame)
+    } else if (helpers::BASE..helpers::BASE + 0x100).contains(&x16) {
         let i = (x16 - helpers::BASE) as usize;
         note("helper", i as i64, true);
         helpers::call(i, frame)
@@ -393,6 +396,7 @@ pub fn rd_bytes(addr: u64, len: usize) -> &'static [u8] {
 pub fn main(args: &[String]) -> i32 {
     let mut root = std::env::var("SABLE_SIM_ROOT").unwrap_or_default();
     let mut trace = std::env::var("SABLE_TRACE").is_ok_and(|v| v == "1");
+    let mut agent_lib: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -404,15 +408,55 @@ pub fn main(args: &[String]) -> i32 {
                 trace = true;
                 i += 1;
             }
+            "--device-type" => {
+                // a CoreSimulator device type (NAME.simdevicetype): MobileGestalt
+                // answers come from its capabilities, as on the Simulator
+                let dt = args.get(i + 1).cloned().unwrap_or_default();
+                let caps = format!("{dt}/Contents/Resources/capabilities.plist");
+                if !std::path::Path::new(&caps).is_file() {
+                    eprintln!("sable sim: no device type capabilities at {caps}");
+                    return 2;
+                }
+                unsafe { std::env::set_var("SIMCTL_CHILD_SIMULATOR_CAPABILITIES", caps) };
+                i += 2;
+            }
+            "--agent" | "--frame-ring" | "--frame-notify" | "--frame-slots" | "--frames"
+            | "--input" => {
+                let v = args.get(i + 1).cloned().unwrap_or_default();
+                let mut g = agent::OPTIONS.lock().unwrap();
+                let o = g.get_or_insert_with(|| agent::Options {
+                    slots: 4,
+                    ..Default::default()
+                });
+                match args[i].as_str() {
+                    "--agent" => agent_lib = Some(v),
+                    "--frame-ring" => o.ring = Some(v),
+                    "--frame-notify" => o.notify = Some(v),
+                    "--frame-slots" => o.slots = v.parse().unwrap_or(4),
+                    "--frames" => o.frames = Some(v),
+                    _ => o.input = Some(v),
+                }
+                i += 2;
+            }
             _ => break,
         }
     }
     let rest = &args[i..];
     if rest.is_empty() || root.is_empty() {
-        eprintln!("usage: sable sim --root RUNTIME_ROOT [--trace] EXECUTABLE [ARGS...]");
+        eprintln!(
+            "usage: sable sim --root RUNTIME_ROOT [--trace] [--device-type DIR.simdevicetype] [--agent DYLIB] [--frame-ring F --frame-notify FIFO [--frame-slots N] | --frames DIR] [--input FIFO] EXECUTABLE [ARGS...]"
+        );
         return 2;
     }
     TRACE.store(trace, Ordering::Relaxed);
+    if let Some(lib) = agent_lib {
+        // the guest environment is built from SIMCTL_CHILD_* (loader.rs)
+        unsafe {
+            std::env::set_var("SIMCTL_CHILD_DYLD_INSERT_LIBRARIES", lib);
+            // tells the agent it can make Sable's agent calls
+            std::env::set_var("SIMCTL_CHILD_SABLE_AGENT_HOST", "sable");
+        }
+    }
     TRACE_BT.store(std::env::var("SABLE_TRACE_BT").is_ok(), Ordering::Relaxed);
     if let Ok(v) = std::env::var("SABLE_BT_CALLS") {
         let _ = BT_CALLS.set(v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
