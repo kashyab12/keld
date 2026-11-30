@@ -1,0 +1,291 @@
+diff --git a/Sources/AssetKit/BOM/BOMTree.swift b/Sources/AssetKit/BOM/BOMTree.swift
+index 89e38c9a064c5578b3acf60f628f28fe3251974c..3bb03cbebcd52e62576b91bf0db9de4d14ae9ba5 100644
+--- a/Sources/AssetKit/BOM/BOMTree.swift
++++ b/Sources/AssetKit/BOM/BOMTree.swift
+@@ -5,11 +5,10 @@ import Foundation
+ /// Layout (big-endian unless noted):
+ /// - Tree header block: `'tree' u32`, `version u32`, `childBlockID u32`,
+ ///   `blockSize u32`, `pathCount u32`, `isPathInternal u8`.
+-/// - Each node block: header of `isLeaf u16`, `count u16`, `forwardLink u32`,
+-///   `backwardLink u32`, followed by `count` entries of `{ valueBlockID u32, keyBlockID u32 }`.
+-///
+-/// For v1 catalogs we expect to write small trees that fit in a single leaf,
+-/// so this writer emits exactly one leaf node.
++/// - Node header: `isLeaf u16`, `count u16`, `forwardLink u32`, `backwardLink u32`.
++/// - A leaf holds `count` (value block ID, key) pairs. Only leaves have sibling links.
++/// - A branch holds `count` (child block ID, maximum key in child) pairs,
++///   then the rightmost child block ID. Keys have the same form at every level.
+ struct BOMTree {
+     struct Entry {
+         var key: Data
+@@ -32,100 +31,82 @@ struct BOMTree {
+         into bom: inout BOMWriter,
+         entries: [Entry]
+     ) -> UInt32 {
+-        // Sort by lexicographic byte order; BOM trees use byte-wise comparison
+-        // and CoreUI does binary search on rendition keys.
+-        let sorted = entries.sorted { lhs, rhs in
+-            byteCompare(lhs.key, rhs.key) < 0
+-        }
+-
+-        var keyBlockIDs: [UInt32] = []
+-        var valueBlockIDs: [UInt32] = []
+-        for entry in sorted {
+-            // actool / CoreUI convention: value block is allocated BEFORE
+-            // its corresponding key block, so the value block has the lower
+-            // ID. UIImage(named:) lookup quietly returns nil when this
+-            // ordering is reversed (the catalog still parses with assetutil
+-            // but iOS's runtime walks the leaf assuming value-first IDs).
+-            valueBlockIDs.append(bom.addBlock(entry.value))
+-            keyBlockIDs.append(bom.addBlock(entry.key))
+-        }
+-
+-        // Leaf node block, padded to blockSize. macOS 26.4+'s assetutil reads
+-        // the leaf as a `blockSize`-sized stream and faults with
+-        // `BOMStreamGetDataPointer buffer overflow` if the underlying block is
+-        // shorter; older assetutil silently tolerated a short leaf.
+-        let blockSize: UInt32 = 4096
+-        var leaf = ByteWriter()
+-        leaf.writeBE(UInt16(1))                     // isLeaf
+-        leaf.writeBE(UInt16(sorted.count))          // count
+-        leaf.writeBE(UInt32(0))                     // forwardLink
+-        leaf.writeBE(UInt32(0))                     // backwardLink
+-        for i in 0..<sorted.count {
+-            leaf.writeBE(valueBlockIDs[i])
+-            leaf.writeBE(keyBlockIDs[i])
++        let sorted = entries.sorted { byteCompare($0.key, $1.key) < 0 }
++        let slots = sorted.map { entry in
++            // Match actool's value-before-key allocation.
++            let value = bom.addBlock(entry.value)
++            return Slot(block: value, key: bom.addBlock(entry.key))
+         }
+-        if leaf.offset < Int(blockSize) {
+-            leaf.writeZeros(Int(blockSize) - leaf.offset)
+-        }
+-        let leafID = bom.addBlock(leaf.data)
+-
+-        // Tree header block. actool's tree headers are 29 bytes -- 21 bytes
+-        // of fixed fields plus 8 trailing zeros (probably reserved/align).
+-        // Match the layout so all trees in our output are the same size as
+-        // the reference.
+-        var header = ByteWriter()
+-        header.writeBE(treeMagic)
+-        header.writeBE(UInt32(1))                   // version
+-        header.writeBE(leafID)                      // childBlockID
+-        header.writeBE(blockSize)
+-        header.writeBE(UInt32(sorted.count))        // pathCount
+-        header.write(byte: 0)                       // isPathInternal
+-        header.writeZeros(8)                        // trailing reserved
+-        return bom.addBlock(header.data)
++        return insertPages(into: &bom, slots: slots, blockSize: 4096, inlineKeys: false)
+     }
+ 
+-    /// Inserts a tree whose leaf entries carry an inline u32 key (the
+-    /// `isPathInternal = true` form). The leaf still stores `(valueBlockID,
+-    /// keyValue)` per entry, but `keyValue` is an inline u32 (typically a
+-    /// NameIdentifier) rather than a pointer to a key block.
+     @discardableResult
+     static func insertInlineKey(
+         into bom: inout BOMWriter,
+         entries: [InlineKeyEntry],
+         blockSize: UInt32
+     ) -> UInt32 {
+-        // Sort by key value; CoreUI binary-searches on the inline u32.
+-        let sorted = entries.sorted { $0.key < $1.key }
+-
+-        var valueBlockIDs: [UInt32] = []
+-        for entry in sorted {
+-            valueBlockIDs.append(bom.addBlock(entry.value))
++        let slots = entries.sorted { $0.key < $1.key }.map { entry in
++            Slot(block: bom.addBlock(entry.value), key: entry.key)
+         }
++        return insertPages(into: &bom, slots: slots, blockSize: blockSize, inlineKeys: true)
++    }
+ 
+-        // Leaf node block, padded to blockSize.
+-        var leaf = ByteWriter()
+-        leaf.writeBE(UInt16(1))                     // isLeaf
+-        leaf.writeBE(UInt16(sorted.count))          // count
+-        leaf.writeBE(UInt32(0))                     // forwardLink
+-        leaf.writeBE(UInt32(0))                     // backwardLink
+-        for i in 0..<sorted.count {
+-            leaf.writeBE(valueBlockIDs[i])
+-            leaf.writeBE(sorted[i].key)             // inline key value
+-        }
+-        if leaf.offset < Int(blockSize) {
+-            leaf.writeZeros(Int(blockSize) - leaf.offset)
+-        }
+-        let leafID = bom.addBlock(leaf.data)
++    private typealias Slot = (block: UInt32, key: UInt32)
++
++    private static func insertPages(
++        into bom: inout BOMWriter, slots: [Slot], blockSize: UInt32, inlineKeys: Bool
++    ) -> UInt32 {
++        let size = Int(blockSize)
++        let leafCapacity = (size - 12) / 8
++        let branchCapacity = (size - 12 - 4) / 8 + 1 // includes the rightmost child
++        precondition(leafCapacity >= 1 && branchCapacity >= 2)
++
++        var level = slots
++        var isLeaf = true
++        var root: UInt32 = 0
++        repeat {
++            let capacity = isLeaf ? leafCapacity : branchCapacity
++            let pageCount = max(1, (level.count + capacity - 1) / capacity)
++            var parents: [Slot] = []
++            var start = 0
++            for page in 0..<pageCount {
++                // Spread the slots evenly, including at the level above the leaves.
++                let length = level.count / pageCount + (page < level.count % pageCount ? 1 : 0)
++                let end = start + length
++                let count = isLeaf ? length : length - 1
++                let id = bom.nextBlockID
++                var node = ByteWriter()
++                node.writeBE(UInt16(isLeaf ? 1 : 0))
++                node.writeBE(UInt16(count))
++                node.writeBE(isLeaf && page + 1 < pageCount ? id + 1 : 0)
++                node.writeBE(isLeaf && page > 0 ? id - 1 : 0)
++                for slot in level[start..<(start + count)] {
++                    node.writeBE(slot.block)
++                    node.writeBE(slot.key)
++                }
++                if !isLeaf {
++                    node.writeBE(level[end - 1].block)
++                }
++                node.writeZeros(size - node.offset)
++                root = bom.addBlock(node.data)
++                if pageCount > 1 {
++                    parents.append((root, level[end - 1].key))
++                }
++                start = end
++            }
++            level = parents
++            isLeaf = false
++        } while !level.isEmpty
+ 
+-        // Tree header block (29 bytes including 8 trailing reserved).
+         var header = ByteWriter()
+         header.writeBE(treeMagic)
+-        header.writeBE(UInt32(1))                   // version
+-        header.writeBE(leafID)                      // childBlockID
++        header.writeBE(UInt32(1))
++        header.writeBE(root)
+         header.writeBE(blockSize)
+-        header.writeBE(UInt32(sorted.count))        // pathCount
+-        header.write(byte: 1)                       // isPathInternal = true
+-        header.writeZeros(8)                        // trailing reserved
++        header.writeBE(UInt32(slots.count))
++        header.write(byte: inlineKeys ? 1 : 0)
++        header.writeZeros(8)
+         return bom.addBlock(header.data)
+     }
+ 
+diff --git a/Sources/AssetKit/BOM/BOMWriter.swift b/Sources/AssetKit/BOM/BOMWriter.swift
+index 1c0d3c4d0831f8af1d1ab15e18c2a6fced38e452..d27a9a5c1c9ab9294e7c41c3361a42de86e13483 100644
+--- a/Sources/AssetKit/BOM/BOMWriter.swift
++++ b/Sources/AssetKit/BOM/BOMWriter.swift
+@@ -29,6 +29,8 @@ struct BOMWriter {
+         blocks.append(Block(data: Data()))
+     }
+ 
++    var nextBlockID: UInt32 { UInt32(blocks.count) }
++
+     @discardableResult
+     mutating func addBlock(_ data: Data) -> UInt32 {
+         blocks.append(Block(data: data))
+diff --git a/Tests/AssetKitTests/BOMWriterTests.swift b/Tests/AssetKitTests/BOMWriterTests.swift
+index 8efc52975252dd05aa280401e9c8d6c019a9f11a..fed656f8d47e951c6bf7e8ded32a9cec591a9284 100644
+--- a/Tests/AssetKitTests/BOMWriterTests.swift
++++ b/Tests/AssetKitTests/BOMWriterTests.swift
+@@ -75,6 +75,91 @@ struct BOMWriterTests {
+         #expect(count == 3)
+     }
+ 
++    @Test("Block-key trees at 4096-byte page boundaries", arguments: [0, 1, 509, 510, 511, 1531])
++    func blockKeyPages(count: Int) throws {
++        var bom = BOMWriter()
++        let entries = (0..<count).reversed().map { index in
++            let key = keyBytes(index)
++            return BOMTree.Entry(key: key, value: key)
++        }
++        let tree = BOMTree.insert(into: &bom, entries: entries)
++        try checkPages(bom.finalize(), tree: tree, count: count, size: 4096,
++                       inline: false, depth: count > 510 ? 2 : 1)
++    }
++
++    @Test("Inline-key trees at 1024-byte leaf and branch boundaries",
++          arguments: [0, 125, 126, 127, 126 * 127, 126 * 127 + 1, 65_537])
++    func inlineKeyPages(count: Int) throws {
++        var bom = BOMWriter()
++        let entries = (0..<count).reversed().map { index in
++            BOMTree.InlineKeyEntry(key: UInt32(index), value: keyBytes(index))
++        }
++        let tree = BOMTree.insertInlineKey(into: &bom, entries: entries, blockSize: 1024)
++        let depth = count <= 126 ? 1 : (count <= 126 * 127 ? 2 : 3)
++        try checkPages(bom.finalize(), tree: tree, count: count, size: 1024,
++                       inline: true, depth: depth)
++    }
++
++    private func keyBytes(_ index: Int) -> Data {
++        var key = UInt32(index).bigEndian
++        return withUnsafeBytes(of: &key) { Data($0) }
++    }
++
++    private func checkPages(_ data: Data, tree: UInt32, count: Int, size: Int,
++                            inline: Bool, depth: Int) throws {
++        let index = Int(readU32BE(data, 16)) + 4
++        func address(_ id: UInt32) -> Int {
++            Int(readU32BE(data, index + Int(id) * 8))
++        }
++        let header = address(tree)
++        #expect(readU32BE(data, header + 12) == UInt32(size))
++        #expect(readU32BE(data, header + 16) == UInt32(count))
++        #expect(data[header + 20] == (inline ? 1 : 0))
++
++        var siblings = [[UInt32]](repeating: [], count: depth)
++        var keys: [UInt32] = []
++        var values: [UInt32] = []
++        // Return the raw key slot of the subtree's final entry. For block
++        // keys the parent must reuse the leaf's block ID.
++        func visit(_ id: UInt32, at level: Int) throws -> UInt32? {
++            let page = address(id)
++            try #require(readU32BE(data, index + Int(id) * 8 + 4) == UInt32(size))
++            siblings[level].append(id)
++            let leaf = readU16BE(data, page) == 1
++            try #require(leaf == (level + 1 == depth))
++            let n = Int(readU16BE(data, page + 2))
++            try #require(12 + 8 * n + (leaf ? 0 : 4) <= size)
++            var last: UInt32?
++            for i in 0..<n {
++                let block = readU32BE(data, page + 12 + 8 * i)
++                let key = readU32BE(data, page + 16 + 8 * i)
++                if leaf {
++                    keys.append(inline ? key : readU32BE(data, address(key)))
++                    values.append(readU32BE(data, address(block)))
++                } else {
++                    let maximum = try visit(block, at: level + 1)
++                    #expect(maximum == key)
++                }
++                last = key
++            }
++            if leaf { return last }
++            let rightmost = readU32BE(data, page + 12 + 8 * n)
++            return try visit(rightmost, at: level + 1)
++        }
++        _ = try visit(readU32BE(data, header + 8), at: 0)
++        let expected = (0..<count).map { UInt32($0) }
++        #expect(keys == expected)
++        #expect(values == expected)
++        for (depthIndex, level) in siblings.enumerated() {
++            let leaf = depthIndex == depth - 1
++            for (i, id) in level.enumerated() {
++                let page = address(id)
++                #expect(readU32BE(data, page + 4) == (leaf && i + 1 < level.count ? level[i + 1] : 0))
++                #expect(readU32BE(data, page + 8) == (leaf && i > 0 ? level[i - 1] : 0))
++            }
++        }
++    }
++
+     private func readU32BE(_ data: Data, _ offset: Int) -> UInt32 {
+         let b0 = UInt32(data[data.index(data.startIndex, offsetBy: offset)])
+         let b1 = UInt32(data[data.index(data.startIndex, offsetBy: offset + 1)])
