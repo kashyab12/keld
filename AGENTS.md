@@ -54,12 +54,16 @@ Conventions:
 - **Real-runtime limits:** swipes scroll without momentum (no fling), and
   `type_text` takes printable ASCII without autocorrect. The software keyboard
   is not drawn in screenshots, but text still reaches the focused field. Tab
-  bars in SwiftUI apps do not switch tabs yet.
+  bars in SwiftUI apps do not switch tabs yet. An app can stop drawing after
+  typing and then swiping: actions then return a `warning`; relaunch it.
 - **`app_failed`** says why the app could not start: either Sable's own check
-  before launch (for example "not an iOS UI app"), or the engine's last log
-  lines when the app started and then exited. Usually the app uses something the runtime lacks: the built-in
-  runtime launches only scene-based apps written against Sable's UIKit subset.
-  Read it before you relaunch, because a relaunch fails the same way.
+  before launch (for example "not an iOS UI app"), or, when the app started
+  and exited, the log lines that name the failure ("What failed:") and the
+  last lines. A Swift `Fatal error:`, an uncaught exception or an assertion is
+  the app's own bug or missing configuration (often an Info.plist key): fix
+  the app (an edited copy of the `.app` is fine; signatures aren't checked)
+  and reinstall. A crash inside a system framework means the runtime lacks
+  something. Read it before you relaunch, because a relaunch fails the same way.
 
 Debugging: every error has a stable `code`, a `message` saying what failed and
 why, and a `hint` naming the next step. That includes usage errors (code `usage`)
