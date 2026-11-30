@@ -140,8 +140,8 @@ Two keyboard behaviours the agent now handles, both found in these runs:
   dictation is not functional and ignores the availability-changed callbacks.
 - Focusing FlowLab's field moves it from y=806 to y=505 on iOS 26.5 and
   y=512 on iOS 27.2, matching the Simulator on each device. Tapping Return
-  submits the field and moves it back to y=806. Sentence capitalization
-  differs on the first character.
+  submits the field and moves it back to y=806. Tapping H and I in the
+  empty field submits `Hi` on both Sable and the Simulator.
 
 Open, found in these runs:
 
