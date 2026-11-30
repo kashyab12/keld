@@ -12,19 +12,24 @@
 set -u
 OUT=${1:-/lab/out/versions}
 SABLE=${SABLE:-/lab/target/release/sable}
+# the agent and apps of the commit under test, when shipped next to the lab's own
+AGENT=/lab/apple/versions/ship/agent/libSableAgent.dylib
+[ -f "$AGENT" ] || AGENT=/lab/apple/agent/libSableAgent.dylib
+APPS=/lab/apple/versions/apps
+[ -d "$APPS/SandboxDemo.app" ] || APPS=/lab/apple/apps
 export SABLE_HOME=$OUT/home SABLE_ADDR=127.0.0.1:7499
 rm -rf "$OUT"; mkdir -p "$OUT"
 S=$OUT/summary.txt
 : > "$S"
 say() { echo "$*" | tee -a "$S"; }
 "$SABLE" daemon stop >/dev/null 2>&1
-say "sable $(cat /lab/src/.lab-sha 2>/dev/null) on $(uname -m), $(nproc) CPUs"
+say "sable $(cat /lab/src/.lab-sha 2>/dev/null) on $(uname -m), $(nproc) CPUs; agent $AGENT; apps $APPS"
 "$SABLE" devicetype import /lab/apple/devicetypes >/dev/null 2>&1 || say "devicetype import failed"
 
 for root in /lab/apple/runtime/RuntimeRoot /lab/apple/rt-*/Resources/RuntimeRoot; do
   [ -f "$root/usr/lib/dyld_sim" ] || continue
   build=$(sed -n '/ProductBuildVersion/{n;s/.*<string>\(.*\)<\/string>.*/\1/p}' "$root/System/Library/CoreServices/SystemVersion.plist")
-  set -- --reference --agent /lab/apple/agent/libSableAgent.dylib --accept-apple-license --json
+  set -- --reference --agent "$AGENT" --accept-apple-license --json
   cache=$(ls -d /lab/apple/dyld-"$build"/* 2>/dev/null | head -1)
   [ -n "$cache" ] && set -- "$@" --dyld-cache "$cache"
   if "$SABLE" runtime import "$root" "$@" > "$OUT/import-$build.json" 2> "$OUT/import-$build.err"; then
@@ -40,7 +45,7 @@ run_case() {
   sel=$1; type=$2; want=$3
   name=$(echo "$sel-$type" | tr ' .' '__')
   d=$OUT/$name; mkdir -p "$d"
-  if ! "$SABLE" run /lab/apple/apps/SandboxDemo.app --runtime "$sel" --type "$type" --json > "$d/run.json" 2> "$d/run.err"; then
+  if ! "$SABLE" run "$APPS/SandboxDemo.app" --runtime "$sel" --type "$type" --json > "$d/run.json" 2> "$d/run.err"; then
     say "$sel / $type: run FAILED: $(tail -3 "$d/run.err" | tr '\n' ' ')"
     return
   fi
