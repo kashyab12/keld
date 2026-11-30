@@ -57,6 +57,16 @@ for r in json.load(sys.stdin)["runtimes"]:
         print(r["runtimeRoot"]); raise SystemExit' "$ROOT")
 echo "device $DEVICE, runtime root $ROOT"
 
+# iOS 26 and earlier runtimes ship no dyld shared cache: CoreSimulator builds
+# it on this Mac when a device boots. Mount it when the runtime root has none.
+CACHE_ARGS=""
+if [ ! -f "$ROOT/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64" ]; then
+  RT_BUILD=$(plutil -extract ProductBuildVersion raw "$ROOT/System/Library/CoreServices/SystemVersion.plist")
+  CACHE_DIR=$(ls -d /Library/Developer/CoreSimulator/Caches/dyld/*/*."$RT_BUILD" 2>/dev/null | tail -1)
+  [ -n "$CACHE_DIR" ] || { echo "no dyld shared cache for $RT_BUILD (boot a device on this runtime once)" >&2; exit 1; }
+  CACHE_ARGS="-v $CACHE_DIR:/sim/dyldcache:ro -e SABLE_SIM_DYLD_CACHE=/sim/dyldcache"
+fi
+
 # 1. build
 for src in modules/sable/fixtures/sim/*.m; do
   name=$(basename "$src" .m)
@@ -83,7 +93,7 @@ cp /usr/lib/system/libsystem_kernel.dylib /usr/lib/system/libsystem_platform.dyl
    /usr/lib/system/libsystem_pthread.dylib "$WORK/hostlib/"
 
 # 3. Sable, natively on linux/arm64
-docker run --rm --platform linux/arm64 \
+docker run --rm --platform linux/arm64 $CACHE_ARGS \
   -v "$REPO":/src -w /src \
   -v "$WORK/target":/target -e CARGO_TARGET_DIR=/target \
   -v "$ROOT":/sim/root:ro \
@@ -92,6 +102,7 @@ docker run --rm --platform linux/arm64 \
   -v "$WORK/cache":/sim/cache \
   -e SABLE_SIM_ROOT=/sim/root -e SABLE_SIM_FIXTURES=/sim/bin -e SABLE_SIM_HOST_LIBS=/sim/hostlib \
   -e SABLE_SIM_CACHE=/sim/cache -e SABLE_REQUIRE_SIM=1 \
+  ${SABLE_ALLOW_UNTESTED_RUNTIME:+-e SABLE_ALLOW_UNTESTED_RUNTIME=1} \
   "$IMAGE" sh -c 'uname -m && cargo test --release -p sable --test real_runtime -- --nocapture' || status=1
 
 echo "work dir: $WORK"
