@@ -299,6 +299,10 @@ pub fn record() {
         for p in &opened {
             out.push_str(&format!("open {p}\n"));
         }
+        let gap = std::env::var("SABLE_SIM_PREFETCH_GAP_KB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(GAP, |k| k << 10);
         let mut seen: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> =
             Default::default();
         for (k, snap) in phases.into_iter().enumerate() {
@@ -315,7 +319,7 @@ pub fn record() {
                 for p in new {
                     let (o, l) = (p * page, page);
                     match merged.last_mut() {
-                        Some(last) if o <= last.0 + last.1 + GAP => {
+                        Some(last) if o <= last.0 + last.1 + gap => {
                             last.1 = last.1.max(o + l - last.0);
                         }
                         _ => merged.push((o, l)),
