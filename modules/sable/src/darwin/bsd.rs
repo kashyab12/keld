@@ -1122,7 +1122,10 @@ fn mac_syscall(a: &[u64; 8]) -> Ret {
     }
     let name = super::read_cstr(super::rd64(args + 32));
     let denied = !super::services::provided(&name);
-    crate::trace!("sandbox_check mach-lookup {name}: {}", if denied { "denied" } else { "allowed" });
+    crate::trace!(
+        "sandbox_check mach-lookup {name}: {}",
+        if denied { "denied" } else { "allowed" }
+    );
     super::wr64(result, denied as u64);
     Ret::Ok(0)
 }

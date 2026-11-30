@@ -24,7 +24,12 @@ static DUMPED: AtomicBool = AtomicBool::new(false);
 
 pub fn now_ns() -> u64 {
     let mut ts = [0i64; 2];
-    unsafe { sys::raw(sys::nr::CLOCK_GETTIME, [1, ts.as_mut_ptr() as u64, 0, 0, 0, 0]) };
+    unsafe {
+        sys::raw(
+            sys::nr::CLOCK_GETTIME,
+            [1, ts.as_mut_ptr() as u64, 0, 0, 0, 0],
+        )
+    };
     ts[0] as u64 * 1_000_000_000 + ts[1] as u64
 }
 
@@ -32,6 +37,7 @@ pub fn now_ns() -> u64 {
 /// and again in each zygote child.
 pub fn start() {
     START_NS.store(now_ns(), Ordering::Relaxed);
+    CPU0.store((cpu_ms() * 1e3) as u64, Ordering::Relaxed);
     TIMING.store(
         std::env::var("SABLE_TIMING").is_ok_and(|v| v == "1"),
         Ordering::Relaxed,
@@ -79,11 +85,31 @@ pub fn elapsed_ms() -> f64 {
     (now_ns().saturating_sub(START_NS.load(Ordering::Relaxed))) as f64 / 1e6
 }
 
+/// CPU time of the whole process so far (all threads), ms.
+pub fn cpu_ms() -> f64 {
+    let mut ts = [0i64; 2];
+    // CLOCK_PROCESS_CPUTIME_ID
+    unsafe {
+        sys::raw(
+            sys::nr::CLOCK_GETTIME,
+            [2, ts.as_mut_ptr() as u64, 0, 0, 0, 0],
+        )
+    };
+    (ts[0] as f64) * 1e3 + ts[1] as f64 / 1e6
+}
+
 pub fn mark(name: &str) {
     if TIMING.load(Ordering::Relaxed) {
-        super::log(&format!("[timing] +{:.1} ms {name}", elapsed_ms()));
+        super::log(&format!(
+            "[timing] +{:.1} ms {name} (cpu {:.1} ms)",
+            elapsed_ms(),
+            cpu_ms() - CPU0.load(Ordering::Relaxed) as f64 / 1e3
+        ));
     }
 }
+
+/// Process CPU time at `start`, µs (a zygote child inherits the template's).
+static CPU0: AtomicU64 = AtomicU64::new(0);
 
 /// From the SIGPROF handler. `fp` is the guest frame pointer, walked only
 /// while it stays inside `stack` (the thread's guest stack).
@@ -132,7 +158,10 @@ pub fn dump(why: &str) {
             if r == 0 {
                 break;
             }
-            stack.push_str(&format!(" | {}", super::describe(r & 0x0000_ffff_ffff_ffff)));
+            stack.push_str(&format!(
+                " | {}",
+                super::describe(r & 0x0000_ffff_ffff_ffff)
+            ));
         }
         match a >> 62 {
             1 => out.push_str(&format!("G {}{stack}\n", super::describe(b))),

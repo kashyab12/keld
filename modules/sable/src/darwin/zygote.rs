@@ -86,6 +86,8 @@ const SIG_IGN: usize = 1;
 pub static SERVE: Mutex<Option<String>> = Mutex::new(None);
 /// In a child: the connection to the client, for the exit status.
 static CONN: AtomicI32 = AtomicI32::new(-1);
+/// How long fork() took, seen from the child (ns).
+static FORK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn serving() -> bool {
     SERVE.lock().unwrap().is_some()
@@ -138,7 +140,9 @@ fn recv_fds(fd: i32) -> std::io::Result<(Vec<u8>, Vec<i32>)> {
         controllen: ctl.len(),
         flags: 0,
     };
-    let n = unsafe { recvmsg(fd, &mut msg, 0x4000_0000 /* MSG_CMSG_CLOEXEC */) };
+    let n = unsafe {
+        recvmsg(fd, &mut msg, 0x4000_0000 /* MSG_CMSG_CLOEXEC */)
+    };
     if n < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -194,18 +198,38 @@ fn parse_request(b: &[u8]) -> Request {
     r
 }
 
-/// Called from the `notifyMonitorOfMainCalled` helper in a template: serve
-/// launches until killed. Returns only in a child, which then enters `main`.
-pub fn serve_at_main() {
+/// Where a template parks.
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum ForkAt {
+    /// dyld has loaded and bound everything; no initializer has run
+    Initializers,
+    /// every initializer has run; dyld is about to call `main`
+    Main,
+}
+
+/// SABLE_ZYGOTE_FORK_AT=initializers (default) or main.
+pub fn fork_at() -> ForkAt {
+    match std::env::var("SABLE_ZYGOTE_FORK_AT").as_deref() {
+        Ok("main") => ForkAt::Main,
+        _ => ForkAt::Initializers,
+    }
+}
+
+/// Called from dyld's monitor notifications: a template at its fork point
+/// serves launches until killed, and returns only in a child.
+pub fn fork_point(at: ForkAt) {
+    if at != fork_at() {
+        return;
+    }
     let Some(path) = SERVE.lock().unwrap().clone() else {
         return;
     };
-    super::prof::mark("zygote: template ready");
+    super::prof::mark(&format!("zygote: template ready (at {at:?})"));
     let tasks = std::fs::read_dir("/proc/self/task").map_or(0, |d| d.count());
     if tasks != 1 {
         // a thread that does not survive fork may hold a lock or own state
         log(&format!(
-            "zygote: {tasks} threads at main (expected 1); not forking from here"
+            "zygote: {tasks} threads at the fork point (expected 1); not forking from here"
         ));
         super::exit(70);
     }
@@ -228,7 +252,11 @@ pub fn serve_at_main() {
             Ok(x) => x,
             Err(_) => continue,
         };
+        let before = super::prof::now_ns();
         let pid = unsafe { fork() };
+        if pid == 0 {
+            FORK_NS.store(super::prof::now_ns() - before, Ordering::Relaxed);
+        }
         if pid < 0 {
             let mut s = &stream;
             let _ = writeln!(s, "error fork: {}", std::io::Error::last_os_error());
@@ -270,7 +298,7 @@ fn child(stream: UnixStream, r: Request, fds: &[i32]) {
             None => std::env::remove_var("SABLE_PROFILE"),
         }
     }
-    step("super::prof::start();");
+    step("clock");
     super::prof::start();
     super::prof::arm();
     for (i, &f) in fds.iter().take(3).enumerate() {
@@ -279,19 +307,18 @@ fn child(stream: UnixStream, r: Request, fds: &[i32]) {
             close(f);
         }
     }
-    step("if let Some(d) = &r.cwd {");
     if let Some(d) = &r.cwd {
         let _ = std::env::set_current_dir(d);
     }
-    step("super::thread::after_fork();");
+    step("threads");
     super::thread::after_fork();
-    step("reset_pid_cache();");
+    step("pid");
     reset_pid_cache();
-    step("if let Some(t0) = &r.t0_us {");
+    step("environment");
     if let Some(t0) = &r.t0_us {
         rewrite_guest_env("SABLE_T0_US", t0);
     }
-    step("{\n        let mut g = super::a");
+    step("options");
     {
         let mut g = super::agent::OPTIONS.lock().unwrap();
         {
@@ -315,7 +342,7 @@ fn child(stream: UnixStream, r: Request, fds: &[i32]) {
             super::exit(124)
         });
     }
-    step("let fd = stream.into_raw_fd();");
+    step("connection");
     let fd = stream.into_raw_fd();
     CONN.store(fd, Ordering::SeqCst);
     let mut s = unsafe { std::fs::File::from_raw_fd(libc_dup(fd)) };
@@ -333,7 +360,10 @@ fn child(stream: UnixStream, r: Request, fds: &[i32]) {
             }
         }
     });
-    super::prof::mark("zygote: forked");
+    super::prof::mark(&format!(
+        "zygote: forked (fork took {:.1} ms)",
+        FORK_NS.load(Ordering::Relaxed) as f64 / 1e6
+    ));
 }
 
 fn libc_dup(fd: i32) -> i32 {
@@ -498,8 +528,13 @@ fn key(args: &[String]) -> String {
             (k.starts_with("SIMCTL_CHILD_") && k != "SIMCTL_CHILD_SABLE_T0_US")
                 || matches!(
                     k.as_str(),
-                    "SABLE_SIM_ROOT" | "SABLE_SIM_HOME" | "SABLE_SIM_HOST_LIBS" | "SABLE_SIM_CACHE"
-                        | "SABLE_SECCOMP" | "SABLE_ALLOW_UNTESTED_RUNTIME"
+                    "SABLE_SIM_ROOT"
+                        | "SABLE_SIM_HOME"
+                        | "SABLE_SIM_HOST_LIBS"
+                        | "SABLE_SIM_CACHE"
+                        | "SABLE_SECCOMP"
+                        | "SABLE_ALLOW_UNTESTED_RUNTIME"
+                        | "SABLE_ZYGOTE_FORK_AT"
                 )
         })
         .collect();
@@ -512,6 +547,22 @@ fn key(args: &[String]) -> String {
 }
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
+
+/// ms since this process started (from /proc/self/stat's start time).
+fn since_start_ms() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let start: f64 = stat
+        .rsplit(')')
+        .next()
+        .and_then(|r| r.split_whitespace().nth(19))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.0);
+    let up: f64 = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|u| u.split_whitespace().next().and_then(|v| v.parse().ok()))
+        .unwrap_or(0.0);
+    (up - start / 100.0) * 1e3
+}
 
 extern "C" fn forward(sig: i32) {
     let c = CHILD.load(Ordering::SeqCst);
@@ -568,6 +619,13 @@ pub fn client(dir: &str, template_args: &[String], launch: &[(String, String)]) 
         }
         let line = line.trim();
         if let Some(p) = line.strip_prefix("pid ") {
+            if std::env::var("SABLE_TIMING").is_ok_and(|v| v == "1") {
+                eprintln!(
+                    "[sable] [timing] +{:.1} ms zygote: child running (since sable sim started: {:.1} ms)",
+                    t0.elapsed().as_secs_f64() * 1e3,
+                    since_start_ms()
+                );
+            }
             let pid: i32 = p.parse().unwrap_or(0);
             CHILD.store(pid, Ordering::SeqCst);
             if let Ok(f) = std::env::var("SABLE_ZYGOTE_PIDFILE") {
@@ -585,18 +643,15 @@ pub fn client(dir: &str, template_args: &[String], launch: &[(String, String)]) 
 
 /// Start a template for `key` (one at a time per key, under a lock file) and
 /// connect to it once it listens.
-fn start_template(
-    dir: &str,
-    key: &str,
-    sock: &str,
-    args: &[String],
-) -> Result<UnixStream, String> {
+fn start_template(dir: &str, key: &str, sock: &str, args: &[String]) -> Result<UnixStream, String> {
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(format!("{dir}/{key}.lock"))
         .map_err(|e| format!("{dir}: {e}"))?;
-    unsafe { flock(lock.as_raw_fd(), 2 /* LOCK_EX */) };
+    unsafe {
+        flock(lock.as_raw_fd(), 2 /* LOCK_EX */)
+    };
     // another client may have started it while we waited
     if let Ok(s) = UnixStream::connect(sock) {
         return Ok(s);
@@ -610,7 +665,12 @@ fn start_template(
         .stdout(logf.try_clone().map_err(|e| e.to_string())?)
         .stderr(logf);
     // the template outlives this client; per-launch settings are not its own
-    for v in ["SABLE_EXIT_AFTER", "SABLE_WATCHDOG", "SABLE_PROFILE", "SABLE_INVENTORY"] {
+    for v in [
+        "SABLE_EXIT_AFTER",
+        "SABLE_WATCHDOG",
+        "SABLE_PROFILE",
+        "SABLE_INVENTORY",
+    ] {
         cmd.env_remove(v);
     }
     use std::os::unix::process::CommandExt;
@@ -641,7 +701,9 @@ fn start_template(
         }
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
-            return Err(format!("the template was not ready after 300 s (log {log_path})"));
+            return Err(format!(
+                "the template was not ready after 300 s (log {log_path})"
+            ));
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
