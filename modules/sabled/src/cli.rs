@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const USAGE: &str = "\
-sable: run iOS simulator apps on this host. Today apps written against Sable's
-own UIKit subset render and take taps (`sable demo`); with Apple's runtime
-imported, real apps launch on Linux arm64 but do not render yet
-(`sable docs support-matrix`).
+sable: run iOS simulator apps on this host and drive them. With Apple's iOS
+runtime imported from your Xcode (Linux arm64), unmodified UIKit and SwiftUI
+apps render and take taps, swipes, typing and buttons: `sable docs real-apps`.
+Without it, apps written against Sable's own UIKit subset run anywhere
+(`sable demo`). What works where: `sable docs support-matrix`.
 
 Quick start:
   sable demo                          run the bundled example app (FirstFrame)
@@ -154,12 +155,92 @@ const SWITCHES: &[&str] = &[
     "f",
     "follow",
     "all",
+    "verbose",
     "help",
     "h",
 ];
 
+/// More about a command than its usage line: what each argument and flag
+/// means, with an example. Shown by `sable help CMD` and `sable CMD --help`.
+fn command_details(command: &str) -> Option<String> {
+    Some(match command {
+        "run" => "Create (or reuse) a phone, install APP and launch it, then print where to look.
+  APP              an arm64 iOS Simulator build on this host: NAME.app, or a .zip/.ipa holding one
+  --type NAME      device type, e.g. 'iPhone 17 Pro' (`sable devicetype ls`); needs an imported runtime
+  --runtime NAME   'iOS 27.2', '27.2' or a runtime id (`sable runtime ls`); default: sable-profile
+  -d DEVICE        use this phone (name or id) instead of choosing one
+  --output F.png   also save the first frame (with --frame/--touches/--scale)
+Example: sable run MyApp.app --type 'iPhone 17 Pro' --runtime 'iOS 27.2' --output first.png".into(),
+        "runtime" => "Import Apple's iOS Simulator runtime from your own Xcode (Sable never ships it).
+  sable runtime import PATH --accept-apple-license [flags]
+  PATH               any of: 'iOS 27.2.simruntime', its Contents/Resources/RuntimeRoot, or an Xcode .xip
+  --reference        use PATH in place (instant; PATH must stay there). Without it, the runtime is copied
+  --agent DYLIB      Sable's agent (libSableAgent.dylib, built on a Mac with scripts/build-sim-agent.sh);
+                     on a Mac it is built for you. Without it apps run headless (no frames or input)
+  --device-type P    one NAME.simdevicetype or a folder of them (Xcode's Profiles/DeviceTypes); on a Mac
+                     every iPhone and iPad type comes along. More later: `sable devicetype import DIR`
+  --host-libs DIR    macOS libsystem_* dylibs; not needed (Sable has its own)
+  --with-apps        also copy the runtime's built-in apps (copy mode only, about 1 GB)
+The licence is accepted once per machine and recorded under $SABLE_HOME/apple.
+Example (Linux): sable runtime import /data/RuntimeRoot --reference --agent /data/libSableAgent.dylib \\
+                   --device-type /data/DeviceTypes --accept-apple-license
+Then: sable device create ios --type 'iPhone 17 Pro' --runtime 'iOS 27.2'".into(),
+        "devicetype" | "devicetypes" => "Device types (iPhone 17 Pro, iPad Air ...) from your Xcode data: screen size, frame art, iOS versions.
+  sable devicetype ls            every imported type, with its screen and minimum iOS
+  sable devicetype import P      one NAME.simdevicetype or a folder of them
+Use one with `sable device create NAME --type 'iPhone 17 Pro' --runtime 'iOS 27.2'`.".into(),
+        "device" | "devices" => "Phones on this host.
+  sable device ls [--json]                        id, name, state, device type, runtime, the running app
+  sable device create [NAME] --type T --runtime R a phone of type T on runtime R (`sable devicetype ls`, `sable runtime ls`)
+                     [--scale 1]                  render at 1x: much cheaper frames, same points
+  sable device boot D | shutdown D | rm D".into(),
+        "app" | "apps" => "Apps on a phone (-d DEVICE when there are several).
+  sable app install PATH        .app, .zip or .ipa on this host; prints the bundle id
+  sable app launch BUNDLE_ID    replaces the running app; returns after the first frame
+  sable app ls | terminate | uninstall BUNDLE_ID".into(),
+        "tap" | "long-press" => "Touch the screen at (X, Y) in points: the pixel coordinates of a plain screenshot.
+  sable tap X Y [--output shot.png [--frame] [--touches]]
+  sable long-press X Y [MS]     hold MS milliseconds (default 800)
+Prints the frames the app presented in reply; 0 means nothing redrew (the touch hit nothing,
+or the app is stuck: a warning says which).".into(),
+        "swipe" => "Drag one finger from (X1, Y1) to (X2, Y2), in points.
+  sable swipe X1 Y1 X2 Y2 [--duration MS] [--output shot.png]
+  To scroll content up (see what is below), swipe from low to high y: sable swipe 200 600 200 250
+  No fling: the finger rests before lifting, so lists stop where the finger stops.".into(),
+        "pinch" => "Two fingers centred on (X, Y): from 100 points apart to 100*SCALE.
+  sable pinch X Y SCALE [--duration MS]   SCALE > 1 zooms in".into(),
+        "type" => "Type text into the focused field (tap the field first): printable ASCII, tab, newline.
+  sable type 'hello world' [--output shot.png]
+  No autocorrect; the software keyboard is not drawn in screenshots, but the text arrives.".into(),
+        "key" => format!(
+            "Press one key on the hardware keyboard.\n  sable key KEY [--output shot.png]\n  KEY: {} or one ASCII character",
+            crate::keys::NAMES.join(", ")
+        ),
+        "button" => "Press a hardware button: home or lock (volume_up/volume_down: not supported yet).
+  sable button home    the app goes to the background; launch it again to return".into(),
+        "screenshot" => "Save the screen. Plain images are in points: a pixel is a tap coordinate.
+  sable screenshot [FILE|-] [--format png|jpeg|raw]
+  --frame          draw the phone around the screen (the output says where the screen sits in it)
+  --touches        draw the last gesture's touch circles
+  --scale K        image pixels per point, 0.25..3".into(),
+        "logs" => "The phone's log since the latest launch: the app's output, the engine's errors, Sable's lines.
+  sable logs [-f] [--tail N] [--all] [--verbose]
+  --all       every launch on the phone     -f  keep following
+  --verbose   include the engine's repeated \"unimplemented\" lines (hidden by default, counted)".into(),
+        "frame" => "The original device-frame drawing for a device type, as SVG (default) or PNG.
+  sable frame [--type NAME] [--output FILE.svg|FILE.png] [--scale K]".into(),
+        "stream" => "Live video of the screen.
+  sable stream                 prints the MJPEG, WebSocket and viewer URLs
+  sable stream --output F      writes MJPEG [--frames N] [--frame] [--touches]".into(),
+        _ => return None,
+    })
+}
+
 /// The usage lines that mention `command` (for `sable help CMD`, `CMD --help`).
 fn command_usage(command: &str) -> Option<String> {
+    if let Some(d) = command_details(command) {
+        return Some(d);
+    }
     let all = usage();
     let needle = format!("sable {command}");
     let lines: Vec<&str> = all
@@ -443,14 +524,18 @@ fn device_line(d: &Json) -> String {
             )
         })
         .unwrap_or_else(|| "-".into());
+    let stuck = d.get("app").and_then(|a| a.str("warning")).map_or(
+        "",
+        |_| "  STUCK: drawing stopped (see `sable logs`; relaunch to recover)",
+    );
     format!(
-        "{:<10} {:<14} {:<9} {:<16} {:<7} {}",
+        "{:<10} {:<14} {:<9} {:<22} {:<13} {:<7} {app}{stuck}",
         d.str("id").unwrap_or(""),
         d.str("name").unwrap_or(""),
         d.str("state").unwrap_or(""),
-        d.str("runtime").unwrap_or(""),
+        d.get("device").and_then(|t| t.str("name")).unwrap_or("-"),
+        d.str("runtime_name").or(d.str("runtime")).unwrap_or(""),
         d.str("engine").unwrap_or(""),
-        app
     )
 }
 
@@ -660,6 +745,118 @@ fn abs(p: &str) -> String {
         .unwrap_or_else(|_| p.to_string())
 }
 
+/// Save a screenshot of the device at `base` to `file` (format from --format
+/// or the file name), with --frame/--touches/--scale. Returns what was saved.
+fn save_screenshot(c: &Client, base: &str, o: &Opts, file: &str) -> Result<Json, Fail> {
+    if let Some(f) = o.flags.get("format")
+        && !matches!(f.as_str(), "png" | "jpeg" | "jpg" | "raw")
+    {
+        return Err(Fail::Usage(format!(
+            "--format must be png, jpeg or raw, not {f}"
+        )));
+    }
+    let format = o.flags.get("format").cloned().unwrap_or_else(|| {
+        if file.ends_with(".jpg") || file.ends_with(".jpeg") {
+            "jpeg".into()
+        } else {
+            "png".into()
+        }
+    });
+    let resp = c.raw(
+        "GET",
+        &format!("{base}/screenshot?format={format}{}", look_query(o)),
+        "",
+        &[],
+        None,
+    )?;
+    let status = resp.status;
+    let header = |k: &str| resp.headers.get(k).cloned().unwrap_or_default();
+    let (frame, w, h, rect) = (
+        header("x-sable-frame"),
+        header("x-sable-width"),
+        header("x-sable-height"),
+        header("x-sable-screen-rect"),
+    );
+    let (iw, ih) = (
+        header("x-sable-image-width"),
+        header("x-sable-image-height"),
+    );
+    let bytes = resp.body().map_err(ApiError::internal)?;
+    if status >= 400 {
+        return Err(Fail::Api(ApiError::from_reply(status, &bytes)));
+    }
+    std::fs::write(file, &bytes)
+        .map_err(|e| ApiError::invalid(format!("cannot write {file}: {e}")))?;
+    let num = |s: &str| s.parse::<f64>().ok();
+    let mut v = Json::obj()
+        .set("file", file)
+        .set("frame", num(&frame))
+        .set("width", num(&w))
+        .set("height", num(&h))
+        .set("image_width", num(&iw).or(num(&w)))
+        .set("image_height", num(&ih).or(num(&h)))
+        .set("bytes", bytes.len());
+    let r: Vec<f64> = rect
+        .split_whitespace()
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    if r.len() == 4 && (r[0] != 0.0 || r[1] != 0.0 || num(&iw) != num(&w)) {
+        v = v.set(
+            "screen_in_image",
+            Json::obj()
+                .set("x", r[0])
+                .set("y", r[1])
+                .set("width", r[2])
+                .set("height", r[3]),
+        );
+    }
+    Ok(v)
+}
+
+fn shot_line(v: &Json) -> String {
+    let (file, frame) = (v.str("file").unwrap_or(""), v.num("frame").unwrap_or(0.0));
+    let (w, h) = (
+        v.num("width").unwrap_or(0.0),
+        v.num("height").unwrap_or(0.0),
+    );
+    match v.get("screen_in_image") {
+        Some(r) => format!(
+            "{file}: {}x{} image, frame {frame}; the {w}x{h}-point screen is at ({}, {}) in it (scale {}): subtract that, then divide by the scale, to get tap coordinates",
+            v.num("image_width").unwrap_or(0.0),
+            v.num("image_height").unwrap_or(0.0),
+            r.num("x").unwrap_or(0.0),
+            r.num("y").unwrap_or(0.0),
+            r.num("width").unwrap_or(w) / w.max(1.0),
+        ),
+        None => format!("{file}: {w}x{h} points, frame {frame} (pixels = tap coordinates)"),
+    }
+}
+
+/// One line for an action's result, plus its warning and screenshot.
+fn action_line(what: &str, v: &Json) -> String {
+    let mut s = format!(
+        "{what}: frame {}, {} new frame(s){}",
+        v.num("frame").unwrap_or(0.0),
+        v.num("frames_presented").unwrap_or(0.0),
+        if v.bool("settled") == Some(false) {
+            " (the screen had not settled)"
+        } else {
+            ""
+        }
+    );
+    if let Some(n) = v.num("characters") {
+        s.push_str(&format!(", {n} characters sent"));
+    }
+    if let Some(w) = v.str("warning") {
+        s.push_str(&format!("\nwarning: {w}"));
+    }
+    if let Some(shot) = v.get("screenshot") {
+        s.push('\n');
+        s.push_str(&shot_line(shot));
+    }
+    s
+}
+
 fn run(o: &Opts) -> Result<(), Fail> {
     let paths = Paths::from_env();
     let cmd = o.pos.first().map(String::as_str).unwrap_or("help");
@@ -681,6 +878,7 @@ fn run(o: &Opts) -> Result<(), Fail> {
             match sub {
                 None => {
                     const START: &[&str] = &[
+                        "real-apps",
                         "AGENTS",
                         "llms",
                         "quickstart",
@@ -785,7 +983,7 @@ fn run(o: &Opts) -> Result<(), Fail> {
                     v.str("profile_providers")
                         .unwrap_or("NOT FOUND (set SABLE_PROFILE_DIR)"),
                     if v.bool("sim_backend") == Some(true) {
-                        "available (launch + logs; no frames yet)"
+                        "available (frames and input; import a runtime: `sable docs real-apps`)"
                     } else {
                         "Linux arm64 only"
                     },
@@ -852,14 +1050,22 @@ fn run(o: &Opts) -> Result<(), Fail> {
                 };
                 if !crate::apple::license_accepted(&paths) {
                     // Shown until accepted once; the acceptance covers every Apple import.
-                    eprintln!("{}\n", runtime::LICENSE_NOTICE);
-                }
-                if !opts.accept_license && !crate::apple::license_accepted(&paths) {
-                    return Err(Fail::Api(ApiError::new(
-                        412,
-                        "license_not_accepted",
-                        "re-run with --accept-apple-license",
-                    )));
+                    if opts.accept_license {
+                        eprintln!(
+                            "Apple licence: accepted with --accept-apple-license, recorded once for this machine in {}. The notice you accepted:\n{}\n",
+                            crate::apple::root(&paths)
+                                .join("LICENSE-ACCEPTED")
+                                .display(),
+                            runtime::LICENSE_NOTICE
+                        );
+                    } else {
+                        eprintln!("{}\n", runtime::LICENSE_NOTICE);
+                        return Err(Fail::Api(ApiError::new(
+                            412,
+                            "license_not_accepted",
+                            "read the notice above, then re-run with --accept-apple-license",
+                        )));
+                    }
                 }
                 if !opts.reference {
                     eprintln!(
@@ -876,8 +1082,25 @@ fn run(o: &Opts) -> Result<(), Fail> {
                         v.str("build").unwrap_or(""),
                         v.str("mode").unwrap_or("")
                     );
+                    match (v.str("agent"), v.str("agent_problem")) {
+                        (Some(a), _) => s.push_str(&format!("\n  agent: {a} (frames and input)")),
+                        (None, Some(p)) => s.push_str(&format!("\n  agent: none: {p}")),
+                        _ => {}
+                    }
+                    if let Some(n) = v.num("device_types_imported") {
+                        s.push_str(&format!(
+                            "\n  device types: {n} imported (`sable devicetype ls`); default {}",
+                            v.str("default_device_type").unwrap_or("-")
+                        ));
+                    }
                     if let Some(p) = v.str("problem") {
                         s.push_str(&format!("\nnot ready: {p}"));
+                    } else {
+                        s.push_str(&format!(
+                            "\nnext: sable device create phone --type '{}' --runtime 'iOS {}'",
+                            v.str("default_device_type").unwrap_or("iPhone 17 Pro"),
+                            v.str("version").unwrap_or("")
+                        ));
                     }
                     s
                 });
@@ -898,8 +1121,8 @@ fn run(o: &Opts) -> Result<(), Fail> {
                     let v = c.call("GET", "/v1/devices", None)?;
                     out(o, &v, |v| {
                         let mut lines = vec![format!(
-                            "{:<10} {:<14} {:<9} {:<16} {:<7} {}",
-                            "ID", "NAME", "STATE", "RUNTIME", "ENGINE", "APP"
+                            "{:<10} {:<14} {:<9} {:<22} {:<13} {:<7} {}",
+                            "ID", "NAME", "STATE", "DEVICE", "RUNTIME", "ENGINE", "APP"
                         )];
                         lines.extend(v.as_array().iter().map(device_line));
                         lines.join("\n")
@@ -1154,65 +1377,32 @@ fn run(o: &Opts) -> Result<(), Fail> {
                 o.flags.get("type").map(String::as_str),
                 o.flags.get("runtime").map(String::as_str),
             )?;
-            out(o, &v, |v| run_summary(v, &addr));
-            Ok(())
-        }
-        "tap" | "long-press" => {
-            let (x, y) = (number(o, 1, "x")?, number(o, 2, "y")?);
-            let c = client()?;
-            let mut o2 = Opts {
-                pos: vec![],
-                device: Some(device_id(&c, o)?),
-                json: o.json,
-                flags: Default::default(),
-                switches: vec![],
-            };
-            o2.json = o.json;
-            let mut body = Json::obj().set("x", x).set("y", y);
-            let route = if cmd == "tap" { "tap" } else { "long_press" };
-            if cmd == "long-press" {
-                body = body.set(
-                    "duration_ms",
-                    o.pos
-                        .get(3)
-                        .and_then(|m| m.parse::<f64>().ok())
-                        .unwrap_or(800.0),
-                );
-            }
-            let shot_file = o.flags.get("output").cloned();
-            if shot_file.is_some() {
-                body = body.set("screenshot", true);
-            }
-            let v = c.call("POST", &format!("{}/{route}", dev_path(&o2)), Some(body))?;
-            if let (Some(file), Some(s)) = (&shot_file, v.get("screenshot")) {
-                let bytes = crate::codec::base64_decode(s.str("data").unwrap_or(""))
-                    .map_err(ApiError::internal)?;
-                std::fs::write(file, bytes).map_err(ApiError::internal)?;
-            }
-            let v = match v {
-                Json::Obj(mut m) => {
-                    if let Some(Json::Obj(s)) = m.get_mut("screenshot") {
-                        s.remove("data");
-                    }
-                    Json::Obj(m)
+            let v = match o.flags.get("output") {
+                Some(file) => {
+                    let c = client()?;
+                    let id = v
+                        .get("device")
+                        .and_then(|d| d.str("id"))
+                        .unwrap_or("")
+                        .to_string();
+                    v.set(
+                        "screenshot",
+                        save_screenshot(&c, &format!("/v1/devices/{id}"), o, file)?,
+                    )
                 }
-                v => v,
+                None => v,
             };
             out(o, &v, |v| {
-                format!(
-                    "{cmd} ({x}, {y}): frame {}, {} new frame(s){}",
-                    v.num("frame").unwrap_or(0.0),
-                    v.num("frames_presented").unwrap_or(0.0),
-                    if v.bool("settled") == Some(true) {
-                        ""
-                    } else {
-                        " (app had not caught up after 10 s)"
-                    }
-                )
+                let mut s = run_summary(v, &addr);
+                if let Some(shot) = v.get("screenshot") {
+                    s.push_str(&format!("\n{}", shot_line(shot)));
+                }
+                s
             });
             Ok(())
         }
-        "swipe" | "pinch" | "rotate" | "type" | "key" | "button" | "open-url" => {
+        "tap" | "long-press" | "swipe" | "pinch" | "rotate" | "type" | "key" | "button"
+        | "open-url" => {
             let c = client()?;
             let o2 = Opts {
                 pos: vec![],
@@ -1221,33 +1411,86 @@ fn run(o: &Opts) -> Result<(), Fail> {
                 flags: Default::default(),
                 switches: vec![],
             };
-            let body = match cmd {
-                "swipe" => Json::obj()
-                    .set("start_x", number(o, 1, "x1")?)
-                    .set("start_y", number(o, 2, "y1")?)
-                    .set("end_x", number(o, 3, "x2")?)
-                    .set("end_y", number(o, 4, "y2")?)
-                    .set(
-                        "duration_ms",
-                        o.flags.get("duration").and_then(|d| d.parse::<f64>().ok()),
-                    ),
-                "pinch" => Json::obj()
-                    .set("x", number(o, 1, "x")?)
-                    .set("y", number(o, 2, "y")?)
-                    .set("scale", number(o, 3, "scale")?)
-                    .set(
-                        "duration_ms",
-                        o.flags.get("duration").and_then(|d| d.parse::<f64>().ok()),
-                    ),
-                "rotate" => Json::obj().set("orientation", arg(o, 1, "orientation")?),
-                "type" => Json::obj().set("text", arg(o, 1, "text")?),
-                "key" => Json::obj().set("key", arg(o, 1, "key")?),
-                "open-url" => Json::obj().set("url", arg(o, 1, "url")?),
-                _ => Json::obj().set("button", arg(o, 1, "button name")?),
+            let duration = o.flags.get("duration").and_then(|d| d.parse::<f64>().ok());
+            let (body, what) = match cmd {
+                "tap" | "long-press" => {
+                    let (x, y) = (number(o, 1, "x")?, number(o, 2, "y")?);
+                    let mut b = Json::obj().set("x", x).set("y", y);
+                    if cmd == "long-press" {
+                        let ms = o
+                            .pos
+                            .get(3)
+                            .and_then(|m| m.parse::<f64>().ok())
+                            .or(duration)
+                            .unwrap_or(800.0);
+                        b = b.set("duration_ms", ms);
+                    }
+                    (b, format!("{cmd} ({x}, {y})"))
+                }
+                "swipe" => {
+                    let (x1, y1, x2, y2) = (
+                        number(o, 1, "x1")?,
+                        number(o, 2, "y1")?,
+                        number(o, 3, "x2")?,
+                        number(o, 4, "y2")?,
+                    );
+                    (
+                        Json::obj()
+                            .set("start_x", x1)
+                            .set("start_y", y1)
+                            .set("end_x", x2)
+                            .set("end_y", y2)
+                            .set("duration_ms", duration),
+                        format!("swipe ({x1}, {y1}) -> ({x2}, {y2})"),
+                    )
+                }
+                "pinch" => {
+                    let (x, y, k) = (
+                        number(o, 1, "x")?,
+                        number(o, 2, "y")?,
+                        number(o, 3, "scale")?,
+                    );
+                    (
+                        Json::obj()
+                            .set("x", x)
+                            .set("y", y)
+                            .set("scale", k)
+                            .set("duration_ms", duration),
+                        format!("pinch x{k} at ({x}, {y})"),
+                    )
+                }
+                "rotate" => {
+                    let r = arg(o, 1, "orientation")?;
+                    (Json::obj().set("orientation", r), format!("rotate {r}"))
+                }
+                "type" => {
+                    let t = arg(o, 1, "text")?;
+                    (Json::obj().set("text", t), format!("type {t:?}"))
+                }
+                "key" => {
+                    let k = arg(o, 1, "key")?;
+                    (Json::obj().set("key", k), format!("key {k}"))
+                }
+                "open-url" => {
+                    let u = arg(o, 1, "url")?;
+                    (Json::obj().set("url", u), format!("open-url {u}"))
+                }
+                _ => {
+                    let b = arg(o, 1, "button name")?;
+                    (Json::obj().set("button", b), format!("button {b}"))
+                }
             };
-            let route = if cmd == "open-url" { "open_url" } else { cmd };
-            let v = c.call("POST", &format!("{}/{route}", dev_path(&o2)), Some(body))?;
-            out(o, &v, |v| v.pretty());
+            let route = match cmd {
+                "open-url" => "open_url",
+                "long-press" => "long_press",
+                c => c,
+            };
+            let base = dev_path(&o2);
+            let mut v = c.call("POST", &format!("{base}/{route}"), Some(body))?;
+            if let Some(file) = o.flags.get("output") {
+                v = v.set("screenshot", save_screenshot(&c, &base, o, file)?);
+            }
+            out(o, &v, |v| action_line(&what, v));
             Ok(())
         }
         "screenshot" => {
@@ -1271,62 +1514,31 @@ fn run(o: &Opts) -> Result<(), Fail> {
                 .get(1)
                 .cloned()
                 .unwrap_or_else(|| "screenshot.png".into());
-            let format = o.flags.get("format").cloned().unwrap_or_else(|| {
-                if file.ends_with(".jpg") || file.ends_with(".jpeg") {
-                    "jpeg".into()
-                } else {
-                    "png".into()
-                }
-            });
-            let resp = c.raw(
-                "GET",
-                &format!(
-                    "{}/screenshot?format={format}{}",
-                    dev_path(&o2),
-                    look_query(o)
-                ),
-                "",
-                &[],
-                None,
-            )?;
-            let status = resp.status;
-            let frame = resp
-                .headers
-                .get("x-sable-frame")
-                .cloned()
-                .unwrap_or_default();
-            let (w, h) = (
-                resp.headers
-                    .get("x-sable-width")
-                    .cloned()
-                    .unwrap_or_default(),
-                resp.headers
-                    .get("x-sable-height")
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            let bytes = resp.body().map_err(ApiError::internal)?;
-            if status >= 400 {
-                return Err(Fail::Api(ApiError::from_reply(status, &bytes)));
-            }
+            let base = dev_path(&o2);
             if file == "-" {
+                let format = o
+                    .flags
+                    .get("format")
+                    .cloned()
+                    .unwrap_or_else(|| "png".into());
+                let resp = c.raw(
+                    "GET",
+                    &format!("{base}/screenshot?format={format}{}", look_query(o)),
+                    "",
+                    &[],
+                    None,
+                )?;
+                let status = resp.status;
+                let bytes = resp.body().map_err(ApiError::internal)?;
+                if status >= 400 {
+                    return Err(Fail::Api(ApiError::from_reply(status, &bytes)));
+                }
                 std::io::stdout()
                     .write_all(&bytes)
                     .map_err(ApiError::internal)?;
             } else {
-                std::fs::write(&file, &bytes).map_err(ApiError::internal)?;
-                let v = Json::obj()
-                    .set("file", file.as_str())
-                    .set("frame", frame.as_str())
-                    .set("width", w.as_str())
-                    .set("height", h.as_str())
-                    .set("bytes", bytes.len());
-                out(o, &v, |_| {
-                    format!(
-                        "{file}: {w}x{h} points, frame {frame}, {} bytes",
-                        bytes.len()
-                    )
-                });
+                let v = save_screenshot(&c, &base, o, &file)?;
+                out(o, &v, shot_line);
             }
             Ok(())
         }
@@ -1397,7 +1609,7 @@ fn run(o: &Opts) -> Result<(), Fail> {
             let follow = o.switches.iter().any(|s| s == "f" || s == "follow");
             let resp = c.raw(
                 "GET",
-                &format!(
+                &(format!(
                     "{}/logs?tail={tail}{}{}",
                     dev_path(&o2),
                     if follow { "&follow=1" } else { "" },
@@ -1405,8 +1617,12 @@ fn run(o: &Opts) -> Result<(), Fail> {
                         "&all=1"
                     } else {
                         ""
-                    }
-                ),
+                    },
+                ) + if o.switches.iter().any(|s| s == "verbose") {
+                    "&verbose=1"
+                } else {
+                    ""
+                }),
                 "",
                 &[],
                 None,

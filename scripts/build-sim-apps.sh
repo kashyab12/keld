@@ -1,6 +1,8 @@
 #!/bin/sh
 # Build the milestone-2 apps for the iOS Simulator (arm64) into $1 (default:
 # a temp dir): InputLab (an original single-screen input test app),
+# Forecast (an original SwiftUI app that is broken on purpose: its Info.plist
+# lacks the ForecastServer key it needs, for diagnosis tests),
 # UIKitTemplate (Xcode's iOS App template, UIKit + storyboards,
 # from modules/sable/fixtures/sim/apps/UIKitTemplate) and SandboxDemo (the
 # SwiftUI demo from Verbiflow/iphone-sandbox, fetched with gh, not vendored).
@@ -30,6 +32,13 @@ xcrun --sdk iphonesimulator swiftc -target $T -sdk "$SDK" -O -parse-as-library -
   modules/sable/fixtures/sim/apps/InputLab/InputLab.swift -o "$L/InputLab"
 cp modules/sable/fixtures/sim/apps/InputLab/Info.plist "$L/Info.plist"
 codesign -s - -f "$L" >/dev/null
+
+F=$OUT/Forecast.app
+rm -rf "$F"; mkdir -p "$F"
+xcrun --sdk iphonesimulator swiftc -target $T -sdk "$SDK" -O -parse-as-library -module-name Forecast \
+  modules/sable/fixtures/sim/apps/Forecast/Forecast.swift -o "$F/Forecast"
+cp modules/sable/fixtures/sim/apps/Forecast/Info.plist "$F/Info.plist"
+codesign -s - -f "$F" >/dev/null
 
 D=$OUT/SandboxDemo.app
 rm -rf "$D"; mkdir -p "$D"

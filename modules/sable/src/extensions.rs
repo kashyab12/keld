@@ -4,5 +4,5 @@
 //! An extension crate becomes a dependency of the `sable` package and is listed
 //! here, e.g. `vec![&sable_build::EXTENSION]`.
 pub fn all() -> Vec<&'static dyn sabled::ext::Extension> {
-    Vec::new()
+    vec![&sable_build::EXTENSION]
 }

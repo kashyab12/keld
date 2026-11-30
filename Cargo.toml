@@ -1,5 +1,5 @@
 [workspace]
-members = ["modules/sable", "modules/sabled"]
+members = ["modules/sable", "modules/sabled", "modules/sable-build"]
 resolver = "2"
 
 [profile.release]

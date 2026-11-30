@@ -1,5 +1,8 @@
 # Execution evidence
 
+The [sable build corpus](build/RESULTS.md) compares apps built on Linux by
+`sable build` with Xcode builds of the same projects on Apple's Simulator.
+
 These are raw receipts from bounded experiments, not a complete simulator or
 competitive benchmark. No Apple runtime, SDK, credentials, cloud account ID,
 instance IP or SSH key is distributed here.

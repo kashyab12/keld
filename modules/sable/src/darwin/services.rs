@@ -20,12 +20,39 @@ const SINKS: &[&str] = &[
     "com.apple.UIKit.KeyboardManagement.hosted",
 ];
 
-/// Whether a bootstrap lookup of `name` succeeds under Sable.
+/// Services the guest itself provides (bootstrap_check_in): name -> its
+/// receive port. Lookups hand out send rights to it.
+static CHECKED_IN: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+
+/// bootstrap_check_in: the receive right for `name`, made on first check-in.
+pub fn check_in(name: &str) -> u32 {
+    let mut g = CHECKED_IN.lock().unwrap();
+    *g.get_or_insert_with(HashMap::new)
+        .entry(name.to_string())
+        .or_insert_with(|| mach::new_port(Kind::Receive))
+}
+
+/// Whether a bootstrap lookup of `name` succeeds under Sable (including
+/// services the guest checked in itself, such as an in-process render server).
 pub fn provided(name: &str) -> bool {
-    SINKS.contains(&name) || PROVIDED.contains(&name)
+    SINKS.contains(&name)
+        || PROVIDED.contains(&name)
+        || CHECKED_IN
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|m| m.contains_key(name))
 }
 
 pub fn lookup(name: &str) -> Option<u32> {
+    if let Some(p) = CHECKED_IN
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(name).copied())
+    {
+        return Some(p);
+    }
     if SINKS.contains(&name) {
         let mut g = PORTS.lock().unwrap();
         let m = g.get_or_insert_with(HashMap::new);

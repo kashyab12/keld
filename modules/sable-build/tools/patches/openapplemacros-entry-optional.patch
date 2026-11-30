@@ -1,0 +1,27 @@
+diff --git a/Sources/SwiftUIMacros/EntryMacro.swift b/Sources/SwiftUIMacros/EntryMacro.swift
+index fd2ed6b..175dd9f 100644
+--- a/Sources/SwiftUIMacros/EntryMacro.swift
++++ b/Sources/SwiftUIMacros/EntryMacro.swift
+@@ -59,6 +59,22 @@ struct EntryMacro: PeerMacro, AccessorMacro {
+             ]
+         }
+ 
++        // As Apple's macro does, an optional property without an initializer
++        // defaults to nil.
++        if binding.initializer == nil,
++           let type = binding.typeAnnotation?.type,
++           type.is(OptionalTypeSyntax.self) || type.is(ImplicitlyUnwrappedOptionalTypeSyntax.self)
++        {
++            return [
++                """
++                private struct __Key_\(pattern.identifier.trimmed): \(kind.keyType) {
++                    @SwiftUICore.__EntryDefaultValue
++                    static var defaultValue: \(type.trimmed) = nil
++                }
++                """
++            ]
++        }
++
+         guard let initializer = binding.initializer else {
+             let position = binding.endPositionBeforeTrailingTrivia
+             context.diagnose(Diagnostic(
