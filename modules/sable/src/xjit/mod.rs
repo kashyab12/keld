@@ -553,7 +553,6 @@ mod runtime {
     struct BlockInfo {
         at: usize,
         end: usize,
-        guest_len: usize,
         dead_off: usize,
         pc_map: Vec<(u32, u64, u32)>,
         local: [u8; 32],
@@ -747,7 +746,13 @@ mod runtime {
             if std::env::var_os("SABLE_XJIT_TRACE_TBI").is_some() {
                 let locals: Vec<String> = (0..31)
                     .filter(|&g| b.local[g] != 0xff)
-                    .map(|g| format!("x{g}=h{}{}", b.local[g], if valid & (1 << g) != 0 { "" } else { "*" }))
+                    .map(|g| {
+                        format!(
+                            "x{g}=h{}{}",
+                            b.local[g],
+                            if valid & (1 << g) != 0 { "" } else { "*" }
+                        )
+                    })
                     .collect();
                 let changed: Vec<String> = (0..31)
                     .filter(|&g| before[g] != gs.x[g])
@@ -891,7 +896,6 @@ mod runtime {
                 BlockInfo {
                     at,
                     end: at + code.len(),
-                    guest_len: block.guest_len,
                     dead_off: block.dead_off,
                     pc_map: block.pc_map,
                     local: block.local,

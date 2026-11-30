@@ -572,6 +572,52 @@ pub fn sema_wait(name: u32, timeout_ns: Option<u64>) -> u32 {
     KERN_SUCCESS
 }
 
+/// Armed mk_timers by (deadline, tiebreak) -> (port, generation).
+static TIMERS: Mutex<std::collections::BTreeMap<(u64, u64), (u32, u64)>> =
+    Mutex::new(std::collections::BTreeMap::new());
+static TIMER_CV: Condvar = Condvar::new();
+static TIMER_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static TIMER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fire due mk_timers: queue the expiry message on the port if the timer was
+/// not re-armed or cancelled since (its generation still matches).
+fn timer_thread() {
+    let mut t = TIMERS.lock().unwrap();
+    loop {
+        let Some((&(deadline, seq), &(name, tgen))) = t.iter().next() else {
+            t = TIMER_CV.wait(t).unwrap();
+            continue;
+        };
+        let now = super::commpage::abs_time();
+        if now < deadline {
+            let ns = abs_to_ns(deadline - now).min(50_000_000);
+            t = TIMER_CV
+                .wait_timeout(t, std::time::Duration::from_nanos(ns))
+                .unwrap()
+                .0;
+            continue;
+        }
+        t.remove(&(deadline, seq));
+        drop(t);
+        let fired = with(|s| match s.ports.get_mut(&name) {
+            Some(p) if p.timer_gen == tgen => {
+                let mut m = vec![0u8; 48];
+                m[0..4].copy_from_slice(&0u32.to_le_bytes());
+                m[4..8].copy_from_slice(&48u32.to_le_bytes());
+                m[12..16].copy_from_slice(&name.to_le_bytes());
+                p.queue.push_back(m);
+                true
+            }
+            _ => false,
+        });
+        if fired {
+            MSG_CV.notify_all();
+            super::kq::poke();
+        }
+        t = TIMERS.lock().unwrap();
+    }
+}
+
 fn timer_arm(name: u32, deadline: u64) -> u32 {
     let tgen = with(|s| match s.ports.get_mut(&name) {
         Some(p) => {
@@ -583,33 +629,18 @@ fn timer_arm(name: u32, deadline: u64) -> u32 {
     let Some(tgen) = tgen else {
         return KERN_INVALID_ARGUMENT;
     };
-    super::thread::spawn_host("mk_timer", move || {
-        loop {
-            let now = super::commpage::abs_time();
-            if now >= deadline {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_nanos(
-                abs_to_ns(deadline - now).min(50_000_000),
-            ));
-            if with(|s| s.ports.get(&name).map(|p| p.timer_gen)) != Some(tgen) {
-                return;
-            }
-        }
-        with(|s| {
-            if let Some(p) = s.ports.get_mut(&name) {
-                if p.timer_gen == tgen {
-                    let mut m = vec![0u8; 48];
-                    m[0..4].copy_from_slice(&0u32.to_le_bytes());
-                    m[4..8].copy_from_slice(&48u32.to_le_bytes());
-                    m[12..16].copy_from_slice(&name.to_le_bytes());
-                    p.queue.push_back(m);
-                }
-            }
-        });
-        MSG_CV.notify_all();
-        super::kq::poke();
-    });
+    let mut t = TIMERS.lock().unwrap();
+    let pid = unsafe { sys::getpid() };
+    if TIMER_PID.swap(pid, std::sync::atomic::Ordering::Relaxed) != pid {
+        // first timer in this process (or the first since fork): one thread
+        // serves every mk_timer, instead of a host thread per arm
+        t.clear();
+        super::thread::spawn_host("mk_timer", timer_thread);
+    }
+    let seq = TIMER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    t.insert((deadline, seq), (name, tgen));
+    drop(t);
+    TIMER_CV.notify_one();
     KERN_SUCCESS
 }
 
