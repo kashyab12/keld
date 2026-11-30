@@ -1124,7 +1124,7 @@ impl Daemon {
             .get_mut(id)
             .and_then(|d| d.app.take())
         {
-            old.terminate(Duration::from_secs(2));
+            old.replace();
         }
         let dir = self.paths.device(id);
         let seq = {

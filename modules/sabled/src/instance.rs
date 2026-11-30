@@ -26,6 +26,7 @@ unsafe extern "C" {
     fn waitid(idtype: i32, id: u32, info: *mut u8, options: i32) -> i32;
 }
 const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
 const P_PID: i32 = 1;
 const WEXITED: i32 = 4;
 #[cfg(target_os = "linux")]
@@ -791,6 +792,34 @@ impl Instance {
 
     /// Ask the app to quit (profile: the quit event; otherwise SIGTERM), then
     /// SIGKILL after `grace`.
+    /// Stop the app for a new launch on its phone: SIGKILL, as iOS ends an
+    /// app it relaunches. A guest's own SIGTERM path took about 8 ms, all of
+    /// it on the next launch's time. Forked apps (darwin/zygote.rs) are not
+    /// the proxy's children, so both get it; before the proxy has written
+    /// the app's pid only SIGTERM reaches the app (the proxy forwards it).
+    pub fn replace(&self) {
+        let app = self.app_pid();
+        if self.quit_by_input
+            || self.exited().is_some()
+            || (self.pid_file.is_some() && app == self.pid)
+        {
+            return self.terminate(Duration::from_secs(2));
+        }
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: plain syscalls on our own child and the app it started.
+        unsafe {
+            if app != self.pid {
+                kill(app as i32, SIGKILL);
+            }
+            kill(self.pid as i32, SIGKILL);
+        }
+        self.wait_frames(u64::MAX, Duration::from_secs(5));
+        if let Some(r) = self.ring.get() {
+            let _ = std::fs::remove_file(&r.path);
+        }
+    }
+
     pub fn terminate(&self, grace: Duration) {
         self.stopping
             .store(true, std::sync::atomic::Ordering::SeqCst);
