@@ -62,7 +62,7 @@ app (sable sim)                      broker                 trustd (sable sim --
 ```
 
 - **Which daemons.** `SABLE_DAEMON_SERVICES` (comma-separated; default
-  `com.apple.trustd`). The broker reads program, environment and services
+  `com.apple.trustd,com.apple.containermanagerd`). The broker reads program, environment and services
   from the runtime's `System/Library/LaunchDaemons/*.plist`. A daemon is the
   runtime's own executable (`/usr/libexec/trustd`) in a `sable sim` of its
   own, confined like an app (its runtime read-only, its own data directory
@@ -70,8 +70,8 @@ app (sable sim)                      broker                 trustd (sable sim --
 - **Who starts it.** sabled runs one broker per runtime for its phones
   (`$SABLE_HOME/daemons/<id>/`, a directory only its user can enter) and
   gives launches and zygote templates `SABLE_DAEMON_SOCK`. A daemon starts on
-  the first lookup of one of its services and is shared by that sabled's
-  phones; no other sabled ever reaches it. A standalone `sable sim` starts a
+  the first lookup of one of its services. Phones on the same runtime share
+  trustd. Each phone gets its own containermanagerd and group directories. A standalone `sable sim` starts a
   broker of its own (`/tmp/sable-daemons-PID`, removed when it exits). A
   broker exits when its owner does; its daemons exit with it. A daemon that
   dies is started again on the next lookup (libxpc looks the service up
@@ -91,8 +91,27 @@ app (sable sim)                      broker                 trustd (sable sim --
   (that is how trustd learns that an app went away). Sable keeps no right
   counts inside one process, so a port's local senders are not counted.
 
+## Shared app groups
+
+The runtime’s containermanagerd creates `Containers/Shared/AppGroup/<UUID>`
+under the phone’s data directory. Apps that declare the same group get the
+same directory on that phone. An undeclared group returns `nil` from
+`FileManager.containerURL(forSecurityApplicationGroupIdentifier:)`.
+Packaged apps using `UserDefaults(suiteName:)` persist their suite plist
+under the group’s `Library/Preferences` directory.
+
+The launcher records the app’s executable and phone before guest code runs.
+The broker matches the connecting Linux process to that record and supplies
+its audit token to the daemon. When containermanagerd checks a caller’s
+signing identity and entitlements, Sable reads them from that executable.
+
 ## Evidence (clean c8g Graviton, iOS 27.2, 2026-11-30)
 
+- Two signed UIKit apps with different bundle IDs shared a file and a suite
+  preference on one Graviton phone. The reader found neither on a second
+  phone. The declared group was granted and the undeclared group returned
+  `nil` on both Sable and Apple’s Simulator. The command-line fixtures in
+  `fixtures/sim/groups/` check the same grant, denial and cross-process reads.
 - `fixtures/sim/net_tool.m` (loopback HTTP server fetched through
   getaddrinfo, a socket, NSURLSession and nw_connection, plus getifaddrs) and
   `fixtures/sim/trust_tool.m` (nine SecTrust evaluations of embedded chains
@@ -121,7 +140,7 @@ app (sable sim)                      broker                 trustd (sable sim --
   evaluation per tenant pays trustd's start (about 620 ms).
 - Daemons run under the app sandbox role; a profile of their own (no frame
   ring or input, only their bridge socket) is not written yet.
-- Only trustd is enabled. notifyd, cfprefsd (CoreFoundation runs one
+- notifyd, cfprefsd (CoreFoundation runs one
   in-process today), securityd and nsurlsessiond (background sessions) have
   not been tried through the bridge.
 - No right counting inside a process: no-senders only fires when a peer

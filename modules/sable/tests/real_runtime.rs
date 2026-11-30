@@ -90,14 +90,44 @@ fn entitled_processes_share_files_and_preferences_on_one_phone() {
         return skip("the simulator runtime and group fixtures");
     };
     let dir = std::env::temp_dir().join(format!("sable-groups-{}", sabled::store::random_hex(8)));
+    // Cold launches use the installed executable, as with SABLE_ZYGOTE=0.
+    // Both phones use the same broker, as every phone on this runtime does.
+    for phone in ["first", "second"] {
+        let apps = dir.join(phone).join("apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        for tool in ["group_tool", "group_reader"] {
+            std::fs::copy(bins.join(tool), apps.join(tool)).unwrap();
+        }
+    }
+    let sock = dir.join("broker.sock");
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_sable"))
+        .args(["sim", "--broker"])
+        .arg(&sock)
+        .arg("--root")
+        .arg(&root)
+        .arg("--home")
+        .arg(dir.join("daemons"))
+        .env("SABLE_BROKER_BUNDLES", dir.join("bundles"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(
+            broker.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "the group fixture broker did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let run = |tool: &str, arg: Option<&str>, phone: &str| {
         let out = Command::new(env!("CARGO_BIN_EXE_sable"))
             .arg("sim")
             .arg("--root")
             .arg(&root)
-            .arg(bins.join(tool))
+            .arg(dir.join(phone).join("apps").join(tool))
             .args(arg)
-            .env("SABLE_SIM_HOME", dir.join(phone))
+            .env("SABLE_DAEMON_SOCK", &sock)
+            .env("SABLE_SIM_HOME", dir.join(phone).join("data"))
             .output()
             .expect("launch group fixture");
         assert!(
@@ -117,6 +147,8 @@ fn entitled_processes_share_files_and_preferences_on_one_phone() {
         run("group_reader", Some("empty"), "second"),
         "other phone empty: yes\n"
     );
+    drop(broker.stdin.take());
+    assert!(broker.wait().unwrap().success());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

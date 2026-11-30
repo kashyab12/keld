@@ -481,7 +481,12 @@ pub fn broker(sock: &str, root: &str, home: &str) -> i32 {
             }
         }
         if !running.contains_key(&key) {
-            let log = format!("{home}/{}{}.log", d.label, phone.replace('/', "_"));
+            let log = if per_device {
+                let id = crate::ui::hex(&crate::ui::sha256(phone.as_bytes())[..8]);
+                format!("{home}/{}-{id}.log", d.label)
+            } else {
+                format!("{home}/{}.log", d.label)
+            };
             match start(
                 &exe,
                 root,
@@ -565,7 +570,7 @@ fn start(
         .arg("--bridge-fd")
         .arg(theirs.to_string())
         .arg(format!("{root}{}", d.program))
-        .env("SABLE_SIM_HOME", &dhome)
+        .env("SABLE_SIM_HOME", dhome)
         .env("SABLE_DAEMON_SOCK", sock)
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone().ok()?)
@@ -578,17 +583,21 @@ fn start(
         }
     }
     if let Some(client) = client {
-        // Packaged apps are launched from sabled's immutable bundle store.
-        // A standalone broker grants only the first client's executable.
-        let bundles = std::env::var_os("SABLE_BROKER_BUNDLES").map(std::path::PathBuf::from);
-        let path = std::path::Path::new(&client.exe);
-        cmd.env(
-            "SABLE_DAEMON_IMAGES",
-            bundles
-                .as_deref()
-                .filter(|root| path.starts_with(root))
-                .unwrap_or(path),
-        );
+        // The runtime reads each peer's executable when it checks its identity.
+        // sabled runs apps from its shared bundle store, or from this phone's
+        // installed apps directory for cold launches. Standalone grants one file.
+        let exe = std::path::Path::new(&client.exe);
+        let bundles =
+            std::env::var_os("SABLE_BROKER_BUNDLES").and_then(|p| std::fs::canonicalize(p).ok());
+        let apps = std::path::Path::new(&client.home).with_file_name("apps");
+        let images = if let Some(store) = bundles.as_deref().filter(|s| exe.starts_with(s)) {
+            store
+        } else if std::env::var_os("SABLE_BROKER_BUNDLES").is_some() && exe.starts_with(&apps) {
+            &apps
+        } else {
+            exe
+        };
+        cmd.env("SABLE_DAEMON_IMAGES", images);
     }
     for (k, v) in &d.env {
         cmd.env(format!("SIMCTL_CHILD_{k}"), v);
