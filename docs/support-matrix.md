@@ -14,9 +14,27 @@ device's `capabilities` report this table at run time.
 
 An imported runtime needs Sable's agent (`modules/sable/agent`, built for the
 simulator) for frames and input. On a Mac `sable runtime import` builds it
-with Xcode and copies the iPhone device type. On Linux, pass `--agent DYLIB`
-(built on a Mac with `scripts/build-sim-agent.sh`) and `--device-type DIR`.
-Without the agent, apps run headless: launch and logs only.
+with Xcode and copies every iPhone and iPad device type from
+`/Library/Developer/CoreSimulator/Profiles/DeviceTypes`. On Linux, pass
+`--agent DYLIB` (built on a Mac with `scripts/build-sim-agent.sh`) and
+`--device-type` with one `NAME.simdevicetype` or that whole directory
+(`sable devicetype import DIR` adds more later). Without the agent, apps run
+headless: launch and logs only.
+
+## Device types
+
+`sable device create --type 'iPhone 17 Pro' --runtime 'iOS 27.2'` (MCP
+`start_phone {device, ios}`) picks any imported type the runtime supports,
+going by the type's own minimum and maximum iOS versions. The screen size, scale
+and corner radius come from the type. Safe areas and the status bar are set
+per class (Dynamic Island, notch, home button, iPad): measured on iPhone 18
+Pro, and taken from Apple's published values for the others. So on
+other types an app's layout margins can be a few points off the Simulator's.
+The `sable-profile` runtime has one fixed 390x844 screen and takes no type.
+
+Every screenshot, stream and the viewer can draw the phone in its device frame
+(Sable's own vector art: body, buttons, Dynamic Island, notch or home button)
+with Show Touches circles. See [api.md](api.md#device-frames-and-touches).
 
 ## Operations
 
@@ -26,7 +44,8 @@ Without the agent, apps run headless: launch and logs only.
 | app install (.app, .zip, .ipa) | yes | yes |
 | app launch / terminate | yes | yes; first frame in 6–25 s |
 | logs | yes | yes |
-| screenshot (PNG, JPEG, raw BGRA; in points) | yes, 390x844 | yes, 402x874 points (iPhone 18 Pro), rendered at 3x or `--scale 1` |
+| screenshot (PNG, JPEG, raw BGRA; in points) | yes, 390x844 | yes, the device type's screen (402x874 points on iPhone 18 Pro), rendered at its scale or `--scale 1` |
+| device frame and touch circles on screenshots, streams, viewer | yes (a generic phone) | yes, drawn per device type |
 | stream: MJPEG, WebSocket | yes | yes |
 | tap | yes (touch began/ended) | yes |
 | long press | yes | yes |
@@ -57,8 +76,14 @@ launched.
 - `cargo test -p sable --test dx`: on macOS arm64 (interp) and on linux/arm64
   Docker (native). FirstFrame is launched through the daemon, its screens are
   checked pixel by pixel (red, then blue, then green), and the test covers the
-  HTTP API, MCP, WebSocket, MJPEG, the CLI, bundle validation, launch failures
-  and runtime import.
+  HTTP API, MCP, WebSocket, MJPEG, the CLI, bundle validation, launch failures,
+  runtime import, device types (import, version checks, `--type`) and framed
+  screenshots with touches.
+- Device frames and types against iOS 27.2 in linux/arm64 Docker, with all 89
+  Xcode device types imported: iPhone 17 Pro (Dynamic Island), iPhone 11
+  (notch) and iPhone SE 3rd generation (home button) running SandboxDemo and
+  InputLab at once, framed in the viewer, the dashboard and screenshots, with
+  taps and typing landing where the touch circles show.
 - The container image runs unprivileged (uid 10001, `--cap-drop ALL`,
   `no-new-privileges`) on linux/arm64 (native engine) and linux/amd64 (jit; on
   this Mac that was under Rosetta).

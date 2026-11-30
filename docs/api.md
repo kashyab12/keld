@@ -13,7 +13,9 @@ in through `sabled::ext`. See [cli.md](cli.md).
 - **Points.** Coordinates and screenshots use iOS points with the origin at the
   top left. Each device's `screen` gives `width`, `height` and `scale`.
   Screenshots come at 1 pixel per point, so a pixel in the image is the point
-  you pass to `tap`.
+  you pass to `tap`. A framed image (`frame=1`) is larger: the
+  `X-Sable-Screen-Rect` header (MCP: `screen_in_image`) says where the screen
+  sits in it, so subtract that origin before tapping.
 - **Devices** are addressed by id or name: `/v1/devices/phone-1/...`.
 - **Errors** look like `{"error": {"code", "message", "hint", "status"}}`. Codes:
   `invalid_argument` / `bad_request` (400), `unauthorized` (401),
@@ -49,7 +51,10 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `POST /v1/runtimes/import` | `{"path", "reference"?, "host_libs"?, "agent"?, "device_type"?, "with_apps"?, "accept_apple_license": true}`; for an imported runtime, `agent`/`device_type` alone update it | the runtime record |
 | `DELETE /v1/runtimes/{id}` | | |
 | `GET /v1/devices` | | devices with `state`, `screen`, `capabilities`, `app` |
-| `POST /v1/devices` | `{"name"?, "runtime"?, "engine"?, "scale"?}` (scale 1 renders a real-runtime phone at 1x: much cheaper) | the device (201) |
+| `GET /v1/devicetypes` | | every imported device type: `name`, `idiom`, `width`, `height` (points), `scale`, `corner_radius`, `home_button`, `cutout` (`dynamic_island`, `notch`, `none`), `min_runtime`, `max_runtime` |
+| `POST /v1/devicetypes/import` | `{"path"}`: a `NAME.simdevicetype` or a directory of them (loopback only) | `{"imported": [names]}` |
+| `GET /v1/devicetypes/{name}/frame.svg` | | the type's device-frame drawing (SVG, points) |
+| `POST /v1/devices` | `{"name"?, "runtime"?, "type"?, "engine"?, "scale"?}`: `runtime` is an id, `iOS 27.2` or `27.2`; `type` a device type name (case-insensitive), checked against the iOS versions it runs (scale 1 renders a real-runtime phone at 1x: much cheaper) | the device (201) |
 | `GET`, `DELETE /v1/devices/{d}` | | |
 | `POST /v1/devices/{d}/boot`, `/shutdown` | | the device |
 | `GET /v1/devices/{d}/apps` | | installed apps |
@@ -66,14 +71,35 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `POST /v1/devices/{d}/button` | `{"button"}`: home, lock (volume: `not_supported`) | as tap |
 | `POST /v1/devices/{d}/rotate` | `{"orientation"}` | `not_supported` on every runtime today |
 | `POST /v1/devices/{d}/open_url` | | `not_supported` on every runtime today |
-| `GET /v1/devices/{d}/screenshot` | `format=png` (default), `jpeg`, `raw` (BGRA8), `json` (base64); `quality=` | image; headers `X-Sable-Frame`, `X-Sable-Width`, `X-Sable-Height` |
-| `GET /v1/devices/{d}/stream` | `quality=`, `fps=` (default 30), `frames=N` | `multipart/x-mixed-replace` MJPEG, one part per new frame |
-| `GET /v1/devices/{d}/ws` | WebSocket; `format=png` for PNG frames | binary messages are frames; send `{"type":"tap","x","y"}` text messages, get `{"type":"result"}` or `{"type":"error"}` back |
+| `GET /v1/devices/{d}/screenshot` | `format=png` (default), `jpeg`, `raw` (BGRA8), `json` (base64); `quality=`; the look options below | image; headers `X-Sable-Frame`, `X-Sable-Width`, `X-Sable-Height`, `X-Sable-Screen-Rect` (`x y w h` of the screen in the image, in points) |
+| `GET /v1/devices/{d}/stream` | `quality=`, `fps=` (default 30), `frames=N`; the look options | `multipart/x-mixed-replace` MJPEG, one part per new frame (and per touch while touches are drawn) |
+| `GET /v1/devices/{d}/ws` | WebSocket; `format=png` for PNG frames; the look options | binary messages are frames; send `{"type":"tap","x","y"}` text messages, get `{"type":"result"}` or `{"type":"error"}` back |
+| `GET /v1/devices/{d}/frame` | | the frame layout: `width`, `height` and `screen` `{x, y, width, height, radius}` in points, and `device` |
+| `GET /v1/devices/{d}/frame.svg` | | the phone's device-frame drawing |
+| `POST /v1/devices/{d}/touch` | `{"phase": "began"/"moved"/"ended", "x", "y"}` or `{"phase", "touches": [[x, y], ...]}` (up to 5 fingers; also `cancelled`) | `{"sent"}`; one raw touch event, what the viewer sends while you drag. Moves need `swipe`, several fingers `pinch` |
 | `GET /v1/devices/{d}/logs` | `tail=N`, `follow=1` | text |
-| `POST /v1/run` | `{"path", "device"?, "engine"?}` | device, app and launch in one call (what `sable run` uses) |
+| `POST /v1/run` | `{"path", "device"?, "type"?, "runtime"?, "engine"?}`: with `type`/`runtime`, reuses a matching phone (booted first) or makes one | device, app and launch in one call (what `sable run` uses) |
 | `POST /mcp` | JSON-RPC 2.0 | MCP (below). Notifications get 202 |
 | `POST /v1/shutdown` | | stops every app, then the daemon |
-| `GET /` | | live viewer: every running screen, click to tap |
+| `GET /` | `device=` to show one | live viewer: every running phone in its device frame; click to tap, drag to swipe, Home/Lock, framed screenshot download |
+| `GET /dashboard` | | every phone on the host, live, in a grid |
+
+## Device frames and touches
+
+Screenshots, the MJPEG stream and the WebSocket take the same look options
+(query string; MCP `screenshot` takes `frame`, `touches` and `scale`):
+
+- `frame=1` draws the phone around its screen: body, side buttons, Dynamic
+  Island, notch or home button, sized from the device type's screen and corner
+  radius. The drawing is Sable's own vector art (`sabled::frame`), not Apple
+  artwork. Sable profile phones get a plain modern phone.
+- `touches=1` draws touch circles like the Simulator's Show Touches: on a
+  screenshot, the last gesture (its end points, and the path of a drag); on
+  live video, fingers as they move, fading for 0.3 s after they lift.
+- `scale=K` (0.25 to 3) is the image's pixels per point; `bg=RRGGBB` the colour
+  behind a framed JPEG (PNG keeps it transparent).
+
+Without options images are exactly the screen, as before.
 
 ## Input and frames
 
@@ -91,7 +117,7 @@ that screenshot in the same reply.
 `sable mcp` speaks MCP on stdio and forwards to `POST /mcp`. Remote clients can
 use the HTTP endpoint directly. Tools:
 
-`list_devices` (runtimes you can start), `list_phones`, `start_phone`,
+`list_devices` (runtimes and device types you can start), `list_phones`, `start_phone`,
 `stop_phone`, `delete_phone`, `install_app`, `list_apps`, `launch_app`,
 `terminate_app`, `uninstall_app`, `screenshot`, `tap`, `long_press`, `swipe`,
 `pinch`, `type_text`, `press_key`, `press_button`, `rotate`, `open_url`, `get_logs`.
@@ -101,7 +127,8 @@ Tool results put their JSON in the text item and also in
 `scale: 1` (the image's pixels per point, always 1) and `pixel_scale` (the
 device's own pixels per point, before Sable scaled the image to points).
 
-`phone` is optional when exactly one phone exists or is booted. `tap`,
+`start_phone {device: "iPhone 17 Pro", ios: "27.2"}` reuses a matching phone or
+makes one. `phone` is optional when exactly one phone exists or is booted. `tap`,
 `long_press` and `launch_app` return a fresh screenshot as an image content item
 unless `screenshot: false`. An unsupported action returns `isError: true` with
 text beginning `not_supported:`.

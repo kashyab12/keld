@@ -210,7 +210,7 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         if o.agent.is_some() || o.device_type.is_some() {
             // Re-importing with --agent/--device-type adds them to the runtime.
             let record = store::read_json(&dir.join("runtime.json")).map_err(ApiError::internal)?;
-            let record = attach_agent_and_device(&dir, record, o)?;
+            let record = attach_agent_and_device(paths, &dir, record, o)?;
             store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
             let ready = check(&record).is_ok();
             return Ok(record.set("updated", true).set("ready", ready));
@@ -288,7 +288,7 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
                 .map(|p| p.strip_prefix(&root).unwrap_or(p).display().to_string())
                 .collect::<Vec<_>>(),
         );
-    let record = attach_agent_and_device(&dir, record, o)?;
+    let record = attach_agent_and_device(paths, &dir, record, o)?;
     store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
     let mut out = record.set("ready", missing.is_empty());
     if !missing.is_empty() {
@@ -396,46 +396,9 @@ fn build_agent(out: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The newest iPhone Pro device type CoreSimulator has on this Mac.
-fn default_device_type() -> Option<PathBuf> {
-    let dir = Path::new("/Library/Developer/CoreSimulator/Profiles/DeviceTypes");
-    let preferred = dir.join("iPhone 18 Pro.simdevicetype");
-    if preferred.is_dir() {
-        return Some(preferred);
-    }
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("iPhone") && n.ends_with(" Pro.simdevicetype"))
-        })
-        .collect();
-    v.sort();
-    v.pop()
-}
-
-/// The main screen (pixels, scale) a device type's capabilities describe.
-fn device_screen(caps: &Json) -> Option<(u32, u32, u32)> {
-    match caps {
-        Json::Obj(m) => {
-            if let (Some(w), Some(h), Some(s)) =
-                (caps.num("width"), caps.num("height"), caps.num("scale"))
-                && caps.num("screenID").unwrap_or(1.0) == 1.0
-            {
-                return Some((w as u32, h as u32, s as u32));
-            }
-            m.values().find_map(device_screen)
-        }
-        Json::Arr(a) => a.iter().find_map(device_screen),
-        _ => None,
-    }
-}
-
 /// Copy the agent and device type into the runtime's directory and record them.
 fn attach_agent_and_device(
+    paths: &Paths,
     dir: &Path,
     mut record: Json,
     o: &ImportOptions,
@@ -466,48 +429,56 @@ fn attach_agent_and_device(
             }),
         );
     }
+    // Device types go to the shared registry (devicetype.rs). On a Mac every
+    // iPhone/iPad type CoreSimulator has comes along; --device-type adds one
+    // type or a directory of them. The runtime remembers a default type.
     let src = o.device_type.clone().or_else(|| {
-        if cfg!(target_os = "macos") && record.str("device_type").is_none() {
-            default_device_type()
-        } else {
-            None
-        }
+        let mac = Path::new(crate::devicetype::MAC_DEVICE_TYPES);
+        (cfg!(target_os = "macos") && mac.is_dir()).then(|| mac.to_path_buf())
     });
     if let Some(src) = src {
-        let caps = src.join("Contents/Resources/capabilities.plist");
-        if !caps.is_file() {
-            return Err(ApiError::invalid(format!(
-                "{} is not a device type (no Contents/Resources/capabilities.plist)",
-                src.display()
-            )));
-        }
-        let name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "device.simdevicetype".into());
-        let dst = dir.join("devicetypes").join(&name);
-        let res = dst.join("Contents/Resources");
-        std::fs::create_dir_all(&res).map_err(ApiError::internal)?;
-        for f in ["capabilities.plist", "profile.plist"] {
-            let p = src.join("Contents/Resources").join(f);
-            if p.is_file() {
-                std::fs::copy(&p, res.join(f)).map_err(ApiError::internal)?;
-            }
-        }
-        record = record.set("device_type", dst.display().to_string());
-        if let Some((w, h, s)) = std::fs::read(&caps)
-            .ok()
-            .and_then(|b| crate::plist::parse(&b).ok())
-            .and_then(|c| device_screen(&c))
-        {
-            record = record.set(
-                "screen",
-                Json::obj()
-                    .set("width_px", w)
-                    .set("height_px", h)
-                    .set("scale", s),
-            );
-        }
+        let names = crate::devicetype::import(paths, &src)?;
+        let default = if names.len() == 1 {
+            names[0].clone()
+        } else if names.iter().any(|n| n == "iPhone 18 Pro") {
+            "iPhone 18 Pro".into()
+        } else {
+            names
+                .iter()
+                .filter(|n| n.starts_with("iPhone") && n.ends_with(" Pro"))
+                .max_by_key(|n| n.len())
+                .cloned()
+                .unwrap_or_else(|| names[0].clone())
+        };
+        record = record
+            .set("default_device_type", default)
+            .set("device_types_imported", names.len());
     }
     Ok(record)
+}
+
+/// A runtime by id ("ios-27.2-24b8117"), name ("iOS 27.2") or version ("27.2").
+pub fn resolve(paths: &Paths, sel: &str) -> Option<Json> {
+    let all = list(paths);
+    let version = sel
+        .trim()
+        .trim_start_matches("iOS")
+        .trim_start_matches("ios")
+        .trim();
+    all.iter()
+        .find(|r| r.str("id") == Some(sel))
+        .or_else(|| {
+            all.iter()
+                .filter(|r| r.str("version") == Some(version))
+                .max_by_key(|r| r.str("build").map(str::to_string))
+        })
+        .cloned()
+}
+
+/// A runtime's display name: "iOS 27.2", or the built-in profile's id.
+pub fn display_name(r: &Json) -> String {
+    match (r.str("kind"), r.str("version")) {
+        (Some("ios-simulator"), Some(v)) => format!("iOS {v}"),
+        _ => r.str("id").unwrap_or("").to_string(),
+    }
 }
