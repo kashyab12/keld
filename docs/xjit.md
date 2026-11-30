@@ -229,7 +229,7 @@ native's 60, about 1.65x.
 
 `lab bar --clean --name xjit x86`: the same instance type, a clean volume, and
 commit a96ce15 (rewritten in history as d5952f3 with an identical tree).
-Full numbers: [evidence/lab/2026-11-30-x86-clean-xjit-c7i.4xlarge.md](../evidence/lab/2026-11-30-x86-clean-xjit-c7i.4xlarge.md).
+Full numbers: [evidence/lab/2026-11-30-x86-clean-xjit-c7i.4xlarge-round2.md](../evidence/lab/2026-11-30-x86-clean-xjit-c7i.4xlarge-round2.md).
 
 - **More native forms.** First the FP vector shading forms
   (`translate/fpv_native.rs`): FMLA/FMLS vector and by element (FMA3), FMUL by
@@ -280,31 +280,98 @@ about 12 guest registers. x86 has 6 block-allocatable registers after the
 pinned and scratch ones, so the rest stay in State and each access adds
 store-forwarding latency to the chain.
 
+### Third round (2026-11-30)
+
+`lab bar --clean --name xjit x86` on a c7i.4xlarge cloned from snapshot
+snap-0bf1ddaf1f6d89462. Full numbers: [evidence/lab/2026-11-30-x86-clean-xjit-c7i.4xlarge.md](../evidence/lab/2026-11-30-x86-clean-xjit-c7i.4xlarge.md).
+
+- **V registers in xmm16–31 (AVX-512VL).** The most used guest V registers of
+  a block stay in xmm16–31 across the trace and are stored only at exits,
+  side-exit stubs and helper calls (EVEX moves to the emitters' scratch
+  xmm0–5).
+  - Vector data processing and scalar FP are register resident: their
+    emitters reach V only through `vload`/`vload_lo`/`vsrc`/`vstore`/`sload`,
+    and an assertion catches any direct State access there.
+  - Other V-touching instructions write back and reload only their operand
+    registers. The reload runs at the start of the next instruction, so a
+    tagged-pointer retry (which resumes there) reloads too.
+  - Without AVX-512 (or with `SABLE_XJIT_VREGS=0`) the write-through cache
+    from round 2 is used.
+  - Result: UIKitTemplate's compositing loop (about 55 vector ops per 8
+    pixels) now runs at 60 fps full screen.
+- **Persistent translation cache, phase 1.** Every translated block is
+  appended to a per-process journal under
+  `$SABLE_SIM_CACHE/xjit/<fingerprint>`; the fingerprint covers the sable
+  binary, CPU features and options. A later process, or a fork, uses a stored
+  block only where guest memory still holds every word it was made from: its
+  own words before trace inversion, and the words the flag-liveness scan
+  read. The block is then relocated (exit/entry jumps, self addresses, the
+  helper address). Journals are mapped read-only, so instances share them
+  through the page cache. `SABLE_XJIT_CACHE=0` turns it off.
+- Loop-weighted register ranking, NZCV liveness at CBZ/TBZ side exits (the
+  target is scanned within the branch's page) and across FP ops, and cheaper
+  translation (the get-after-put peephole scanned every label).
+
+Launch to first frame (`scripts/launch-bench.py`, 3 runs, medians, same box):
+
+| | UIKitTemplate | SandboxDemo | arm64 c8g native |
+|---|---:|---:|---:|
+| plain launch, no translation cache | 1.45 s | 3.50 s | 0.37 / 0.59 s |
+| plain launch, translation cache warm | 0.97 s | 2.43 s | |
+| plain launch, page cache dropped, translation cache off / on | – / 1.97 s | 4.23 / 4.08 s | 3.15 / 4.29 s (page cache dropped) |
+| forked from a parked template, no cache | 0.87 s | 2.81 s | 0.097 / 0.27 s |
+| forked from a parked template, cache warm | 0.38 s | 1.73 s | |
+
+The zygote template covers about 40% (the work before `main`); translated
+code after `main` was still translated in every child until the cache. With
+the cache, translation is gone from a launch profile. What remains is running
+guest code (53%) and the FP16 conversions and arithmetic still done in the
+helper (about 15%).
+
+Bar suite (`lab bar`, commit 565a83f, the same tree as 4cc44d4), compared with
+round 2 and native:
+
+| metric (N=1) | target | x86 round 3 | x86 round 2 | arm64 c8g native |
+|---|---|---:|---:|---:|
+| SandboxDemo cold / warm launch | < 1 s / < 300 ms | 3.93 / 2.43 s | 3.82 / 3.16 s | 4.29 / 0.73 s |
+| UIKitTemplate cold / warm launch | < 1 s / < 300 ms | 2.00 / 0.98 s | 1.96 / 1.36 s | 3.15 / 0.43 s |
+| SandboxDemo animation small / full | >= 60 fps | 58.6 / 14.2 fps | 58.8 / 13.2 fps | 59.6 / 55.4 fps |
+| UIKitTemplate animation small / full | >= 60 fps | 58.6 / 63.2 fps | 58.8 / 43.4 fps | 59.6 / 59.7 fps |
+| SandboxDemo under 30 taps/s | >= 60 fps | 21.7 fps | 24.1 fps | 30.1 fps |
+| SandboxDemo tap → frame p50 / p99 | p99 < 16 ms | 15.3 / 165 ms | 12.4 / 122 ms | 27.6 / 52.6 ms |
+| Density, max N at 30 / 60 fps | - | 16 / 0 | 16 / 0 | 16 / 16 |
+| SandboxDemo private memory (USS at max N) | < 100 MB | 153 MB | 152 MB | 82 MB |
+
+Cold launches differ by box: this round's box measured SandboxDemo cold at
+4.23 s with the translation cache off. Continuous taps and tap p99 came out worse
+than round 2 in this single run (quick runs on the same box earlier this
+round gave 25–26 fps and p99 114–131 ms); not investigated yet. RSS/USS at N=1 include the mapped journals (shared page
+cache); private dirty memory is unchanged at about 148 MB.
+
 ## 6. Not done yet
 
-- **SandboxDemo full-screen (12 fps vs 55 native).** Helpers are under 3% of
-  the time now; 96% is translated code. One compositing loop of about 55
-  vector ops per 8 pixels dominates. The write-through cache removes reloads,
-  but every result is still stored. The next step is real block-local V
-  register allocation (stores only at exits and helper calls), with the
-  tagged-pointer retry taught to resume with registers in xmm.
-- **Launch** (3.2 s warm vs 0.73 s native): translation of about 58k blocks.
-  The persistent translation cache asked for is designed but not built:
-  - Key: the dyld shared cache UUID, the translator build and options, and
-    per block the guest PC plus a hash of its words.
-  - Sharing: code pages mapped read-only from a file, shared by every
-    instance.
-  - Position independence: the code region at a fixed host address; helpers
-    and the exit/entry trampolines reached through a per-process table at a
-    fixed offset (`call [rip+slot]`); chains between cached blocks resolved
-    when the file is written. Patching a cached page (invalidation) would make
-    it private, which is rare.
-  - Writing: instances append new blocks to a per-runtime journal, merged
-    into the file offline or at exit under a lock.
-- **zlib below 2x qemu** (1.71x): register pressure, above. Options: allocate
-  the pinned registers per block too (load/store them at block boundaries),
-  or spill less with a liveness-based allocator over the trace.
+- **SandboxDemo full screen (about 13 fps vs 55 native).** The time is
+  spread out:
+  - per-pixel scalar-FP colour kernels, about 40% in the top two blocks;
+  - our own libsystem `memset`/`memmove`, 15%;
+  - a long tail of blocks.
+
+  Each guest FP op costs 3–5 x86 instructions plus NaN/tininess checks. The
+  next levers: a host fast path for libsystem's memory routines (our own
+  code), cheaper FP checks, and native FP16 (F16C).
+- **Translation cache, phase 2 (density).** Code pages mapped from the cache
+  file, shared by every instance: a fixed code-region address, helpers and
+  trampolines reached through a per-process table (`call [rip+slot]`), and
+  chains between cached blocks resolved when the file is written. Phase 1
+  copies each block into the process's own code cache.
+- **zlib below 2x qemu (1.71x).** Its hot loop's temporaries already get the
+  6 allocatable registers, and the loop invariants left in memory are cheap
+  independent loads. Weighted ranking moved it by about 1%, and computing ALU
+  results straight into destination registers made it 3% slower (A/B on one
+  box), so that change was dropped. The remaining gap needs more host
+  registers: allocating the pinned X0/X1/SP/X30 per block, with
+  signal/retry snapshots taught the per-block mapping.
 - FCMLA/FMLAL, native CRC32C, 64-bit SQRDMULH and FP16 arithmetic forms still
   go through the helper or are missing. `SABLE_XJIT_HELPER_STATS=1` lists the
-  hot encodings, and `SABLE_XJIT_PERFMAP=1` writes `/tmp/perf-PID.map` for
-  guest-PC profiles.
+  hot encodings, and `scripts/lab/xjit_prof.py` profiles an app by guest
+  block on a lab box.

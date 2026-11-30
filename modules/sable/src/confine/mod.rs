@@ -65,11 +65,14 @@ pub fn mode() -> Mode {
     }
 }
 
-/// SABLE_NETWORK=off|loopback|on (default loopback).
+/// SABLE_NETWORK=off|loopback|on|open (default loopback). "on" and "open"
+/// are the host's network for these layers; under "on" the Darwin socket
+/// layer refuses private, link-local and metadata destinations
+/// (darwin/net.rs `egress_refused`).
 pub fn network() -> Network {
     match std::env::var("SABLE_NETWORK").as_deref() {
         Ok("off") => Network::Off,
-        Ok("on") => Network::On,
+        Ok("on") | Ok("open") => Network::On,
         _ => Network::Loopback,
     }
 }
@@ -141,6 +144,12 @@ fn common(rules: &mut landlock::Rules) {
         rules.add(d, landlock::DEV);
     }
     for f in ["/dev/urandom", "/dev/random"] {
+        rules.add(f, landlock::READ_FILE);
+    }
+    // The name databases Darwin's libinfo reads, as a Simulator process
+    // reads the Mac's: getaddrinfo's hosts file and service names
+    // ("http" -> 80). Missing ones are skipped.
+    for f in ["/etc/hosts", "/etc/services", "/etc/protocols"] {
         rules.add(f, landlock::READ_FILE);
     }
     for d in ["/sys/devices/system/cpu", "/sys/fs/cgroup", "/proc/self"] {

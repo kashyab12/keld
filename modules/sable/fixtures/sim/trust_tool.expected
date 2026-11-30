@@ -1,0 +1,10 @@
+github.com                   trusted result 4 error 0 chain 3
+github.com leaf only         not trusted result 5 error -25318 chain 1
+github.com as example.com    not trusted result 5 error -67602 chain 3
+github.com in 2027-06        not trusted result 5 error -67818 chain 3
+github.com basic X.509       trusted result 4 error 0 chain 3
+self-signed localhost        not trusted result 5 error -67901 chain 1
+private CA, expired          not trusted result 5 error -67843 chain 2
+private CA, in 2020-06       not trusted result 5 error -67843 chain 2
+github.com (again)           trusted result 4 error 0 chain 3
+done

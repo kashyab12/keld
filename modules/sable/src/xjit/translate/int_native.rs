@@ -11,10 +11,6 @@ const X0: u8 = 0;
 const X1: u8 = 1;
 const X2: u8 = 2;
 
-fn vlane(n: u32, byte: u32) -> Mem {
-    Mem::base(RBP, OFF_V + 16 * n as i32 + byte as i32)
-}
-
 /// PADD / PSUB / PMUL opcodes by element size (1 = 16, 2 = 32, 3 = 64 bits).
 fn padd(s: u32) -> &'static [u8] {
     [&[0xfc][..], &[0xfd], &[0xfe], &[0xd4]][s as usize]
@@ -94,12 +90,11 @@ impl Tr<'_> {
             (1, true) => 0x23,
             _ => 0x25,
         };
-        self.a.sse(
-            P66,
-            &[0x38, op],
-            x,
-            Rm::Mem(vlane(n, if high { 8 } else { 0 })),
-        );
+        self.vload(x, n);
+        if high {
+            self.a.sse_imm(P66, &[0x73], 3, Rm::Reg(x), 8); // PSRLDQ x, 8
+        }
+        self.a.sse(P66, &[0x38, op], x, Rm::Reg(x));
     }
     /// Shift each element of size `s` (1..3) of x by an immediate: /2 logical
     /// right, /4 arithmetic right, /6 left.
@@ -170,7 +165,8 @@ impl Tr<'_> {
             _ => return false,
         };
         self.vld(X0, n);
-        self.a.sse(P66, op, X0, self.vsrc(m));
+        let src = self.vsrc(m);
+        self.a.sse(P66, op, X0, src);
         self.vst(d, X0, q);
         true
     }
@@ -185,7 +181,7 @@ impl Tr<'_> {
             if q {
                 t.vld(X0, n);
             } else {
-                t.a.movq_load(X0, vreg(n));
+                t.vload_lo(X0, n);
             }
             match elem {
                 None => {
@@ -193,15 +189,16 @@ impl Tr<'_> {
                     if q {
                         t.vld(X1, m);
                     } else {
-                        t.a.movq_load(X1, vreg(m));
+                        t.vload_lo(X1, m);
                     }
                 }
                 Some(i) => {
                     let m = (w >> 16) & 15;
-                    t.a.movzx16_rm(RAX, Rm::Mem(vlane(m, 2 * i)));
-                    t.a.movd_xr(X1, RAX);
-                    t.a.sse_imm(Some(0xf2), &[0x70], X1, Rm::Reg(X1), 0); // PSHUFLW
-                    t.a.sse(P66, &[0x6c], X1, Rm::Reg(X1)); // PUNPCKLQDQ
+                    t.vload(X1, m);
+                    let b = (2 * i) as u64 | ((2 * i + 1) as u64) << 8;
+                    let mask = b * 0x0001_0001_0001_0001;
+                    t.vconst(X2, mask, mask);
+                    t.a.pshufb(X1, Rm::Reg(X2)); // lane i in every lane
                 }
             }
             t.a.sse(P66, &[0x38, 0x0b], X0, Rm::Reg(X1)); // PMULHRSW
@@ -226,11 +223,11 @@ impl Tr<'_> {
         }
         if q {
             self.vld(X0, m);
-            self.a
-                .sse_imm(P66, &[0x3a, 0x0f], X0, self.vsrc(n), imm4 as u8); // PALIGNR
+            let src = self.vsrc(n);
+            self.a.sse_imm(P66, &[0x3a, 0x0f], X0, src, imm4 as u8); // PALIGNR
         } else {
-            self.a.movq_load(X0, vreg(n));
-            self.a.movq_load(X1, vreg(m));
+            self.vload_lo(X0, n);
+            self.vload_lo(X1, m);
             self.a.sse(P66, &[0x6c], X0, Rm::Reg(X1)); // n_lo | m_lo << 64
             self.a.sse_imm(P66, &[0x73], 3, Rm::Reg(X0), imm4 as u8); // PSRLDQ
         }
@@ -272,7 +269,8 @@ impl Tr<'_> {
             _ => return false,
         };
         self.vld(X0, n);
-        self.a.sse(P66, mul, X0, self.vsrc(m));
+        let src = self.vsrc(m);
+        self.a.sse(P66, mul, X0, src);
         self.vld(X1, d);
         let op = if u { psub(size) } else { padd(size) };
         self.a.sse(P66, op, X1, Rm::Reg(X0));
@@ -475,8 +473,10 @@ impl Tr<'_> {
             self.a.patch8(same, here);
         }
         if q {
-            self.a.movq_store(vlane(d, 8), X0);
-            self.vc_drop(d);
+            // upper half of Vd; the lower half stays
+            self.vld(X1, d);
+            self.a.sse(P66, &[0x6c], X1, Rm::Reg(X0)); // PUNPCKLQDQ
+            self.vst(d, X1, true);
         } else {
             self.vst(d, X0, false);
         }

@@ -100,7 +100,7 @@ fi
 for src in modules/sable/fixtures/sim/*.m; do
   name=$(basename "$src" .m)
   xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -fobjc-arc -O1 \
-    -framework Foundation -framework CoreData -lsqlite3 "$src" -o "$WORK/bin/$name"
+    -framework Foundation -framework CoreData -framework Network -framework Security -lsqlite3 "$src" -o "$WORK/bin/$name"
 done
 
 # the sandbox exploit fixture as a real Simulator binary (tests/sandbox.rs)
@@ -113,6 +113,16 @@ for src in modules/sable/fixtures/sim/stress/*.c; do
   xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 \
     "$src" -o "$WORK/zbin/$(basename "$src" .c)"
 done
+
+# the kernel XCTest bundle (tests/kernel.rs), run by the runtime's own xctest
+# with XCTest from this Xcode's iPhoneSimulator platform, which is mounted
+# read-only for the run and never copied elsewhere
+PLAT="$DEVELOPER_DIR/Platforms/iPhoneSimulator.platform/Developer"
+rm -rf "$WORK/xctest"; mkdir -p "$WORK/xctest/KernelTests.xctest"
+xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -fobjc-arc -O1 -bundle \
+  -F "$PLAT/Library/Frameworks" -framework XCTest -framework Foundation \
+  modules/sable/fixtures/sim/xctest/KernelTests.m -o "$WORK/xctest/KernelTests.xctest/KernelTests"
+cp modules/sable/fixtures/sim/xctest/Info.plist "$WORK/xctest/KernelTests.xctest/Info.plist"
 
 # tools whose output is not deterministic (checked by property, not against
 # the Simulator): fixtures/sim/zygote
@@ -137,6 +147,17 @@ fi
 
 # 2. oracle
 status=0
+SIMCTL_CHILD_DYLD_FRAMEWORK_PATH="$PLAT/Library/Frameworks:$PLAT/Library/PrivateFrameworks" \
+SIMCTL_CHILD_DYLD_LIBRARY_PATH="$PLAT/usr/lib" \
+  xcrun simctl spawn "$DEVICE" "$ROOT/Developer/usr/bin/xctest" "$WORK/xctest/KernelTests.xctest" \
+  > "$WORK/xctest.simulator" 2>&1 || true
+python3 scripts/xctest-normalize.py < "$WORK/xctest.simulator" > "$WORK/xctest.normalized"
+if [ "$UPDATE" = 1 ]; then
+  cp "$WORK/xctest.normalized" modules/sable/fixtures/sim/xctest/KernelTests.expected
+elif ! diff -u modules/sable/fixtures/sim/xctest/KernelTests.expected "$WORK/xctest.normalized"; then
+  echo "KernelTests.xctest: the real Simulator no longer prints the committed expected output (rerun with --update)" >&2
+  status=1
+fi
 for src in modules/sable/fixtures/sim/*.m; do
   name=$(basename "$src" .m)
   exe="$WORK/bin/$name"
@@ -166,6 +187,8 @@ sim_docker() {
     -v "$WORK/devicetype":/sim/devicetype:ro \
     -v "$WORK/devicetypes":/sim/devicetypes:ro \
     -v "$WORK/frames":/sim/frames \
+    -v "$WORK/xctest":/sim/xctest:ro -v "$PLAT":/sim/xctest-platform:ro \
+    -e SABLE_SIM_XCTEST=/sim/xctest -e SABLE_SIM_XCTEST_PLATFORM=/sim/xctest-platform \
     -e SABLE_SIM_ROOT=/sim/root -e SABLE_SIM_FIXTURES=/sim/bin \
     -e SABLE_SIM_CACHE=/sim/cache -e SABLE_REQUIRE_SIM=1 "$@"
 }
