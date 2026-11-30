@@ -33,14 +33,22 @@ pub static OPTIONS: Mutex<Option<Options>> = Mutex::new(None);
 struct State {
     ring: Option<FrameRing>,
     presented: u32,
-    input: Option<std::io::BufReader<std::fs::File>>,
-    sequence: u32,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     ring: None,
     presented: 0,
-    input: None,
+});
+
+/// Input is read on the agent's input thread, which blocks in wait_event;
+/// it has its own lock so presenting frames never waits for input.
+struct Input {
+    reader: Option<std::io::BufReader<std::fs::File>>,
+    sequence: u32,
+}
+
+static INPUT: Mutex<Input> = Mutex::new(Input {
+    reader: None,
     sequence: 0,
 });
 
@@ -123,10 +131,10 @@ fn wait_event(rec: u64, frame: &Frame) -> Ret {
         .unwrap_or(3.0);
     let _ = frame;
     loop {
-        let mut st = STATE.lock().unwrap();
-        if st.input.is_none() {
+        let mut st = INPUT.lock().unwrap();
+        if st.reader.is_none() {
             match std::fs::File::open(&path) {
-                Ok(f) => st.input = Some(std::io::BufReader::new(f)),
+                Ok(f) => st.reader = Some(std::io::BufReader::new(f)),
                 Err(e) => {
                     log(&format!("agent: cannot open input {path}: {e}"));
                     return Ret::Raw(0);
@@ -134,7 +142,12 @@ fn wait_event(rec: u64, frame: &Frame) -> Ret {
             }
         }
         let mut line = String::new();
-        let n = st.input.as_mut().unwrap().read_line(&mut line).unwrap_or(0);
+        let n = st
+            .reader
+            .as_mut()
+            .unwrap()
+            .read_line(&mut line)
+            .unwrap_or(0);
         if n == 0 {
             // writer closed: no more input
             return Ret::Raw(3);

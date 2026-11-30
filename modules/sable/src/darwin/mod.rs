@@ -408,6 +408,18 @@ pub fn main(args: &[String]) -> i32 {
                 trace = true;
                 i += 1;
             }
+            "--device-type" => {
+                // a CoreSimulator device type (NAME.simdevicetype): MobileGestalt
+                // answers come from its capabilities, as on the Simulator
+                let dt = args.get(i + 1).cloned().unwrap_or_default();
+                let caps = format!("{dt}/Contents/Resources/capabilities.plist");
+                if !std::path::Path::new(&caps).is_file() {
+                    eprintln!("sable sim: no device type capabilities at {caps}");
+                    return 2;
+                }
+                unsafe { std::env::set_var("SIMCTL_CHILD_SIMULATOR_CAPABILITIES", caps) };
+                i += 2;
+            }
             "--agent" | "--frame-ring" | "--frame-notify" | "--frame-slots" | "--frames"
             | "--input" => {
                 let v = args.get(i + 1).cloned().unwrap_or_default();
@@ -432,14 +444,18 @@ pub fn main(args: &[String]) -> i32 {
     let rest = &args[i..];
     if rest.is_empty() || root.is_empty() {
         eprintln!(
-            "usage: sable sim --root RUNTIME_ROOT [--trace] [--agent DYLIB] [--frame-ring F --frame-notify FIFO [--frame-slots N] | --frames DIR] [--input FIFO] EXECUTABLE [ARGS...]"
+            "usage: sable sim --root RUNTIME_ROOT [--trace] [--device-type DIR.simdevicetype] [--agent DYLIB] [--frame-ring F --frame-notify FIFO [--frame-slots N] | --frames DIR] [--input FIFO] EXECUTABLE [ARGS...]"
         );
         return 2;
     }
     TRACE.store(trace, Ordering::Relaxed);
     if let Some(lib) = agent_lib {
         // the guest environment is built from SIMCTL_CHILD_* (loader.rs)
-        unsafe { std::env::set_var("SIMCTL_CHILD_DYLD_INSERT_LIBRARIES", lib) };
+        unsafe {
+            std::env::set_var("SIMCTL_CHILD_DYLD_INSERT_LIBRARIES", lib);
+            // tells the agent it can make Sable's agent calls
+            std::env::set_var("SIMCTL_CHILD_SABLE_AGENT_HOST", "sable");
+        }
     }
     TRACE_BT.store(std::env::var("SABLE_TRACE_BT").is_ok(), Ordering::Relaxed);
     if let Ok(v) = std::env::var("SABLE_BT_CALLS") {

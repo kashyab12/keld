@@ -28,6 +28,9 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <stdatomic.h>
 
 static id sable_xpc_to_plist(xpc_object_t o);
 static xpc_object_t sable_plist_to_xpc(NSDictionary *p);
@@ -210,6 +213,190 @@ static void sable_launch_context(void) {
     if (m) method_setImplementation(m, (IMP)sable_loaded_initial_context_imp);
 }
 
+
+// --- display links without a display ---
+// CADisplayLink ticks from the render server's vsync; without CARenderServer
+// the screen has no CADisplay and +[CADisplayLink _displayLinkWithDisplay:...]
+// crashes. Sable's display link is a CADisplayLink subclass (so type checks
+// hold) whose callbacks come from a run-loop timer at the display's refresh
+// rate, which is what drives animations on CPU frames.
+@interface SableLinkState : NSObject {
+  @public
+    id target;
+    SEL selector;
+    BOOL paused, invalid;
+    double timestamp, targetTimestamp, duration;
+    NSMutableArray *timers; // CFRunLoopTimerRef, one per (run loop, mode)
+    id scheduled;           // the link itself: a run loop retains a scheduled display link
+}
+@end
+@implementation SableLinkState
+@end
+
+static Class sable_link_class;
+static void sable_render(void);
+// Animations can run on other threads (SwiftUI's AsyncRenderer has its own
+// display link): ask the main thread for a frame after every tick.
+static void sable_request_frame(void) {
+    static atomic_flag pending = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&pending)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        atomic_flag_clear(&pending);
+        @autoreleasepool { sable_render(); }
+    });
+}
+static const char sable_link_key = 0;
+static SableLinkState *sable_link_state(id link) { return objc_getAssociatedObject(link, &sable_link_key); }
+
+static id sable_link_create(id target, SEL selector) {
+    id link = class_createInstance(sable_link_class, 0);
+    SableLinkState *st = [SableLinkState new];
+    st->target = target;
+    st->selector = selector;
+    st->duration = 1.0 / env_double("SABLE_REFRESH_RATE", 60);
+    st->timers = [NSMutableArray array];
+    objc_setAssociatedObject(link, &sable_link_key, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    sable_log([NSString stringWithFormat:@"display link %p for %@ %p %s", link, [target class], target, sel_getName(selector)]);
+    return link;
+}
+
+static void sable_link_add(id self, SEL _cmd, NSRunLoop *rl, NSRunLoopMode mode) {
+    SableLinkState *st = sable_link_state(self);
+    if (!st || st->invalid) return;
+    __unsafe_unretained id weakSelf = self;
+    CFRunLoopTimerRef t = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + st->duration, st->duration, 0, 0,
+        ^(CFRunLoopTimerRef timer) {
+            SableLinkState *s = sable_link_state(weakSelf);
+            if (!s || s->paused || s->invalid || !s->target) return;
+            s->timestamp = CACurrentMediaTime();
+            s->targetTimestamp = s->timestamp + s->duration;
+            ((void (*)(id, SEL, id))objc_msgSend)(s->target, s->selector, weakSelf);
+            sable_request_frame();
+        });
+    CFRunLoopAddTimer(rl.getCFRunLoop, t, (__bridge CFStringRef)mode);
+    [st->timers addObject:(__bridge_transfer id)t];
+    st->scheduled = self;
+    if (getenv("SABLE_AGENT_LOG_EVENTS"))
+        sable_log([NSString stringWithFormat:@"display link %p scheduled in %@ on %@", self, mode, [NSThread currentThread]]);
+}
+
+static void sable_link_stop_timers(SableLinkState *st) {
+    for (id t in st->timers) CFRunLoopTimerInvalidate((__bridge CFRunLoopTimerRef)t);
+    [st->timers removeAllObjects];
+}
+
+static void sable_link_invalidate(id self, SEL _cmd) {
+    SableLinkState *st = sable_link_state(self);
+    if (!st || st->invalid) return;
+    st->invalid = YES;
+    sable_link_stop_timers(st);
+    // SwiftUI invalidates and replaces its link from inside that link's own
+    // callback and can message it after dropping its last reference (a real
+    // CADisplayLink is owned by CoreAnimation). Retired links are kept: they
+    // hold no timers and no target, a few dozen bytes each. The target is
+    // released after the callback has returned.
+    static NSMutableSet *retired;
+    if (!retired) retired = [NSMutableSet set];
+    [retired addObject:self];
+    id target = st->target;
+    st->target = nil;
+    st->scheduled = nil;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ (void)target; });
+}
+
+static void sable_link_remove(id self, SEL _cmd, NSRunLoop *rl, NSRunLoopMode mode) { sable_link_invalidate(self, _cmd); }
+static BOOL sable_link_paused(id self, SEL _cmd) { return sable_link_state(self)->paused; }
+static void sable_link_set_paused(id self, SEL _cmd, BOOL p) { sable_link_state(self)->paused = p; }
+static double sable_link_timestamp(id self, SEL _cmd) { return sable_link_state(self)->timestamp; }
+static double sable_link_target_timestamp(id self, SEL _cmd) { return sable_link_state(self)->targetTimestamp; }
+static double sable_link_duration(id self, SEL _cmd) { return sable_link_state(self)->duration; }
+static void sable_link_ignore(id self, SEL _cmd, ...) {}
+static id sable_link_nil(id self, SEL _cmd) { return nil; }
+static Class sable_display_class;
+static id sable_link_display(id self, SEL _cmd) {
+    static id display;
+    // SwiftUI requires a display object; this one stands for the main display
+    if (!display) display = class_createInstance(sable_display_class, 0);
+    return display;
+}
+static long sable_link_zero(id self, SEL _cmd) { return 0; }
+static long sable_link_one(id self, SEL _cmd) { return 1; }
+static double sable_link_zero_d(id self, SEL _cmd) { return 0; }
+static BOOL sable_link_active(id self, SEL _cmd) { SableLinkState *st = sable_link_state(self); return !st->paused && !st->invalid; }
+static id sable_link_user_info(id self, SEL _cmd) { return objc_getAssociatedObject(self, &sable_link_class); }
+static void sable_link_set_user_info(id self, SEL _cmd, id v) { objc_setAssociatedObject(self, &sable_link_class, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+static CAFrameRateRange sable_link_range(id self, SEL _cmd) { return CAFrameRateRangeDefault; }
+static long sable_link_fps(id self, SEL _cmd) { return lround(1.0 / sable_link_state(self)->duration); }
+static void sable_link_dealloc(id self, SEL _cmd) {
+    {
+        // scoped: the state goes away with the associated objects below
+        SableLinkState *st = sable_link_state(self);
+        if (st) sable_link_stop_timers(st);
+    }
+    // skip CADisplayLink's dealloc: there is no render-server link behind this one
+    ((void (*)(id, SEL))class_getMethodImplementation(objc_getClass("NSObject"), sel_registerName("dealloc")))(self, _cmd);
+}
+
+static id sable_screen_link_imp(id self, SEL _cmd, id target, SEL sel) { return sable_link_create(target, sel); }
+static id sable_class_link_imp(id self, SEL _cmd, id target, SEL sel) { return sable_link_create(target, sel); }
+
+static void sable_display_links(void) {
+    Class base = objc_getClass("CADisplayLink");
+    if (!base) return;
+    sable_link_class = objc_allocateClassPair(base, "SableDisplayLink", 0);
+    struct { const char *sel; IMP imp; const char *types; } m[] = {
+        {"addToRunLoop:forMode:", (IMP)sable_link_add, "v32@0:8@16@24"},
+        {"removeFromRunLoop:forMode:", (IMP)sable_link_remove, "v32@0:8@16@24"},
+        {"invalidate", (IMP)sable_link_invalidate, "v16@0:8"},
+        {"isPaused", (IMP)sable_link_paused, "B16@0:8"},
+        {"setPaused:", (IMP)sable_link_set_paused, "v20@0:8B16"},
+        {"timestamp", (IMP)sable_link_timestamp, "d16@0:8"},
+        {"targetTimestamp", (IMP)sable_link_target_timestamp, "d16@0:8"},
+        {"duration", (IMP)sable_link_duration, "d16@0:8"},
+        {"setPreferredFramesPerSecond:", (IMP)sable_link_ignore, "v24@0:8q16"},
+        {"preferredFramesPerSecond", (IMP)sable_link_fps, "q16@0:8"},
+        {"setFrameInterval:", (IMP)sable_link_ignore, "v24@0:8q16"},
+        {"setPreferredFrameRateRange:", (IMP)sable_link_ignore, "v28@0:8{CAFrameRateRange=fff}16"},
+        {"setHighFrameRateReason:", (IMP)sable_link_ignore, "v20@0:8I16"},
+        {"dealloc", (IMP)sable_link_dealloc, "v16@0:8"},
+        {"display", (IMP)sable_link_display, "@16@0:8"},
+        {"userInfo", (IMP)sable_link_user_info, "@16@0:8"},
+        {"setUserInfo:", (IMP)sable_link_set_user_info, "v24@0:8@16"},
+        {"priority", (IMP)sable_link_zero, "q16@0:8"},
+        {"setPriority:", (IMP)sable_link_ignore, "v24@0:8q16"},
+        {"active", (IMP)sable_link_active, "B16@0:8"},
+        {"actualFramesPerSecond", (IMP)sable_link_fps, "q16@0:8"},
+        {"frameInterval", (IMP)sable_link_one, "q16@0:8"},
+        {"heartbeatRate", (IMP)sable_link_duration, "d16@0:8"},
+        {"highFrameRateReason", (IMP)sable_link_zero, "I16@0:8"},
+        {"localEarlyWakeupOffset", (IMP)sable_link_zero_d, "d16@0:8"},
+        {"setLocalEarlyWakeupOffset:", (IMP)sable_link_ignore, "v24@0:8d16"},
+        {"maximumRefreshRate", (IMP)sable_link_duration, "d16@0:8"},
+        {"minimumFrameDuration", (IMP)sable_link_one, "q16@0:8"},
+        {"preferredFrameRateRange", (IMP)sable_link_range, "{CAFrameRateRange=fff}16@0:8"},
+        {"setHighFrameRateReasons:count:", (IMP)sable_link_ignore, "v32@0:8r^I16Q24"},
+        {"updateTimingUsingSystemIdentifier:", (IMP)sable_link_ignore, "v24@0:8@16"},
+        {"_swapToDisplay:", (IMP)sable_link_ignore, "v24@0:8^v16"},
+    };
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) class_addMethod(sable_link_class, sel_registerName(m[i].sel), m[i].imp, m[i].types);
+    objc_registerClassPair(sable_link_class);
+    sable_display_class = objc_allocateClassPair(objc_getClass("CADisplay"), "SableDisplay", 0);
+    objc_registerClassPair(sable_display_class);
+    Method sm = class_getInstanceMethod(objc_getClass("UIScreen"), sel_registerName("displayLinkWithTarget:selector:"));
+    if (sm) method_setImplementation(sm, (IMP)sable_screen_link_imp);
+    Method cm = class_getClassMethod(base, sel_registerName("displayLinkWithTarget:selector:"));
+    if (cm) method_setImplementation(cm, (IMP)sable_class_link_imp);
+    // the display-specific constructors: (display, target, selector[, skipsOverrides])
+    const char *withDisplay[] = {"displayLinkWithDisplay:target:selector:", "displayLinkWithSystemIdentifier:target:selector:",
+                                 "_displayLinkWithDisplay:target:selector:skipsOverrides:"};
+    for (int i = 0; i < 3; i++) {
+        Method dm = class_getClassMethod(base, sel_registerName(withDisplay[i]));
+        if (dm) method_setImplementation(dm, imp_implementationWithBlock(^id(id cls, id display, id target, SEL sel) {
+            return sable_link_create(target, sel);
+        }));
+    }
+}
+
 // --- 2. CPU frames ---
 static size_t sable_w, sable_h;
 static uint8_t *sable_pixels, *sable_last;
@@ -226,7 +413,7 @@ static UIWindow *sable_key_window(void) {
     return nil;
 }
 
-static void sable_dump_home_affordance(UIWindow *w);
+static void sable_dump_display(UIWindow *w);
 static void sable_render(void) {
     UIWindow *win = sable_key_window();
     if (!win) return;
@@ -260,86 +447,23 @@ static void sable_render(void) {
             sable_log([NSString stringWithFormat:@"dump settings %@\nwindow %@ safeArea %@", MSG(id)(fbs, sel_registerName("settings")),
                        win, NSStringFromUIEdgeInsets(win.safeAreaInsets)]);
             sable_log([NSString stringWithFormat:@"dump traits %@", win.traitCollection]);
-            sable_dump_home_affordance(win);
-            {
-                CFTypeRef (*mg)(CFStringRef, void *) = (CFTypeRef(*)(CFStringRef, void *))dlsym(RTLD_DEFAULT, "MGCopyAnswer");
-                sable_log([NSString stringWithFormat:@"dump MG DeviceCornerRadius %@ env %s", mg ? (__bridge_transfer id)mg(CFSTR("DeviceCornerRadius"), NULL) : @"nosym",
-                           getenv("SIMULATOR_CAPABILITIES")]);
-            }
-            sable_log([NSString stringWithFormat:@"dump screen corner %@ traits.corner %@", [UIScreen.mainScreen valueForKey:@"_displayCornerRadius"],
-                       [win.traitCollection respondsToSelector:sel_registerName("displayCornerRadius")] ? [win.traitCollection valueForKey:@"displayCornerRadius"] : @"-"]);
+            sable_dump_display(win);
             sable_log([NSString stringWithFormat:@"dump hierarchy %@", MSG(id)(win, sel_registerName("recursiveDescription"))]);
         }
     }
 }
 
 
-static void sable_dump_home_affordance(UIWindow *w) {
-    id n = MSG(id)(w.windowScene, sel_registerName("_homeAffordanceSceneNotifier"));
-    CGRect f = n ? MSG(CGRect, id)(n, sel_registerName("homeAffordanceSceneReferenceFrameForWindow:"), w) : CGRectNull;
-    sable_log([NSString stringWithFormat:@"dump home affordance notifier %@ frame %@", n, NSStringFromCGRect(f)]);
-    {
-        NSMutableString *b = [NSMutableString string];
-        for (NSString *k in @[@"_isEmbeddedScreen", @"_isExternal", @"_isMainLikeScreen", @"_isMainScreen", @"_isRotatable", @"_isWorkspaceCapable"])
-            [b appendFormat:@" %@=%d", k, MSG(BOOL)(w.screen, NSSelectorFromString(k))];
-        id ident = MSG(id)(MSG(id)(w.screen, sel_registerName("displayConfiguration")), sel_registerName("identity"));
-        sable_log([NSString stringWithFormat:@"dump identity %@ type=%ld displayID=%u connectionType=%ld virtualized=%d main=%d mainLike=%d external=%d root=%d",
-                   ident, MSG(long)(ident, sel_registerName("type")), MSG(unsigned)(ident, sel_registerName("displayID")),
-                   MSG(long)(ident, sel_registerName("connectionType")), MSG(BOOL)(ident, sel_registerName("isVirtualized")),
-                   MSG(BOOL)(ident, sel_registerName("isMainDisplay")), MSG(BOOL)(ident, sel_registerName("isUIKitMainLike")),
-                   MSG(BOOL)(ident, sel_registerName("isExternal")), MSG(BOOL)(ident, sel_registerName("isRootIdentity"))]);
-        {
-            Class dc = objc_getClass("UISDisplayContext");
-            id d0 = MSG(id)(dc, sel_registerName("defaultContext")), d1 = MSG(id)(dc, sel_registerName("_loadedInitialContext"));
-            id ic = MSG(id)(objc_getClass("UISApplicationInitializationContext"), sel_registerName("defaultContext"));
-            id sp = MSG(id)(w.screen, sel_registerName("_displayInfoProvider")), wp = MSG(id)(w.windowScene, sel_registerName("_displayInfoProvider"));
-            sable_log([NSString stringWithFormat:@"dump info providers screen=%@ (%g) scene=%@ (%g)", sp, MSG(double)(sp, sel_registerName("homeAffordanceOverlayAllowance")),
-                       wp, MSG(double)(wp, sel_registerName("homeAffordanceOverlayAllowance"))]);
-            {
-                unsigned int ni = 0;
-                Ivar *iv = class_copyIvarList(objc_getClass("UIScreen"), &ni);
-                NSMutableString *names = [NSMutableString string];
-                for (unsigned int k = 0; k < ni; k++) {
-                    const char *in = ivar_getName(iv[k]);
-                    if (strcasestr(in, "context") || strcasestr(in, "provider") || strcasestr(in, "info"))
-                        [names appendFormat:@" %s=%@", in, object_getIvar(w.screen, iv[k])];
-                }
-                free(iv);
-                sable_log([NSString stringWithFormat:@"dump screen ivars%@", names]);
-                id prov = MSG(id)(w.screen, sel_registerName("_displayInfoProvider"));
-                iv = class_copyIvarList(object_getClass(prov), &ni);
-                NSMutableString *pn = [NSMutableString string];
-                for (unsigned int k = 0; k < ni; k++) {
-                    const char *ty = ivar_getTypeEncoding(iv[k]);
-                    [pn appendFormat:@" %s(%s)=%@", ivar_getName(iv[k]), ty, ty[0] == '@' ? object_getIvar(prov, iv[k]) : @"-"];
-                }
-                free(iv);
-                sable_log([NSString stringWithFormat:@"dump provider ivars%@", pn]);
-            }
-            if (d1) {
-                id e = MSG(id)(d1, sel_registerName("displayEdgeInfo"));
-                id i = MSG(id)(e, sel_registerName("safeAreaInsetsPortrait")), a = MSG(id)(e, sel_registerName("homeAffordanceOverlayAllowance"));
-                sable_log([NSString stringWithFormat:@"dump edge types inset=%@ %@ allowance=%@ %@", NSStringFromClass([i class]), i, NSStringFromClass([a class]), a]);
-            }
-            sable_log([NSString stringWithFormat:@"dump display context ptrs default=%p loaded=%p app.init=%p",
-                       d0, d1, [UIApplication.sharedApplication respondsToSelector:sel_registerName("_initializationContext")] ? MSG(id)(UIApplication.sharedApplication, sel_registerName("_initializationContext")) : nil]);
-            sable_log([NSString stringWithFormat:@"dump display contexts default=%@ (%g) loaded=%@ (%g) init.default=%@ edge=%@",
-                       d0, MSG(double)(d0, sel_registerName("homeAffordanceOverlayAllowance")), d1, d1 ? MSG(double)(d1, sel_registerName("homeAffordanceOverlayAllowance")) : -1,
-                       ic, MSG(id)(d0, sel_registerName("displayEdgeInfo"))]);
-        }
-        sable_log([NSString stringWithFormat:@"dump screens main=%@ window=%@ all=%@", UIScreen.mainScreen, w.screen, UIScreen.screens]);
-        sable_log([NSString stringWithFormat:@"dump screen flags%@ display %@ cadisplay %@", b, MSG(id)(w.screen, sel_registerName("displayConfiguration")),
-                   MSG(id)(w.screen, sel_registerName("_display"))]);
-    }
-    sable_log([NSString stringWithFormat:@"dump bounding path %@ utils %@", MSG(id)(w, sel_registerName("_boundingPath")),
-               MSG(id)(w.screen, sel_registerName("_boundingPathUtilities"))]);
-    Protocol *pr = objc_getProtocol("_UIHomeAffordanceHostSceneSettings");
-    for (int req = 0; req < 2; req++) {
-        unsigned int c = 0;
-        struct objc_method_description *d = pr ? protocol_copyMethodDescriptionList(pr, req, YES, &c) : NULL;
-        for (unsigned int i = 0; i < c; i++) sable_log([NSString stringWithFormat:@"dump protocol method %s", sel_getName(d[i].name)]);
-        free(d);
-    }
+static void sable_dump_display(UIWindow *w) {
+    // what UIKit made of the display: screen kind, corner radius, bounding
+    // path, and the launch display context's edge values
+    NSMutableString *b = [NSMutableString string];
+    for (NSString *k in @[@"_isEmbeddedScreen", @"_isExternal", @"_isMainScreen", @"_isRotatable"])
+        [b appendFormat:@" %@=%d", k, MSG(BOOL)(w.screen, NSSelectorFromString(k))];
+    id provider = MSG(id)(w.screen, sel_registerName("_displayInfoProvider"));
+    sable_log([NSString stringWithFormat:@"dump screen%@ corner=%@ boundingPath=%@ homeAffordanceAllowance=%g main=%d", b,
+               [w.screen valueForKey:@"_displayCornerRadius"], [MSG(id)(w, sel_registerName("_boundingPath")) class],
+               MSG(double)(provider, sel_registerName("homeAffordanceOverlayAllowance")), w.screen == UIScreen.mainScreen]);
 }
 
 static void sable_start_frames(void) {
@@ -349,6 +473,129 @@ static void sable_start_frames(void) {
             @autoreleasepool { sable_render(); }
         });
     CFRunLoopAddObserver(CFRunLoopGetMain(), o, kCFRunLoopCommonModes);
+}
+
+
+// --- 3. touch input ---
+// Each touch becomes an IOHIDEvent digitizer event, as backboardd delivers a
+// finger on the display: a hand event with one finger child, display
+// integrated, targeted at the key window's CAContext. It goes in through
+// -[UIApplication _enqueueHIDEvent:], UIKit's own HID event queue, so the
+// event fetcher, UIEventDispatcher, hit testing, gesture recognizers and
+// UIControl tracking all run as on the device.
+typedef const void *HIDEvent;
+static void sable_inject_touch(int began, double x, double y) {
+    static HIDEvent (*digitizer)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, double, double, double,
+                                 double, double, Boolean, Boolean, uint32_t);
+    static HIDEvent (*finger)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, double, double, double, double, double, Boolean,
+                              Boolean, uint32_t);
+    static void (*append)(HIDEvent, HIDEvent, uint32_t);
+    static void (*set_int)(HIDEvent, uint32_t, long);
+    static void (*set_sender)(HIDEvent, uint64_t);
+    static void (*digitizer_info)(HIDEvent, uint32_t, uint8_t, uint8_t, CFStringRef, double, float);
+    if (!digitizer) {
+        digitizer = dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerEvent");
+        finger = dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerFingerEvent");
+        append = dlsym(RTLD_DEFAULT, "IOHIDEventAppendEvent");
+        set_int = dlsym(RTLD_DEFAULT, "IOHIDEventSetIntegerValue");
+        set_sender = dlsym(RTLD_DEFAULT, "IOHIDEventSetSenderID");
+        digitizer_info = dlsym(RTLD_DEFAULT, "BKSHIDEventSetDigitizerInfo");
+    }
+    if (!digitizer || !finger || !append || !set_int) {
+        sable_log(@"touch: IOHIDEvent functions not found");
+        return;
+    }
+    uint64_t now = mach_absolute_time();
+    const uint32_t range = 1, touch = 2, position = 4;
+    uint32_t mask = began ? (range | touch | position) : (range | touch);
+    HIDEvent hand = digitizer(kCFAllocatorDefault, now, 3 /* hand */, 0, 0, mask, 0, 0, 0, 0, 0, 0, began, began, 0);
+    HIDEvent f = finger(kCFAllocatorDefault, now, 1, 2, mask, x, y, 0, began ? 1.0 : 0, 0, began, began, 0);
+    append(hand, f, 0);
+    set_int(hand, (11 << 16) | 25, 1); // kIOHIDEventFieldDigitizerIsDisplayIntegrated
+    if (set_sender) set_sender(hand, 0x000000010000a5b1ULL);
+    UIWindow *win = sable_key_window();
+    uint32_t ctx = win && [win respondsToSelector:sel_registerName("_contextId")] ? MSG(uint32_t)(win, sel_registerName("_contextId")) : 0;
+    if (digitizer_info && ctx) digitizer_info(hand, ctx, 0, 0, NULL, 0, 0);
+    MSG(void, id)(UIApplication.sharedApplication, sel_registerName("_enqueueHIDEvent:"), (__bridge id)hand);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    CFRelease(f);
+    CFRelease(hand);
+    sable_log([NSString stringWithFormat:@"touch %s at (%g, %g) context %u", began ? "began" : "ended", x, y, ctx]);
+}
+
+static void *sable_input_thread(void *arg) {
+    // Under Sable: block in the agent's wait_event call (Sable's --input).
+    // On the real Simulator (for the comparison): SABLE_AGENT_INPUT is a
+    // JSON-lines file in the same format, replayed SABLE_AGENT_INPUT_GAP_MS apart.
+    const char *file = getenv("SABLE_AGENT_INPUT");
+    NSArray *lines = nil;
+    NSUInteger next = 0;
+    if (file) {
+        lines = [[NSString stringWithContentsOfFile:@(file) encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"];
+        usleep((useconds_t)(env_double("SABLE_AGENT_INPUT_DELAY_MS", 4000) * 1000));
+    }
+    for (;;) {
+        long kind;
+        double x = 0, y = 0;
+        if (file) {
+            if (next >= lines.count) return NULL;
+            NSData *d = [lines[next++] dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *e = d.length ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+            if (![e isKindOfClass:NSDictionary.class]) continue;
+            if ([e[@"type"] isEqual:@"quit"]) return NULL;
+            kind = [e[@"phase"] isEqual:@"began"] ? 1 : 2;
+            x = [e[@"x"] doubleValue];
+            y = [e[@"y"] doubleValue];
+            usleep((useconds_t)(env_double("SABLE_AGENT_INPUT_GAP_MS", 100) * 1000));
+        } else {
+            struct { uint32_t kind, sequence; double x, y; uint64_t reserved; } rec = {0};
+            kind = sable_call(1, (long)&rec, 0, 0, 0);
+            x = rec.x;
+            y = rec.y;
+        }
+        if (kind != 1 && kind != 2) return NULL; // no input, or quit
+        int began = kind == 1;
+        dispatch_async(dispatch_get_main_queue(), ^{ sable_inject_touch(began, x, y); });
+    }
+}
+
+static void sable_log_events(void) {
+    if (!getenv("SABLE_AGENT_LOG_EVENTS")) return;
+    {
+        Method r = class_getInstanceMethod(objc_getClass("UIEventFetcher"), sel_registerName("_receiveHIDEvent:"));
+        static void (*orig_r)(id, SEL, void *);
+        orig_r = (void (*)(id, SEL, void *))method_getImplementation(r);
+        method_setImplementation(r, imp_implementationWithBlock(^(id f, void *e) {
+            sable_log([NSString stringWithFormat:@"fetcher receive %p on %@ t=%.3f", e, NSThread.currentThread.name ?: @"?", CACurrentMediaTime()]);
+            orig_r(f, sel_registerName("_receiveHIDEvent:"), e);
+        }));
+        Method d = class_getInstanceMethod(objc_getClass("UIEventDispatcher"), sel_registerName("eventFetcherDidReceiveEvents:"));
+        static void (*orig_d)(id, SEL, id);
+        orig_d = (void (*)(id, SEL, id))method_getImplementation(d);
+        method_setImplementation(d, imp_implementationWithBlock(^(id disp, id evs) {
+            sable_log([NSString stringWithFormat:@"dispatcher did receive %@ on %@ main=%d t=%.3f", evs, NSThread.currentThread.name ?: @"?",
+                       NSThread.isMainThread, CACurrentMediaTime()]);
+            orig_d(disp, sel_registerName("eventFetcherDidReceiveEvents:"), evs);
+        }));
+    }
+    Method m = class_getInstanceMethod(objc_getClass("UIWindow"), sel_registerName("sendEvent:"));
+    static void (*orig)(id, SEL, id);
+    orig = (void (*)(id, SEL, id))method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^(id win, UIEvent *e) {
+        NSMutableString *t = [NSMutableString string];
+        for (UITouch *u in e.allTouches)
+            [t appendFormat:@" phase=%ld at %@ view=%@", (long)u.phase, NSStringFromCGPoint([u locationInView:nil]), [u.view class]];
+        sable_log([NSString stringWithFormat:@"event type=%ld%@", (long)e.type, t]);
+        orig(win, sel_registerName("sendEvent:"), e);
+    }));
+}
+
+static void sable_start_input(void) {
+    sable_log_events();
+    if (!getenv("SABLE_AGENT_INPUT") && !getenv("SABLE_AGENT_HOST")) return;
+    pthread_t t;
+    pthread_create(&t, NULL, sable_input_thread, NULL);
+    pthread_detach(t);
 }
 
 static void sable_host_scene(void) {
@@ -436,6 +683,7 @@ static void sable_host_scene(void) {
     sable_log(@"scene activated");
     sable_start_frames();
     sable_render();
+    sable_start_input();
 }
 
 // --- XPC object <-> typed property list (a device profile file) ---
@@ -526,9 +774,7 @@ static void sable_probe(void) {
                 for (UIWindow *w in ((UIWindowScene *)sc).windows) {
                     sable_log([NSString stringWithFormat:@"probe window %@ safeArea %@", w, NSStringFromUIEdgeInsets(w.safeAreaInsets)]);
                     sable_log([NSString stringWithFormat:@"dump traits %@", w.traitCollection]);
-                    sable_dump_home_affordance(w);
-                    sable_log([NSString stringWithFormat:@"dump screen corner %@ traits.corner %@", [UIScreen.mainScreen valueForKey:@"_displayCornerRadius"],
-                               [w.traitCollection respondsToSelector:sel_registerName("displayCornerRadius")] ? [w.traitCollection valueForKey:@"displayCornerRadius"] : @"-"]);
+                    sable_dump_display(w);
                     sable_log([NSString stringWithFormat:@"dump hierarchy %@", MSG(id)(w, sel_registerName("recursiveDescription"))]);
                 }
         }
@@ -565,6 +811,36 @@ static void sable_display_corners(void) {
     }
 }
 
+
+// SABLE_AGENT_TRACE_LINKS=1 (real Simulator): log display link constructors
+static void sable_trace_links(void) {
+    if (!getenv("SABLE_AGENT_TRACE_LINKS")) return;
+    Class meta = object_getClass((id)objc_getClass("CADisplayLink"));
+    const char *three[] = {"displayLinkWithDisplay:target:selector:", "displayLinkWithSystemIdentifier:target:selector:"};
+    for (int i = 0; i < 2; i++) {
+        Method m = class_getInstanceMethod(meta, sel_registerName(three[i]));
+        if (!m) continue;
+        __block id (*orig)(id, SEL, id, id, SEL) = (id (*)(id, SEL, id, id, SEL))method_getImplementation(m);
+        SEL sel = method_getName(m);
+        method_setImplementation(m, imp_implementationWithBlock(^id(id c, id d, id t, SEL s) {
+            sable_log([NSString stringWithFormat:@"link ctor %s display=%@ target=%@ %s", sel_getName(sel), d, [t class], sel_getName(s)]);
+            return orig(c, sel, d, t, s);
+        }));
+    }
+    Method m = class_getInstanceMethod(meta, sel_registerName("displayLinkWithTarget:selector:"));
+    __block id (*orig2)(id, SEL, id, SEL) = (id (*)(id, SEL, id, SEL))method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^id(id c, id t, SEL s) {
+        sable_log([NSString stringWithFormat:@"link ctor displayLinkWithTarget target=%@ %s", [t class], sel_getName(s)]);
+        return orig2(c, sel_registerName("displayLinkWithTarget:selector:"), t, s);
+    }));
+    m = class_getInstanceMethod(meta, sel_registerName("_displayLinkWithDisplay:target:selector:skipsOverrides:"));
+    __block id (*orig3)(id, SEL, id, id, SEL, BOOL) = (id (*)(id, SEL, id, id, SEL, BOOL))method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^id(id c, id d, id t, SEL s, BOOL o) {
+        sable_log([NSString stringWithFormat:@"link ctor _displayLinkWithDisplay target=%@ %s from %@", [t class], sel_getName(s), [NSThread callStackSymbols][2]]);
+        return orig3(c, sel_registerName("_displayLinkWithDisplay:target:selector:skipsOverrides:"), d, t, s, o);
+    }));
+}
+
 // SABLE_AGENT_TRACE="Class:selector": log who calls a getter (debugging aid)
 static void sable_trace_getter(void) {
     const char *t = getenv("SABLE_AGENT_TRACE");
@@ -593,11 +869,16 @@ static void sable_trace_getter(void) {
 __attribute__((constructor)) static void sable_agent_init(void) {
     sable_log(@"loaded");
     sable_trace_getter();
-    if (getenv("SABLE_AGENT_PROBE")) {
-        sable_probe();
+    if (!getenv("SABLE_AGENT_HOST")) {
+        // On the real Simulator (for comparisons) the agent only observes
+        // (SABLE_AGENT_PROBE) or replays touches (SABLE_AGENT_INPUT).
+        sable_trace_links();
+        if (getenv("SABLE_AGENT_PROBE")) sable_probe();
+        sable_start_input();
         return;
     }
     sable_local_contexts();
+    sable_display_links();
     sable_display_corners();
     sable_launch_context();
     __block BOOL done = NO;

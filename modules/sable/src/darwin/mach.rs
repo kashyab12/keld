@@ -19,6 +19,7 @@ pub const KERN_NOT_SUPPORTED: u32 = 46;
 pub const KERN_INVALID_NAME: u32 = 15;
 pub const KERN_INVALID_RIGHT: u32 = 17;
 pub const KERN_OPERATION_TIMED_OUT: u32 = 49;
+pub const KERN_NOT_IN_SET: u32 = 12;
 pub const MACH_SEND_INVALID_DEST: u32 = 0x1000_0003;
 pub const MACH_RCV_TIMED_OUT: u32 = 0x1000_4003;
 pub const MACH_RCV_INVALID_NAME: u32 = 0x1000_4002;
@@ -59,7 +60,8 @@ pub struct Port {
     pub kind: Kind,
     pub queue: VecDeque<Vec<u8>>,
     pub context: u64,
-    pub set: Option<u32>,
+    /// Port sets this port belongs to (a port may be in several).
+    pub sets: Vec<u32>,
     pub seqno: u32,
     pub timer_gen: u64,
 }
@@ -90,7 +92,7 @@ impl Port {
             kind,
             queue: VecDeque::new(),
             context: 0,
-            set: None,
+            sets: Vec::new(),
             seqno: 0,
             timer_gen: 0,
         }
@@ -208,9 +210,13 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             }
             kr(KERN_SUCCESS)
         }
-        20 => kr(move_member(a[1] as u32, a[2] as u32)),
-        22 => kr(move_member(a[1] as u32, a[2] as u32)),
-        23 => kr(move_member(a[1] as u32, 0)),
+        20 => kr(set_membership(a[1] as u32, a[2] as u32, Membership::Move)),
+        22 => kr(set_membership(a[1] as u32, a[2] as u32, Membership::Insert)),
+        23 => kr(set_membership(
+            a[1] as u32,
+            a[2] as u32,
+            Membership::Extract,
+        )),
         24 => {
             // mach_port_construct(task, options*, context, *name)
             let flags = rd32(a[1]);
@@ -465,33 +471,56 @@ fn destroy(name: u32) {
     MSG_CV.notify_all();
 }
 
-fn move_member(member: u32, set: u32) -> u32 {
+#[derive(Clone, Copy, PartialEq)]
+enum Membership {
+    /// mach_port_insert_member: add to `set`, keeping other sets
+    Insert,
+    /// mach_port_extract_member: leave `set` only
+    Extract,
+    /// mach_port_move_member: leave every set, then join `set` (0: none)
+    Move,
+}
+
+fn set_membership(member: u32, set: u32, op: Membership) -> u32 {
     with(|s| {
-        if let Some(old) = s.ports.get(&member).and_then(|p| p.set) {
+        let Some(current) = s.ports.get(&member).map(|p| p.sets.clone()) else {
+            return KERN_INVALID_NAME;
+        };
+        if set != 0 && !matches!(s.ports.get(&set).map(|p| &p.kind), Some(Kind::PortSet(_))) {
+            return KERN_INVALID_RIGHT;
+        }
+        let leave: Vec<u32> = match op {
+            Membership::Insert => vec![],
+            Membership::Extract => {
+                if !current.contains(&set) {
+                    return KERN_NOT_IN_SET;
+                }
+                vec![set]
+            }
+            Membership::Move => current.clone(),
+        };
+        for old in &leave {
             if let Some(Port {
                 kind: Kind::PortSet(m),
                 ..
-            }) = s.ports.get_mut(&old)
+            }) = s.ports.get_mut(old)
             {
                 m.retain(|x| *x != member);
             }
         }
-        if set != 0 {
-            match s.ports.get_mut(&set) {
-                Some(Port {
-                    kind: Kind::PortSet(m),
-                    ..
-                }) => m.push(member),
-                _ => return KERN_INVALID_RIGHT,
+        let mut sets: Vec<u32> = current.into_iter().filter(|x| !leave.contains(x)).collect();
+        if op != Membership::Extract && set != 0 && !sets.contains(&set) {
+            if let Some(Port {
+                kind: Kind::PortSet(m),
+                ..
+            }) = s.ports.get_mut(&set)
+            {
+                m.push(member);
             }
+            sets.push(set);
         }
-        match s.ports.get_mut(&member) {
-            Some(p) => {
-                p.set = if set == 0 { None } else { Some(set) };
-                KERN_SUCCESS
-            }
-            None => KERN_INVALID_NAME,
-        }
+        s.ports.get_mut(&member).unwrap().sets = sets;
+        KERN_SUCCESS
     })
 }
 
@@ -1077,7 +1106,11 @@ fn mig(_kind: &Kind, m: &[u8], id: u32, _dest: u32) -> Option<Vec<u8>> {
         }
         3226 => {
             let (member, set) = (u32_at(m, b), u32_at(m, b + 4));
-            reply_simple(move_member(member, set))
+            reply_simple(set_membership(member, set, Membership::Insert))
+        }
+        3227 => {
+            let (member, set) = (u32_at(m, b), u32_at(m, b + 4));
+            reply_simple(set_membership(member, set, Membership::Extract))
         }
         3228 => {
             let name = u32_at(m, b);
