@@ -79,17 +79,17 @@ fn dirfd(fd: u64) -> u64 {
 pub fn open_flags(f: u64) -> u64 {
     let mut o = f & 3;
     for (d, l) in [
-        (0x4, 0x800),         // O_NONBLOCK
-        (0x8, 0x400),         // O_APPEND
-        (0x100, 0x8000),      // O_NOFOLLOW
-        (0x200, 0x40),        // O_CREAT
-        (0x400, 0x200),       // O_TRUNC
-        (0x800, 0x80),        // O_EXCL
-        (0x20000, 0x100),     // O_NOCTTY
-        (0x100000, 0x4000),   // O_DIRECTORY
-        (0x1000000, 0x80000), // O_CLOEXEC
-        (0x400000, 0x101000), // O_SYNC
-        (0x20000000, 0x8000), // O_NOFOLLOW_ANY (approximate)
+        (0x4, 0x800),                  // O_NONBLOCK
+        (0x8, 0x400),                  // O_APPEND
+        (0x100, sys::O_NOFOLLOW),      // O_NOFOLLOW
+        (0x200, 0x40),                 // O_CREAT
+        (0x400, 0x200),                // O_TRUNC
+        (0x800, 0x80),                 // O_EXCL
+        (0x20000, 0x100),              // O_NOCTTY
+        (0x100000, sys::O_DIRECTORY),  // O_DIRECTORY
+        (0x1000000, 0x80000),          // O_CLOEXEC
+        (0x400000, 0x101000),          // O_SYNC
+        (0x20000000, sys::O_NOFOLLOW), // O_NOFOLLOW_ANY (approximate)
     ] {
         if f & d != 0 {
             o |= l;
@@ -103,8 +103,8 @@ fn open_flags_back(l: u64) -> u64 {
     for (dw, lw) in [
         (0x4, 0x800),
         (0x8, 0x400),
-        (0x100, 0x8000),
-        (0x100000, 0x4000),
+        (0x100, sys::O_NOFOLLOW),
+        (0x100000, sys::O_DIRECTORY),
     ] {
         if l & lw != 0 {
             d |= dw;
@@ -163,10 +163,7 @@ fn do_stat(dfd: u64, path: u64, buf: u64, flags: u64) -> Ret {
     }
     let mut st = [0u8; 128];
     let p = if path == 0 { c"".as_ptr() as u64 } else { path };
-    match sys::call(
-        nr::NEWFSTATAT,
-        [dfd, p, st.as_mut_ptr() as u64, flags, 0, 0],
-    ) {
+    match sys::stat_generic(nr::NEWFSTATAT, [dfd, p, 0, flags, 0, 0], &mut st) {
         Ok(_) => {
             put_stat(buf, &st);
             Ret::Ok(0)
@@ -651,7 +648,7 @@ fn fcntl(a: &[u64; 8]) -> Ret {
         // validate signatures; the whole file counts as covered.
         97 | 83 => {
             let mut st = [0u8; 128];
-            if sys::call(nr::FSTAT, [fd, st.as_mut_ptr() as u64, 0, 0, 0, 0]).is_ok() && arg != 0 {
+            if sys::stat_generic(nr::FSTAT, [fd, 0, 0, 0, 0, 0], &mut st).is_ok() && arg != 0 {
                 wr64(arg, u64::from_le_bytes(st[48..56].try_into().unwrap()));
             }
             Ret::Ok(0)
@@ -742,9 +739,9 @@ fn statfs64(n: u64, a: &[u64; 8]) -> Ret {
     // Linux statfs (aarch64): type, bsize, blocks, bfree, bavail, files, ffree, fsid, namelen, frsize, flags
     let mut s = [0u64; 16];
     let r = if n == 345 {
-        sys::call(43, [a[0], s.as_mut_ptr() as u64, 0, 0, 0, 0])
+        sys::call(nr::STATFS, [a[0], s.as_mut_ptr() as u64, 0, 0, 0, 0])
     } else {
-        sys::call(44, [a[0], s.as_mut_ptr() as u64, 0, 0, 0, 0])
+        sys::call(nr::FSTATFS, [a[0], s.as_mut_ptr() as u64, 0, 0, 0, 0])
     };
     if let Err(e) = r {
         return Ret::Err(errno(e));

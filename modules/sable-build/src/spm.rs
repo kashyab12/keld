@@ -380,6 +380,22 @@ fn is_dynamic(binary: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Remove built package products (and the stamps that skip rebuilding them),
+/// keeping resolved checkouts: what `sable build --clean` does to packages.
+pub fn clean(derived: &Path) -> Result<(), ApiError> {
+    let root = derived.join("SourcePackages");
+    fsutil::remove(&root.join("build/arm64-apple-ios-simulator"))?;
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("sable-packages-") && name.ends_with(".stamp") {
+                fsutil::remove(&e.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn build_for_xcode(
     env: &Env,
     projects: &[Project],

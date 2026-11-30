@@ -47,6 +47,11 @@ pub fn run(image: &Image, budget: u64) -> Result<(u8, Vec<u8>, String), String> 
         identity: true,
         ..Options::from_env()
     })?;
+    // the code cache exists: confine the process before guest code runs
+    // (confine/profile.rs; nothing may become executable from here on)
+    if std::env::var("SABLE_SECCOMP").as_deref() != Ok("off") {
+        crate::confine::profile::install(None)?;
+    }
     let mut st = State {
         pc: image.entry,
         sp: STACK_BASE + STACK_SIZE as u64,
@@ -57,35 +62,36 @@ pub fn run(image: &Image, budget: u64) -> Result<(u8, Vec<u8>, String), String> 
     let mut syscalls = 0u64;
     loop {
         match jit.run(&mut st)? {
-            Exit::Svc(_) => match {
+            Exit::Svc(_) => {
                 syscalls += 1;
-                st.x[16]
-            } {
-                1 => {
-                    let summary = format!(
-                        "instructions={} syscalls={} exit={} x9={}",
-                        budget - st.remaining,
-                        syscalls,
-                        st.x[0] as u8,
-                        st.x[9]
-                    );
-                    return Ok((st.x[0] as u8, out, summary));
-                }
-                4 => {
-                    let (fd, buf, len) = (st.x[0], st.x[1], st.x[2] as usize);
-                    if fd != 1 && fd != 2 || len > 1 << 20 {
-                        return Err(format!("unsupported guest write fd {fd}"));
+                let nr = st.x[16];
+                match nr {
+                    1 => {
+                        let summary = format!(
+                            "instructions={} syscalls={} exit={} x9={}",
+                            budget - st.remaining,
+                            syscalls,
+                            st.x[0] as u8,
+                            st.x[9]
+                        );
+                        return Ok((st.x[0] as u8, out, summary));
                     }
-                    // SAFETY: guest buffer in our mappings (a bad one faults).
-                    out.extend_from_slice(unsafe {
-                        std::slice::from_raw_parts(buf as *const u8, len)
-                    });
-                    st.x[0] = len as u64;
-                    let n = st.nzcv() & !(1 << 29);
-                    st.set_nzcv(n);
+                    4 => {
+                        let (fd, buf, len) = (st.x[0], st.x[1], st.x[2] as usize);
+                        if fd != 1 && fd != 2 || len > 1 << 20 {
+                            return Err(format!("unsupported guest write fd {fd}"));
+                        }
+                        // SAFETY: guest buffer in our mappings (a bad one faults).
+                        out.extend_from_slice(unsafe {
+                            std::slice::from_raw_parts(buf as *const u8, len)
+                        });
+                        st.x[0] = len as u64;
+                        let n = st.nzcv() & !(1 << 29);
+                        st.set_nzcv(n);
+                    }
+                    n => return Err(format!("unsupported Darwin syscall {n}")),
                 }
-                n => return Err(format!("unsupported Darwin syscall {n}")),
-            },
+            }
             Exit::Budget => return Err("instruction budget exhausted".into()),
             other => return Err(format!("xjit stopped: {other:?} at {:#x}", st.pc)),
         }

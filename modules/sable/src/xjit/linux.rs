@@ -189,6 +189,10 @@ pub fn run(path: &str, args: &[String]) -> Result<i32, String> {
         identity: true,
         ..Options::from_env()
     })?;
+    // loaded, and the code cache exists: confine before guest code runs
+    if std::env::var("SABLE_SECCOMP").as_deref() != Ok("off") {
+        crate::confine::profile::install_runner(std::path::Path::new(path))?;
+    }
     let p = Arc::new(Process {
         jit,
         brk: std::sync::Mutex::new((l.brk, l.brk)),
@@ -267,29 +271,29 @@ fn syscall_dispatch(
     let a = [st.x[0], st.x[1], st.x[2], st.x[3], st.x[4], st.x[5]];
     let enosys = (-38i64) as u64;
     let r: u64 = match nr {
-        63 => sys(0, &a[..3]),                   // read
-        64 => sys(1, &a[..3]),                   // write
-        65 => sys(19, &a[..3]),                  // readv
-        66 => sys(20, &a[..3]),                  // writev
-        56 => sys(257, &a[..4]),                 // openat
-        57 => sys(3, &a[..1]),                   // close
-        62 => sys(8, &a[..3]),                   // lseek
-        29 => sys(16, &a[..3]),                  // ioctl
-        222 => sys(9, &a),                       // mmap
-        215 => sys(11, &a[..2]),                 // munmap
-        226 => sys(10, &[a[0], a[1], a[2] & 3]), // mprotect (no host exec)
-        216 => sys(25, &a[..5]),                 // mremap
-        233 => sys(28, &a[..3]),                 // madvise
-        113 => sys(228, &a[..2]),                // clock_gettime
-        114 => sys(229, &a[..2]),                // clock_getres
-        169 => sys(96, &a[..2]),                 // gettimeofday
-        101 => sys(35, &a[..2]),                 // nanosleep
-        115 => sys(230, &a[..4]),                // clock_nanosleep
-        98 => sys(202, &a),                      // futex
-        124 => sys(24, &[]),                     // sched_yield
-        278 => sys(318, &a[..3]),                // getrandom
-        172 => sys(39, &[]),                     // getpid
-        173 => sys(110, &[]),                    // getppid
+        63 => sys(0, &a[..3]),                                    // read
+        64 => sys(1, &a[..3]),                                    // write
+        65 => sys(19, &a[..3]),                                   // readv
+        66 => sys(20, &a[..3]),                                   // writev
+        56 => sys(257, &a[..4]),                                  // openat
+        57 => sys(3, &a[..1]),                                    // close
+        62 => sys(8, &a[..3]),                                    // lseek
+        29 => sys(16, &a[..3]),                                   // ioctl
+        222 => sys(9, &[a[0], a[1], a[2] & 3, a[3], a[4], a[5]]), // mmap (no host exec)
+        215 => sys(11, &a[..2]),                                  // munmap
+        226 => sys(10, &[a[0], a[1], a[2] & 3]),                  // mprotect (no host exec)
+        216 => sys(25, &a[..5]),                                  // mremap
+        233 => sys(28, &a[..3]),                                  // madvise
+        113 => sys(228, &a[..2]),                                 // clock_gettime
+        114 => sys(229, &a[..2]),                                 // clock_getres
+        169 => sys(96, &a[..2]),                                  // gettimeofday
+        101 => sys(35, &a[..2]),                                  // nanosleep
+        115 => sys(230, &a[..4]),                                 // clock_nanosleep
+        98 => sys(202, &a),                                       // futex
+        124 => sys(24, &[]),                                      // sched_yield
+        278 => sys(318, &a[..3]),                                 // getrandom
+        172 => sys(39, &[]),                                      // getpid
+        173 => sys(110, &[]),                                     // getppid
         174 => sys(102, &[]),
         175 => sys(107, &[]),
         176 => sys(104, &[]),

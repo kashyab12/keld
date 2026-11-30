@@ -1,0 +1,494 @@
+diff --git a/Package.swift b/Package.swift
+index 1a033e2..35f1fce 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -14,6 +14,10 @@ let macroTargets: [Target] = [
+         name: "PreviewsMacros",
+         dependencies: ["OpenAppleMacrosBase"],
+     ),
++    .target(
++        name: "SwiftDataMacros",
++        dependencies: ["OpenAppleMacrosBase"],
++    ),
+     .target(
+         name: "SwiftUIMacros",
+         dependencies: [
+diff --git a/Sources/OpenAppleMacrosKit/Generated/All.swift b/Sources/OpenAppleMacrosKit/Generated/All.swift
+index 09e5b3c..364fb37 100644
+--- a/Sources/OpenAppleMacrosKit/Generated/All.swift
++++ b/Sources/OpenAppleMacrosKit/Generated/All.swift
+@@ -3,15 +3,18 @@
+ import OpenAppleMacrosBase
+ import FoundationModelsMacros
+ import PreviewsMacros
++import SwiftDataMacros
+ import SwiftUIMacros
+ 
+ var allMacros: [[any Macro.Type]] { [
+     FoundationModelsMacros.all,
+     PreviewsMacros.all,
++    SwiftDataMacros.all,
+     SwiftUIMacros.all,
+ ] }
+ var allModules: [String] { [
+     "FoundationModelsMacros",
+     "PreviewsMacros",
++    "SwiftDataMacros",
+     "SwiftUIMacros",
+ ] }
+diff --git a/Sources/SwiftDataMacros/Macros.swift b/Sources/SwiftDataMacros/Macros.swift
+new file mode 100644
+index 0000000..3961fa7
+--- /dev/null
++++ b/Sources/SwiftDataMacros/Macros.swift
+@@ -0,0 +1,16 @@
++import OpenAppleMacrosBase
++
++package var all: [Macro.Type] {
++    [
++        PersistentModelMacro.self,
++        PersistedPropertyMacro.self,
++        TransformablePersistedPropertyMacro.self,
++        TransientPropertyMacro.self,
++        AttributePropertyMacro.self,
++        RelationshipPropertyMacro.self,
++        PersistentModelActorMacro.self,
++        IndexMacro.self,
++        UniqueConstraintsMacro.self,
++        QueryMacro.self,
++    ]
++}
+diff --git a/Sources/SwiftDataMacros/ModelMacro.swift b/Sources/SwiftDataMacros/ModelMacro.swift
+new file mode 100644
+index 0000000..22c1076
+--- /dev/null
++++ b/Sources/SwiftDataMacros/ModelMacro.swift
+@@ -0,0 +1,428 @@
++import OpenAppleMacrosBase
++
++// SwiftData's @Model and its helpers, expanding to what Apple's SwiftDataMacros
++// produce (checked against `-dump-macro-expansions` from Xcode 27.2).
++
++/// Substring test without Foundation.
++func hasSubstring(_ s: String, _ sub: String) -> Bool {
++    let a = Array(s.utf8), b = Array(sub.utf8)
++    guard !b.isEmpty, b.count <= a.count else { return b.isEmpty }
++    for i in 0...(a.count - b.count) where a[i..<(i + b.count)].elementsEqual(b) {
++        return true
++    }
++    return false
++}
++
++/// A stored `var`/`let` of a model that SwiftData persists.
++struct PersistedProperty {
++    var name: String
++    var type: TypeSyntax?
++    var initializer: String?
++    var metadata: String?
++    var transformable: Bool
++
++    var isOptional: Bool {
++        type?.is(OptionalTypeSyntax.self) == true
++    }
++}
++
++extension VariableDeclSyntax {
++    func hasAttribute(_ name: String) -> Bool {
++        attributes.contains { element in
++            guard case let .attribute(a) = element else { return false }
++            let n = a.attributeName.trimmedDescription
++            return n == name || n.hasSuffix(".\(name)")
++        }
++    }
++
++    func attribute(_ name: String) -> AttributeSyntax? {
++        for element in attributes {
++            if case let .attribute(a) = element {
++                let n = a.attributeName.trimmedDescription
++                if n == name || n.hasSuffix(".\(name)") { return a }
++            }
++        }
++        return nil
++    }
++
++    var isStatic: Bool {
++        modifiers.contains { $0.name.tokenKind == .keyword(.static) || $0.name.tokenKind == .keyword(.class) }
++    }
++
++    /// The single binding's name, when it is a stored property (no getter).
++    var storedBinding: PatternBindingSyntax? {
++        guard bindings.count == 1, let b = bindings.first,
++              b.pattern.is(IdentifierPatternSyntax.self) else { return nil }
++        if let acc = b.accessorBlock {
++            switch acc.accessors {
++            case .getter:
++                return nil
++            case .accessors(let list):
++                // willSet/didSet observers keep it stored; get/set/_read make it computed.
++                let computed = list.contains {
++                    [.keyword(.get), .keyword(.set), .keyword(._read), .keyword(._modify)]
++                        .contains($0.accessorSpecifier.tokenKind)
++                }
++                if computed { return nil }
++            }
++        }
++        return b
++    }
++}
++
++func persistedProperties(of decl: some DeclGroupSyntax) -> [PersistedProperty] {
++    var out: [PersistedProperty] = []
++    for member in decl.memberBlock.members {
++        guard let v = member.decl.as(VariableDeclSyntax.self), !v.isStatic,
++              !v.hasAttribute("Transient"), let b = v.storedBinding,
++              let id = b.pattern.as(IdentifierPatternSyntax.self) else { continue }
++        var metadata: String?
++        var transformable = false
++        if let a = v.attribute("Attribute") {
++            let args = a.arguments?.trimmedDescription ?? ""
++            metadata = "SwiftData.Schema.Attribute(\(args))"
++            transformable = hasSubstring(args, ".transformable")
++        } else if let r = v.attribute("Relationship") {
++            metadata = "SwiftData.Schema.Relationship(\(r.arguments?.trimmedDescription ?? ""))"
++        }
++        out.append(PersistedProperty(
++            name: id.identifier.trimmedDescription,
++            type: b.typeAnnotation?.type.trimmed,
++            initializer: b.initializer?.value.trimmedDescription,
++            metadata: metadata,
++            transformable: transformable
++        ))
++    }
++    return out
++}
++
++/// `#Index<T>(...)` and `#Unique<T>(...)` inside the model, as schema entries.
++func schemaMacros(of decl: some DeclGroupSyntax) -> [(String, String)] {
++    var index: [String] = []
++    var unique: [String] = []
++    for member in decl.memberBlock.members {
++        guard let m = member.decl.as(MacroExpansionDeclSyntax.self) else { continue }
++        let generics = m.genericArgumentClause?.trimmedDescription ?? ""
++        let args = m.arguments.trimmedDescription
++        switch m.macroName.text {
++        case "Index": index.append("SwiftData.Schema.Index\(generics)(\(args))")
++        case "Unique": unique.append("SwiftData.Schema.Unique\(generics)(\(args))")
++        default: break
++        }
++    }
++    return index.map { ("SwiftData.Schema.Index", $0) } + unique.map { ("SwiftData.Schema.Unique", $0) }
++}
++
++struct PersistentModelMacro: MemberMacro, MemberAttributeMacro, ExtensionMacro {
++    static func expansion(
++        of node: AttributeSyntax,
++        providingMembersOf declaration: some DeclGroupSyntax,
++        conformingTo protocols: [TypeSyntax],
++        in context: some MacroExpansionContext
++    ) throws -> [DeclSyntax] {
++        guard let cls = declaration.as(ClassDeclSyntax.self) else {
++            throw MacroError("@Model can only be applied to a class")
++        }
++        let type = cls.name.trimmedDescription
++        let isFinal = cls.modifiers.contains { $0.name.tokenKind == .keyword(.final) }
++        let props = persistedProperties(of: cls)
++        let entries = props.map { p in
++            "    SwiftData.Schema.PropertyMetadata(name: \"\(p.name)\", keypath: \\\(type).\(p.name), defaultValue: \(p.initializer ?? "nil"), metadata: \(p.metadata ?? "nil"))"
++        }
++        let others = schemaMacros(of: cls)
++        let schema: String
++        if others.isEmpty {
++            schema = """
++            class var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {
++              return [
++            \(entries.joined(separator: ",\n"))
++              ]
++            }
++            """
++        } else {
++            let appends = others.map { name, value in
++                """
++                  if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) {
++                    otherProperties.append(
++                      SwiftData.Schema.PropertyMetadata(name: "\(name)", keypath: \\SwiftData.Schema.encodingVersion, defaultValue: nil, metadata: \(value)))
++                  }
++                """
++            }
++            schema = """
++            class var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {
++              let storedProperties = [
++            \(entries.joined(separator: ",\n"))
++              ]
++              var otherProperties = [SwiftData.Schema.PropertyMetadata]()
++            \(appends.joined(separator: "\n"))
++              return storedProperties + otherProperties
++            }
++            """
++        }
++        let inits = props.map { "  _\($0.name) = _SwiftDataNoType()" }
++        return [
++            """
++            @Transient
++            private var _$backingData: any SwiftData.BackingData<\(raw: type)> = \(raw: type).createBackingData()
++            """,
++            """
++            public var persistentBackingData: any SwiftData.BackingData<\(raw: type)> {
++                get {
++                    return _$backingData
++                }
++                set {
++                    _$backingData = newValue
++                }
++            }
++            """,
++            "\(raw: schema)",
++            """
++            \(raw: isFinal ? "" : "required ")init(backingData: any SwiftData.BackingData<\(raw: type)>) {
++            \(raw: inits.joined(separator: "\n"))
++              self.persistentBackingData = backingData
++            }
++            """,
++            "@Transient private let _$observationRegistrar = Observation.ObservationRegistrar()",
++            """
++            internal nonisolated func access<_M>(
++                keyPath: KeyPath<\(raw: type), _M>
++            ) {
++              _$observationRegistrar.access(self, keyPath: keyPath)
++            }
++            """,
++            """
++            internal nonisolated func withMutation<_M, _MR>(
++              keyPath: KeyPath<\(raw: type), _M>,
++              _ mutation: () throws -> _MR
++            ) rethrows -> _MR {
++              try _$observationRegistrar.withMutation(of: self, keyPath: keyPath, mutation)
++            }
++            """,
++            """
++            struct _SwiftDataNoType {
++            }
++            """,
++        ]
++    }
++
++    static func expansion(
++        of node: AttributeSyntax,
++        attachedTo declaration: some DeclGroupSyntax,
++        providingAttributesFor member: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [AttributeSyntax] {
++        guard let v = member.as(VariableDeclSyntax.self), !v.isStatic,
++              !v.hasAttribute("Transient"), v.storedBinding != nil,
++              !v.hasAttribute("_PersistedProperty"), !v.hasAttribute("_TransformablePersistedProperty")
++        else { return [] }
++        let transformable = hasSubstring(v.attribute("Attribute")?.arguments?.trimmedDescription ?? "", ".transformable")
++        return [transformable ? "@_TransformablePersistedProperty" : "@_PersistedProperty"]
++    }
++
++    static func expansion(
++        of node: AttributeSyntax,
++        attachedTo declaration: some DeclGroupSyntax,
++        providingExtensionsOf type: some TypeSyntaxProtocol,
++        conformingTo protocols: [TypeSyntax],
++        in context: some MacroExpansionContext
++    ) throws -> [ExtensionDeclSyntax] {
++        let t = type.trimmedDescription
++        let message = "PersistentModels are not Sendable, consider utilizing a ModelActor or use \(t)'s persistentModelID instead"
++        return [
++            try ExtensionDeclSyntax("extension \(raw: t): nonisolated SwiftData.PersistentModel {\n}"),
++            try ExtensionDeclSyntax("extension \(raw: t): nonisolated Observation.Observable {\n}"),
++            try ExtensionDeclSyntax("""
++            @available(swift, deprecated: 5.9, message: "\(raw: message)")
++            @available(*, unavailable, message: "\(raw: message)")
++            extension \(raw: t): Sendable {
++            }
++            """),
++        ]
++    }
++}
++
++/// `@_PersistedProperty`: backing storage stand-in plus accessors through the backing data.
++struct PersistedPropertyMacro: PeerMacro, AccessorMacro {
++    static var getter: String { "getValue" }
++    static var setter: String { "setValue" }
++
++    static func expansion(
++        of node: AttributeSyntax,
++        providingPeersOf declaration: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [DeclSyntax] {
++        persistedPeer(declaration)
++    }
++
++    static func expansion(
++        of node: AttributeSyntax,
++        providingAccessorsOf declaration: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [AccessorDeclSyntax] {
++        persistedAccessors(declaration, getter: getter, setter: setter)
++    }
++}
++
++struct TransformablePersistedPropertyMacro: PeerMacro, AccessorMacro {
++    static func expansion(
++        of node: AttributeSyntax,
++        providingPeersOf declaration: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [DeclSyntax] {
++        persistedPeer(declaration)
++    }
++
++    static func expansion(
++        of node: AttributeSyntax,
++        providingAccessorsOf declaration: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [AccessorDeclSyntax] {
++        persistedAccessors(declaration, getter: "getTransformableValue", setter: "setTransformableValue")
++    }
++}
++
++func persistedPeer(_ declaration: some DeclSyntaxProtocol) -> [DeclSyntax] {
++    guard let v = declaration.as(VariableDeclSyntax.self), let b = v.storedBinding,
++          let id = b.pattern.as(IdentifierPatternSyntax.self) else { return [] }
++    let optional = b.typeAnnotation?.type.is(OptionalTypeSyntax.self) == true
++    let initial = b.initializer != nil ? " = _SwiftDataNoType()" : ""
++    return ["""
++    @Transient
++    private var _\(raw: id.identifier.trimmedDescription): _SwiftDataNoType\(raw: optional ? "?" : "")\(raw: initial)
++    """]
++}
++
++func persistedAccessors(_ declaration: some DeclSyntaxProtocol, getter: String, setter: String) -> [AccessorDeclSyntax] {
++    guard let v = declaration.as(VariableDeclSyntax.self), let b = v.storedBinding,
++          let id = b.pattern.as(IdentifierPatternSyntax.self) else { return [] }
++    let n = id.identifier.trimmedDescription
++    var out: [AccessorDeclSyntax] = [
++        """
++        @storageRestrictions(accesses: _$backingData, initializes: _\(raw: n))
++        init(initialValue) {
++            _$backingData.\(raw: setter)(forKey: \\.\(raw: n), to: initialValue)
++            _\(raw: n) = _SwiftDataNoType()
++        }
++        """,
++        """
++        get {
++            _$observationRegistrar.access(self, keyPath: \\.\(raw: n))
++            return self.\(raw: getter)(forKey: \\.\(raw: n))
++        }
++        """,
++    ]
++    if v.bindingSpecifier.tokenKind != .keyword(.let) {
++        out.append("""
++        set {
++            _$observationRegistrar.withMutation(of: self, keyPath: \\.\(raw: n)) {
++                self.\(raw: setter)(forKey: \\.\(raw: n), to: newValue)
++            }
++        }
++        """)
++    }
++    return out
++}
++
++/// `@Transient`, `@Attribute(...)` and `@Relationship(...)` only mark properties for @Model.
++struct TransientPropertyMacro: PeerMacro {
++    static func expansion(
++        of node: AttributeSyntax,
++        providingPeersOf declaration: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [DeclSyntax] { [] }
++}
++
++struct AttributePropertyMacro: PeerMacro {
++    static func expansion(
++        of node: AttributeSyntax,
++        providingPeersOf declaration: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [DeclSyntax] { [] }
++}
++
++struct RelationshipPropertyMacro: PeerMacro {
++    static func expansion(
++        of node: AttributeSyntax,
++        providingPeersOf declaration: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [DeclSyntax] { [] }
++}
++
++/// `#Index` and `#Unique` expand to nothing; @Model reads them into the schema.
++struct IndexMacro: DeclarationMacro {
++    static func expansion(
++        of node: some FreestandingMacroExpansionSyntax,
++        in context: some MacroExpansionContext
++    ) throws -> [DeclSyntax] { [] }
++}
++
++struct UniqueConstraintsMacro: DeclarationMacro {
++    static func expansion(
++        of node: some FreestandingMacroExpansionSyntax,
++        in context: some MacroExpansionContext
++    ) throws -> [DeclSyntax] { [] }
++}
++
++struct PersistentModelActorMacro: MemberMacro, ExtensionMacro {
++    static func expansion(
++        of node: AttributeSyntax,
++        providingMembersOf declaration: some DeclGroupSyntax,
++        conformingTo protocols: [TypeSyntax],
++        in context: some MacroExpansionContext
++    ) throws -> [DeclSyntax] {
++        [
++            "nonisolated let modelExecutor: any SwiftData.ModelExecutor",
++            "nonisolated let modelContainer: SwiftData.ModelContainer",
++            """
++            init(modelContainer: SwiftData.ModelContainer) {
++                let modelContext = ModelContext(modelContainer)
++                self.modelExecutor = DefaultSerialModelExecutor(modelContext: modelContext)
++                self.modelContainer = modelContainer
++            }
++            """,
++        ]
++    }
++
++    static func expansion(
++        of node: AttributeSyntax,
++        attachedTo declaration: some DeclGroupSyntax,
++        providingExtensionsOf type: some TypeSyntaxProtocol,
++        conformingTo protocols: [TypeSyntax],
++        in context: some MacroExpansionContext
++    ) throws -> [ExtensionDeclSyntax] {
++        [try ExtensionDeclSyntax("extension \(raw: type.trimmedDescription): SwiftData.ModelActor {\n}")]
++    }
++}
++
++/// `@Query` (declared by SwiftUI's SwiftData overlay, implemented in
++/// SwiftDataMacros): a `SwiftData.Query` stored beside the property, and a
++/// getter reading its value.
++struct QueryMacro: PeerMacro, AccessorMacro {
++    static func expansion(
++        of node: AttributeSyntax,
++        providingPeersOf declaration: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [DeclSyntax] {
++        guard let v = declaration.as(VariableDeclSyntax.self), let b = v.bindings.first,
++              let id = b.pattern.as(IdentifierPatternSyntax.self) else { return [] }
++        guard let type = b.typeAnnotation?.type.trimmedDescription else {
++            throw MacroError("@Query requires a type annotation, such as [Item]")
++        }
++        let args = node.arguments?.trimmedDescription ?? ""
++        return ["private(set) var _\(raw: id.identifier.trimmedDescription): SwiftData.Query<\(raw: type).Element, \(raw: type)> = .init(\(raw: args))"]
++    }
++
++    static func expansion(
++        of node: AttributeSyntax,
++        providingAccessorsOf declaration: some DeclSyntaxProtocol,
++        in context: some MacroExpansionContext
++    ) throws -> [AccessorDeclSyntax] {
++        guard let v = declaration.as(VariableDeclSyntax.self), let b = v.bindings.first,
++              let id = b.pattern.as(IdentifierPatternSyntax.self) else { return [] }
++        return ["""
++        get {
++            _\(raw: id.identifier.trimmedDescription).wrappedValue
++        }
++        """]
++    }
++}

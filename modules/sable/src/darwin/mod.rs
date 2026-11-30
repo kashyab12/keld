@@ -39,6 +39,11 @@ pub mod services;
 pub mod socket;
 pub mod sys;
 pub mod thread;
+#[cfg(target_arch = "aarch64")]
+pub mod trap;
+/// x86-64: the same interface over xjit (guest code is translated).
+#[cfg(target_arch = "x86_64")]
+#[path = "trap_xjit.rs"]
 pub mod trap;
 pub mod zygote;
 
@@ -249,9 +254,18 @@ pub fn write_inventory() {
 
 pub fn exit(code: i32) -> ! {
     prof::dump("exit");
+    #[cfg(target_arch = "x86_64")]
+    crate::xjit::helper_report();
     zygote::report_exit(code);
     write_inventory();
     unsafe { sys::_exit(code) }
+}
+
+/// A host call the sandbox refused (confine/mod.rs): EPERM, logged.
+fn refused(info: *mut u8, frame: &mut trap::Frame) -> bool {
+    // SAFETY: info is the siginfo of the SIGSYS being handled
+    let args = [frame.x(0), frame.x(1), frame.x(2)];
+    unsafe { crate::confine::refused_host_call(info, args, |v| frame.set_x(0, v)) }
 }
 
 /// Called from the signal trampoline with host TLS restored. Returns the
@@ -311,6 +325,9 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
             )
         };
         log(&format!("watchdog: {s}"));
+        return guest_tp;
+    }
+    if sig == sys::SIGSYS && refused(info, frame) {
         return guest_tp;
     }
     cur(|t| t.tsd = guest_tp);
@@ -600,7 +617,19 @@ pub fn main(args: &[String]) -> i32 {
         );
         return 2;
     }
+    // namespaces and cgroup need a single-threaded process (confine/mod.rs)
+    prof::mark("sandbox: early layers");
+    if let Err(e) = crate::confine::early(crate::confine::network()) {
+        eprintln!("sable sim: {e}");
+        return 125;
+    }
+    prof::mark("sandbox: early layers done");
     TRACE.store(trace, Ordering::Relaxed);
+    if std::env::var("SABLE_SECURITY_TEST_LEAK").as_deref() == Ok("1") {
+        // tests/sandbox.rs: the exploit fixture's stand-in for an info leak
+        let addr = sys::syscall as *const () as usize;
+        unsafe { std::env::set_var("SIMCTL_CHILD_SABLE_LEAK_SYSCALL", format!("{addr:#x}")) };
+    }
     if let Some(lib) = agent_lib {
         // the guest environment is built from SIMCTL_CHILD_* (loader.rs)
         unsafe {

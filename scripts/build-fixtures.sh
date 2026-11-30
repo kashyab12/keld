@@ -19,3 +19,13 @@ clang -target arm64-apple-ios17.0-simulator \
 "$linker" -flavor darwin -arch arm64 \
   -platform_version ios-simulator 17.0 17.0 -e _start -no_uuid -no_fixup_chains \
   artifacts/workload.o artifacts/workload-start.o -o artifacts/workload.macho
+# the sandbox exploit fixture (tests/sandbox.rs); -O0 keeps it inside the
+# profile engines' instruction subset
+clang -target arm64-apple-ios17.0-simulator -O0 -ffreestanding -fno-stack-protector \
+  -fno-builtin -fno-jump-tables -DESCAPE_FREESTANDING \
+  -c modules/sable/fixtures/escape.c -o artifacts/escape.o
+clang -target arm64-apple-ios17.0-simulator \
+  -c modules/sable/fixtures/escape-start.s -o artifacts/escape-start.o
+"$linker" -flavor darwin -arch arm64 \
+  -platform_version ios-simulator 17.0 17.0 -e _start -no_uuid -no_fixup_chains \
+  artifacts/escape-start.o artifacts/escape.o -o artifacts/escape.macho
