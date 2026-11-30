@@ -986,7 +986,27 @@ fn build_xcode(
             .iter()
             .filter_map(|d| built.get(&(d.proj, d.target.id.clone())).cloned())
             .collect();
-        let b = build_target(&mut ctx, &projects[n.proj], &n.target, &deps)?;
+        let is_launch = n.target.id == launch.target.id && n.proj == launch.proj;
+        let b = match build_target(&mut ctx, &projects[n.proj], &n.target, &deps) {
+            Ok(b) => b,
+            // An app extension that cannot be built (e.g. it needs code from an
+            // Intent definition) does not stop the app: it is left out, loudly.
+            Err(e) if !is_launch && kind_of(&n.target.product_type) == Kind::AppExtension => {
+                let first = e
+                    .message
+                    .lines()
+                    .find(|l| l.contains("error:"))
+                    .unwrap_or_else(|| e.message.lines().next().unwrap_or(""))
+                    .trim()
+                    .to_string();
+                ctx.warnings.push(format!(
+                    "app extension {} was NOT built and is not embedded: {first}",
+                    n.target.name
+                ));
+                Built::default()
+            }
+            Err(e) => return Err(e),
+        };
         if n.target.id == launch.target.id
             && n.proj == launch.proj
             && let Some(p) = &b.product
@@ -1341,12 +1361,58 @@ fn build_target(
     }
     let mut seen = BTreeSet::new();
     sources.retain(|(p, _)| seen.insert(p.clone()));
+    let missing: Vec<String> = sources
+        .iter()
+        .filter(|(p, _)| !p.exists() && !p.starts_with(&derived_src))
+        .map(|(p, _)| p.display().to_string())
+        .collect();
+    if !missing.is_empty() {
+        return Err(fail(format!(
+            "target {}: {} source file(s) listed in the project do not exist: {}{}",
+            target.name,
+            missing.len(),
+            missing.join(", "),
+            if missing.iter().any(|m| m.to_lowercase().contains("secret")) {
+                " (projects often keep secrets out of git; look for a template next to it)"
+            } else {
+                ""
+            }
+        )));
+    }
 
     if !ctx.req.skip_scripts {
         for sc in &scripts_before {
             run_script(ctx, &s, sc)?;
         }
     }
+
+    // Core Data models (in Sources phases or synchronized folders): generated
+    // entity classes join the sources, and the model compiles as a resource.
+    let models: Vec<PathBuf> = sources
+        .iter()
+        .map(|(p, _)| p.clone())
+        .chain(resources.iter().map(|r| r.path.clone()))
+        .filter(|p| matches!(fsutil::ext(p).as_str(), "xcdatamodeld" | "xcdatamodel"))
+        .collect();
+    for m in &models {
+        let out = derived_src.join("CoreDataGenerated").join(fsutil::stem(m));
+        for f in crate::coredata::generate(m, &out)? {
+            sources.push((f, None));
+        }
+        if !resources.iter().any(|r| &r.path == m) {
+            resources.push(FileItem {
+                path: m.clone(),
+                region: None,
+                file_type: String::new(),
+                package_product: None,
+                attributes: Vec::new(),
+                compiler_flags: None,
+                built_product: false,
+                sdk_relative: false,
+            });
+        }
+    }
+    sources.retain(|(p, _)| !matches!(fsutil::ext(p).as_str(), "xcdatamodeld" | "xcdatamodel"));
 
     // Swift asset symbols from this target's catalogs.
     let catalogs: Vec<PathBuf> = resources

@@ -59,10 +59,7 @@ fn decode(data: &[u8]) -> (Vec<String>, Vec<String>) {
             2 | 6 => 4,
             3 | 7 => 8,
             4 | 5 | 9 => 0,
-            8 => {
-                let n = varint(&mut i);
-                n
-            }
+            8 => varint(&mut i),
             10 => {
                 assert!(u(i) < oc, "object reference out of range");
                 4

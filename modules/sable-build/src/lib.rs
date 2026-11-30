@@ -11,7 +11,9 @@
 //! catalogs, closed macro plugins and the rest are listed in docs/build.md.
 //!
 //! No external crates (docs/cli.md): everything here is std plus `sabled`.
+pub mod bplist;
 pub mod build;
+pub mod coredata;
 pub mod detect;
 pub mod fsutil;
 pub mod infoplist;
@@ -52,8 +54,9 @@ Build (iOS Simulator apps from SwiftPM packages, .xcodeproj and .xcworkspace):
       [-o|--output DIR] [--derived-data DIR] [--clean] [-j N] [--skip-scripts] [-v]
       [--run [-d DEVICE] [--engine E]]   then install and launch it on Sable
       [--simulator [UDID]]               (macOS) then run it on Apple's Simulator
-  sable ibtool --compile OUT [--module M] IN.storyboard|IN.xib
-                             compile one Interface Builder file (open ibtool replacement)";
+  sable ibtool --compile OUT [--module M] IN.storyboard|IN.xib|IN.xcdatamodeld
+                             compile one Interface Builder file or Core Data model
+                             (open ibtool/momc replacement; for a model OUT is a directory)";
 
 impl sabled::ext::Extension for Build {
     fn commands(&self) -> &'static [&'static str] {
@@ -296,6 +299,9 @@ fn ibtool_cli(raw: &[String]) -> Result<i32, Fail> {
     let result = match fsutil::ext(src).as_str() {
         "storyboard" => nib::compile_storyboard(src, std::path::Path::new(out), module),
         "xib" => nib::compile_xib(src, std::path::Path::new(out), module),
+        "xcdatamodeld" | "xcdatamodel" => coredata::compile(src, std::path::Path::new(out))
+            .map(|_| ())
+            .map_err(|e| e.message),
         _ => {
             return Err(Fail::Usage(format!(
                 "{input}: expected a .storyboard or .xib"

@@ -27,7 +27,7 @@ RUN cd /tools && swift package resolve && \
 FROM swift:6.4.3-bookworm
 # Upstream LLVM lld: the Swift toolchain's own lld refuses every Mach-O platform.
 RUN apt-get update && apt-get install -y --no-install-recommends wget gnupg ca-certificates \
-        librsvg2-bin xz-utils cpio && \
+        librsvg2-bin poppler-utils xz-utils cpio && \
     wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor > /usr/share/keyrings/llvm.gpg && \
     echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-21 main" \
         > /etc/apt/sources.list.d/llvm.list && \

@@ -242,7 +242,7 @@ impl Tool {
                     "{} failed ({}):\n{}",
                     self.label,
                     out.status,
-                    tail(&text, 200)
+                    errors_first(&text)
                 ),
             ));
         }
@@ -251,6 +251,44 @@ impl Tool {
         }
         Ok(stdout)
     }
+}
+
+/// A tool's failure output with its errors first: each `error:` line with the
+/// source excerpt after it (up to 40), then the tail of the output.
+pub fn errors_first(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim_start();
+        let is_error =
+            l.contains(" error: ") || t.starts_with("error: ") || l.contains("fatal error:");
+        if !is_error || t.starts_with('|') || t.starts_with('`') {
+            continue;
+        }
+        if !seen.insert(l.trim().to_string()) {
+            continue;
+        }
+        let end = (i + 6).min(lines.len());
+        blocks.push(lines[i..end].join("\n"));
+        if blocks.len() >= 40 {
+            break;
+        }
+    }
+    if blocks.is_empty() {
+        return tail(text, 200);
+    }
+    format!(
+        "{} error(s){}:\n{}\n\n--- last lines of the output ---\n{}",
+        blocks.len(),
+        if blocks.len() >= 40 {
+            " (first 40)"
+        } else {
+            ""
+        },
+        blocks.join("\n\n"),
+        tail(text, 20)
+    )
 }
 
 /// The last `lines` lines of `text`.

@@ -2,7 +2,7 @@
 //! compiles — storyboards and xibs (our NIB compiler), asset catalogs
 //! (sable-actool / AssetKit, merged into one Assets.car), string catalogs,
 //! .strings/.stringsdict, Core Data models (not yet), Metal (not supported).
-use crate::fsutil;
+use crate::fsutil::{self, Tool};
 use crate::nib;
 use crate::plistw::Plist;
 use crate::strings;
@@ -87,10 +87,9 @@ pub fn process(c: &Context, items: &[FileItem]) -> Result<Outcome, ApiError> {
                 "{}: Metal shaders are not compiled (no open Metal compiler); default.metallib is not produced",
                 src.display()
             )),
-            "xcdatamodeld" | "xcdatamodel" => out.warnings.push(format!(
-                "{}: Core Data models are not compiled yet (momc); the .momd is missing",
-                src.display()
-            )),
+            "xcdatamodeld" | "xcdatamodel" => {
+                crate::coredata::compile(src, &dir)?;
+            }
             "mlmodel" | "mlpackage" => out.warnings.push(format!(
                 "{}: Core ML models are not compiled (coremlc is Apple-only)",
                 src.display()
@@ -166,6 +165,8 @@ fn compile_catalogs(c: &Context, catalogs: &[PathBuf], out: &mut Outcome) -> Res
             has_content |= catalog_has_content(&p);
         }
     }
+    normalize_sets(&merged, &mut out.warnings)?;
+    rasterize_pdfs(&merged, c.verbose, &mut out.warnings)?;
     if let Some(accent) = &c.accent_color
         && catalog_has_named(catalogs, accent, "colorset")
     {
@@ -413,7 +414,34 @@ fn stage_app_icon(src: &Path, dst: &Path, warnings: &mut Vec<String>) -> Result<
             && i.str("scale").is_none()
     });
     let Some(single) = single else {
+        // Per-size icon set: entries without a file are skipped, as actool
+        // skips them (with a warning in Xcode).
         fsutil::copy_tree(src, dst, &|_| false)?;
+        let mut j2 = j.clone();
+        let filtered: Vec<sabled::json::Json> = images
+            .iter()
+            .filter(|i| {
+                i.str("filename").is_some()
+                    && IOS_IDIOMS.contains(&i.str("idiom").unwrap_or("universal"))
+            })
+            .cloned()
+            .collect();
+        if filtered.len() != images.len() {
+            warnings.push(format!(
+                "{}: {} icon slot(s) without an image (or for other platforms) left out",
+                src.display(),
+                images.len() - filtered.len()
+            ));
+            if filtered.is_empty() {
+                fsutil::remove(dst)?;
+                return Ok(false);
+            }
+            if let sabled::json::Json::Obj(m) = &mut j2 {
+                m.insert("images".into(), sabled::json::Json::Arr(filtered));
+            }
+            fsutil::remove(&dst.join("Contents.json"))?;
+            fsutil::write(&dst.join("Contents.json"), j2.pretty())?;
+        }
         return Ok(true);
     };
     let file = src.join(single.str("filename").unwrap());
@@ -458,6 +486,246 @@ fn stage_app_icon(src: &Path, dst: &Path, warnings: &mut Vec<String>) -> Result<
         ),
     )?;
     Ok(true)
+}
+
+/// actool rasterises PDF images for iOS at build time; AssetKit does not read
+/// PDFs, so each PDF in an image set becomes @1x/@2x/@3x PNGs (at the PDF's
+/// page size in points) with poppler's `pdftocairo` before AssetKit runs.
+fn rasterize_pdfs(
+    catalog: &Path,
+    verbose: bool,
+    warnings: &mut Vec<String>,
+) -> Result<(), ApiError> {
+    let sets: Vec<PathBuf> = fsutil::walk_files(catalog)
+        .into_iter()
+        .filter(|f| fsutil::file_name(f) == "Contents.json")
+        .filter_map(|f| f.parent().map(Path::to_path_buf))
+        .filter(|d| fsutil::ext(d) == "imageset")
+        .collect();
+    for set in sets {
+        let text = fsutil::read_text(&set.join("Contents.json"))?;
+        if !text.to_ascii_lowercase().contains(".pdf") {
+            continue;
+        }
+        let j = sabled::json::Json::parse(&text)
+            .map_err(|e| ApiError::invalid(format!("{}: {e}", set.display())))?;
+        let tool = fsutil::which("pdftocairo").ok_or_else(|| {
+            ApiError::new(
+                412,
+                "no_pdftocairo",
+                format!(
+                    "{} uses a PDF image; rasterising it needs pdftocairo (poppler-utils) on PATH",
+                    set.display()
+                ),
+            )
+        })?;
+        let mut images = Vec::new();
+        for img in j
+            .get("images")
+            .map(|i| i.as_array().to_vec())
+            .unwrap_or_default()
+        {
+            let Some(file) = img
+                .str("filename")
+                .filter(|f| f.to_ascii_lowercase().ends_with(".pdf"))
+            else {
+                images.push(img);
+                continue;
+            };
+            let scales: Vec<u32> = match img.str("scale") {
+                Some(s) => vec![s.trim_end_matches('x').parse().unwrap_or(1)],
+                None => vec![1, 2, 3],
+            };
+            let real = std::fs::canonicalize(set.join(file)).unwrap_or_else(|_| set.join(file));
+            for scale in scales {
+                let stem = format!("{}-{scale}x", fsutil::stem(Path::new(file)));
+                let res = Tool::new(&tool, "PDF rasteriser (pdftocairo)")
+                    .args(["-png", "-singlefile", "-transp", "-r"])
+                    .arg((72 * scale).to_string())
+                    .arg(&real)
+                    .arg(set.join(&stem))
+                    .run(verbose);
+                if let Err(e) = res {
+                    warnings.push(format!("{}: {}", set.display(), e.message));
+                    continue;
+                }
+                let mut entry = img.clone();
+                if let sabled::json::Json::Obj(m) = &mut entry {
+                    m.insert(
+                        "filename".into(),
+                        sabled::json::Json::from(format!("{stem}.png").as_str()),
+                    );
+                    m.insert(
+                        "scale".into(),
+                        sabled::json::Json::from(format!("{scale}x").as_str()),
+                    );
+                }
+                images.push(entry);
+            }
+        }
+        let mut doc = j.clone();
+        if let sabled::json::Json::Obj(m) = &mut doc {
+            m.insert("images".into(), sabled::json::Json::Arr(images));
+            m.remove("properties");
+        }
+        // Replace (not edit through) a possibly symlinked Contents.json.
+        fsutil::remove(&set.join("Contents.json"))?;
+        fsutil::write(&set.join("Contents.json"), doc.pretty())?;
+        for e in std::fs::read_dir(&set).map_err(fsutil::io(&set))?.flatten() {
+            if fsutil::ext(&e.path()) == "pdf" {
+                fsutil::remove(&e.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Idioms an iOS build uses; actool ignores the others (mac, tv, watch, car, vision).
+const IOS_IDIOMS: &[&str] = &["universal", "iphone", "ipad", "ios-marketing"];
+
+/// Light and dark sRGB values of the system colours a colour set may
+/// reference (iOS 27 values where known from Interface Builder's output).
+fn system_color(name: &str) -> Option<([f64; 4], [f64; 4])> {
+    let n = name.trim_end_matches("Color");
+    Some(match n {
+        "systemRed" => ([1.0, 0.22, 0.235, 1.0], [1.0, 0.259, 0.271, 1.0]),
+        "systemOrange" => ([1.0, 0.553, 0.157, 1.0], [1.0, 0.573, 0.188, 1.0]),
+        "systemYellow" => ([1.0, 0.8, 0.0, 1.0], [1.0, 0.839, 0.0, 1.0]),
+        "systemGreen" => ([0.204, 0.78, 0.349, 1.0], [0.188, 0.82, 0.345, 1.0]),
+        "systemMint" => ([0.0, 0.784, 0.702, 1.0], [0.0, 0.855, 0.765, 1.0]),
+        "systemTeal" => ([0.0, 0.765, 0.816, 1.0], [0.0, 0.824, 0.878, 1.0]),
+        "systemCyan" => ([0.0, 0.753, 0.91, 1.0], [0.235, 0.827, 0.996, 1.0]),
+        "systemBlue" => ([0.0, 0.533, 1.0, 1.0], [0.0, 0.569, 1.0, 1.0]),
+        "systemIndigo" => ([0.38, 0.333, 0.961, 1.0], [0.427, 0.486, 1.0, 1.0]),
+        "systemPurple" => ([0.796, 0.188, 0.878, 1.0], [0.859, 0.204, 0.949, 1.0]),
+        "systemPink" => ([1.0, 0.176, 0.333, 1.0], [1.0, 0.216, 0.373, 1.0]),
+        "systemBrown" => ([0.675, 0.498, 0.369, 1.0], [0.718, 0.541, 0.4, 1.0]),
+        "systemGray" => ([0.557, 0.557, 0.576, 1.0], [0.557, 0.557, 0.576, 1.0]),
+        "systemGray2" => ([0.682, 0.682, 0.698, 1.0], [0.388, 0.388, 0.4, 1.0]),
+        "systemGray3" => ([0.78, 0.78, 0.8, 1.0], [0.282, 0.282, 0.29, 1.0]),
+        "systemGray4" => ([0.82, 0.82, 0.839, 1.0], [0.227, 0.227, 0.235, 1.0]),
+        "systemGray5" => ([0.898, 0.898, 0.918, 1.0], [0.173, 0.173, 0.18, 1.0]),
+        "systemGray6" => ([0.949, 0.949, 0.969, 1.0], [0.11, 0.11, 0.118, 1.0]),
+        "label" => ([0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]),
+        "secondaryLabel" => ([0.235, 0.235, 0.263, 0.6], [0.922, 0.922, 0.961, 0.6]),
+        "tertiaryLabel" => ([0.235, 0.235, 0.263, 0.3], [0.922, 0.922, 0.961, 0.3]),
+        "quaternaryLabel" => ([0.235, 0.235, 0.263, 0.18], [0.922, 0.922, 0.961, 0.16]),
+        "systemBackground" => ([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
+        "secondarySystemBackground" => ([0.949, 0.949, 0.969, 1.0], [0.11, 0.11, 0.118, 1.0]),
+        "tertiarySystemBackground" => ([1.0, 1.0, 1.0, 1.0], [0.173, 0.173, 0.18, 1.0]),
+        "systemGroupedBackground" => ([0.949, 0.949, 0.969, 1.0], [0.0, 0.0, 0.0, 1.0]),
+        "separator" => ([0.235, 0.235, 0.263, 0.29], [0.329, 0.329, 0.345, 0.6]),
+        "link" => ([0.0, 0.533, 1.0, 1.0], [0.035, 0.518, 1.0, 1.0]),
+        "white" => ([1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]),
+        "black" => ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
+        "clear" => ([0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]),
+        _ => return None,
+    })
+}
+
+fn color_json(c: [f64; 4]) -> sabled::json::Json {
+    use sabled::json::Json;
+    Json::obj().set("color-space", "srgb").set(
+        "components",
+        Json::obj()
+            .set("red", format!("{:.3}", c[0]).as_str())
+            .set("green", format!("{:.3}", c[1]).as_str())
+            .set("blue", format!("{:.3}", c[2]).as_str())
+            .set("alpha", format!("{:.3}", c[3]).as_str()),
+    )
+}
+
+/// Drop entries for non-iOS idioms from colour and image sets, and resolve
+/// colour entries that reference a system colour to fixed light/dark values
+/// (AssetKit cannot store a system-colour reference). Sets left empty are
+/// removed, as actool emits nothing for them on iOS.
+fn normalize_sets(catalog: &Path, warnings: &mut Vec<String>) -> Result<(), ApiError> {
+    use sabled::json::Json;
+    let sets: Vec<PathBuf> = fsutil::walk_files(catalog)
+        .into_iter()
+        .filter(|f| fsutil::file_name(f) == "Contents.json")
+        .filter_map(|f| f.parent().map(Path::to_path_buf))
+        .filter(|d| matches!(fsutil::ext(d).as_str(), "colorset" | "imageset"))
+        .collect();
+    for set in sets {
+        let file = set.join("Contents.json");
+        let text = fsutil::read_text(&file)?;
+        let Ok(mut j) = Json::parse(&text) else {
+            continue;
+        };
+        let key = if fsutil::ext(&set) == "colorset" {
+            "colors"
+        } else {
+            "images"
+        };
+        let entries = j
+            .get(key)
+            .map(|e| e.as_array().to_vec())
+            .unwrap_or_default();
+        let mut kept = Vec::new();
+        let mut changed = false;
+        for e in entries {
+            let idiom = e.str("idiom").unwrap_or("universal");
+            if !IOS_IDIOMS.contains(&idiom) {
+                changed = true;
+                continue;
+            }
+            if key == "colors"
+                && let Some(reference) = e.get("color").and_then(|c| c.str("reference"))
+            {
+                changed = true;
+                let dark = e
+                    .get("appearances")
+                    .is_some_and(|a| a.as_array().iter().any(|x| x.str("value") == Some("dark")));
+                match system_color(reference) {
+                    Some((light, darkc)) => {
+                        let mut e2 = e.clone();
+                        if let Json::Obj(m) = &mut e2 {
+                            m.insert("color".into(), color_json(if dark { darkc } else { light }));
+                        }
+                        kept.push(e2.clone());
+                        if !dark && !text.contains("\"dark\"") {
+                            // Keep the dynamic behaviour: add the dark value too.
+                            let d = e2
+                                .set(
+                                    "appearances",
+                                    Json::Arr(vec![
+                                        Json::obj()
+                                            .set("appearance", "luminosity")
+                                            .set("value", "dark"),
+                                    ]),
+                                )
+                                .set("color", color_json(darkc));
+                            kept.push(d);
+                        }
+                        warnings.push(format!(
+                                "{}: system colour reference {reference} resolved to fixed light/dark values",
+                                set.display()
+                            ));
+                    }
+                    None => warnings.push(format!(
+                        "{}: system colour reference {reference} is not known; entry dropped",
+                        set.display()
+                    )),
+                }
+                continue;
+            }
+            kept.push(e);
+        }
+        if !changed {
+            continue;
+        }
+        if kept.is_empty() {
+            fsutil::remove(&set)?;
+            continue;
+        }
+        if let Json::Obj(m) = &mut j {
+            m.insert(key.into(), Json::Arr(kept));
+        }
+        fsutil::remove(&file)?;
+        fsutil::write(&file, j.pretty())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

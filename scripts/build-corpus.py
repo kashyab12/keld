@@ -80,6 +80,10 @@ def source_dir(entry, work):
         if r.returncode:
             raise RuntimeError(f"checkout {entry['rev']} failed: {r.stderr}")
     sh(["git", "-C", dest, "submodule", "update", "--init", "--recursive", "--quiet"])
+    if "setup" in entry:
+        r = sh(["bash", "-c", entry["setup"]], cwd=dest)
+        if r.returncode:
+            raise RuntimeError(f"setup failed: {r.stderr}")
     return os.path.join(dest, entry.get("path", "."))
 
 
@@ -104,7 +108,7 @@ def xcode_build(entry, src, work):
     cmd = ["xcodebuild", *container_flag(entry), "-scheme", entry["scheme"], "-configuration",
            entry.get("configuration", "Debug"), "-sdk", "iphonesimulator", "-destination",
            "generic/platform=iOS Simulator", "-derivedDataPath", dd, "ARCHS=arm64",
-           "ONLY_ACTIVE_ARCH=YES", "build"]
+           "ONLY_ACTIVE_ARCH=YES", "clean", "build"]
     t = time.time()
     r = sh(cmd, cwd=src)
     secs = time.time() - t
@@ -117,6 +121,37 @@ def xcode_build(entry, src, work):
         apps = [a for a in os.listdir(products) if a.endswith(".app")]
         app = os.path.join(products, sorted(apps)[0]) if apps else None
     return {"ok": bool(app), "seconds": secs, "app": app}
+
+
+def touch_target(entry, src):
+    """A Swift source to touch for the incremental build: the entry's `touch`, else the first app source."""
+    if "touch" in entry:
+        return os.path.join(src, entry["touch"])
+    skip = ("/.build/", "/SourcePackages/", "Tests/", "/Packages/", "Package.swift")
+    for root, dirs, files in sorted(os.walk(src)):
+        dirs.sort()
+        for f in sorted(files):
+            p = os.path.join(root, f)
+            if f.endswith(".swift") and not any(k in p for k in skip) and "Test" not in p:
+                return p
+    return None
+
+
+def touch(path):
+    if path and os.path.exists(path):
+        os.utime(path, None)
+
+
+def xcode_incremental(entry, src, work):
+    if "reference_cmd" in entry or entry.get("reference") == "none":
+        return None
+    dd = os.path.join(work, "xcode", entry["name"])
+    cmd = ["xcodebuild", *container_flag(entry), "-scheme", entry["scheme"], "-configuration",
+           entry.get("configuration", "Debug"), "-sdk", "iphonesimulator", "-destination",
+           "generic/platform=iOS Simulator", "-derivedDataPath", dd, "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "build"]
+    t = time.time()
+    r = sh(cmd, cwd=src)
+    return round(time.time() - t, 2) if r.returncode == 0 else None
 
 
 def tail(text, n):
@@ -156,8 +191,19 @@ def linux_build(entry, src, work, args):
     if "error" in j:
         return {"ok": False, "seconds": wall, "error": j["error"]["message"][-3000:]}
     app = os.path.join(out, os.path.basename(j["app"]))
-    return {"ok": True, "seconds": j["seconds"], "wall": wall, "app": app, "warnings": j.get("warnings", []),
-            "bundle_id": j["bundle_id"]}
+    res = {"ok": True, "seconds": j["seconds"], "wall": wall, "app": app, "warnings": j.get("warnings", []),
+           "bundle_id": j["bundle_id"]}
+    touched = touch_target(entry, src)
+    if touched:
+        touch(touched)
+        r2 = sh([c for c in cmd if c != "--clean"])
+        try:
+            j2 = json.loads(r2.stdout)
+            res["incremental"] = j2.get("seconds")
+            res["touched"] = os.path.relpath(touched, src)
+        except json.JSONDecodeError:
+            res["incremental_error"] = tail(r2.stderr, 5)
+    return res
 
 
 def bundle_id(app):
@@ -269,6 +315,11 @@ def main():
                 continue
             x = xcode_build(e, src, work)
             log(f"   xcode: {'ok' if x['ok'] else 'FAILED'} in {x['seconds']:.1f}s")
+            touched = touch_target(e, src)
+            if x["ok"] and touched:
+                touch(touched)
+                x["incremental"] = xcode_incremental(e, src, work)
+                x["touched"] = os.path.relpath(touched, src)
             lx = linux_build(e, src, work, args)
             log(f"   linux: {'ok' if lx['ok'] else 'FAILED'} in {lx.get('seconds', 0):.1f}s")
             if not lx["ok"]:
@@ -325,18 +376,22 @@ def write_md(results, evidence):
     lines = ["# sable build corpus", "",
              "Each project is built twice: by Xcode on this Mac (reference) and by `sable build` on Linux in Docker.",
              "Both apps are launched on the same iPhone 17 Pro simulator (iOS 27.2, status bar pinned) and screenshotted.",
-             "A pixel differs when any channel differs by more than 8. Regenerate with `scripts/build-corpus.py`.", "",
-             "| Project | Kind | Linux platform | Xcode build | sable build | Launches | Screens | Max pixels differing | Result |",
-             "|---|---|---|---|---|---|---|---|---|"]
+             "A pixel differs when any channel differs by more than 8. Regenerate with `scripts/build-corpus.py`.",
+             "Clean builds keep resolved Swift packages (Xcode `clean build`; `sable build --clean`). Incremental builds rebuild after touching one Swift source (`touched` in RESULTS.json).",
+             "Linux timings come from linux/arm64 Docker on this Mac (Apple silicon, 14 cores, shared with other work); amd64 rows check correctness only.", "",
+             "| Project | Kind | Linux platform | Xcode clean | sable clean | Xcode incremental | sable incremental | Launches | Screens | Max pixels differing | Result |",
+             "|---|---|---|---|---|---|---|---|---|---|---|"]
     for key in sorted(results):
         r = results[key]
         x, l = r.get("xcode", {}), r.get("linux", {})
         d = r.get("diff", {})
         launch = r.get("linux_launch", {})
-        lines.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+        inc = lambda v: f"{v:.1f}s" if isinstance(v, (int, float)) else "-"
+        lines.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
             r["name"], r.get("kind", ""), r.get("platform", ""),
             f"{x['seconds']:.1f}s" if x.get("ok") else ("n/a" if x.get("none") else "failed"),
             f"{l['seconds']:.1f}s" if l.get("ok") else "failed",
+            inc(x.get("incremental")), inc(l.get("incremental")),
             "yes" if launch.get("ok") else ("no" if launch else "-"),
             ", ".join(r.get("screens", {"launch": 0}).keys()),
             f"{d['fraction'] * 100:.3f}%" if "fraction" in d else ("no reference" if x.get("none") else "-"),

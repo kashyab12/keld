@@ -191,7 +191,8 @@ Supported:
   label, hint and element flag, text input traits.
 - Auto Layout: constraints with every attribute (including margins and
   baselines), relation, multiplier (also `a:b`), constant, priority and
-  identifier; the safe area, keyboard and scroll view layout guides.
+  identifier; the safe area, keyboard and scroll view content/frame layout
+  guides (identifiers, flags and system constraints as ibtool writes them).
 - Connections: outlets, outlet collections, actions with every control event.
 - Colours: system colours, asset catalog colours (with fallback components),
   sRGB, Display P3, calibrated RGB and white, device and gamma-2.2 gray,
@@ -243,13 +244,15 @@ the loose app icon PNGs SpringBoard reads and the Info.plist additions
 
 Supported: image sets (PNG at 1x/2x/3x, sRGB and Display P3, dark and light
 appearances; SVG rasterised with `rsvg-convert` plus the preserved vector;
-JPEG), colour sets (sRGB and Display P3, hex or float components, appearances),
+JPEG; PDF, rasterised to @1x/@2x/@3x PNGs at the PDF's page size with
+poppler's `pdftocairo`, as actool does for iOS), colour sets (sRGB and Display P3, hex or float components, appearances),
 app icon sets (per-size, or single-size as above), and folders with
 "provides namespace". Images are stored LZFSE-compressed instead of actool's
 deepmap2, which UIKit decodes the same way; a corpus image differs from
 actool's in 0.05% of the screen along anti-aliased edges.
 
-Not supported: PDF vector images, data sets, symbol image sets (custom SF
+Not supported: preserved vector data for PDFs (they are rasterised; images
+do not scale beyond 3x without loss), data sets, symbol image sets (custom SF
 Symbols), sticker packs, image stacks and texture sets, AR resources,
 per-device-class and memory/graphics-class variants beyond idiom and scale,
 and alternate app icons.

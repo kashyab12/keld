@@ -92,7 +92,8 @@
   "rev": "89011a960825f6d1561fb43c9149a50166fe7e1f",
   "project": "Zeitgeist.xcodeproj",
   "scheme": "Zeitgeist",
-  "license": "Apache-2.0"
+  "license": "Apache-2.0",
+  "setup": "cp Shared/Helpers/Secrets.swift.template Shared/Helpers/Secrets.swift"
  },
  {
   "name": "Hackers",
