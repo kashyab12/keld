@@ -310,7 +310,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         at += 4;
         // Conditional branches are side exits (superblocks) except in count
         // mode, where every block must execute all of its instructions.
-        if ends_block(w) && (opts.count || !(is_cond_branch(w) || is_call(w)))
+        if ends_block(w) && (opts.count || !(is_cond_branch(w) || opts.ras && is_call(w)))
             || words.len() >= opts.max_block
         {
             break;
@@ -1659,7 +1659,7 @@ impl Tr<'_> {
             if w >> 31 != 0 {
                 self.a.mov_ri_keep_flags(RAX, self.pc + 4);
                 self.put(RAX, 30, false, true);
-                if !self.opts.count {
+                if !self.opts.count && self.opts.ras {
                     // Predicted call: the block continues at the return site.
                     self.push_frame();
                     self.a.align(4, 3);
@@ -1791,7 +1791,7 @@ impl Tr<'_> {
             if opc == 1 || opc == 9 {
                 self.a.mov_ri_keep_flags(RCX, self.pc + 4);
                 self.put(RCX, 30, false, true);
-                if !self.opts.count {
+                if !self.opts.count && self.opts.ras {
                     // Predicted indirect call through an out-of-line lookup thunk.
                     self.push_frame();
                     self.a.byte(0xe8);
@@ -1802,7 +1802,7 @@ impl Tr<'_> {
                     return false;
                 }
             }
-            if opc == 2 && !self.opts.count {
+            if opc == 2 && !self.opts.count && self.opts.ras {
                 // RET: if X30 is the predicted return address, return through
                 // the host's return stack; otherwise look it up.
                 self.flush_locals();

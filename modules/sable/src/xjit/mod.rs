@@ -345,6 +345,8 @@ mod runtime {
         /// Guest addresses are host addresses (mem_base = 0): frees R15 for a
         /// guest register.
         pub identity: bool,
+        /// Predicted calls/returns on the shadow stack (production mode).
+        pub ras: bool,
     }
 
     impl Default for Options {
@@ -355,6 +357,7 @@ mod runtime {
                 interp_all: false,
                 max_block: 200,
                 identity: false,
+                ras: true,
             }
         }
     }
@@ -368,6 +371,7 @@ mod runtime {
                 o.chain = v != "exit";
             }
             o.interp_all = std::env::var_os("SABLE_XJIT_INTERP").is_some();
+            o.ras = std::env::var("SABLE_XJIT_RAS").map_or(true, |v| v != "0");
             o
         }
     }
