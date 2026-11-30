@@ -109,6 +109,7 @@ Environment:
 | `SABLE_ZYGOTE_IDLE=S` | a template exits after S seconds without a launch (1800; 0 never) |
 | `SABLE_ZYGOTE_MAX_MB=M` | parked templates' private dirty memory, at most (512); clients stop the least recently used beyond it |
 | `SABLE_ZYGOTE_FORK_AT=main` | park templates at `main` instead of before the initializers (measurement only: children then share one seeded RNG, see below) |
+| `SABLE_TRAP=signal` | guest calls trap with SIGSYS instead of the default direct calls (darwin/direct.rs: svc rewritten into islands; about 20x cheaper per call) |
 | `SABLE_SECCOMP=off` | no syscall allowlist; guest calls are still trapped (debugging only) |
 | `SABLE_SANDBOX=off\|strict` | turn off every sandbox layer, or refuse to run when one cannot be applied ([security.md](security.md)) |
 | `SABLE_NETWORK=off\|loopback\|on` | the app's network: none, a private loopback (default), or the host's |

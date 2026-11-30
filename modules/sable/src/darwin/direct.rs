@@ -1,4 +1,5 @@
-//! Direct guest calls (SABLE_TRAP=direct): Phase 2's entry without a signal
+//! Direct guest calls (the default; SABLE_TRAP=signal turns them off):
+//! Phase 2's entry without a signal
 //! (docs/sandboxing.md, 7.2).
 //!
 //! Today every guest `svc #0x80` reaches Sable as a seccomp SIGSYS, which on
@@ -233,14 +234,14 @@ extern "C" fn sable_direct_rust(ctx: u64) {
     wr(GTP, tp);
 }
 
-/// SABLE_TRAP=direct: reserve the island window. Before any guest image is
-/// mapped, so images land beside it.
+/// Reserve the island window (unless SABLE_TRAP=signal). Before any guest
+/// image is mapped, so images land beside it.
 pub fn init() {
-    if std::env::var("SABLE_TRAP").as_deref() != Ok("direct") {
+    if std::env::var("SABLE_TRAP").as_deref() == Ok("signal") {
         return;
     }
     let Some(start) = super::mem::SPACE.lock().unwrap().reserve(WINDOW, 1 << 20) else {
-        super::log("SABLE_TRAP=direct: no room for the island window; guest calls keep the trap");
+        super::log("direct calls: no room for the island window; guest calls keep the trap");
         return;
     };
     *WIN.lock().unwrap() = Window { start, next: start };

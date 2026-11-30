@@ -1358,8 +1358,9 @@ spin-then-sleep doorbells. That is the design to implement.
 
 ### 7.6 Step 1 built: direct entry (SABLE_TRAP=direct)
 
-The entry half of 7.2 is in the engine, behind `SABLE_TRAP=direct`
-(`darwin/direct.rs`), still in one process. Every `svc #0x80` Sable maps is
+The entry half of 7.2 is in the engine (`darwin/direct.rs`), still in one
+process. It is the default since it passed fin:kernel's stress (workloop and
+workqueue races, back-to-back launches); `SABLE_TRAP=signal` restores the trap. Every `svc #0x80` Sable maps is
 rewritten into a branch to a per-site island, which calls Sable's existing
 dispatch without a signal. x18 (Apple's reserved platform register) points at
 the thread's context. The calls that rewrite the whole frame (workqueue
