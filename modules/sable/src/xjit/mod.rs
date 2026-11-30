@@ -566,7 +566,9 @@ mod runtime {
         cache: CodeCache,
         blocks: HashMap<u64, (usize, bool)>,
         /// Guest PC -> instruction count of each live block (range queries).
-        by_pc: std::collections::BTreeMap<u64, usize>,
+        /// (range start, block PC) -> words, for every guest range a block covers.
+        by_pc: std::collections::BTreeMap<(u64, u64), usize>,
+        block_ranges: HashMap<u64, Vec<(u64, usize)>>,
         /// By code offset: host-PC -> guest-PC maps and guest extents.
         infos: std::collections::BTreeMap<usize, BlockInfo>,
         entry: usize,
@@ -639,6 +641,7 @@ mod runtime {
                     blocks: HashMap::new(),
                     infos: std::collections::BTreeMap::new(),
                     by_pc: std::collections::BTreeMap::new(),
+                    block_ranges: HashMap::new(),
                     entry,
                     exit,
                     tramp_end: entry + entry_code.len(),
@@ -805,18 +808,22 @@ mod runtime {
             // Blocks are at most max_block instructions (+ superblock calls
             // continue, but never past max_block words): look back that far.
             let back = 4 * (self.opts.max_block as u64 + 1);
-            let dead: Vec<u64> = inner
+            let mut dead: Vec<u64> = inner
                 .by_pc
-                .range(start.saturating_sub(back)..end)
-                .filter(|&(&pc, &n)| pc + 4 * n as u64 > start)
-                .map(|(&pc, _)| pc)
+                .range((start.saturating_sub(back), 0)..(end, 0))
+                .filter(|&(&(r, _), &n)| r + 4 * n as u64 > start)
+                .map(|(&(_, pc), _)| pc)
                 .collect();
+            dead.sort_unstable();
+            dead.dedup();
             if dead.is_empty() {
                 return;
             }
             STAT_INVAL_BLOCKS.fetch_add(dead.len() as u64, std::sync::atomic::Ordering::Relaxed);
             for pc in &dead {
-                inner.by_pc.remove(pc);
+                for (r, _) in inner.block_ranges.remove(pc).unwrap_or_default() {
+                    inner.by_pc.remove(&(r, *pc));
+                }
             }
             for pc in dead {
                 let (at, _) = inner.blocks.remove(&pc).unwrap();
@@ -845,6 +852,7 @@ mod runtime {
             inner.blocks.clear();
             inner.infos.clear();
             inner.by_pc.clear();
+            inner.block_ranges.clear();
             // Code space is not reused: emulators of x86 (Rosetta) may not see
             // writes through the RW alias to code they already ran.
             let _ = inner.tramp_end;
@@ -900,7 +908,10 @@ mod runtime {
                 }
             }
             inner.blocks.insert(pc, (at, block.reads_flags));
-            inner.by_pc.insert(pc, block.guest_len);
+            for &(r, n) in &block.ranges {
+                inner.by_pc.insert((r, pc), n);
+            }
+            inner.block_ranges.insert(pc, block.ranges.clone());
             STAT_TRANSLATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             inner.infos.insert(
                 at,

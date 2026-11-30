@@ -36,10 +36,11 @@ pub unsafe extern "C" fn xjit_helper(st: *mut State, word: u32, pc: u64) -> u32 
         if super::HELPER_STATS.load(std::sync::atomic::Ordering::Relaxed) {
             let mut m = super::HELPER_COUNTS.lock().unwrap();
             *m.get_or_insert_with(Default::default)
-                .entry(word & 0xffe0_fc00)
+                .entry(word & !0x3ff)
                 .or_insert(0) += 1;
         }
     }
+    crate::fp::soft::set_rmode(((st.fpcr >> 22) & 3) as u32);
     let r = exec(st, word, pc);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     super::mxcsr_enter(st);

@@ -10,6 +10,7 @@ use super::{
 /// Guest register -> host register. Index 0-30 = X0-X30, 31 = SP.
 /// Chosen from register-operand frequency in the iOS frameworks (docs/xjit.md).
 mod fp_native;
+mod fpv_native;
 mod int_native;
 
 pub(crate) const MAP: [(u8, u8); 3] = [(0, x86::RBX), (1, x86::RSI), (31, x86::R14)];
@@ -56,6 +57,8 @@ pub(crate) struct Block {
     /// imm64 fields holding a block-relative offset to be made absolute.
     pub self_addrs: Vec<usize>,
     pub guest_len: usize,
+    /// Contiguous guest ranges (start, words) the block covers.
+    pub ranges: Vec<(u64, usize)>,
     /// The block may read NZCV before writing it (predecessors that defer
     /// their flag store must save it before entering).
     pub reads_flags: bool,
@@ -311,6 +314,27 @@ fn helper_classes() -> u32 {
     })
 }
 
+/// Target of a conditional branch (B.cond, CBZ/CBNZ, TBZ/TBNZ) at `pc`.
+fn cond_target(pc: u64, w: u32) -> u64 {
+    let off = if w & 0x7e00_0000 == 0x3600_0000 {
+        sext(u64::from((w >> 5) & 0x3fff), 14) << 2
+    } else {
+        sext(u64::from((w >> 5) & 0x7_ffff), 19) << 2
+    };
+    pc.wrapping_add(off as u64)
+}
+
+/// The same branch with the opposite condition, targeting the next word.
+fn invert_to_next(w: u32) -> u32 {
+    if w & 0x7e00_0000 == 0x3600_0000 {
+        (w ^ (1 << 24)) & !(0x3fff << 5) | 1 << 5
+    } else if w & 0x7e00_0000 == 0x3400_0000 {
+        (w ^ (1 << 24)) & !(0x7_ffff << 5) | 1 << 5
+    } else {
+        (w ^ 1) & !(0x7_ffff << 5) | 1 << 5
+    }
+}
+
 fn is_cond_branch(w: u32) -> bool {
     w & 0x7e00_0000 == 0x3400_0000
         || w & 0x7e00_0000 == 0x3600_0000
@@ -364,6 +388,14 @@ struct Tr<'o> {
     flushed_at: Option<usize>,
     /// The current instruction's flag result must be stored to State.
     store_flags: bool,
+    /// Write-through cache of guest V registers in xmm8-15 (0xff: none):
+    /// State always holds the value, the xmm copy only saves the reload.
+    vc: [u8; 32],
+    vc_rr: u8,
+    /// This instruction kept the V cache exact (set by cache-aware emitters).
+    vaware: bool,
+    /// This instruction has a slow path (helper), so the cache must go.
+    vno: bool,
 }
 
 pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block, String> {
@@ -371,13 +403,29 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         return Err("xjit: identity-mapped translator used with a memory base".into());
     }
     let mut words = Vec::new();
+    // Guest PC of each word: a trace follows up to two backward conditional
+    // branches (loop back-edges), so a loop spread over two blocks becomes one
+    // self-looping block whose registers stay live.
+    let mut pcs = Vec::new();
+    let mut followed = 0;
     let mut at = pc;
     loop {
         // SAFETY: guest code is mapped at mem_base + pc for every PC the guest
         // can branch to; a bad PC faults like the native fetch would.
-        let w = unsafe { ((mem_base.wrapping_add(at)) as *const u32).read_unaligned() };
+        let mut w = unsafe { ((mem_base.wrapping_add(at)) as *const u32).read_unaligned() };
+        let mut next = at + 4;
+        if !opts.count && followed < 2 && is_cond_branch(w) && words.len() + 16 < opts.max_block {
+            let target = cond_target(at, w);
+            if target < at && target != pc && !pcs.contains(&target) {
+                // continue at the target; the not-taken path is the side exit
+                w = invert_to_next(w);
+                next = target;
+                followed += 1;
+            }
+        }
         words.push(w);
-        at += 4;
+        pcs.push(at);
+        at = next;
         // Conditional branches are side exits (superblocks) except in count
         // mode, where every block must execute all of its instructions.
         if ends_block(w) && (opts.count || !(is_cond_branch(w) || opts.ras && is_call(w)))
@@ -459,6 +507,10 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             flushed: None,
             flushed_at: None,
             store_flags: true,
+            vc: [0xff; 32],
+            vc_rr: 0,
+            vaware: false,
+            vno: false,
         };
         // Patchable entry: an 8-byte NOP that invalidation replaces, in one
         // aligned 8-byte store, with a jump to the dead-block stub.
@@ -479,7 +531,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         }
         let mut ended = false;
         for (i, &w) in words.iter().enumerate() {
-            t.pc = pc + 4 * i as u64;
+            t.pc = pcs[i];
             // which block-local registers hold current values here
             let valid = t.local_load | t.dirty;
             t.pc_map.push((t.a.len() as u32, t.pc, valid));
@@ -490,7 +542,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         }
         if !ended {
             t.flags_live = false;
-            t.direct(pc + 4 * words.len() as u64);
+            t.direct(pcs[words.len() - 1] + 4);
         }
         t.emit_stubs();
         t.dead_off = t.a.len();
@@ -527,6 +579,16 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         abs_jumps: t.abs_jumps,
         self_addrs: t.self_addrs,
         guest_len: words.len(),
+        ranges: {
+            let mut r: Vec<(u64, usize)> = Vec::new();
+            for &p in &pcs {
+                match r.last_mut() {
+                    Some((s, n)) if *s + 4 * *n as u64 == p => *n += 1,
+                    _ => r.push((p, 1)),
+                }
+            }
+            r
+        },
         reads_flags,
         pc_map: t.pc_map,
         local: t.local,
@@ -896,6 +958,15 @@ impl Tr<'_> {
     // ---------- dispatch ----------
     /// Translate one instruction; true if it ended the block.
     fn insn(&mut self, w: u32) -> bool {
+        self.vaware = false;
+        self.vno = false;
+        let ended = self.insn_inner(w);
+        if !self.vaware || self.vno {
+            self.vc = [0xff; 32];
+        }
+        ended
+    }
+    fn insn_inner(&mut self, w: u32) -> bool {
         if let Some((at, need)) = self.pend_need
             && self.cur > at + 1
         {
@@ -1949,6 +2020,20 @@ impl Tr<'_> {
             self.flags_live = live;
             return false;
         }
+        if w & 0xffff_ffe0 == 0xd50b_7420 && w & 31 != 31 {
+            // DC ZVA: zero the 64-byte block (DCZID_EL0 says 64)
+            let base = self.base_reg((w & 31) as u8, R11);
+            self.a.mov_rr(true, RAX, base);
+            self.a.alu_ri(Alu::And, true, RAX, -64);
+            self.a.sse(Some(0x66), &[0xef], 0, Rm::Reg(0)); // PXOR xmm0
+            for i in 0..4 {
+                let m = self.gmem(RAX, 16 * i);
+                self.a.movdqu_store(m, 0);
+            }
+            // a tagged address is redone by the TBI retry (see load_store)
+            self.last_put = None;
+            return false;
+        }
         if w == 0xd500_401f {
             // CFINV
             self.a.bytes(&[0x80, 0x75]); // XOR BYTE [rbp+disp8], 1
@@ -2003,11 +2088,66 @@ impl Tr<'_> {
             self.single(w);
             return;
         }
+        if w & 0xbf00_0000 == 0x0d00_0000 && self.simd_lane(w) {
+            return;
+        }
         if w & 0xbf00_0000 == 0x0c00_0000 || w & 0xbf00_0000 == 0x0d00_0000 {
-            self.helper(); // AdvSIMD structure loads/stores
+            self.helper(); // other AdvSIMD structure loads/stores
             return;
         }
         self.helper();
+    }
+
+    /// LD1/ST1 (single structure, one register): one lane, no offset or
+    /// post-indexed by the element size or a register.
+    fn simd_lane(&mut self, w: u32) -> bool {
+        let q = (w >> 30) & 1;
+        let load = w & (1 << 22) != 0;
+        let post = w & (1 << 23) != 0;
+        let rm = ((w >> 16) & 31) as u8;
+        let opcode = (w >> 13) & 7;
+        let s = (w >> 12) & 1;
+        let size = (w >> 10) & 3;
+        let rn = ((w >> 5) & 31) as u8;
+        let rt = w & 31;
+        if w & (1 << 21) != 0 || (!post && rm != 0) {
+            return false;
+        }
+        let (esz, idx) = match opcode {
+            0 => (0, q << 3 | s << 2 | size),
+            2 if size & 1 == 0 => (1, q << 2 | s << 1 | size >> 1),
+            4 if size == 0 => (2, q << 1 | s),
+            4 if size == 1 && s == 0 => (3, q),
+            _ => return false,
+        };
+        let lane = Mem::base(RBP, OFF_V + 16 * rt as i32 + (idx << esz) as i32);
+        let base = self.base_reg(rn, R11);
+        let b = if post {
+            if base != R11 {
+                self.a.mov_rr(true, R11, base);
+            }
+            R11
+        } else {
+            base
+        };
+        let m = self.gmem(b, 0);
+        let (from, to) = if load { (m, lane) } else { (lane, m) };
+        self.load_sized(RAX, from, esz);
+        match esz {
+            0 => self.a.mov8_mr(to, RAX),
+            1 => self.a.mov16_mr(to, RAX),
+            _ => self.a.mov_mr(esz == 3, to, RAX),
+        }
+        if post {
+            if rm == 31 {
+                self.a.lea(true, R11, Mem::base(R11, 1 << esz));
+            } else {
+                self.get(RAX, rm, false, true);
+                self.a.alu_rr(Alu::Add, true, R11, RAX);
+            }
+            self.put(R11, rn, true, true);
+        }
+        true
     }
 
     /// Integer load of 1<<size bytes from `m` into guest `rt`.
