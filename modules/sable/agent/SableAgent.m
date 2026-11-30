@@ -326,6 +326,7 @@ static id sable_device_context_imp(id self, SEL _cmd) {
 }
 static id sable_initial_device_context_imp(id self, SEL _cmd) { return sable_device_context_imp(nil, _cmd); }
 static void sable_device_context(void) {
+    if (getenv("SABLE_NO_DEVICE_CONTEXT")) return;
     // UIKit reads the idiom from this loader's initial device context
     Method l = class_getInstanceMethod(objc_getClass("_UIDeviceInitialDeviceConfigurationLoader"), sel_registerName("initialDeviceContext"));
     if (l) method_setImplementation(l, (IMP)sable_initial_device_context_imp);
@@ -443,7 +444,21 @@ static void sable_link_add(id self, SEL _cmd, NSRunLoop *rl, NSRunLoopMode mode)
             if (!s || s->paused || s->invalid || !s->target) return;
             s->timestamp = CACurrentMediaTime();
             s->targetTimestamp = s->timestamp + s->duration;
+            static NSCountedSet *fired;
+            if (getenv("SABLE_AGENT_LOG_EVENTS")) {
+                @synchronized(objc_getClass("CADisplayLink")) {
+                    if (!fired) fired = [NSCountedSet set];
+                    NSValue *k = [NSValue valueWithPointer:(__bridge void *)weakSelf];
+                    [fired addObject:k];
+                    NSUInteger c = [fired countForObject:k];
+                    if (c == 1 || c % 30 == 0)
+                        sable_log([NSString stringWithFormat:@"display link %p fire %lu on %@ t=%.2f", weakSelf, (unsigned long)c,
+                                   NSThread.currentThread.name, CACurrentMediaTime()]);
+                }
+            }
             ((void (*)(id, SEL, id))objc_msgSend)(s->target, s->selector, weakSelf);
+            if (getenv("SABLE_AGENT_LOG_EVENTS") && [fired countForObject:[NSValue valueWithPointer:(__bridge void *)weakSelf]] == 1)
+                sable_log([NSString stringWithFormat:@"display link %p first callback returned", weakSelf]);
             sable_request_frame();
         });
     if (st->paused) CFRunLoopTimerSetNextFireDate(t, 1e30);
@@ -483,6 +498,7 @@ static BOOL sable_link_paused(id self, SEL _cmd) { return sable_link_state(self)
 static void sable_link_set_paused(id self, SEL _cmd, BOOL p) {
     // a paused link must not wake its run loop 60 times a second
     SableLinkState *st = sable_link_state(self);
+    if (getenv("SABLE_AGENT_LOG_EVENTS")) sable_log([NSString stringWithFormat:@"display link %p paused=%d (on %@)", self, p, NSThread.currentThread.name]);
     if (st->paused == p) return;
     st->paused = p;
     CFAbsoluteTime next = p ? 1e30 : CFAbsoluteTimeGetCurrent() + st->duration;
@@ -494,7 +510,67 @@ static double sable_link_duration(id self, SEL _cmd) { return sable_link_state(s
 static void sable_link_ignore(id self, SEL _cmd, ...) {}
 static id sable_link_nil(id self, SEL _cmd) { return nil; }
 static Class sable_display_class;
+// The placeholder display answers CADisplay's API itself (its instance has no
+// render-server display behind it): the refresh rate and frame rates are the
+// device's, bounds the screen's, the id 1, and everything else zero, NO or
+// nil, by return type.
+// CADisplay's "rates" are frame durations in seconds
+static double sable_disp_rate(id self, SEL _cmd) { return 1.0 / env_double("SABLE_REFRESH_RATE", 60); }
+static long sable_disp_one(id self, SEL _cmd) { return 1; }
+static double sable_disp_scale(id self, SEL _cmd) { return env_double("SABLE_SCREEN_SCALE", 3); }
+static unsigned long sable_disp_point_scale(id self, SEL _cmd) { return (unsigned long)env_double("SABLE_SCREEN_SCALE", 3); }
+static long sable_disp_fps(id self, SEL _cmd) { return (long)env_double("SABLE_REFRESH_RATE", 60); }
+static unsigned sable_disp_id(id self, SEL _cmd) { return 1; }
+static long sable_disp_zero(id self, SEL _cmd, ...) { return 0; }
+static double sable_disp_zero_d(id self, SEL _cmd, ...) { return 0; }
+static id sable_disp_nil(id self, SEL _cmd, ...) { return nil; }
+static void sable_disp_void(id self, SEL _cmd, ...) {}
+static CGRect sable_disp_rect(id self, SEL _cmd, ...) { return CGRectZero; }
+static CGSize sable_disp_size(id self, SEL _cmd, ...) { return CGSizeZero; }
+static CGPoint sable_disp_point(id self, SEL _cmd, ...) { return CGPointZero; }
+static CAFrameRateRange sable_disp_range(id self, SEL _cmd, ...) {
+    float r = (float)env_double("SABLE_REFRESH_RATE", 60);
+    return CAFrameRateRangeMake(r, r, r);
+}
+static void sable_display_answers(Class cls) {
+    unsigned n = 0;
+    Method *ms = class_copyMethodList(objc_getClass("CADisplay"), &n);
+    for (unsigned i = 0; i < n; i++) {
+        SEL sel = method_getName(ms[i]);
+        const char *name = sel_getName(sel), *types = method_getTypeEncoding(ms[i]);
+        if (!types || !strcmp(name, "dealloc") || !strncmp(name, ".cxx", 4)) continue;
+        char ret[64];
+        method_getReturnType(ms[i], ret, sizeof ret);
+        IMP imp = NULL;
+        if (!strcmp(name, "refreshRate") || !strcmp(name, "hardwareRefreshRate") || !strcmp(name, "heartbeatRate") ||
+            !strcmp(name, "latency"))
+            imp = (IMP)sable_disp_rate;
+        else if (!strcmp(name, "minimumFrameDuration") || !strcmp(name, "isSupported")) imp = (IMP)sable_disp_one;
+        else if (!strcmp(name, "maximumLogicalScale") || !strcmp(name, "minimumLogicalScale")) imp = (IMP)sable_disp_scale;
+        else if (!strcmp(name, "pointScale")) imp = (IMP)sable_disp_point_scale;
+        else if (strstr(name, "FramesPerSecond")) imp = (IMP)sable_disp_fps;
+        else if (!strcmp(name, "displayId")) imp = (IMP)sable_disp_id;
+        else if (strchr("BcCsSiIlLqQ", ret[0]) && ret[1] == 0) imp = (IMP)sable_disp_zero;
+        else if ((ret[0] == 'd' || ret[0] == 'f') && ret[1] == 0) imp = (IMP)sable_disp_zero_d;
+        else if (ret[0] == '@' || ret[0] == '#' || ret[0] == '*' || ret[0] == '^') imp = (IMP)sable_disp_nil;
+        else if (ret[0] == 'v') imp = (IMP)sable_disp_void;
+        else if (!strncmp(ret, "{CGRect", 7)) imp = (IMP)sable_disp_rect;
+        else if (!strncmp(ret, "{CGSize", 7)) imp = (IMP)sable_disp_size;
+        else if (!strncmp(ret, "{CGPoint", 8)) imp = (IMP)sable_disp_point;
+        else if (!strncmp(ret, "{CAFrameRateRange", 17)) imp = (IMP)sable_disp_range;
+        else if (ret[0] == '{') sable_log([NSString stringWithFormat:@"placeholder display: no answer for -%s (%s)", name, ret]);
+        if (imp) class_addMethod(cls, sel, imp, types);
+    }
+    free(ms);
+}
+
+static id sable_display_placeholder(void) {
+    static id display;
+    if (!display && sable_display_class) display = class_createInstance(sable_display_class, 0);
+    return display;
+}
 static id sable_link_display(id self, SEL _cmd) {
+    return sable_display_placeholder();
     static id display;
     // SwiftUI requires a display object; this one stands for the main display
     if (!display) display = class_createInstance(sable_display_class, 0);
@@ -523,7 +599,7 @@ static id sable_class_link_imp(id self, SEL _cmd, id target, SEL sel) { return s
 
 static void sable_display_links(void) {
     Class base = objc_getClass("CADisplayLink");
-    if (!base || !getenv("SABLE_NO_VDISPLAY")) return; // with a display server, CADisplayLink is real
+    if (!base || getenv("SABLE_VDISPLAY")) return; // with a display server, CADisplayLink is real
     sable_link_class = objc_allocateClassPair(base, "SableDisplayLink", 0);
     struct { const char *sel; IMP imp; const char *types; } m[] = {
         {"addToRunLoop:forMode:", (IMP)sable_link_add, "v32@0:8@16@24"},
@@ -562,6 +638,7 @@ static void sable_display_links(void) {
     for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) class_addMethod(sable_link_class, sel_registerName(m[i].sel), m[i].imp, m[i].types);
     objc_registerClassPair(sable_link_class);
     sable_display_class = objc_allocateClassPair(objc_getClass("CADisplay"), "SableDisplay", 0);
+    sable_display_answers(sable_display_class);
     objc_registerClassPair(sable_display_class);
     Method sm = class_getInstanceMethod(objc_getClass("UIScreen"), sel_registerName("displayLinkWithTarget:selector:"));
     if (sm) method_setImplementation(sm, (IMP)sable_screen_link_imp);
@@ -589,8 +666,11 @@ static id sable_no_display(id self, SEL _cmd) { return nil; }
 // has a hardware one: CADisplay, CADisplayLink and the vsync that UIKit's
 // update cycle and AnimationKit run on exist as on a device. Without it
 // AnimationKit found no CADisplay for the screen and UIKit's update sequence
-// spun forever on the first tab switch. SABLE_NO_VDISPLAY=1: no display
-// server (timer-driven display links instead).
+// spun forever on the first tab switch. Opt-in with SABLE_VDISPLAY=1: with a
+// running server every local context also commits to it, and a synchronizing
+// commit (text-field focus) aborts; QuartzCore's display query also aborts
+// with Sable's own libsystem. By default the screen's CADisplay is a
+// placeholder (below) and display links are timer-driven.
 static id (*sable_displays_orig)(id, SEL);
 static id (*sable_main_display_orig)(id, SEL);
 static id sable_window_server, sable_virtual_display;
@@ -630,13 +710,45 @@ static void sable_cadisplay(void) {
     Class c = objc_getClass("CADisplay");
     Method m = class_getClassMethod(c, sel_registerName("displays"));
     Method mm = class_getClassMethod(c, sel_registerName("mainDisplay"));
-    if (!getenv("SABLE_NO_VDISPLAY")) {
+    if (getenv("SABLE_VDISPLAY")) {
         if (m) sable_displays_orig = (id (*)(id, SEL))method_setImplementation(m, (IMP)sable_vdisplays);
         if (mm) sable_main_display_orig = (id (*)(id, SEL))method_setImplementation(mm, (IMP)sable_vmain_display);
         return;
     }
     if (m) method_setImplementation(m, (IMP)sable_no_displays);
     if (mm) method_setImplementation(mm, (IMP)sable_no_display);
+}
+
+
+// The screen's CADisplay. AnimationKit asks -[FBSDisplayConfiguration CADisplay]
+// for it on every commit; nil made it log (an os_log lookup each time) and
+// never settle, so UIKit's update sequence spun forever on a tab switch. With
+// no display server the answer is the same placeholder display the agent's
+// display links report; display links on it are the agent's timer links.
+static id sable_display_placeholder(void);
+static id (*sable_config_cadisplay_orig)(id, SEL);
+static id sable_config_cadisplay(id self, SEL _cmd) {
+    id d = sable_config_cadisplay_orig ? sable_config_cadisplay_orig(self, _cmd) : nil;
+    if (d) return d;
+    // only for AnimationKit: UIKit queries a real display's state (isCloned, ...)
+    // (AnimationKit reaches it through a UIKit helper: look a few frames up
+    // the frame-pointer chain)
+    void **fp = __builtin_frame_address(0);
+    for (int i = 0; i < 4 && fp; i++) {
+        void *ret = fp[1];
+        Dl_info info;
+        if (ret && dladdr(ret, &info) && info.dli_fname && strstr(info.dli_fname, "AnimationKit"))
+            return sable_display_placeholder();
+        fp = (void **)fp[0];
+    }
+    return nil;
+}
+static void sable_config_display(void) {
+    // off by default: with it AnimationKit animates on timer links and multi-touch
+    // gestures (pinch) stop completing; tab switches still need more than this
+    if (getenv("SABLE_VDISPLAY") || !getenv("SABLE_AK_DISPLAY")) return;
+    Method m = class_getInstanceMethod(objc_getClass("FBSDisplayConfiguration"), sel_registerName("CADisplay"));
+    if (m) sable_config_cadisplay_orig = (id (*)(id, SEL))method_setImplementation(m, (IMP)sable_config_cadisplay);
 }
 
 // --- 2. CPU frames ---
@@ -1788,6 +1900,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     }
     sable_local_contexts();
     sable_device_context();
+    sable_config_display();
     {
         long (*idiom)(void) = dlsym(RTLD_DEFAULT, "_UIDeviceNativeUserInterfaceIdiom");
         if (idiom && getenv("SABLE_AGENT_DUMP")) sable_log([NSString stringWithFormat:@"native idiom at load: %ld", idiom()]);
