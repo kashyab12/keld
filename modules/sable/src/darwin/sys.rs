@@ -142,6 +142,7 @@ pub mod nr {
     pub const BIND: i64 = 200;
     pub const LISTEN: i64 = 201;
     pub const ACCEPT: i64 = 202;
+    pub const ACCEPT4: i64 = 242;
     pub const CONNECT: i64 = 203;
     pub const GETSOCKNAME: i64 = 204;
     pub const GETPEERNAME: i64 = 205;
@@ -153,6 +154,7 @@ pub mod nr {
     pub const SENDMSG: i64 = 211;
     pub const RECVMSG: i64 = 212;
     pub const MMAP: i64 = 222;
+    pub const MREMAP: i64 = 216;
     pub const MPROTECT: i64 = 226;
     pub const GETRANDOM: i64 = 278;
     pub const MEMFD_CREATE: i64 = 279;
@@ -224,6 +226,7 @@ pub mod nr {
     pub const BIND: i64 = 49;
     pub const LISTEN: i64 = 50;
     pub const ACCEPT: i64 = 43;
+    pub const ACCEPT4: i64 = 288;
     pub const CONNECT: i64 = 42;
     pub const GETSOCKNAME: i64 = 51;
     pub const GETPEERNAME: i64 = 52;
@@ -235,6 +238,7 @@ pub mod nr {
     pub const SENDMSG: i64 = 46;
     pub const RECVMSG: i64 = 47;
     pub const MMAP: i64 = 9;
+    pub const MREMAP: i64 = 25;
     pub const MPROTECT: i64 = 10;
     pub const GETRANDOM: i64 = 318;
     pub const MEMFD_CREATE: i64 = 319;

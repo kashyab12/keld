@@ -431,6 +431,8 @@ pub fn launch(root: &str, argv: &[String]) -> Result<std::convert::Infallible, S
     regs.pc = boot;
     regs.tpidr = tsd;
     // Confine the process (docs/security.md) before the first guest instruction.
+    // what the network looks like, while /etc and the interface ioctls are open
+    super::net::snapshot();
     crate::confine::sim::confine(root, &exe_path)?;
     crate::trace!("entering dyld_sim");
     super::prof::mark("enter dyld_sim");

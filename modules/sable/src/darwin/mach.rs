@@ -57,6 +57,15 @@ pub enum Kind {
     /// empty XPC dictionary back, so synchronous calls return (with nothing).
     SinkPeer(String),
     DeadName,
+    /// A send right to a port in another Sable process (a system daemon or
+    /// one of its clients), reached through the bridge (bridge.rs): `conn`
+    /// is the connection, `peer` the port's name there, or with `moved` the
+    /// name it had here before its receive right moved there.
+    Remote {
+        conn: u32,
+        peer: u32,
+        moved: bool,
+    },
     /// A send-once right to a port (its own name, as in XNU): sending
     /// through it or deallocating it consumes it (ports.rs).
     SendOnce(u32),
@@ -190,6 +199,7 @@ pub fn port_kinds() -> String {
                 Kind::Sink(_) => "sink",
                 Kind::SinkPeer(_) => "sinkpeer",
                 Kind::DeadName => "dead",
+                Kind::Remote { .. } => "remote",
                 Kind::SendOnce(_) => "send_once",
             };
             let e = by.entry(k).or_default();
@@ -516,6 +526,9 @@ fn trap_inner(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         }
         77 => {
             // mach_port_request_notification(task, name, msgid, sync, notify, poly, *previous)
+            // (a dead-name request on a bridge proxy is the bridge's: bridge.rs)
+            super::bridge::request_notification(a[1] as u32, a[2] as u32, a[3] as u32, a[4] as u32);
+            // mach_port_request_notification(task, name, msgid, sync, notify, poly, *previous)
             match super::ports::request_notification(
                 a[1] as u32,
                 a[2] as u32,
@@ -626,14 +639,60 @@ pub fn destroy_port(name: u32) {
 }
 
 fn destroy(name: u32) {
-    with(|s| {
+    let gone = with(|s| {
+        let gone = s.ports.contains_key(&name);
         if s.ports.get(&name).is_some_and(|p| p.tracked) {
             super::ports::destroy_receive(s, name);
         } else {
             s.ports.remove(&name);
         }
+        gone
     });
     MSG_CV.notify_all();
+    if gone {
+        super::bridge::destroyed(name);
+    }
+}
+
+/// Queue a message, already in the form its receiver sees, on `name`.
+/// False when there is no such port.
+pub fn enqueue(name: u32, m: Vec<u8>) -> bool {
+    let ok = with(|s| match s.ports.get_mut(&name) {
+        Some(p) => {
+            p.queue.push_back(m);
+            true
+        }
+        None => false,
+    });
+    if ok {
+        MSG_CV.notify_all();
+        super::kq::poke();
+    }
+    ok
+}
+
+/// Change a port's kind; returns the messages it had queued (now dropped
+/// from it) and takes it out of its port sets. None: no such port.
+pub fn rekind(name: u32, kind: Kind) -> Option<Vec<Vec<u8>>> {
+    let r = with(|s| {
+        let p = s.ports.get_mut(&name)?;
+        p.kind = kind;
+        let q: Vec<Vec<u8>> = p.queue.drain(..).collect();
+        let sets = std::mem::take(&mut p.sets);
+        for set in sets {
+            if let Some(Kind::PortSet(m)) = s.ports.get_mut(&set).map(|p| &mut p.kind) {
+                m.retain(|x| *x != name);
+            }
+        }
+        Some(q)
+    });
+    MSG_CV.notify_all();
+    r
+}
+
+/// A port's kind, if it exists.
+pub fn kind_of(name: u32) -> Option<Kind> {
+    with(|s| s.ports.get(&name).map(|p| p.kind.clone()))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1018,6 +1077,7 @@ fn send_msg(mut m: Vec<u8>) -> u32 {
             0
         }
         Kind::PortSet(_) | Kind::DeadName => MACH_SEND_INVALID_DEST,
+        Kind::Remote { conn, peer, moved } => super::bridge::forward(conn, peer, moved, remote, &m),
         Kind::Sink(name) => {
             // XPC check-in: receive rights the client moves to "the server" become our peers
             if bits & 0x8000_0000 != 0 && m.len() >= 28 {
@@ -1714,6 +1774,11 @@ fn vm_remap(m: &[u8]) -> Vec<u8> {
         u32_at(m, o + 24),
     );
     let src = u64_at(m, o + 28);
+    crate::trace!(
+        "mach_vm_remap want {want:#x} size {size:#x} mask {mask:#x} flags {flags:#x} src {src:#x} copy {} inherit {}",
+        u32_at(m, o + 36),
+        u32_at(m, o + 40)
+    );
     let size = mem::round_up(size, mem::PAGE);
     let anywhere = flags & 1 != 0;
     let align = if mask > 0 {
@@ -1721,6 +1786,31 @@ fn vm_remap(m: &[u8]) -> Vec<u8> {
     } else {
         mem::PAGE
     };
+    let copy = u32_at(m, o + 36) != 0;
+    if !copy {
+        // shared: both addresses see the same pages (AttributeGraph grows its
+        // tables this way and keeps using the old addresses)
+        let prot = mem::SPACE
+            .lock()
+            .unwrap()
+            .find(src)
+            .map_or(3, |(_, r)| r.prot);
+        return match mem::alias(
+            src,
+            if anywhere { None } else { Some(want) },
+            size,
+            align,
+            prot,
+        ) {
+            Ok(dst) => {
+                let mut body = dst.to_le_bytes().to_vec();
+                body.extend((prot as u32).to_le_bytes());
+                body.extend(7u32.to_le_bytes());
+                reply_with(0, &body)
+            }
+            Err(_) => reply_with(KERN_NO_SPACE, &[0u8; 16]),
+        };
+    }
     let dst = match mem::map_anon(
         if anywhere { None } else { Some(want) },
         size,

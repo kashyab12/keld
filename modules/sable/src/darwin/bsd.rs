@@ -317,7 +317,11 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
     let r = match n {
         1 => super::exit(a[0] as i32),
         3 | 396 => lx(nr::READ, [a[0], a[1], a[2], 0, 0, 0]),
-        4 | 397 => lx(nr::WRITE, [a[0], a[1], a[2], 0, 0, 0]),
+        4 | 397 => match super::net::route_write(a[0], a[1], a[2]) {
+            Some(Ok(v)) => Ret::Ok(v),
+            Some(Err(e)) => Ret::Err(e),
+            None => lx(nr::WRITE, [a[0], a[1], a[2], 0, 0, 0]),
+        },
         5 | 398 if read_cstr(a[0]) == "/dev/console" => lx(nr::DUP, [2, 0, 0, 0, 0, 0]),
         5 | 398 => {
             let r = lx(
@@ -342,11 +346,15 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         220 => super::attrlist::getattrlist(a),
         228 => super::attrlist::fgetattrlist(a),
         476 => super::attrlist::getattrlistat(a, dirfd(a[0])),
+        // change_fdguard_np(fd, guard, flags, nguard, nflags, fdflagsp): Sable
+        // does not enforce guards, so changing one always succeeds
+        444 => Ret::Ok(0),
         // close; guarded_close_np(fd, guard): Sable does not enforce guards
         6 | 399 | 442 => {
             if super::kq::is_kq(a[0]) {
                 super::kq::close(a[0]);
             }
+            super::net::route_close(a[0]);
             lx(nr::CLOSE, [a[0], 0, 0, 0, 0, 0])
         }
         // guarded_write_np(fd, guard, buf, n), guarded_pwrite_np(fd, guard, buf, n, off)
@@ -1299,6 +1307,9 @@ fn sysctl(a: &[u64; 8]) -> Ret {
     if mib.len() >= 2 && mib[0] == 1 && mib[1] == 49 {
         // KERN_PROCARGS2
         return Ret::Err(22);
+    }
+    if let Some(b) = super::net::route_sysctl(&mib) {
+        return sysctl_out(Some(Val::Bytes(b)), oldp, oldlenp, "net.route.iflist");
     }
     for (m, name) in MIB_NAMES {
         if *m == mib.as_slice() {
