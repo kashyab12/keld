@@ -1347,7 +1347,8 @@ static void sable_dump_layers_later(void) {
 // own CA::OGL::SWContext) per band, all rendering the same display context
 // into their rows of the frame buffer on their own threads: CA's software
 // rasterizer is single-threaded scanline code, and a full 3x frame is 3.2
-// million pixels. SABLE_RENDER_BANDS (default 4) sets the number of bands.
+// million pixels. SABLE_RENDER_BANDS (default 1: QuartzCore's own fan-out,
+// below) sets the number of bands.
 #define SABLE_MAX_BANDS 16
 struct sable_band {
     id car;
@@ -1653,11 +1654,13 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     int ncpu = 1;
     size_t sz = sizeof ncpu;
     sysctlbyname("hw.activecpu", &ncpu, &sz, NULL, 0);
-    // 4: QuartzCore's own dispatch_apply now fans each band's scanlines out
-    // too (the workqueue answers QOS_MAX_PARALLELISM with the CPU count);
-    // more bands cost CPU and gain nothing (Graviton: 1 band 6.9 ms, 4 bands
-    // 5.2 ms, 8 bands 6.0 ms a full 3x frame)
-    int n = (int)env_double("SABLE_RENDER_BANDS", 4);
+    // 1: QuartzCore's own dispatch_apply fans the scanlines out across the
+    // phone's CPU budget (SABLE_CPUS, from which the workqueue answers
+    // QOS_MAX_PARALLELISM). At the same budget that is faster and cheaper
+    // than bands (Graviton, full 3x frame, 4 CPUs: 1 band 7.2 ms at 132% CPU,
+    // 4 bands 9.6 ms at 228%); bands only help with spare cores outside the
+    // budget. SABLE_RENDER_BANDS=N turns them on.
+    int n = (int)env_double("SABLE_RENDER_BANDS", 1);
     if (n > ncpu) n = ncpu;
     if (n < 1) n = 1;
     if (n > SABLE_MAX_BANDS) n = SABLE_MAX_BANDS;

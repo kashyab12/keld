@@ -53,8 +53,13 @@ def env_for(a, extra):
     return e
 
 
-def prefix(a):
-    return ['taskset', '-c', f'0-{a.cpus - 1}'] if a.cpus else None
+def prefix(a, i=0):
+    """Phone i's own N cores (wrapping over the host's), as a deployment would give each phone."""
+    if not a.cpus:
+        return None
+    n = os.cpu_count()
+    cores = sorted({(i * a.cpus + k) % n for k in range(a.cpus)})
+    return ['taskset', '-c', ','.join(map(str, cores))]
 
 
 def animation(a, work, kind):
@@ -86,7 +91,7 @@ def animation(a, work, kind):
 
 
 def taps(a, work, n):
-    apps = [B.App(a, a.app_path, work, f'tap{n}-{i}', env_for(a, {}), prefix(a)) for i in range(n)]
+    apps = [B.App(a, a.app_path, work, f'tap{n}-{i}', env_for(a, {}), prefix(a, i)) for i in range(n)]
     up = B.wait_first(apps, a.launch_timeout * max(1, n / 8))
     time.sleep(a.settle)
     # the first tap after launch runs UIKit's cold paths: reported apart, not in p50/p99

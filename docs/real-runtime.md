@@ -825,10 +825,24 @@ What changed:
   the rasterizer clip. There is a band per 256K changed pixels, so small
   changes stay on one thread.
 - **Cost.** Offscreen passes (SandboxDemo's shadow masks and blurs) are built
-  whole in every band. Since main's workqueue answers
-  `QOS_MAX_PARALLELISM` with the CPU count, CA's own `dispatch_apply` fans
-  each band's scanlines out as well: one band alone takes 6.9 ms, 4 bands
-  (the default now) 5.2 ms, 8 bands 6.0 ms with more CPU.
+  whole in every band. Since the workqueue answers `QOS_MAX_PARALLELISM`
+  with the phone's CPU budget (`SABLE_CPUS`; sabled's `SABLE_PHONE_CPUS`,
+  default 1), CA's own `dispatch_apply` fans the scanlines out by itself, and
+  at the same budget that beats bands. Full 3× frame, p50 / p99, CPU, with
+  `render_bench.py --cpus N` (SABLE_CPUS=N and taskset to N cores):
+
+  | CPUs per phone | 1 band (CA's fan-out) | bands = CPUs |
+  |---|---|---|
+  | 1 | 15.3 / 15.6 ms, 96% | |
+  | 2 | 10.3 / 10.8 ms, 116% | 12.1 / 14.0 ms, 145% |
+  | 3 | 8.3 / 8.9 ms, 125% | 10.6 / 11.7 ms, 187% |
+  | 4 | 7.2 / 7.6 ms, 132% | 9.6 / 10.8 ms, 228% |
+
+  So the default is 1 band; `SABLE_RENDER_BANDS=N` adds bands, which only
+  help with spare cores outside the phone's budget (16 unbudgeted cores: 4
+  bands 5.2 ms at 357% against 1 band 6.9 ms at 277%). A full 3× frame under
+  8 ms needs 4 CPUs per phone; at the default 1 CPU it is 15.3 ms, still a
+  frame per 60 Hz refresh.
 - **Frame grid.** Frames are scheduled on vsync slots instead of one period
   after the last frame. Input that arrived after the last frame is answered
   at once when that frame is 4 ms old, as a variable-refresh display would.
