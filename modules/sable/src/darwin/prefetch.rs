@@ -40,8 +40,11 @@ static LIST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static RUNNING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 static DONE_CV: std::sync::Condvar = std::sync::Condvar::new();
 
+static STOP_SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Wait for the prefetch threads (a zygote template forks with one thread).
 pub fn wait() {
+    STOP_SAMPLING.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut g = RUNNING.lock().unwrap();
     while *g > 0 {
         g = DONE_CV.wait(g).unwrap();
@@ -104,6 +107,22 @@ pub fn start(root: &str, build: &str, exe: &str) {
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
         RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
+        // dyld's own order: what it has touched every 25 ms until it is about
+        // to run initializers, so later launches read in that order
+        *RUNNING.lock().unwrap() += 1;
+        super::thread::spawn_host("prefetch-sample", || {
+            while !STOP_SAMPLING.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if STOP_SAMPLING.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let s = scan();
+                PHASES.lock().unwrap().push(s);
+            }
+            let mut g = RUNNING.lock().unwrap();
+            *g -= 1;
+            DONE_CV.notify_all();
+        });
         return;
     };
     // every recorded range, mapped files and opened files alike, read with
@@ -267,6 +286,13 @@ static PHASES: std::sync::Mutex<
 /// dyld's own pages do not wait behind pages only the first frame needs.
 pub fn checkpoint() {
     if RECORDING.load(std::sync::atomic::Ordering::Relaxed) {
+        if !STOP_SAMPLING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            // the sampler covers dyld; let it finish its last scan first
+            let mut g = RUNNING.lock().unwrap();
+            while *g > 0 {
+                g = DONE_CV.wait(g).unwrap();
+            }
+        }
         let s = scan();
         PHASES.lock().unwrap().push(s);
     }
