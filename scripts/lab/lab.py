@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""Sable's test lab on AWS: quiet, real servers for every performance, density
+and correctness number. One command per action:
+
+  lab up graviton|x86 [--type T] [--hours H]   Linux box with the cached data volume attached
+  lab up mac                                   the EC2 Mac dedicated host (allocated once, kept)
+  lab sync TARGET [--ref REF] [--apple]        push a commit (default main) and build it there;
+                                               --apple also pushes the runtime, SDK and apps
+  lab bar TARGET [--n 1,4,16,...]              the docs/bar.md suite -> evidence/lab/DATE-TARGET.md
+  lab video [--target graviton]                Simulator-style grid video of concurrent apps
+  lab ssh TARGET [CMD]                         a shell (or one command) on the box
+  lab status                                   everything the lab owns, with prices
+  lab down TARGET|all [--release-mac-host]     terminate; data volumes stay for next time
+
+State, SSH keys and recovery data live in $LAB_HOME (default ~/.keld-lab), outside
+Git, shared by every Fin on this Mac. Everything the lab creates is tagged
+Owner=fin:lab and KeldLab=<role>; the lab never lists, changes or deletes anything
+without those tags (the account also runs production).
+
+Safety:
+- Linux boxes get a hard timer: `shutdown -h +MIN` at boot with shutdown behaviour
+  `terminate` (default 3 h, at most 8 h). `lab up` again on a running box extends it.
+- SSH only from this machine's public /32.
+- Apple's runtime, SDK and SDK-built apps go only to these tagged boxes, on encrypted
+  EBS volumes. Never to S3, AMIs, other accounts or Git. Evidence holds numbers only.
+"""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+HOME = Path(os.environ.get('LAB_HOME', Path.home() / '.keld-lab'))
+REGION = os.environ.get('LAB_REGION', 'us-east-2')
+AZ = os.environ.get('LAB_AZ', 'us-east-2a')
+OWNER = 'fin:lab'
+MACHO = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xfe\xed\xfa\xcf', b'\xbe\xba\xfe\xca'}
+
+TARGETS = {
+    'graviton': {'arch': 'arm64', 'type': 'c8g.4xlarge', 'volume': 'data-arm64'},
+    'x86': {'arch': 'x86_64', 'type': 'c7i.4xlarge', 'volume': 'data-x86_64'},
+}
+# Mac types in order of preference. The person accepted about $16-37/day;
+# mac-m4pro ($47/day), m4max and m3ultra are above that and are not tried.
+MAC_TYPES = ['mac2-m2pro.metal', 'mac-m4.metal', 'mac2-m2.metal', 'mac2.metal']
+MAC_REGIONS = ['us-east-2', 'us-east-1', 'us-west-2']
+DATA_GIB = 150
+
+# On-demand $/hour (us-east-2 Linux; Mac: dedicated host, 24 h minimum). `lab status`
+# prints these; refresh from the Pricing API with `lab prices`.
+PRICE = {'c8g.4xlarge': 0.638, 'c8g.8xlarge': 1.276, 'c8g.16xlarge': 2.552, 'c8g.24xlarge': 3.829, 'c8g.48xlarge': 7.657,
+         'c7i.4xlarge': 0.714, 'c7i.8xlarge': 1.428, 'c7i.16xlarge': 2.856, 'c7i.24xlarge': 4.284,
+         'mac2-m2pro.metal': 1.56, 'mac-m4.metal': 1.23, 'mac2-m2.metal': 0.878, 'mac2.metal': 0.65, 'mac-m4pro.metal': 1.97}
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def run(args, input=None, check=True, quiet=False):
+    r = subprocess.run(args, input=input, capture_output=True)
+    if check and r.returncode:
+        if not quiet:
+            sys.stderr.write(r.stderr.decode(errors='replace'))
+        raise subprocess.CalledProcessError(r.returncode, args[:6], r.stdout, r.stderr)
+    return r.stdout
+
+
+def aws(*args, region=None):
+    out = run(['aws', '--region', region or REGION, *args, '--output', 'json'])
+    return json.loads(out) if out.strip() else {}
+
+
+def tags(role, extra=()):
+    t = [{'Key': 'Name', 'Value': 'keld-lab-' + role}, {'Key': 'Owner', 'Value': OWNER}, {'Key': 'KeldLab', 'Value': role},
+         {'Key': 'KeldRun', 'Value': 'keld-lab-' + role}]
+    return t + list(extra)
+
+
+def tagspec(kind, role):
+    return json.dumps([{'ResourceType': k, 'Tags': tags(role)} for k in kind])
+
+
+@contextlib.contextmanager
+def locked(name):
+    HOME.mkdir(mode=0o700, exist_ok=True)
+    with open(HOME / f'{name}.lock', 'w') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def state_path(target):
+    return HOME / target / 'state.json'
+
+
+def load(target):
+    p = state_path(target)
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def save(target, st):
+    p = state_path(target)
+    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    p.write_text(json.dumps(st, indent=2) + '\n')
+
+
+def owned(filters, region=None):
+    """Instances this lab owns (tag Owner=fin:lab), never anything else."""
+    res = aws('ec2', 'describe-instances', '--filters', 'Name=tag:Owner,Values=' + OWNER,
+              'Name=instance-state-name,Values=pending,running,stopping,stopped', *filters, region=region)
+    return [i for r in res['Reservations'] for i in r['Instances']]
+
+
+def my_ip():
+    ip = urllib.request.urlopen('https://checkip.amazonaws.com', timeout=15).read().decode().strip()
+    ipaddress.IPv4Address(ip)
+    return ip
+
+
+def network(role, region=None):
+    """Default VPC, the public subnet in AZ, a lab security group open to this machine's /32, and a key."""
+    region = region or REGION
+    st = load('network-' + region)
+    vpc = aws('ec2', 'describe-vpcs', '--filters', 'Name=is-default,Values=true', region=region)['Vpcs'][0]['VpcId']
+    az = st.get('az_override') or (AZ if region == REGION else None)
+    subs = aws('ec2', 'describe-subnets', '--filters', 'Name=vpc-id,Values=' + vpc, 'Name=default-for-az,Values=true', region=region)['Subnets']
+    subnets = {s['AvailabilityZone']: s['SubnetId'] for s in subs if s['MapPublicIpOnLaunch']}
+    name = 'keld-lab-' + role
+    groups = aws('ec2', 'describe-security-groups', '--filters', 'Name=group-name,Values=' + name, 'Name=tag:Owner,Values=' + OWNER, region=region)['SecurityGroups']
+    if groups:
+        group = groups[0]['GroupId']
+    else:
+        group = aws('ec2', 'create-security-group', '--group-name', name, '--description', 'keld lab ' + role, '--vpc-id', vpc,
+                    '--tag-specifications', tagspec(['security-group'], role), region=region)['GroupId']
+    ip = my_ip() + '/32'
+    perms = aws('ec2', 'describe-security-groups', '--group-ids', group, region=region)['SecurityGroups'][0]['IpPermissions']
+    if not any(r['CidrIp'] == ip for p in perms for r in p.get('IpRanges', [])):
+        aws('ec2', 'authorize-security-group-ingress', '--group-id', group, '--protocol', 'tcp', '--port', '22', '--cidr', ip, region=region)
+    keydir = HOME / ('keys-' + role)
+    keydir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    key = keydir / 'ssh-key'
+    if not key.exists():
+        run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)])
+    have = aws('ec2', 'describe-key-pairs', '--filters', 'Name=key-name,Values=' + name, region=region)['KeyPairs']
+    if not have:
+        aws('ec2', 'import-key-pair', '--key-name', name, '--public-key-material', 'fileb://' + str(key) + '.pub',
+            '--tag-specifications', tagspec(['key-pair'], role), region=region)
+    return {'vpc': vpc, 'subnets': subnets, 'group': group, 'key_name': name, 'key': str(key)}
+
+
+def ssh_args(st, tty=False):
+    return ['ssh', '-i', st['key'], '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + str(HOME / 'known_hosts'),
+            '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=10',
+            *(['-t'] if tty else []), st['user'] + '@' + st['address']]
+
+
+ENV = 'export RUSTUP_HOME=/lab/rustup CARGO_HOME=/lab/cargo CARGO_TARGET_DIR=/lab/target PATH=/lab/cargo/bin:$PATH LAB=/lab; '
+
+
+def remote(st, cmd, input=None, check=True, stream=False):
+    full = (ENV if st.get('user') == 'ubuntu' else '') + cmd
+    if stream:
+        r = subprocess.run(ssh_args(st) + [full], input=input)
+        if check and r.returncode:
+            raise SystemExit(f'remote command failed ({r.returncode}): {cmd[:120]}')
+        return r.returncode
+    return run(ssh_args(st) + [full], input=input, check=check)
+
+
+def wait_ssh(st, minutes=20, probe='true'):
+    deadline = time.monotonic() + minutes * 60
+    while time.monotonic() < deadline:
+        if subprocess.run(ssh_args(st) + [probe], capture_output=True).returncode == 0:
+            return
+        time.sleep(10)
+    raise TimeoutError(f'no SSH to {st["address"]} after {minutes} minutes')
+
+
+# ---------------------------------------------------------------- Linux boxes
+
+USER_DATA = """#!/bin/bash
+set -x
+shutdown -h +{minutes} "keld lab hard timer"
+echo {minutes} > /run/lab-timer-minutes
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq build-essential clang lld curl ca-certificates rsync zstd python3-numpy python3-pil ffmpeg fonts-dejavu-core linux-tools-common sysstat
+touch /run/lab-ready
+"""
+
+
+def data_volume(target):
+    """The target's cached data volume (runtime, SDK, apps, toolchain, build cache): reuse it,
+    or make it from the newest lab snapshot, or make it empty. Encrypted, tagged, kept."""
+    role = TARGETS[target]['volume']
+    vols = aws('ec2', 'describe-volumes', '--filters', 'Name=tag:Owner,Values=' + OWNER, 'Name=tag:KeldLab,Values=' + role)['Volumes']
+    vols = [v for v in vols if v['State'] in ('available', 'in-use', 'creating')]
+    if vols:
+        return vols[0]
+    snaps = aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
+                'Name=tag:KeldLab,Values=' + role, 'Name=status,Values=completed')['Snapshots']
+    args = ['ec2', 'create-volume', '--availability-zone', AZ, '--volume-type', 'gp3', '--iops', '6000', '--throughput', '500',
+            '--encrypted', '--tag-specifications', tagspec(['volume'], role)]
+    if snaps:
+        snap = max(snaps, key=lambda s: s['StartTime'])
+        log(f'creating {role} from snapshot {snap["SnapshotId"]} ({snap["StartTime"]})')
+        args += ['--snapshot-id', snap['SnapshotId'], '--size', str(max(DATA_GIB, snap['VolumeSize']))]
+    else:
+        log(f'creating an empty {role} volume ({DATA_GIB} GiB, encrypted)')
+        args += ['--size', str(DATA_GIB)]
+    v = aws(*args)
+    run(['aws', '--region', REGION, 'ec2', 'wait', 'volume-available', '--volume-ids', v['VolumeId']])
+    return aws('ec2', 'describe-volumes', '--volume-ids', v['VolumeId'])['Volumes'][0]
+
+
+def up_linux(target, o):
+    spec = TARGETS[target]
+    itype = o.type or spec['type']
+    minutes = int(o.hours * 60)
+    if minutes > 8 * 60:
+        sys.exit('refusing a timer above 8 hours')
+    t0 = time.monotonic()
+    with locked(target):
+        st = load(target)
+        live = owned(['Name=tag:KeldLab,Values=' + target])
+        if live:
+            inst = live[0]
+            if itype != inst['InstanceType'] and o.type:
+                sys.exit(f'{target} is already up as {inst["InstanceType"]}; `lab down {target}` first to change type')
+            st.update(address=inst.get('PublicIpAddress'), instance=inst['InstanceId'])
+            save(target, st)
+            remote(st, f'sudo shutdown -c; sudo shutdown -h +{minutes} "keld lab hard timer"', check=False)
+            log(f'{target} already up: {inst["InstanceId"]} {inst["InstanceType"]} {st["address"]}; timer reset to {minutes} min')
+            return st
+        net = network('linux')
+        vol = data_volume(target)
+        images = aws('ec2', 'describe-images', '--owners', '099720109477', '--filters',
+                     'Name=name,Values=ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-' + ('arm64' if spec['arch'] == 'arm64' else 'amd64') + '-server-*',
+                     'Name=state,Values=available')['Images']
+        image = max(images, key=lambda i: i['CreationDate'])
+        ud = HOME / target / 'user-data.sh'
+        ud.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ud.write_text(USER_DATA.format(minutes=minutes))
+        token = f'keld-lab-{target}-{int(time.time())}'
+        inst = aws('ec2', 'run-instances', '--client-token', token, '--image-id', image['ImageId'], '--instance-type', itype, '--count', '1',
+                   '--subnet-id', net['subnets'][AZ], '--security-group-ids', net['group'], '--key-name', net['key_name'],
+                   '--instance-initiated-shutdown-behavior', 'terminate', '--metadata-options', 'HttpTokens=required',
+                   '--block-device-mappings', json.dumps([{'DeviceName': image['RootDeviceName'],
+                                                           'Ebs': {'VolumeSize': 40, 'VolumeType': 'gp3', 'Encrypted': True, 'DeleteOnTermination': True}}]),
+                   '--tag-specifications', tagspec(['instance'], target), '--user-data', 'file://' + str(ud))['Instances'][0]
+        st = {'target': target, 'instance': inst['InstanceId'], 'type': itype, 'arch': spec['arch'], 'user': 'ubuntu', 'key': net['key'],
+              'volume': vol['VolumeId'], 'image': image['Name'], 'timer_minutes': minutes, 'client_token': token,
+              'launched_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'usd_per_hour': PRICE.get(itype)}
+        save(target, st)
+        log(f'launched {itype} {inst["InstanceId"]} in {AZ}; hard terminate timer {minutes} min')
+        run(['aws', '--region', REGION, 'ec2', 'wait', 'instance-running', '--instance-ids', inst['InstanceId']])
+        if vol.get('Attachments'):
+            sys.exit(f'data volume {vol["VolumeId"]} is attached elsewhere: {vol["Attachments"]}')
+        aws('ec2', 'attach-volume', '--volume-id', vol['VolumeId'], '--instance-id', inst['InstanceId'], '--device', '/dev/sdf')
+        cur = aws('ec2', 'describe-instances', '--instance-ids', inst['InstanceId'])['Reservations'][0]['Instances'][0]
+        st['address'] = cur['PublicIpAddress']
+        save(target, st)
+        wait_ssh(st, 10, 'test -f /run/lab-ready')
+        serial = vol['VolumeId'].replace('-', '')
+        remote(st, f"""set -e
+dev=/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_{serial}
+for i in $(seq 60); do [ -e $dev ] && break; sleep 1; done
+sudo blkid $dev >/dev/null || sudo mkfs.ext4 -q -L lab $dev
+sudo mkdir -p /lab && sudo mount -o noatime $dev /lab && sudo chown ubuntu:ubuntu /lab
+mkdir -p /lab/apple /lab/src /lab/target /lab/out
+[ -x /lab/cargo/bin/cargo ] || {{ curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.93.1 --component rustfmt,clippy >/dev/null; }}
+""")
+        st['ready_s'] = round(time.monotonic() - t0, 1)
+        save(target, st)
+        log(f'{target} ready in {st["ready_s"]} s: {st["address"]} ({itype}, ${PRICE.get(itype)}/h)')
+        return st
+
+
+def down_linux(target):
+    with locked(target):
+        st = load(target)
+        live = owned(['Name=tag:KeldLab,Values=' + target])
+        ids = [i['InstanceId'] for i in live]
+        if not ids:
+            log(f'{target}: nothing running')
+            return
+        for i in live:
+            for b in i.get('BlockDeviceMappings', []):
+                vid = b['Ebs']['VolumeId']
+                if vid == st.get('volume'):
+                    with contextlib.suppress(Exception):
+                        remote(st, 'sync; sudo umount /lab', check=False)
+                    aws('ec2', 'detach-volume', '--volume-id', vid)
+        aws('ec2', 'terminate-instances', '--instance-ids', *ids)
+        run(['aws', '--region', REGION, 'ec2', 'wait', 'instance-terminated', '--instance-ids', *ids])
+        st['terminated_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        save(target, st)
+        log(f'{target}: terminated {" ".join(ids)}; data volume {st.get("volume")} kept')
+
+
+def snapshot(target):
+    """Snapshot the data volume (encrypted, tagged) so another AZ or a lost volume restores fast."""
+    st = load(target)
+    role = TARGETS[target]['volume']
+    s = aws('ec2', 'create-snapshot', '--volume-id', st['volume'], '--description', 'keld lab ' + role,
+            '--tag-specifications', tagspec(['snapshot'], role))
+    log(f'snapshot {s["SnapshotId"]} of {st["volume"]} started')
+    old = aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
+              'Name=tag:KeldLab,Values=' + role, 'Name=status,Values=completed')['Snapshots']
+    return s['SnapshotId'], old
+
+
+# ---------------------------------------------------------------- the Mac host
+
+def up_mac(o):
+    with locked('mac'):
+        st = load('mac')
+        host = None
+        for region in MAC_REGIONS:
+            hs = aws('ec2', 'describe-hosts', '--filter', 'Name=tag:Owner,Values=' + OWNER, 'Name=state,Values=available,pending', region=region)['Hosts']
+            if hs:
+                host, st['region'] = hs[0], region
+                break
+        if not host:
+            attempts = HOME / 'mac' / 'capacity-attempts.log'
+            attempts.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for rounds in range(o.retries):
+                for itype in MAC_TYPES:
+                    for region in MAC_REGIONS:
+                        azs = aws('ec2', 'describe-instance-type-offerings', '--location-type', 'availability-zone', '--filters',
+                                  'Name=instance-type,Values=' + itype, region=region)['InstanceTypeOfferings']
+                        for az in sorted(a['Location'] for a in azs):
+                            r = subprocess.run(['aws', '--region', region, 'ec2', 'allocate-hosts', '--instance-type', itype, '--availability-zone', az,
+                                                '--quantity', '1', '--auto-placement', 'off', '--tag-specifications', tagspec(['dedicated-host'], 'mac'),
+                                                '--output', 'json'], capture_output=True, text=True)
+                            line = f'{datetime.datetime.now(datetime.timezone.utc):%FT%TZ} {itype} {az}: ' + (r.stdout.strip().replace('\n', ' ') or r.stderr.strip().splitlines()[-1])
+                            with open(attempts, 'a') as f:
+                                f.write(line + '\n')
+                            log(line)
+                            if r.returncode == 0:
+                                hid = json.loads(r.stdout)['HostIds'][0]
+                                host = {'HostId': hid, 'AvailabilityZone': az, 'HostProperties': {'InstanceType': itype}}
+                                st['region'] = region
+                                break
+                        if host:
+                            break
+                    if host:
+                        break
+                if host:
+                    break
+                time.sleep(300)
+            if not host:
+                sys.exit(f'no Mac capacity after {o.retries} rounds; attempts in {attempts}')
+        region = st['region']
+        itype = host['HostProperties']['InstanceType']
+        st.update(host=host['HostId'], az=host['AvailabilityZone'], type=itype, usd_per_hour=PRICE.get(itype), user='ec2-user')
+        live = owned(['Name=tag:KeldLab,Values=mac'], region=region)
+        if live:
+            st.update(instance=live[0]['InstanceId'], address=live[0].get('PublicIpAddress'))
+        else:
+            net = network('mac', region)
+            image = max(aws('ec2', 'describe-images', '--owners', 'amazon', '--filters', 'Name=name,Values=amzn-ec2-macos-26*',
+                            'Name=architecture,Values=arm64_mac', region=region)['Images'], key=lambda i: i['CreationDate'])
+            inst = aws('ec2', 'run-instances', '--image-id', image['ImageId'], '--instance-type', itype, '--placement', 'HostId=' + host['HostId'],
+                       '--subnet-id', net['subnets'][host['AvailabilityZone']], '--security-group-ids', net['group'], '--key-name', net['key_name'],
+                       '--metadata-options', 'HttpTokens=required', '--block-device-mappings',
+                       json.dumps([{'DeviceName': '/dev/sda1', 'Ebs': {'VolumeSize': 400, 'VolumeType': 'gp3', 'Iops': 6000, 'Throughput': 500,
+                                                                       'Encrypted': True, 'DeleteOnTermination': True}}]),
+                       '--tag-specifications', tagspec(['instance', 'volume'], 'mac'), region=region)['Instances'][0]
+            st.update(instance=inst['InstanceId'], key=net['key'], image=image['Name'])
+            run(['aws', '--region', region, 'ec2', 'wait', 'instance-running', '--instance-ids', inst['InstanceId']])
+            cur = aws('ec2', 'describe-instances', '--instance-ids', inst['InstanceId'], region=region)['Reservations'][0]['Instances'][0]
+            st['address'] = cur['PublicIpAddress']
+        st.setdefault('key', str(HOME / 'keys-mac' / 'ssh-key'))
+        save('mac', st)
+        log(f'Mac: {itype} host {st["host"]} in {st["az"]} (${st["usd_per_hour"]}/h, ${round(24 * st["usd_per_hour"], 2)}/day, 24 h minimum); '
+            f'instance {st["instance"]} {st["address"]}')
+        wait_ssh(st, 40)
+        return st
+
+
+# ---------------------------------------------------------------- sync and build
+
+def source_tar(ref):
+    sha = run(['git', '-C', str(ROOT), 'rev-parse', ref + '^{commit}']).decode().strip()
+    files = run(['git', '-C', str(ROOT), 'ls-tree', '-r', '-z', '--name-only', sha]).decode().split('\0')
+    buf = io.BytesIO()
+    skipped = []
+    with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+        for rel in filter(None, files):
+            if rel.startswith(('artifacts/', 'target/')):
+                continue
+            tar.addfile(*blob(sha, rel, skipped))
+    return sha, buf.getvalue(), skipped
+
+
+_CAT = None
+
+
+def blob(sha, rel, skipped):
+    global _CAT
+    if _CAT is None:
+        _CAT = subprocess.Popen(['git', '-C', str(ROOT), 'cat-file', '--batch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    _CAT.stdin.write(f'{sha}:{rel}\n'.encode())
+    _CAT.stdin.flush()
+    head = _CAT.stdout.readline().split()
+    if head[1] != b'blob':
+        _CAT.stdout.read(int(head[2]) + 1)
+        return tarfile.TarInfo('.skip/' + rel), io.BytesIO()
+    data = _CAT.stdout.read(int(head[2]))
+    _CAT.stdout.read(1)
+    info = tarfile.TarInfo(rel)
+    info.size = len(data)
+    info.mtime = time.time()  # newer than any earlier build, so cargo rebuilds what changed
+    info.mode = 0o755 if data[:2] == b'#!' else 0o644
+    return info, io.BytesIO(data)
+
+
+def sync(target, o):
+    st = load(target)
+    if not st.get('address'):
+        sys.exit(f'{target} is not up: run `lab up {target}`')
+    sha, tar, skipped = source_tar(o.ref)
+    L = '$HOME/lab' if target == 'mac' else '/lab'
+    remote(st, f'mkdir -p {L} && rm -rf {L}/src.new && mkdir -p {L}/src.new && tar -xz -C {L}/src.new && rm -rf {L}/src.new/.skip {L}/src && mv {L}/src.new {L}/src && echo {sha} > {L}/src/.lab-sha', input=tar)
+    log(f'{target}: pushed {o.ref} = {sha[:12]} ({len(tar) // 1024} KiB)')
+    if getattr(o, 'apple', False):
+        push_apple(target, st, o)
+    if target != 'mac':
+        t = time.monotonic()
+        remote(st, 'cd /lab/src && cargo build --release --locked -p sable 2>&1 | tail -3 && ls -la /lab/target/release/sable', stream=True)
+        log(f'{target}: built {sha[:12]} in {time.monotonic() - t:.0f} s')
+    st['synced'] = {'ref': o.ref, 'sha': sha, 'at': datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    save(target, st)
+
+
+def apple_sources():
+    """Where this Mac keeps what Linux needs from Apple: the iOS runtime root, device types, the three
+    macOS host libraries, the iPhoneSimulator SDK. The agent and apps are built from the Mac host."""
+    dev = os.environ.get('DEVELOPER_DIR', '/Applications/Xcode.app/Contents/Developer')
+    env = dict(os.environ, DEVELOPER_DIR=dev)
+    d = json.loads(subprocess.run(['xcrun', 'simctl', 'list', '-j'], env=env, capture_output=True, check=True).stdout)
+    rts = [r for r in d['runtimes'] if r['identifier'] == os.environ.get('LAB_RUNTIME', 'com.apple.CoreSimulator.SimRuntime.iOS-27-2')]
+    rt = rts[0]
+    types = [t['bundlePath'] for t in d['devicetypes'] if t.get('productFamily') in ('iPhone', 'iPad')]
+    sdk = subprocess.run(['xcrun', '--sdk', 'iphonesimulator', '--show-sdk-path'], env=env, capture_output=True, text=True, check=True).stdout.strip()
+    return {'runtime': rt['bundlePath'] + '/Contents/Resources/RuntimeRoot', 'build': rt['buildversion'], 'version': rt['version'],
+            'devicetypes': types, 'sdk': sdk, 'hostlib': ['/usr/lib/system/libsystem_kernel.dylib', '/usr/lib/system/libsystem_platform.dylib',
+                                                          '/usr/lib/system/libsystem_pthread.dylib']}
+
+
+def rsync_to(st, src, dest, label, compress=True):
+    """rsync SRC (a directory or file) into DEST on the box: resumable, skips what is already there.
+    Encrypted in transit (SSH) and at rest (EBS). Files this user cannot read (a few root-only
+    directories in the runtime, none of which a simulator process opens) are reported and skipped."""
+    t = time.monotonic()
+    ssh = ' '.join(shlex.quote(a) for a in ssh_args(st)[:-1])
+    remote(st, 'mkdir -p ' + shlex.quote(dest))
+    r = subprocess.run(['rsync', '-a', '--partial', *(['-z'] if compress else []), '-e', ssh, src,
+                        st['user'] + '@' + st['address'] + ':' + dest], capture_output=True, text=True)
+    errs = [l for l in r.stderr.splitlines() if l.strip()]
+    denied = [l for l in errs if 'Permission denied' in l or 'Operation not permitted' in l]
+    other = [l for l in errs if l not in denied and 'some files' not in l and 'error' not in l.lower()[:6]]
+    if r.returncode not in (0, 23) or other:
+        sys.stderr.write(r.stderr[-4000:])
+        raise SystemExit(f'copy of {label} failed ({r.returncode})')
+    log(f'{label}: {time.monotonic() - t:.0f} s' + (f' ({len(denied)} unreadable paths skipped)' if denied else ''))
+
+
+def push_apple(target, st, o):
+    """Copy Apple's runtime, device types, host libraries and SDK, then the agent and apps built on the
+    Mac host, onto the box's encrypted data volume (/lab/apple). Only to lab boxes."""
+    if target == 'mac':
+        return
+    s = apple_sources()
+    have = remote(st, 'cat /lab/apple/runtime/BUILD 2>/dev/null', check=False).decode().strip()
+    if have != s['build'] or o.force:
+        remote(st, 'rm -f /lab/apple/runtime/BUILD')
+        rsync_to(st, s['runtime'], '/lab/apple/runtime/', f'iOS {s["version"]} ({s["build"]}) runtime root')
+        remote(st, f'echo {s["build"]} > /lab/apple/runtime/BUILD; echo {s["version"]} > /lab/apple/runtime/VERSION')
+    else:
+        log(f'runtime {have} already on the volume')
+    remote(st, 'mkdir -p /lab/apple/devicetypes /lab/apple/hostlib /lab/apple/sdk')
+    for p in s['devicetypes']:
+        rsync_to(st, p, '/lab/apple/devicetypes/', 'device type ' + Path(p).name)
+    for p in s['hostlib']:
+        rsync_to(st, p, '/lab/apple/hostlib/', 'macOS host library ' + Path(p).name)
+    rsync_to(st, s['sdk'], '/lab/apple/sdk/', 'iPhoneSimulator SDK')
+    built = HOME / 'apple-built'
+    if built.exists():
+        rsync_to(st, str(built) + '/', '/lab/apple/', 'agent, apps and Simulator references')
+    else:
+        log('no agent/apps yet: run `lab apps` (builds them on the Mac host)')
+
+
+# ---------------------------------------------------------------- status
+
+def status(o):
+    rows = []
+    for region in MAC_REGIONS:
+        for i in owned([], region=region):
+            role = next((t['Value'] for t in i.get('Tags', []) if t['Key'] == 'KeldLab'), '?')
+            rows.append(f'instance  {region} {i["InstanceId"]} {role:9} {i["InstanceType"]:16} {i["State"]["Name"]:8} {i.get("PublicIpAddress", "-"):15} '
+                        f'${PRICE.get(i["InstanceType"], "?")}/h since {i["LaunchTime"]}')
+        for h in aws('ec2', 'describe-hosts', '--filter', 'Name=tag:Owner,Values=' + OWNER, region=region)['Hosts']:
+            if h['State'] in ('released', 'released-permanent-failure'):
+                continue
+            t = h['HostProperties']['InstanceType']
+            rows.append(f'mac host  {region} {h["HostId"]} {t} {h["State"]} {h["AvailabilityZone"]} allocated {h["AllocationTime"]} '
+                        f'${PRICE.get(t)}/h = ${round(24 * PRICE.get(t, 0), 2)}/day (24 h minimum)')
+        for v in aws('ec2', 'describe-volumes', '--filters', 'Name=tag:Owner,Values=' + OWNER, region=region)['Volumes']:
+            role = next((t['Value'] for t in v.get('Tags', []) if t['Key'] == 'KeldLab'), '?')
+            if role.startswith('data'):
+                rows.append(f'volume    {region} {v["VolumeId"]} {role} {v["Size"]} GiB {v["State"]} encrypted={v["Encrypted"]}')
+        for s in aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER, region=region)['Snapshots']:
+            rows.append(f'snapshot  {region} {s["SnapshotId"]} {s["VolumeSize"]} GiB {s["State"]} {s["StartTime"]} encrypted={s["Encrypted"]}')
+    print('\n'.join(rows) or 'the lab owns nothing')
+
+
+def main():
+    p = argparse.ArgumentParser(prog='lab', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='op', required=True)
+    u = sub.add_parser('up')
+    u.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    u.add_argument('--type')
+    u.add_argument('--hours', type=float, default=3)
+    u.add_argument('--retries', type=int, default=6, help='Mac capacity rounds, 5 minutes apart')
+    s = sub.add_parser('sync')
+    s.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    s.add_argument('--ref', default='main')
+    s.add_argument('--apple', action='store_true')
+    s.add_argument('--force', action='store_true')
+    b = sub.add_parser('bar')
+    b.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    b.add_argument('--n', default='1,4,16,32,64')
+    b.add_argument('--quick', action='store_true')
+    b.add_argument('--ref', default='main', help='mac: the commit built in the VM')
+    b.add_argument('--sim-sweep', default='1,2,4,6,8,10,12', help='mac: Ns for scripts/baselines/sim_baseline.py ("" skips it)')
+    v = sub.add_parser('video')
+    v.add_argument('--target', default='graviton')
+    v.add_argument('--cells', type=int, default=12)
+    v.add_argument('--seconds', type=int, default=20)
+    x = sub.add_parser('ssh')
+    x.add_argument('target', choices=['graviton', 'x86', 'mac'])
+    x.add_argument('cmd', nargs=argparse.REMAINDER)
+    d = sub.add_parser('down')
+    d.add_argument('target', choices=['graviton', 'x86', 'mac', 'all'])
+    d.add_argument('--release-mac-host', action='store_true', help='only when the person or the Apex says so')
+    sub.add_parser('status')
+    sn = sub.add_parser('snapshot')
+    sn.add_argument('target', choices=['graviton', 'x86'])
+    ap_ = sub.add_parser('apps')
+    ap_.add_argument('--ref', default='main')
+    o = p.parse_args()
+    if o.op == 'up':
+        up_mac(o) if o.target == 'mac' else up_linux(o.target, o)
+    elif o.op == 'sync':
+        sync(o.target, o)
+    elif o.op == 'ssh':
+        st = load(o.target)
+        if o.cmd:
+            sys.exit(remote(st, ' '.join(o.cmd), stream=True, check=False))
+        os.execvp('ssh', ssh_args(st, tty=True))
+    elif o.op == 'status':
+        status(o)
+    elif o.op == 'snapshot':
+        print(snapshot(o.target)[0])
+    elif o.op == 'down':
+        for t in (['graviton', 'x86'] if o.target == 'all' else [o.target]):
+            if t == 'mac':
+                down_mac(o)
+            else:
+                down_linux(t)
+        if o.target == 'all':
+            down_mac(o)
+    elif o.op in ('bar', 'video', 'apps'):
+        import importlib
+        sys.path.insert(0, str(Path(__file__).parent))
+        mod = importlib.import_module({'bar': 'bar_suite', 'video': 'video', 'apps': 'mac'}[o.op])
+        mod.main(o, sys.modules[__name__])
+
+
+def down_mac(o):
+    st = load('mac')
+    if not st:
+        return
+    region = st['region']
+    if not o.release_mac_host:
+        log(f'Mac host {st.get("host")} stays allocated (${st.get("usd_per_hour")}/h, ${round(24 * (st.get("usd_per_hour") or 0), 2)}/day); '
+            'pass --release-mac-host only when the person or the Apex says so')
+        return
+    live = owned(['Name=tag:KeldLab,Values=mac'], region=region)
+    if live:
+        aws('ec2', 'terminate-instances', '--instance-ids', *[i['InstanceId'] for i in live], region=region)
+        run(['aws', '--region', region, 'ec2', 'wait', 'instance-terminated', '--instance-ids', *[i['InstanceId'] for i in live]])
+    log('Mac instance terminated; the host can be released after its 24 h minimum and its scrubbing (pending) finishes:')
+    r = subprocess.run(['aws', '--region', region, 'ec2', 'release-hosts', '--host-ids', st['host']], capture_output=True, text=True)
+    log(r.stdout or r.stderr)
+
+
+if __name__ == '__main__':
+    main()
