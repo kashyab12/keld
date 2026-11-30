@@ -1,8 +1,9 @@
 //! Block translation: A64 words -> x86-64 code for one basic block.
 use super::{
     OFF_EXCL_ADDR, OFF_EXCL_SIZE, OFF_EXCL_VAL, OFF_EXIT_INFO, OFF_FLAGS, OFF_FPCR, OFF_FPSR,
-    OFF_IBTC, OFF_MEM_BASE, OFF_PC, OFF_REMAINING, OFF_SCRATCH, OFF_SP, OFF_TPIDR, OFF_TPIDRRO,
-    OFF_V, Options, State, interp, reason,
+    OFF_HOST_RSP, OFF_IBTC, OFF_MEM_BASE, OFF_PC, OFF_REMAINING, OFF_SCRATCH, OFF_SHADOW_LIMIT,
+    OFF_SHADOW_RSP, OFF_SHADOW_TOP, OFF_SP, OFF_TPIDR, OFF_TPIDRRO, OFF_V, Options, State, interp,
+    reason,
     x86::{self, Alu, Asm, Mem, RAX, RBP, RCX, RDX, RSP, Rm, Shift, cc},
 };
 
@@ -72,6 +73,9 @@ pub(crate) fn trampolines(identity: bool) -> (Vec<u8>, usize) {
     }
     a.alu_ri(Alu::Sub, true, RSP, 8);
     a.mov_rr(true, RBP, x86::RDI);
+    // Translated code runs on the thread's shadow stack.
+    a.mov_mr(true, Mem::base(RBP, OFF_HOST_RSP), RSP);
+    a.mov_rm(true, RSP, Mem::base(RBP, OFF_SHADOW_RSP));
     a.mov_rr(true, R11, x86::RSI);
     load_mapped(&mut a, identity);
     if !identity {
@@ -80,6 +84,8 @@ pub(crate) fn trampolines(identity: bool) -> (Vec<u8>, usize) {
     a.jmp_r(R11);
     let exit = a.len();
     store_mapped(&mut a, identity);
+    a.mov_mr(true, Mem::base(RBP, OFF_SHADOW_RSP), RSP);
+    a.mov_rm(true, RSP, Mem::base(RBP, OFF_HOST_RSP));
     a.alu_ri(Alu::Add, true, RSP, 8);
     for r in [R15, x86::R14, x86::R13, x86::R12, RBP, x86::RBX] {
         a.pop(r);
@@ -226,6 +232,13 @@ fn ends_block(w: u32) -> bool {
         || w & 0xfe00_0000 == 0xd600_0000 // branch register
 }
 
+/// BL, BLR (and the PAC forms): in production mode a predicted call that the
+/// block continues past.
+fn is_call(w: u32) -> bool {
+    w & 0xfc00_0000 == 0x9400_0000
+        || w & 0xfe00_0000 == 0xd600_0000 && matches!((w >> 21) & 15, 1 | 9) && (w >> 16) & 31 == 31
+}
+
 fn is_cond_branch(w: u32) -> bool {
     w & 0x7e00_0000 == 0x3400_0000
         || w & 0x7e00_0000 == 0x3600_0000
@@ -264,6 +277,7 @@ struct Tr<'o> {
     self_loop: bool,
     pc_map: Vec<(u32, u64)>,
     dead_off: usize,
+    thunks: Vec<usize>,
     /// Per instruction: its flag store is pending (kept in EFLAGS); the value
     /// says whether it must still be stored after the following b.cond.
     pending: Vec<Option<bool>>,
@@ -294,7 +308,9 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         at += 4;
         // Conditional branches are side exits (superblocks) except in count
         // mode, where every block must execute all of its instructions.
-        if ends_block(w) && (opts.count || !is_cond_branch(w)) || words.len() >= opts.max_block {
+        if ends_block(w) && (opts.count || !(is_cond_branch(w) || is_call(w)))
+            || words.len() >= opts.max_block
+        {
             break;
         }
     }
@@ -361,6 +377,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             self_loop: false,
             pc_map: Vec::new(),
             dead_off: 0,
+            thunks: Vec::new(),
             pending: pending.clone(),
             pend_need: None,
             reads_flags_entry: reads_flags,
@@ -635,10 +652,37 @@ impl Tr<'_> {
         let field = self.a.jcc32(c);
         self.stubs.push((field, target, self.deferred, Some(mask)));
     }
+    /// Before a predicted call: write locals back, keep the shadow stack
+    /// bounded (drop all frames when full), push the guest return PC.
+    fn push_frame(&mut self) {
+        self.flush_locals();
+        self.a
+            .alu_rm(Alu::Cmp, true, RSP, Mem::base(RBP, OFF_SHADOW_LIMIT));
+        let ok = self.a.jcc8(cc::A);
+        self.a.mov_rm(true, RSP, Mem::base(RBP, OFF_SHADOW_TOP));
+        let here = self.a.len();
+        self.a.patch8(ok, here);
+        self.a.mov_ri_keep_flags(RCX, self.pc + 4);
+        self.a.push(RCX);
+    }
+    /// At a return site: the callee may have changed any guest register.
+    fn after_call(&mut self) {
+        self.load_locals(true);
+        self.flags_live = false;
+        self.flushed = None;
+        self.flushed_at = None;
+    }
     fn pc_block(&self) -> u64 {
         self.block_pc
     }
     fn emit_stubs(&mut self) {
+        // BLR thunks: the call pushed the host return address; look the
+        // target (RAX) up and jump, or exit for the dispatcher.
+        for field in std::mem::take(&mut self.thunks) {
+            let here = self.a.len();
+            self.a.patch32(field, here);
+            self.indirect_jump_only();
+        }
         for (field, target, deferred, flush) in std::mem::take(&mut self.stubs) {
             if let Some(mask) = flush {
                 let here = self.a.len();
@@ -711,6 +755,13 @@ impl Tr<'_> {
                 self.exit(reason::NEXT);
             }
         }
+    }
+    /// Indirect branch to RAX without writing locals back (already done).
+    fn indirect_jump_only(&mut self) {
+        let saved = self.local;
+        self.local = [0xff; 32];
+        self.indirect();
+        self.local = saved;
     }
     /// Indirect branch to the guest address in RAX.
     fn indirect(&mut self) {
@@ -1603,6 +1654,17 @@ impl Tr<'_> {
             if w >> 31 != 0 {
                 self.a.mov_ri_keep_flags(RAX, self.pc + 4);
                 self.put(RAX, 30, false, true);
+                if !self.opts.count {
+                    // Predicted call: the block continues at the return site.
+                    self.push_frame();
+                    self.a.align(4, 3);
+                    self.a.byte(0xe8);
+                    let field = self.a.len();
+                    self.a.u32(0);
+                    self.stubs.push((field, target, false, None));
+                    self.after_call();
+                    return false;
+                }
             }
             self.direct(target);
             return true;
@@ -1724,6 +1786,26 @@ impl Tr<'_> {
             if opc == 1 || opc == 9 {
                 self.a.mov_ri_keep_flags(RCX, self.pc + 4);
                 self.put(RCX, 30, false, true);
+                if !self.opts.count {
+                    // Predicted indirect call through an out-of-line lookup thunk.
+                    self.push_frame();
+                    self.a.byte(0xe8);
+                    let field = self.a.len();
+                    self.a.u32(0);
+                    self.thunks.push(field);
+                    self.after_call();
+                    return false;
+                }
+            }
+            if opc == 2 && !self.opts.count {
+                // RET: if X30 is the predicted return address, return through
+                // the host's return stack; otherwise look it up.
+                self.flush_locals();
+                self.a.alu_rm(Alu::Cmp, true, RAX, Mem::base(RSP, 8));
+                let miss = self.a.jcc8(cc::NE);
+                self.a.bytes(&[0xc2, 0x08, 0x00]); // RET 8
+                let here = self.a.len();
+                self.a.patch8(miss, here);
             }
             self.indirect();
             return true;

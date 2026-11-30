@@ -154,6 +154,7 @@ fn xjit_case(x: &sable::xjit::Jit, cpu: &mut Cpu, image: &Image, stack: &[u8], i
     let mut st = State::from_cpu(cpu);
     st.mem_base = flat.base as u64;
     let result = x.run(&mut st);
+    sable::xjit::Jit::release(&mut st);
     st.to_cpu(cpu);
     match result {
         Ok(Exit::Svc(_)) => println!(

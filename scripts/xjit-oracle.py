@@ -206,6 +206,18 @@ def special_cases(rng, out):
         # countdown loop: subs x11, x11, #1; b.ne loop (self loop), then a flag reader
         add([0xd2800000 | rng.randrange(1, 40) << 5 | 11, 0xf100056b, 0x54ffffe1, reader, 0x9100054a], 'deferred_flags_loop')
 
+    # Calls and returns (predicted through the shadow stack in production
+    # mode): nesting, X30 overwritten before RET, BLR, a mismatching return.
+    NOP = 0xd503201f
+    for _ in range(100):
+        add([0x94000004, 0x91000529, 0x14000009, NOP,          # bl f; add x9; b end
+             0xa9bf7bfd, 0x94000004, 0xa8c17bfd, 0xd65f03c0, NOP,  # f: stp; bl g; ldp; ret
+             0x9100054a, 0xd65f03c0, NOP, NOP], 'call_nested')        # g: add x10; ret
+        add([0x10000088, 0xd63f0100, 0x91000529, 0x14000004,   # adr x8, f; blr x8; add x9; b end
+             0x9100054a, 0xd65f03c0, NOP, NOP], 'call_blr')
+        add([0x94000003, 0x91000529, 0x14000004,              # bl f; add x9; b end
+             0x1000005e, 0xd65f03c0, 0x9100054a], 'call_return_mismatch')  # f: adr x30, +8; ret -> skips to add x10
+
     # Flag fusion sequences: setter followed by consumer, and setter, store, consumer.
     for _ in range(400):
         a, b = rng.randrange(31), rng.randrange(31)

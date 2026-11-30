@@ -56,6 +56,15 @@ pub struct State {
     /// Exit detail: the patch site for a chain request.
     pub exit_info: u64,
     pub scratch: [u64; 6],
+    /// Return-address prediction: translated code runs on a per-thread
+    /// shadow stack of (guest return PC, host return address) frames. The
+    /// Rust stack pointer is saved across translated code.
+    pub host_rsp: u64,
+    pub shadow_rsp: u64,
+    pub shadow_lo: u64,
+    pub shadow_limit: u64,
+    pub shadow_top: u64,
+    pub _pad1: u64,
 }
 
 // SAFETY: the raw ibtc pointer is owned by the thread that runs this state.
@@ -78,6 +87,13 @@ pub const OFF_MEM_BASE: i32 = 864;
 pub const OFF_IBTC: i32 = 872;
 pub const OFF_EXIT_INFO: i32 = 880;
 pub const OFF_SCRATCH: i32 = 888;
+pub const OFF_HOST_RSP: i32 = 936;
+pub const OFF_SHADOW_RSP: i32 = 944;
+pub const OFF_SHADOW_LIMIT: i32 = 960;
+pub const OFF_SHADOW_TOP: i32 = 968;
+/// Shadow stack: frames may use the top half; the rest is headroom for Rust
+/// helpers that run on it.
+pub const SHADOW_SIZE: usize = 2 << 20;
 
 pub const IBTC_BITS: u32 = 12;
 pub const IBTC_ENTRIES: usize = 1 << IBTC_BITS;
@@ -122,6 +138,12 @@ impl Default for State {
             ibtc: std::ptr::null_mut(),
             exit_info: 0,
             scratch: [0; 6],
+            host_rsp: 0,
+            shadow_rsp: 0,
+            shadow_lo: 0,
+            shadow_limit: 0,
+            shadow_top: 0,
+            _pad1: 0,
         }
     }
 }
@@ -736,7 +758,40 @@ mod runtime {
         }
 
         /// Run translated code from `state.pc` until something needs Rust.
+        /// Give `state` its shadow stack (kept for the state's lifetime; see
+        /// `release`).
+        fn ensure_shadow(state: &mut State) -> Result<(), String> {
+            if state.shadow_lo != 0 {
+                return Ok(());
+            }
+            let lo = map_anon(0, SHADOW_SIZE, 0x22 | 0x4000);
+            if lo == u64::MAX {
+                return Err("xjit: shadow stack mmap failed".into());
+            }
+            state.shadow_lo = lo;
+            // Keep a sentinel frame above the top: an unmatched RET compares
+            // against it and falls back to the lookup.
+            state.shadow_top = lo + SHADOW_SIZE as u64 - 64;
+            // SAFETY: inside the new mapping.
+            unsafe {
+                std::slice::from_raw_parts_mut(state.shadow_top as *mut u64, 8).fill(u64::MAX)
+            };
+            state.shadow_rsp = state.shadow_top;
+            state.shadow_limit = lo + (SHADOW_SIZE / 2) as u64;
+            Ok(())
+        }
+
+        /// Free a state's shadow stack (states that are thrown away).
+        pub fn release(state: &mut State) {
+            if state.shadow_lo != 0 {
+                unmap(state.shadow_lo, SHADOW_SIZE);
+                state.shadow_lo = 0;
+                state.shadow_rsp = 0;
+            }
+        }
+
         pub fn run(&self, state: &mut State) -> Result<Exit, String> {
+            Self::ensure_shadow(state)?;
             let mut table: Vec<[u64; 2]>;
             let own_table = state.ibtc.is_null();
             if own_table {
@@ -934,6 +989,19 @@ mod tests {
             OFF_EXIT_INFO as usize
         );
         assert_eq!(std::mem::offset_of!(State, scratch), OFF_SCRATCH as usize);
+        assert_eq!(std::mem::offset_of!(State, host_rsp), OFF_HOST_RSP as usize);
+        assert_eq!(
+            std::mem::offset_of!(State, shadow_rsp),
+            OFF_SHADOW_RSP as usize
+        );
+        assert_eq!(
+            std::mem::offset_of!(State, shadow_limit),
+            OFF_SHADOW_LIMIT as usize
+        );
+        assert_eq!(
+            std::mem::offset_of!(State, shadow_top),
+            OFF_SHADOW_TOP as usize
+        );
         for nzcv in 0..16u64 {
             assert_eq!(nzcv_from_flags(flags_from_nzcv(nzcv << 28)), nzcv << 28);
         }
