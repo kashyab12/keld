@@ -72,12 +72,18 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
     let (x0, x1, y0, y1) = if dirty[2] == 0 || dirty[3] == 0 {
         (0, w, 0, h)
     } else {
-        (
-            dirty[0].min(w),
-            (dirty[0] + dirty[2]).min(w),
-            dirty[1].min(h),
-            (dirty[1] + dirty[3]).min(h),
-        )
+        // The agent passes CGRect origins as signed machine words.
+        let clip = |origin: u64, size: u64, limit: u64| {
+            let lo = origin as i64;
+            let hi = lo.saturating_add_unsigned(size);
+            (
+                lo.clamp(0, limit as i64) as u64,
+                hi.clamp(0, limit as i64) as u64,
+            )
+        };
+        let (x0, x1) = clip(dirty[0], dirty[2], w);
+        let (y0, y1) = clip(dirty[1], dirty[3], h);
+        (x0, x1, y0, y1)
     };
     // tightly packed frames are used in place; others are packed first
     let packed: Vec<u8>;

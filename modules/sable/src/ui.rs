@@ -331,6 +331,29 @@ pub struct FileHost {
     pub ring: Option<FrameRing>,
 }
 
+#[derive(Clone, Copy)]
+struct DirtyRect {
+    x0: u64,
+    x1: u64,
+    y0: u64,
+    y1: u64,
+}
+
+impl DirtyRect {
+    fn area(self) -> u64 {
+        (self.x1 - self.x0) * (self.y1 - self.y0)
+    }
+
+    fn union_bounds(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            x1: self.x1.max(other.x1),
+            y0: self.y0.min(other.y0),
+            y1: self.y1.max(other.y1),
+        }
+    }
+}
+
 /// Shared-memory frame ring for drivers that map the frames directly.
 ///
 /// File layout (little endian): a 4096-byte header, then `slots` frames of
@@ -347,9 +370,8 @@ pub struct FrameRing {
     pub sha_every: u32,
     pub width: u64,
     pub height: u64,
-    /// Dirty row ranges [y0, y1) of the last `slots` frames (present_rows).
-    /// Dirty rectangles (x0, x1, y0, y1) of the last `slots` frames.
-    pub recent: std::collections::VecDeque<(u64, u64, u64, u64)>,
+    /// Damage since the next slot was last published.
+    recent: std::collections::VecDeque<DirtyRect>,
     /// The whole file mapped shared (address, length), so frames are copied
     /// into it with memcpy. With pwrite the kernel's user copy and per-page
     /// locking were 15% of a busy host's CPU at 48 animating apps. 0 if the
@@ -481,39 +503,34 @@ impl FrameRing {
         y0: u64,
         y1: u64,
     ) -> Result<()> {
-        let (x0, x1) = (x0.min(self.width), x1.min(self.width));
-        let (y0, y1) = (y0.min(self.height), y1.min(self.height));
-        self.recent.push_back((x0, x1, y0, y1));
-        while self.recent.len() > self.slots as usize {
+        if n == 0 || frame.len() as u64 != self.width * 4 * self.height {
+            return Err("invalid frame number or pixel buffer size".into());
+        }
+        let rect = DirtyRect {
+            x0: x0.min(x1).min(self.width),
+            x1: x1.min(self.width),
+            y0: y0.min(y1).min(self.height),
+            y1: y1.min(self.height),
+        };
+        if self.recent.len() == self.slots as usize {
             self.recent.pop_front();
         }
-        // until every slot has been written once, write whole frames
-        let rects: Vec<(u64, u64, u64, u64)> = if (n as u64) <= self.slots as u64 {
-            vec![(0, self.width, 0, self.height)]
-        } else {
-            // each rectangle on its own: their bounding box would also copy
-            // what lies between them (an animation and a button far apart)
-            self.recent
-                .iter()
-                .copied()
-                .filter(|r| r.1 > r.0 && r.3 > r.2)
-                .collect()
-        };
+        self.recent.push_back(rect);
         let slot = (n - 1) % self.slots;
-        let row = self.width * 4;
-        let err = |e: std::io::Error| e.to_string();
-        let base = RING_HEADER + slot as u64 * row * self.height;
-        for (xl, xh, yl, yh) in rects {
-            if xl == 0 && xh == self.width {
-                self.put(
-                    base + yl * row,
-                    &frame[(yl * row) as usize..(yh * row) as usize],
-                )?;
-            } else {
-                for y in yl..yh {
-                    let a = (y * row + xl * 4) as usize;
-                    let b = (y * row + xh * 4) as usize;
-                    self.put(base + a as u64, &frame[a..b])?;
+        let base = RING_HEADER + slot as u64 * self.width * 4 * self.height;
+        if n <= self.slots {
+            self.put(base, frame)?;
+        } else {
+            let rects = self.recent.iter().copied().filter(|r| r.area() != 0);
+            if let Some(bounds) = rects.clone().reduce(DirtyRect::union_bounds) {
+                // Nearby animation frames overlap. Distant updates (e.g. a tap)
+                // can leave a large gap. Choose the smaller amount to copy.
+                if bounds.area() <= rects.clone().map(DirtyRect::area).sum::<u64>() {
+                    self.copy_rect(base, frame, bounds)?;
+                } else {
+                    for r in rects {
+                        self.copy_rect(base, frame, r)?;
+                    }
                 }
             }
         }
@@ -523,21 +540,29 @@ impl FrameRing {
             line = format!("{line} {}", hex(&sha256(frame)));
         }
         line.push('\n');
-        self.notify.write_all(line.as_bytes()).map_err(err)
+        self.notify
+            .write_all(line.as_bytes())
+            .map_err(|e| e.to_string())
     }
+
+    fn copy_rect(&self, base: u64, frame: &[u8], r: DirtyRect) -> Result<()> {
+        let stride = self.width * 4;
+        if r.x0 == 0 && r.x1 == self.width {
+            let start = (r.y0 * stride) as usize;
+            let end = (r.y1 * stride) as usize;
+            return self.put(base + start as u64, &frame[start..end]);
+        }
+        for y in r.y0..r.y1 {
+            let start = (y * stride + r.x0 * 4) as usize;
+            let end = (y * stride + r.x1 * 4) as usize;
+            self.put(base + start as u64, &frame[start..end])?;
+        }
+        Ok(())
+    }
+
     /// Publish frame `n` (1-based); `pixels` is exactly width * 4 * height bytes.
     pub fn present(&mut self, n: u32, pixels: &[u8]) -> Result<()> {
-        let slot = (n - 1) % self.slots;
-        let at = RING_HEADER + slot as u64 * self.width * 4 * self.height;
-        let err = |e: std::io::Error| e.to_string();
-        self.put(at, pixels)?;
-        self.put_seq(slot, n)?;
-        let mut line = format!("{n} {slot}");
-        if self.sha_every != 0 && n.is_multiple_of(self.sha_every) {
-            line = format!("{line} {}", hex(&sha256(pixels)));
-        }
-        line.push('\n');
-        self.notify.write_all(line.as_bytes()).map_err(err)
+        self.present_rect(n, pixels, 0, self.width, 0, self.height)
     }
 }
 impl Host for FileHost {
@@ -630,6 +655,60 @@ mod tests {
         assert_eq!(lines, want);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn partial_updates_leave_each_published_slot_with_a_complete_frame() {
+        use std::os::unix::fs::FileExt;
+
+        let dir = std::env::temp_dir().join(format!("sable-ring-damage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ring");
+        let (w, h) = (12, 8);
+        for slots in [1, 2, 4] {
+            let notify = std::fs::File::create(dir.join("notify")).unwrap();
+            let mut ring =
+                FrameRing::create_sized(path.to_str().unwrap(), notify, slots, 0, w, h).unwrap();
+            let mut frame = vec![1; (w * h * 4) as usize];
+            for (i, (x0, x1, y0, y1)) in [
+                (0, w, 0, h),
+                (1, 4, 2, 6),
+                (2, 5, 2, 6),
+                (3, 6, 2, 6),
+                (4, 7, 2, 6),
+                (5, 8, 2, 6),
+                (10, 18, 7, 12),
+                (0, 2, 0, 1),
+                (4, 4, 2, 6),
+                (0, w, 0, h),
+                (1, 3, 2, 5),
+                (2, 4, 3, 6),
+                (11, 12, 7, 8),
+                (20, 24, 2, 5),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let n = i as u32 + 1;
+                for y in y0..y1.min(h) {
+                    for x in x0..x1.min(w) {
+                        let at = ((y * w + x) * 4) as usize;
+                        frame[at..at + 4].fill(n as u8);
+                    }
+                }
+                if (x0, x1, y0, y1) == (0, w, 0, h) {
+                    ring.present(n, &frame).unwrap();
+                } else {
+                    ring.present_rect(n, &frame, x0, x1, y0, y1).unwrap();
+                }
+                let slot = (n - 1) % slots;
+                let offset = RING_HEADER + u64::from(slot) * frame.len() as u64;
+                let mut published = vec![0; frame.len()];
+                ring.file.read_exact_at(&mut published, offset).unwrap();
+                assert_eq!(published, frame, "frame {n} in a {slots}-slot ring");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn events_are_strict() {
         assert_eq!(
