@@ -711,7 +711,9 @@ static void sable_glass_shape(CALayer *shape) {
     if (!shape || shape.bounds.size.height <= 0) return;
     CGFloat w = shape.bounds.size.width, h = shape.bounds.size.height;
     shape.backgroundColor = [UIColor colorWithWhite:252 / 255.0 alpha:1].CGColor;
-    shape.cornerRadius = MIN(w, h) / 2;
+    // the layer's own corners (an alert's 34 points) where it has them; a
+    // capsule where it has none (the tab bar platter)
+    if (shape.cornerRadius <= 0) shape.cornerRadius = MIN(w, h) / 2;
     shape.cornerCurve = kCACornerCurveContinuous;
     shape.borderWidth = 2 / sable_device().scale;
     shape.borderColor = [UIColor colorWithWhite:0 alpha:0.09].CGColor;
@@ -720,8 +722,65 @@ static void sable_glass_shape(CALayer *shape) {
     shape.shadowRadius = 8;
     shape.shadowOffset = CGSizeMake(0, 2);
 }
+// Glass shapes SwiftUI and UIKit draw as SDF elements with their own frames
+// (a search field, a floating button): the SDF layer holding them is not
+// drawn, so each gets a companion layer behind it in the backdrop that hosts
+// the glass, with the element's frame and corners and the same glass look.
+// Synced before every render (a few elements per screen).
+static NSHashTable *sable_sdf_elements;
+static const char sable_companion_key = 0;
+static id (*sable_element_init_orig)(id, SEL);
+static id sable_element_init(__attribute__((ns_consumed)) id self, SEL _cmd) __attribute__((ns_returns_retained));
+static id sable_element_init(__attribute__((ns_consumed)) id self, SEL _cmd) {
+    id r = sable_element_init_orig(self, _cmd);
+    if (r) @synchronized(sable_sdf_elements) { [sable_sdf_elements addObject:r]; }
+    return r;
+}
+static void sable_glass_sync(void) {
+    if (sable_glass_off || !sable_sdf_elements) return;
+    NSArray *elements;
+    @synchronized(sable_sdf_elements) { elements = sable_sdf_elements.allObjects; }
+    if (!elements.count) return;
+    Class backdrop = objc_getClass("CABackdropLayer");
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer *e in elements) {
+        CALayer *companion = objc_getAssociatedObject(e, &sable_companion_key);
+        CALayer *host = nil;
+        for (CALayer *l = e.superlayer; l; l = l.superlayer)
+            if ([l isKindOfClass:backdrop]) { host = l; break; }
+        BOOL matched = [e animationForKey:@"match-bounds"] != nil;
+        CGRect r = host ? [e convertRect:e.bounds toLayer:host] : CGRectNull;
+        if (!host || matched || CGRectIsEmpty(r) || e.hidden || e.opacity <= 0) {
+            if (companion) companion.hidden = YES;
+            continue;
+        }
+        if (!companion || companion.superlayer != host) {
+            [companion removeFromSuperlayer];
+            companion = [CALayer layer];
+            objc_setAssociatedObject(e, &sable_companion_key, companion, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            [host insertSublayer:companion atIndex:0];
+        }
+        companion.hidden = NO;
+        companion.frame = r;
+        companion.cornerRadius = e.cornerRadius;
+        sable_glass_shape(companion);
+    }
+    [CATransaction commit];
+}
+
 static void sable_glass_fallback(void) {
     if (getenv("SABLE_VDISPLAY") || getenv("SABLE_GLASS_OFF")) { sable_glass_off = YES; return; }
+    sable_sdf_elements = [NSHashTable weakObjectsHashTable];
+    {
+        Class element = objc_getClass("CASDFElementLayer");
+        Method in = element ? class_getInstanceMethod(element, @selector(init)) : NULL;
+        if (in) {
+            sable_element_init_orig = (id (*)(id, SEL))method_getImplementation(in);
+            class_addMethod(element, @selector(init), (IMP)sable_element_init, method_getTypeEncoding(in)) ||
+                (method_setImplementation(class_getInstanceMethod(element, @selector(init)), (IMP)sable_element_init), YES);
+        }
+    }
     // filters on any layer
     Method m = class_getInstanceMethod(CALayer.class, @selector(setFilters:));
     __block void (*set_filters)(id, SEL, NSArray *) = (void (*)(id, SEL, NSArray *))method_getImplementation(m);
@@ -866,6 +925,23 @@ static void sable_count_install(void) {
             sable_log(m);
         }
     });
+}
+
+// The Simulator's locale: a new device is en_US with en-US first (Sable
+// writes those global preferences, darwin/loader.rs). CoreFoundation under
+// Sable settled the locale before it read them (en_001: weeks start on
+// Monday, other number and date formats), so the agent puts them in the
+// argument domain, as Xcode's App Region and App Language options do, unless
+// the app was launched with its own (-AppleLocale ...). SABLE_LOCALE names
+// another locale.
+static void sable_locale(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *args = [[d volatileDomainForName:NSArgumentDomain] mutableCopy] ?: [NSMutableDictionary dictionary];
+    const char *env = getenv("SABLE_LOCALE");
+    NSString *locale = env && *env ? @(env) : @"en_US";
+    if (!args[@"AppleLocale"]) args[@"AppleLocale"] = locale;
+    if (!args[@"AppleLanguages"]) args[@"AppleLanguages"] = @[ [locale stringByReplacingOccurrencesOfString:@"_" withString:@"-"] ];
+    [d setVolatileDomain:args forName:NSArgumentDomain];
 }
 
 static void sable_display_links(void) {
@@ -1526,6 +1602,7 @@ static void sable_dump_display(UIWindow *w);
 static void sable_render(void) {
     UIWindow *win = sable_key_window();
     if (!win) return;
+    sable_glass_sync();
     double scale = sable_device().scale;
     if (!sable_ctx) {
         sable_w = (size_t)sable_device().pw;
@@ -2502,6 +2579,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     // before a fatalError). Xcode's console is a terminal: line-buffer, as there.
     setvbuf(stdout, NULL, _IOLBF, 0);
     sable_probe_mig_routines();
+    sable_locale();
     sable_no_dictation();
     sable_hardware_keyboard();
     sable_local_contexts();
