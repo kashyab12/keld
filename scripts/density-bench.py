@@ -72,6 +72,8 @@ class Instance:
             os.mkfifo(p)
         self.frames = 0
         self.first_frame = None
+        self.frame_times = []
+        self.tap_times = []
         self.lock = threading.Lock()
         env = dict(os.environ)
         env["SABLE_EXIT_AFTER"] = str(a.exit_after)
@@ -96,6 +98,7 @@ class Instance:
             for _line in f:
                 with self.lock:
                     self.frames += 1
+                    self.frame_times.append(time.monotonic())
                     if self.first_frame is None:
                         self.first_frame = time.monotonic() - self.start
 
@@ -103,6 +106,8 @@ class Instance:
         if self.input_fd is None:
             return
         for phase in ("began", "ended"):
+            if phase == "began":
+                self.tap_times.append(time.monotonic())
             os.write(self.input_fd, (json.dumps({"type": "touch", "phase": phase, "x": x, "y": y}) + "\n").encode())
             time.sleep(0.05)
 
@@ -153,8 +158,23 @@ def main():
     c2 = {x.i: cpu_seconds(x.proc.pid) for x in launched}
     f1 = {x.i: x.frames for x in launched}
 
+    def latencies(x):
+        out = []
+        for t in x.tap_times:
+            after = [f for f in x.frame_times if f > t]
+            if after:
+                out.append(1000 * (after[0] - t))
+        return out
+
+    def pct(v, q):
+        v = sorted(v)
+        return round(v[min(len(v) - 1, int(q * len(v)))], 1) if v else None
+
+    all_lat = []
     per = []
     for x in launched:
+        lat = latencies(x)
+        all_lat += lat
         frames = f1[x.i] - f0[x.i]
         burst_cpu = c2[x.i] - c1[x.i]
         per.append({
@@ -164,6 +184,8 @@ def main():
             "burst_frames": frames,
             "burst_cpu_s": round(burst_cpu, 3),
             "cpu_ms_per_frame": round(1000 * burst_cpu / frames, 1) if frames else None,
+            "tap_to_frame_ms_p50": pct(lat, 0.5),
+            "tap_to_frame_ms_max": pct(lat, 1.0),
             **mem_idle[x.i],
         })
     for x in apps:
@@ -178,6 +200,7 @@ def main():
         "launched": len(launched),
         "all_first_frames_s": round(all_up, 2),
         "median": {k: med(k) for k in ("launch_s", "idle_cpu_pct", "cpu_ms_per_frame", "rss_kb", "pss_kb", "uss_kb", "shared_kb")},
+        "tap_to_frame_ms": {"n": len(all_lat), "p50": pct(all_lat, 0.5), "p99": pct(all_lat, 0.99), "max": pct(all_lat, 1.0)},
         "total_pss_mb": round(sum(p["pss_kb"] for p in per) / 1024, 1),
         "mem_available_drop_mb": round((avail_before - avail_idle) / 1024, 1),
         "instances": per,
