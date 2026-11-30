@@ -380,10 +380,10 @@ index 0000000..3961fa7
 +}
 diff --git a/Sources/SwiftDataMacros/ModelMacro.swift b/Sources/SwiftDataMacros/ModelMacro.swift
 new file mode 100644
-index 0000000..22c1076
+index 0000000..a341840
 --- /dev/null
 +++ b/Sources/SwiftDataMacros/ModelMacro.swift
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,431 @@
 +import OpenAppleMacrosBase
 +
 +// SwiftData's @Model and its helpers, expanding to what Apple's SwiftDataMacros
@@ -511,6 +511,9 @@ index 0000000..22c1076
 +        }
 +        let type = cls.name.trimmedDescription
 +        let isFinal = cls.modifiers.contains { $0.name.tokenKind == .keyword(.final) }
++        // public and package models expose the protocol requirements at their level.
++        let access = cls.modifiers.contains { $0.name.tokenKind == .keyword(.public) } ? "public "
++            : cls.modifiers.contains { $0.name.tokenKind == .keyword(.package) } ? "package " : ""
 +        let props = persistedProperties(of: cls)
 +        let entries = props.map { p in
 +            "    SwiftData.Schema.PropertyMetadata(name: \"\(p.name)\", keypath: \\\(type).\(p.name), defaultValue: \(p.initializer ?? "nil"), metadata: \(p.metadata ?? "nil"))"
@@ -519,7 +522,7 @@ index 0000000..22c1076
 +        let schema: String
 +        if others.isEmpty {
 +            schema = """
-+            class var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {
++            \(access)class var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {
 +              return [
 +            \(entries.joined(separator: ",\n"))
 +              ]
@@ -535,7 +538,7 @@ index 0000000..22c1076
 +                """
 +            }
 +            schema = """
-+            class var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {
++            \(access)class var schemaMetadata: [SwiftData.Schema.PropertyMetadata] {
 +              let storedProperties = [
 +            \(entries.joined(separator: ",\n"))
 +              ]
@@ -563,7 +566,7 @@ index 0000000..22c1076
 +            """,
 +            "\(raw: schema)",
 +            """
-+            \(raw: isFinal ? "" : "required ")init(backingData: any SwiftData.BackingData<\(raw: type)>) {
++            \(raw: isFinal ? "" : "required ")\(raw: access)init(backingData: any SwiftData.BackingData<\(raw: type)>) {
 +            \(raw: inits.joined(separator: "\n"))
 +              self.persistentBackingData = backingData
 +            }
