@@ -112,7 +112,12 @@ pub fn start(root: &str, build: &str, exe: &str) {
     // 2.1 s from one thread, and POSIX_FADV_WILLNEED was no faster than one).
     let mut jobs: Vec<(std::sync::Arc<str>, u64, u64)> = vec![];
     let mut cur: Option<std::sync::Arc<str>> = None;
+    // jobs before the first phase after 0: what dyld itself touches
+    let mut phase0 = None;
     for line in text.lines() {
+        if line.starts_with("phase ") && line != "phase 0" && phase0.is_none() {
+            phase0 = Some(jobs.len());
+        }
         if let Some(f) = line.strip_prefix("file ") {
             cur = Some(f.into());
         } else if let Some(f) = line.strip_prefix("open ") {
@@ -123,17 +128,27 @@ pub fn start(root: &str, build: &str, exe: &str) {
             }
         }
     }
+    let phase0 = phase0.unwrap_or(jobs.len());
     let jobs = std::sync::Arc::new(jobs);
+    let p0_done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let t0 = super::prof::now_ns();
-    const THREADS: usize = 8;
-    *RUNNING.lock().unwrap() = THREADS;
-    for _ in 0..THREADS {
+    let env_n = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let threads = env_n("SABLE_SIM_PREFETCH_THREADS", 8).max(1);
+    let chunk = env_n("SABLE_SIM_PREFETCH_CHUNK_KB", 1024).max(16) << 10;
+    *RUNNING.lock().unwrap() = threads;
+    for _ in 0..threads {
         let (jobs, next, done, bytes) = (jobs.clone(), next.clone(), done.clone(), bytes.clone());
+        let p0_done = p0_done.clone();
         super::thread::spawn_host("prefetch", move || {
-            let mut buf = vec![0u8; 1 << 20];
+            let mut buf = vec![0u8; chunk];
             let mut open: Option<(std::sync::Arc<str>, std::fs::File)> = None;
             loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -144,6 +159,9 @@ pub fn start(root: &str, build: &str, exe: &str) {
                     open = std::fs::File::open(&**path).ok().map(|f| (path.clone(), f));
                 }
                 let Some((_, f)) = &open else {
+                    if i < phase0 {
+                        p0_done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
                     continue;
                 };
                 // skip what is already in the page cache (a warm launch reads
@@ -170,8 +188,11 @@ pub fn start(root: &str, build: &str, exe: &str) {
                         }
                     }
                 }
+                if i < phase0 {
+                    p0_done.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
             }
-            let last = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == THREADS;
+            let last = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == threads;
             {
                 let mut g = RUNNING.lock().unwrap();
                 *g -= 1;
@@ -185,6 +206,16 @@ pub fn start(root: &str, build: &str, exe: &str) {
                 ));
             }
         });
+    }
+    // SABLE_SIM_PREFETCH_WAIT=1: dyld starts once its own phase is read
+    if std::env::var("SABLE_SIM_PREFETCH_WAIT").as_deref() == Ok("1") {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while p0_done.load(std::sync::atomic::Ordering::Acquire) < phase0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+        super::prof::mark("prefetch: dyld's phase read");
     }
 }
 
