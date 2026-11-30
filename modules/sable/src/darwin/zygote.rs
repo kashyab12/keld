@@ -345,6 +345,11 @@ fn child(stream: UnixStream, r: Request, fds: &[i32]) {
     step("connection");
     let fd = stream.into_raw_fd();
     CONN.store(fd, Ordering::SeqCst);
+    step("sandbox");
+    if let Err(e) = crate::confine::sim::child() {
+        log(&format!("zygote: sandbox: {e}"));
+        super::exit(126);
+    }
     let mut s = unsafe { std::fs::File::from_raw_fd(libc_dup(fd)) };
     let _ = writeln!(s, "pid {me}");
     // the client went away: so does this launch
@@ -450,32 +455,33 @@ pub fn find_symbol(suffix: &str, name: &str) -> Option<u64> {
     None
 }
 
-/// Read a u32 that may be unmapped: process_vm_readv on ourselves fails
-/// with EFAULT instead of faulting.
+/// Read a u32 that may be unmapped: `write` from it into a pipe fails with
+/// EFAULT instead of faulting. (Not process_vm_readv: the sandbox's seccomp
+/// filter refuses it, since it could name another process.)
 fn safe_read32(addr: u64) -> Option<u32> {
-    let mut v = 0u32;
-    let local = IoVec {
-        base: &mut v as *mut u32 as *mut c_void,
-        len: 4,
-    };
-    let remote = IoVec {
-        base: addr as *mut c_void,
-        len: 4,
-    };
-    let n = unsafe {
+    let mut p = [0i32; 2];
+    if unsafe {
         sys::raw(
-            270,
-            [
-                sys::getpid() as u64,
-                &local as *const IoVec as u64,
-                1,
-                &remote as *const IoVec as u64,
-                1,
-                0,
-            ],
+            sys::nr::PIPE2,
+            [p.as_mut_ptr() as u64, 0o2000000, 0, 0, 0, 0],
         )
-    };
-    (n == 4).then_some(v)
+    } != 0
+    {
+        return None;
+    }
+    let mut v = 0u32;
+    let ok = unsafe { sys::raw(sys::nr::WRITE, [p[1] as u64, addr, 4, 0, 0, 0]) } == 4
+        && unsafe {
+            sys::raw(
+                sys::nr::READ,
+                [p[0] as u64, &mut v as *mut u32 as u64, 4, 0, 0, 0],
+            )
+        } == 4;
+    unsafe {
+        close(p[0]);
+        close(p[1]);
+    }
+    ok.then_some(v)
 }
 
 /// Overwrite `NAME=value` in the guest's environment strings, in place (the
@@ -533,6 +539,11 @@ fn key(args: &[String]) -> String {
                         | "SABLE_SIM_HOST_LIBS"
                         | "SABLE_SIM_CACHE"
                         | "SABLE_SECCOMP"
+                        | "SABLE_SANDBOX"
+                        | "SABLE_SANDBOX_LAUNCH_ROOT"
+                        | "SABLE_NETWORK"
+                        | "SABLE_USERNS"
+                        | "SABLE_CGROUP"
                         | "SABLE_ALLOW_UNTESTED_RUNTIME"
                         | "SABLE_ZYGOTE_FORK_AT"
                 )
@@ -576,6 +587,10 @@ extern "C" fn forward(sig: i32) {
 /// options); `launch` the per-launch `key=value` settings.
 pub fn client(dir: &str, template_args: &[String], launch: &[(String, String)]) -> i32 {
     let _ = std::fs::create_dir_all(dir);
+    // the template's sandbox must allow every launch's files (confine/sim.rs)
+    if let Some(r) = crate::confine::sim::launch_root(launch) {
+        unsafe { std::env::set_var("SABLE_SANDBOX_LAUNCH_ROOT", r) };
+    }
     let k = key(template_args);
     let sock = format!("{dir}/{k}.sock");
     let t0 = std::time::Instant::now();

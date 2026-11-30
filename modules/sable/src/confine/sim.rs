@@ -1,0 +1,156 @@
+//! What a real-runtime process (`sable sim`) may touch, from its own
+//! configuration.
+//!
+//! Read-only: the runtime root, the app bundle, the host libraries, the
+//! agent, the device type. Read-write: the data container (SABLE_SIM_HOME),
+//! the patch cache (SABLE_SIM_CACHE), the directories of the frame ring,
+//! notify FIFO, input FIFO and frames, and the profile/inventory outputs.
+//!
+//! A zygote template serves launches whose per-launch files it cannot know
+//! yet, so it also allows SABLE_SANDBOX_LAUNCH_ROOT (set by the client: by
+//! default the parent of the first launch's directory). Each forked child
+//! then adds a layer for exactly its own files (`child`).
+
+use super::{Role, Spec};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static RANGES: Mutex<Option<Vec<(u64, u64)>>> = Mutex::new(None);
+
+/// Before the first guest image is mapped: remember which executable
+/// mappings are the host's.
+pub fn snapshot() {
+    *RANGES.lock().unwrap() = Some(super::host_exec_ranges());
+}
+
+/// The bundle that holds an executable: `X.app` for `X.app/X`, else its
+/// directory.
+pub fn bundle_of(exe: &Path) -> PathBuf {
+    let mut p = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    for a in exe.ancestors() {
+        if a.extension().is_some_and(|e| e == "app") {
+            p = a.to_path_buf();
+            break;
+        }
+    }
+    p
+}
+
+fn launch_paths() -> Vec<PathBuf> {
+    let mut rw = vec![];
+    let g = crate::darwin::agent::OPTIONS.lock().unwrap();
+    if let Some(o) = g.as_ref() {
+        for p in [&o.ring, &o.notify, &o.input].into_iter().flatten() {
+            if let Some(d) = Path::new(p).parent() {
+                rw.push(d.to_path_buf());
+            }
+        }
+        if let Some(f) = &o.frames {
+            let f = Path::new(f);
+            // the frames directory may not exist yet: its parent then
+            rw.push(f.parent().unwrap_or(f).to_path_buf());
+        }
+    }
+    rw
+}
+
+fn ro_paths(exe: &Path) -> Vec<PathBuf> {
+    let mut ro = vec![bundle_of(exe)];
+    for k in [
+        "SABLE_SIM_HOST_LIBS",
+        "SIMCTL_CHILD_SIMULATOR_CAPABILITIES",
+        "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES",
+    ] {
+        if let Ok(v) = std::env::var(k) {
+            for p in v.split(':').filter(|p| !p.is_empty()) {
+                let p = Path::new(p);
+                // capabilities.plist: the whole .simdevicetype bundle
+                if k.ends_with("CAPABILITIES")
+                    && let Some(dt) = p.ancestors().nth(3)
+                {
+                    ro.push(dt.to_path_buf());
+                    continue;
+                }
+                ro.push(p.to_path_buf());
+            }
+        }
+    }
+    ro
+}
+
+fn home() -> PathBuf {
+    std::env::var("SABLE_SIM_HOME")
+        .unwrap_or_else(|_| "/tmp/sable-sim-home".into())
+        .into()
+}
+
+/// Just before the first guest instruction.
+pub fn confine(root: &str, exe: &str) -> Result<(), String> {
+    let template = crate::darwin::zygote::serving();
+    let mut s = Spec::new(if template { Role::Template } else { Role::Sim });
+    s.host_ranges = RANGES.lock().unwrap().clone();
+    s.ro(root);
+    let ro = ro_paths(Path::new(exe));
+    for p in &ro {
+        s.ro(p.clone());
+    }
+    super::set_narrow_ro(ro);
+    s.rw(home());
+    if let Ok(c) = std::env::var("SABLE_SIM_CACHE") {
+        s.rw(c);
+    }
+    for p in launch_paths() {
+        s.rw(p);
+    }
+    for k in ["SABLE_PROFILE", "SABLE_INVENTORY"] {
+        if let Ok(v) = std::env::var(k) {
+            s.rw_parent(v);
+        }
+    }
+    if template {
+        if let Some(sock) = crate::darwin::zygote::SERVE.lock().unwrap().clone() {
+            s.rw_parent(sock);
+        }
+        if let Ok(r) = std::env::var("SABLE_SANDBOX_LAUNCH_ROOT") {
+            s.rw(r);
+        }
+    }
+    let report = super::apply(&s)?;
+    crate::darwin::log(&report.summary());
+    Ok(())
+}
+
+/// In a forked zygote child, once its launch options are known.
+pub fn child() -> Result<(), String> {
+    let mut rw = launch_paths();
+    rw.push(home());
+    if let Ok(c) = std::env::var("SABLE_SIM_CACHE") {
+        rw.push(c.into());
+    }
+    for k in ["SABLE_PROFILE", "SABLE_INVENTORY"] {
+        if let Ok(v) = std::env::var(k)
+            && let Some(d) = Path::new(&v).parent()
+        {
+            rw.push(d.to_path_buf());
+        }
+    }
+    let s = super::narrow_child(&rw)?;
+    crate::darwin::log(&format!("sandbox (zygote child): {s}"));
+    Ok(())
+}
+
+/// For the zygote client: the launch root a new template should allow.
+pub fn launch_root(launch: &[(String, String)]) -> Option<String> {
+    if let Ok(r) = std::env::var("SABLE_SANDBOX_LAUNCH_ROOT") {
+        return Some(r);
+    }
+    let dirs: Vec<PathBuf> = launch
+        .iter()
+        .filter(|(k, _)| matches!(k.as_str(), "ring" | "notify" | "input" | "frames"))
+        .filter_map(|(_, v)| Path::new(v).parent().map(Path::to_path_buf))
+        .collect();
+    let first = dirs.first()?;
+    // the launch's directory is per launch; its parent holds the next ones
+    let root = first.parent().unwrap_or(first);
+    Some(root.to_string_lossy().into_owned())
+}

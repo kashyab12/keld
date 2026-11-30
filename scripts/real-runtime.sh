@@ -5,7 +5,8 @@
 #     iphonesimulator SDK, unmodified;
 #  2. run them on the real Simulator (simctl spawn) and check their stdout
 #     against fixtures/sim/*.expected (--update rewrites those files);
-#  3. build Sable and run tests/real_runtime.rs and tests/zygote.rs (the fork
+#  3. build Sable and run tests/real_runtime.rs, tests/sandbox.rs (exploit
+#     tests) and tests/zygote.rs (the fork
 #     server: tools, per-launch identity, and the UIKit template and SwiftUI
 #     SandboxDemo apps from scripts/build-sim-apps.sh rendering the same first
 #     frame with and without it) in linux/arm64 Docker (native, no Rosetta),
@@ -87,6 +88,10 @@ for src in modules/sable/fixtures/sim/*.m; do
     -framework Foundation "$src" -o "$WORK/bin/$name"
 done
 
+# the sandbox exploit fixture as a real Simulator binary (tests/sandbox.rs)
+xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -O1 \
+  modules/sable/fixtures/escape.c -o "$WORK/zbin/escape_tool"
+
 # tools whose output is not deterministic (checked by property, not against
 # the Simulator): fixtures/sim/zygote
 for src in modules/sable/fixtures/sim/zygote/*.m; do
@@ -136,7 +141,7 @@ docker run --rm --platform linux/arm64 $APP_ENV \
   -v "$DTYPE_DIR":/sim/devicetype:ro \
   -e SABLE_SIM_ROOT=/sim/root -e SABLE_SIM_FIXTURES=/sim/bin -e SABLE_SIM_HOST_LIBS=/sim/hostlib \
   -e SABLE_SIM_CACHE=/sim/cache -e SABLE_REQUIRE_SIM=1 \
-  "$IMAGE" sh -c 'uname -m && cargo test --release -p sable --test real_runtime --test zygote -- --nocapture' || status=1
+  "$IMAGE" sh -c 'uname -m && cargo test --release -p sable --test real_runtime --test zygote --test sandbox -- --nocapture' || status=1
 
 echo "work dir: $WORK"
 exit $status
