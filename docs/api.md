@@ -46,10 +46,10 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `GET /v1/health` | | `{"ok": true}` |
 | `GET /v1/info` | | host, engines, backends and their capabilities |
 | `GET /v1/runtimes` | | built-in `sable-profile` plus imported runtimes, each with `ready` |
-| `POST /v1/runtimes/import` | `{"path", "reference"?, "host_libs"?, "dyld_cache"?, "with_apps"?, "accept_apple_license": true}` | the runtime record |
+| `POST /v1/runtimes/import` | `{"path", "reference"?, "host_libs"?, "dyld_cache"?, "agent"?, "device_type"?, "with_apps"?, "accept_apple_license": true}`; for an imported runtime, `agent`/`device_type` alone update it | the runtime record |
 | `DELETE /v1/runtimes/{id}` | | |
 | `GET /v1/devices` | | devices with `state`, `screen`, `capabilities`, `app` |
-| `POST /v1/devices` | `{"name"?, "runtime"?, "engine"?}` | the device (201) |
+| `POST /v1/devices` | `{"name"?, "runtime"?, "engine"?, "scale"?}` (scale 1 renders a real-runtime phone at 1x: much cheaper) | the device (201) |
 | `GET`, `DELETE /v1/devices/{d}` | | |
 | `POST /v1/devices/{d}/boot`, `/shutdown` | | the device |
 | `GET /v1/devices/{d}/apps` | | installed apps |
@@ -59,7 +59,13 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `POST /v1/devices/{d}/apps/{bundle}/terminate`, `/v1/devices/{d}/terminate` | | `{"exit"}` |
 | `POST /v1/devices/{d}/tap` | `{"x", "y", "screenshot"?, "format"?}` | `{"frame", "frames_presented", "settled", "screenshot"?}` |
 | `POST /v1/devices/{d}/long_press` | `{"x", "y", "duration_ms"?}` | as tap |
-| `POST /v1/devices/{d}/swipe`, `/type`, `/key`, `/button`, `/open_url` | | `not_supported` on every runtime today |
+| `POST /v1/devices/{d}/swipe` | `{"start_x", "start_y", "end_x", "end_y", "duration_ms"?}` (300) | as tap; eases out and rests before lifting (no momentum) |
+| `POST /v1/devices/{d}/pinch` | `{"x", "y", "scale", "duration_ms"?}` (500): two fingers from 100 points apart to 100*scale | as tap |
+| `POST /v1/devices/{d}/type` | `{"text"}`: printable ASCII, tab, newline (US layout) | as tap, plus `characters` |
+| `POST /v1/devices/{d}/key` | `{"key"}`: return, delete, escape, tab, space, up, down, left, right, forward_delete, or one character | as tap |
+| `POST /v1/devices/{d}/button` | `{"button"}`: home, lock (volume: `not_supported`) | as tap |
+| `POST /v1/devices/{d}/rotate` | `{"orientation"}` | `not_supported` on every runtime today |
+| `POST /v1/devices/{d}/open_url` | | `not_supported` on every runtime today |
 | `GET /v1/devices/{d}/screenshot` | `format=png` (default), `jpeg`, `raw` (BGRA8), `json` (base64); `quality=` | image; headers `X-Sable-Frame`, `X-Sable-Width`, `X-Sable-Height` |
 | `GET /v1/devices/{d}/stream` | `quality=`, `fps=` (default 30), `frames=N` | `multipart/x-mixed-replace` MJPEG, one part per new frame |
 | `GET /v1/devices/{d}/ws` | WebSocket; `format=png` for PNG frames | binary messages are frames; send `{"type":"tap","x","y"}` text messages, get `{"type":"result"}` or `{"type":"error"}` back |
@@ -71,7 +77,10 @@ in through `sabled::ext`. See [cli.md](cli.md).
 
 ## Input and frames
 
-A `tap` sends touch began and touch ended (`events: 2`). Under the profile runtime the app
+A `tap` sends touch began and touch ended (`events: 2`). On the real
+runtime the finger stays down 60 ms, and the call waits until the screen has
+been still for 0.4 s (at most 5 s), since frames are presented only when
+pixels change. Under the profile runtime the app
 presents one frame per event it handles, so a tap waits until both frames have
 arrived (`settled: true`), or 10 s. `frames_presented` counts them. A screenshot
 taken after the call shows the app's reaction. Pass `"screenshot": true` to get
@@ -85,7 +94,7 @@ use the HTTP endpoint directly. Tools:
 `list_devices` (runtimes you can start), `list_phones`, `start_phone`,
 `stop_phone`, `delete_phone`, `install_app`, `list_apps`, `launch_app`,
 `terminate_app`, `uninstall_app`, `screenshot`, `tap`, `long_press`, `swipe`,
-`type_text`, `press_key`, `press_button`, `open_url`, `get_logs`.
+`pinch`, `type_text`, `press_key`, `press_button`, `rotate`, `open_url`, `get_logs`.
 
 Tool results put their JSON in the text item and also in
 `structuredContent`. Screenshot metadata gives `width` and `height` in points,

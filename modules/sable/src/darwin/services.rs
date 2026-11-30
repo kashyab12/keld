@@ -20,6 +20,11 @@ const SINKS: &[&str] = &[
     "com.apple.UIKit.KeyboardManagement.hosted",
 ];
 
+/// Whether a bootstrap lookup of `name` succeeds under Sable.
+pub fn provided(name: &str) -> bool {
+    SINKS.contains(&name) || PROVIDED.contains(&name)
+}
+
 pub fn lookup(name: &str) -> Option<u32> {
     if SINKS.contains(&name) {
         let mut g = PORTS.lock().unwrap();
@@ -49,7 +54,7 @@ fn env_f32(k: &str, d: f32) -> f32 {
 
 /// MIG routine numbers that differ between runtime versions. The default is
 /// the iOS 27 number; the agent sets the running runtime's number, read from
-/// the app's own client stub (agent.rs, call 3).
+/// the app's own client stub (agent.rs, call 4).
 static MAIN_SCREEN_INFO: AtomicU32 = AtomicU32::new(6001013);
 
 pub fn set_routine(name: &str, number: u32) -> bool {

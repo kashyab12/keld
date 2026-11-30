@@ -17,7 +17,7 @@ use std::time::Duration;
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub const RENDER_GAP: &str = "the real iOS runtime backend runs your app through UIApplicationMain, but does not render frames or accept input yet (the FrontBoard scene handoff is in progress: Milestone 2 in `sable docs real-runtime`)";
+pub const RENDER_GAP: &str = "this runtime has no Sable agent, so the app runs headless (no frames or input): re-import the runtime with --agent DYLIB (built on a Mac with scripts/build-sim-agent.sh)";
 
 struct Device {
     record: Json,
@@ -33,30 +33,39 @@ pub struct Daemon {
     devices: Mutex<BTreeMap<String, Device>>,
 }
 
-/// How the profile renders: fixed screen in points.
-fn screen_for(kind: &str) -> Json {
-    if kind == "profile" {
+/// A device's screen: points, and the pixels per point frames are rendered at.
+#[derive(Clone, Copy, Debug)]
+pub struct Screen {
+    pub width: f64,
+    pub height: f64,
+    pub scale: u32,
+}
+impl Screen {
+    fn json(&self) -> Json {
         Json::obj()
-            .set("width", PROFILE_WIDTH)
-            .set("height", PROFILE_HEIGHT)
-            .set("scale", 1)
+            .set("width", self.width)
+            .set("height", self.height)
+            .set("scale", self.scale)
             .set("units", "points")
-    } else {
-        // SABLE_SCREEN_* defaults in the darwin backend: 1206x2622 px at 3x.
-        Json::obj()
-            .set("width", 402)
-            .set("height", 874)
-            .set("scale", 3)
-            .set("units", "points")
+    }
+    fn width_px(&self) -> u32 {
+        (self.width * self.scale as f64).round() as u32
+    }
+    fn height_px(&self) -> u32 {
+        (self.height * self.scale as f64).round() as u32
     }
 }
 
+pub const SWIPE_NOTE: &str = "swipes move the finger at 60 Hz and rest it for 0.16 s before lifting, so they scroll without momentum: a fling's deceleration stalls the app's update cycle under Sable for now";
+
 /// Which operations work for a runtime kind on this host, and why not.
-pub fn capabilities(kind: &str) -> Json {
+/// `agent`: an imported runtime has Sable's agent (frames and input).
+pub fn capabilities(kind: &str, agent: bool) -> Json {
     let yes = || Json::obj().set("supported", true);
+    let note = |n: &str| Json::obj().set("supported", true).set("note", n);
     let no = |why: &str| Json::obj().set("supported", false).set("reason", why);
     if kind == "profile" {
-        let touch_only = "the sable-profile runtime delivers touch began and ended only, with no touch moves; tap and long_press work. Neither runtime supports swipes yet";
+        let touch_only = "the sable-profile runtime delivers touch began and ended only, with no touch moves; tap and long_press work";
         Json::obj()
             .set("launch", yes())
             .set("terminate", yes())
@@ -66,6 +75,7 @@ pub fn capabilities(kind: &str) -> Json {
             .set("stream", yes())
             .set("logs", yes())
             .set("swipe", no(touch_only))
+            .set("pinch", no(touch_only))
             .set(
                 "type_text",
                 no("the sable-profile runtime has no keyboard or text input"),
@@ -78,24 +88,49 @@ pub fn capabilities(kind: &str) -> Json {
                 "press_button",
                 no("the sable-profile runtime has no home screen or hardware buttons"),
             )
+            .set("rotate", no("the sable-profile screen is fixed portrait"))
             .set(
                 "open_url",
                 no("the sable-profile runtime has no URL handling"),
             )
-    } else if store::sim_backend_available() {
+    } else if store::sim_backend_available() && agent {
         Json::obj()
             .set("launch", yes())
             .set("terminate", yes())
             .set("logs", yes())
-            .set("screenshot", no(RENDER_GAP))
-            .set("stream", no(RENDER_GAP))
-            .set("tap", no(RENDER_GAP))
-            .set("long_press", no(RENDER_GAP))
-            .set("swipe", no(RENDER_GAP))
-            .set("type_text", no(RENDER_GAP))
-            .set("press_key", no(RENDER_GAP))
-            .set("press_button", no(RENDER_GAP))
-            .set("open_url", no(RENDER_GAP))
+            .set("screenshot", yes())
+            .set("stream", yes())
+            .set("tap", yes())
+            .set("long_press", yes())
+            .set("swipe", note(SWIPE_NOTE))
+            .set("pinch", yes())
+            .set("type_text", note("keys go through UIKit's hardware-keyboard path; the text reaches the first responder through UIKeyInput (no autocorrect or predictive text: the keyboard's input manager runs in an InputUI process Sable does not have)"))
+            .set("press_key", yes())
+            .set("press_button", note("home and lock move the app to the background (lock again, or launch_app, to return); volume buttons are not supported: there is no system volume service"))
+            .set("rotate", no("the real runtime renders portrait frames only for now"))
+            .set("open_url", no("opening URLs needs LaunchServices and SpringBoard, which Sable does not provide yet"))
+    } else if store::sim_backend_available() {
+        let why = "this runtime has no Sable agent, so apps run headless: build it on a Mac (scripts/build-sim-agent.sh) and re-import the runtime with --agent DYLIB";
+        let mut caps = Json::obj()
+            .set("launch", yes())
+            .set("terminate", yes())
+            .set("logs", yes());
+        for op in [
+            "screenshot",
+            "stream",
+            "tap",
+            "long_press",
+            "swipe",
+            "pinch",
+            "type_text",
+            "press_key",
+            "press_button",
+            "rotate",
+            "open_url",
+        ] {
+            caps = caps.set(op, no(why));
+        }
+        caps
     } else {
         let why = "the real iOS runtime backend runs on Linux arm64 only (it executes simulator code natively)";
         let mut caps = Json::obj();
@@ -108,9 +143,11 @@ pub fn capabilities(kind: &str) -> Json {
             "tap",
             "long_press",
             "swipe",
+            "pinch",
             "type_text",
             "press_key",
             "press_button",
+            "rotate",
             "open_url",
         ] {
             caps = caps.set(op, no(why));
@@ -398,14 +435,57 @@ impl Daemon {
         }
     }
 
+    fn device_runtime(&self, record: &Json) -> Option<Json> {
+        runtime::get(
+            &self.paths,
+            record.str("runtime").unwrap_or(PROFILE_RUNTIME),
+        )
+    }
+
+    /// This device's capabilities (its runtime's kind, and whether it has the agent).
+    fn caps_for(&self, record: &Json) -> Json {
+        let kind = self.runtime_kind(record);
+        let agent = kind == "ios-simulator"
+            && self
+                .device_runtime(record)
+                .is_some_and(|r| r.str("agent").is_some());
+        capabilities(&kind, agent)
+    }
+
+    /// This device's screen in points and its render scale.
+    pub fn screen_of(&self, record: &Json) -> Screen {
+        if self.runtime_kind(record) == "profile" {
+            return Screen {
+                width: PROFILE_WIDTH as f64,
+                height: PROFILE_HEIGHT as f64,
+                scale: 1,
+            };
+        }
+        let rt = self
+            .device_runtime(record)
+            .and_then(|r| r.get("screen").cloned())
+            .unwrap_or_else(Json::obj);
+        let (w, h, s) = (
+            rt.num("width_px").unwrap_or(1206.0),
+            rt.num("height_px").unwrap_or(2622.0),
+            rt.num("scale").unwrap_or(3.0).max(1.0),
+        );
+        let scale = record.num("scale").map(|v| v.clamp(1.0, 3.0)).unwrap_or(s) as u32;
+        Screen {
+            width: w / s,
+            height: h / s,
+            scale,
+        }
+    }
+
     fn device_json(&self, d: &Device) -> Json {
         let kind = self.runtime_kind(&d.record);
         let mut j = d.record.clone();
         j = j
             .set("state", if d.booted { "booted" } else { "shutdown" })
             .set("backend", kind.as_str())
-            .set("screen", screen_for(&kind))
-            .set("capabilities", capabilities(&kind));
+            .set("screen", self.screen_of(&d.record).json())
+            .set("capabilities", self.caps_for(&d.record));
         if let Some(app) = &d.app {
             let exited = app.exited();
             j = j.set(
@@ -541,6 +621,27 @@ impl Daemon {
         let j = self.device_json(&d);
         devices.insert(id, d);
         Ok(j)
+    }
+
+    /// Render scale for a real-runtime device: 3 (the device's own, default)
+    /// or 1 (points: about 6x less CPU per frame).
+    pub fn set_device_scale(&self, id: &str, scale: f64) -> Result<Json, ApiError> {
+        if !(scale == 1.0 || scale == 2.0 || scale == 3.0) {
+            return Err(ApiError::invalid("scale must be 1, 2 or 3"));
+        }
+        let mut devices = self.devices.lock().unwrap();
+        let d = devices
+            .get_mut(id)
+            .ok_or_else(|| ApiError::not_found(format!("no device {id}")))?;
+        if self.runtime_kind(&d.record) == "profile" && scale != 1.0 {
+            return Err(ApiError::invalid(
+                "the sable-profile screen is fixed at scale 1",
+            ));
+        }
+        d.record = d.record.clone().set("scale", scale);
+        store::write_json(&self.paths.device(id).join("device.json"), &d.record)
+            .map_err(ApiError::internal)?;
+        Ok(self.device_json(d))
     }
 
     pub fn boot(&self, id: &str) -> Result<Json, ApiError> {
@@ -737,7 +838,7 @@ impl Daemon {
 
     pub fn launch(&self, id: &str, bundle: &str) -> Result<Json, ApiError> {
         let (kind, record) = self.device_kind(id)?;
-        require(&capabilities(&kind), "launch")?;
+        require(&self.caps_for(&record), "launch")?;
         let app = self.find_installed(id, bundle)?;
         if kind == "profile"
             && let Some((problem, hint)) = profile_diagnosis(&app)
@@ -830,6 +931,26 @@ impl Daemon {
                 .ok_or_else(|| ApiError::not_found("runtime gone"))?;
             runtime::check(&rt).map_err(|e| ApiError::new(409, "runtime_not_ready", e))?;
             let rdir = self.paths.runtimes().join(rid);
+            let screen = self.screen_of(&record);
+            let agent_path = rt.str("agent").map(PathBuf::from);
+            let device_type = rt.str("device_type").map(PathBuf::from);
+            let ring_path = if Path::new("/dev/shm").is_dir() && cfg!(target_os = "linux") {
+                PathBuf::from(format!(
+                    "/dev/shm/sable-{id}-{seq}-{}.ring",
+                    std::process::id()
+                ))
+            } else {
+                run_dir.join("frames.ring")
+            };
+            let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
+                agent: a,
+                device_type: device_type.as_deref(),
+                run_dir: &run_dir,
+                ring_path: ring_path.clone(),
+                width_px: screen.width_px(),
+                height_px: screen.height_px(),
+                scale: screen.scale,
+            });
             Instance::launch_sim(
                 &app.bundle_id,
                 instance::SimLaunch {
@@ -845,6 +966,7 @@ impl Daemon {
                     executable: &app.executable,
                     log: &log,
                     env: Vec::new(),
+                    agent,
                 },
             )
             .map_err(ApiError::internal)?
@@ -855,8 +977,11 @@ impl Daemon {
                 d.app = Some(Arc::clone(&inst));
             }
         }
-        let frames = if inst.has_frames() || kind == "profile" {
+        let frames = if kind == "profile" {
             inst.wait_frames(1, LAUNCH_TIMEOUT)
+        } else if inst.has_frames() {
+            // The real runtime: the first launch also indexes the shared cache.
+            inst.wait_frames(1, Duration::from_secs(180))
         } else {
             std::thread::sleep(Duration::from_millis(500));
             0
@@ -888,8 +1013,13 @@ impl Daemon {
                 "the app is running but has not presented a frame within 30 s",
             );
         }
-        if kind != "profile" {
+        if kind != "profile" && !inst.has_frames() {
             out = out.set("note", RENDER_GAP);
+        } else if kind != "profile" && frames == 0 {
+            out = out.set(
+                "warning",
+                "the app is running but has not presented a frame within 180 s: read `sable logs`",
+            );
         }
         Ok(out)
     }
@@ -919,8 +1049,8 @@ impl Daemon {
 
     /// The running app that accepts input / renders, after capability checks.
     fn live(&self, id: &str, op: &str) -> Result<Arc<Instance>, ApiError> {
-        let (kind, _) = self.device_kind(id)?;
-        require(&capabilities(&kind), op)?;
+        let (_, record) = self.device_kind(id)?;
+        require(&self.caps_for(&record), op)?;
         let app = self.running(id).ok_or_else(|| {
             ApiError::new(
                 409,
@@ -953,35 +1083,54 @@ impl Daemon {
             .map_err(|e| ApiError::new(409, "no_frame", e))
     }
 
-    fn check_point(x: f64, y: f64) -> Result<(), ApiError> {
+    fn check_point(&self, id: &str, x: f64, y: f64) -> Result<(), ApiError> {
+        let (_, record) = self.device_kind(id)?;
+        let sc = self.screen_of(&record);
         if !(x.is_finite()
             && y.is_finite()
             && x >= 0.0
             && y >= 0.0
-            && x < PROFILE_WIDTH as f64
-            && y < PROFILE_HEIGHT as f64)
+            && x < sc.width
+            && y < sc.height)
         {
             return Err(ApiError::invalid(format!(
-                "point ({x}, {y}) is off screen: x in [0, {PROFILE_WIDTH}), y in [0, {PROFILE_HEIGHT}) points"
+                "point ({x}, {y}) is off screen: x in [0, {}), y in [0, {}) points",
+                sc.width, sc.height
             )));
         }
         Ok(())
+    }
+
+    fn round3(v: f64) -> Json {
+        Json::Num((v * 1000.0).round() / 1000.0)
     }
 
     fn touch(phase: &str, x: f64, y: f64) -> String {
         // Three decimals keep the line within the engine's strict 256-byte limit.
         format!(
             "{{\"type\":\"touch\",\"phase\":\"{phase}\",\"x\":{},\"y\":{}}}",
-            Json::Num((x * 1000.0).round() / 1000.0),
-            Json::Num((y * 1000.0).round() / 1000.0)
+            Self::round3(x),
+            Self::round3(y)
         )
     }
 
-    /// Deliver a touch sequence and wait for the frames it causes.
+    fn touches(phase: &str, points: &[(f64, f64)]) -> String {
+        let pts: Vec<String> = points
+            .iter()
+            .map(|(x, y)| format!("[{},{}]", Self::round3(*x), Self::round3(*y)))
+            .collect();
+        format!(
+            "{{\"type\":\"touch\",\"phase\":\"{phase}\",\"touches\":[{}]}}",
+            pts.join(",")
+        )
+    }
+
+    /// Deliver input lines (each followed by its pause) and wait for the frames
+    /// they cause. The profile presents once per event; the real runtime
+    /// presents when pixels change, so there the call waits until the screen
+    /// has been still for 0.4 s (at most 5 s).
     fn input(&self, app: &Instance, lines: Vec<(String, Duration)>) -> Result<Json, ApiError> {
         let before = app.frames();
-        // The profile's run loop presents once after every event it consumes.
-        let expected = before + lines.len() as u64;
         for (line, pause) in &lines {
             app.send_events(std::slice::from_ref(line))
                 .map_err(|e| ApiError::new(409, "no_app", e))?;
@@ -989,7 +1138,24 @@ impl Daemon {
                 std::thread::sleep(*pause);
             }
         }
-        let after = app.wait_frames(expected, INPUT_TIMEOUT);
+        let (after, settled) = if app.backend == "profile" {
+            let expected = before + lines.len() as u64;
+            let after = app.wait_frames(expected, INPUT_TIMEOUT);
+            (after, after >= expected)
+        } else {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut seen = app.frames();
+            loop {
+                let n = app.wait_frames(seen + 1, Duration::from_millis(400));
+                if n == seen || app.exited().is_some() {
+                    break (n, true);
+                }
+                seen = n;
+                if std::time::Instant::now() > deadline {
+                    break (n, false);
+                }
+            }
+        };
         if let Some(status) = app.exited() {
             return Err(ApiError::app_failed(format!(
                 "the app exited while handling input ({status}). Last log lines:\n{}",
@@ -1000,16 +1166,22 @@ impl Daemon {
             .set("events", lines.len())
             .set("frame", after)
             .set("frames_presented", after - before)
-            .set("settled", after >= expected))
+            .set("settled", settled))
     }
 
     pub fn tap(&self, id: &str, x: f64, y: f64) -> Result<Json, ApiError> {
         let app = self.live(id, "tap")?;
-        Self::check_point(x, y)?;
+        self.check_point(id, x, y)?;
+        // A finger stays down briefly, as a real tap does (UIKit highlights on touch-down).
+        let hold = if app.backend == "profile" {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(60)
+        };
         self.input(
             &app,
             vec![
-                (Self::touch("began", x, y), Duration::ZERO),
+                (Self::touch("began", x, y), hold),
                 (Self::touch("ended", x, y), Duration::ZERO),
             ],
         )
@@ -1017,7 +1189,7 @@ impl Daemon {
 
     pub fn long_press(&self, id: &str, x: f64, y: f64, ms: u64) -> Result<Json, ApiError> {
         let app = self.live(id, "long_press")?;
-        Self::check_point(x, y)?;
+        self.check_point(id, x, y)?;
         if ms > 10_000 {
             return Err(ApiError::invalid("duration_ms must be at most 10000"));
         }
@@ -1030,10 +1202,186 @@ impl Daemon {
         )
     }
 
+    /// One finger from (x1, y1) to (x2, y2) over `ms`, moves at 60 Hz, then a
+    /// short hold before lifting (see SWIPE_NOTE).
+    pub fn swipe(
+        &self,
+        id: &str,
+        from: (f64, f64),
+        to: (f64, f64),
+        ms: u64,
+    ) -> Result<Json, ApiError> {
+        let app = self.live(id, "swipe")?;
+        self.check_point(id, from.0, from.1)?;
+        self.check_point(id, to.0, to.1)?;
+        if !(50..=10_000).contains(&ms) {
+            return Err(ApiError::invalid("duration_ms must be 50..10000"));
+        }
+        let steps = ((ms as f64) / 1000.0 * 60.0).ceil().max(2.0) as u64;
+        let step = Duration::from_millis(ms / steps);
+        let mut lines = vec![(Self::touch("began", from.0, from.1), step)];
+        for i in 1..=steps {
+            // ease out: the finger slows to a stop
+            let u = i as f64 / steps as f64;
+            let t = 1.0 - (1.0 - u).powi(3);
+            lines.push((
+                Self::touch(
+                    "moved",
+                    from.0 + (to.0 - from.0) * t,
+                    from.1 + (to.1 - from.1) * t,
+                ),
+                step,
+            ));
+        }
+        // ...and rests before lifting, with the sub-point jitter of a resting
+        // finger, so the velocity UIKit samples is near zero (no fling).
+        for k in 0..10 {
+            let j = if k % 2 == 0 { 0.05 } else { -0.05 };
+            lines.push((
+                Self::touch("moved", to.0, (to.1 + j).max(0.0)),
+                Duration::from_millis(16),
+            ));
+        }
+        lines.push((Self::touch("ended", to.0, to.1), Duration::ZERO));
+        self.input(&app, lines)
+    }
+
+    /// Two fingers on a horizontal line through (x, y), from 100 points apart
+    /// to 100 * scale points apart, over `ms`.
+    pub fn pinch(&self, id: &str, x: f64, y: f64, scale: f64, ms: u64) -> Result<Json, ApiError> {
+        let app = self.live(id, "pinch")?;
+        self.check_point(id, x, y)?;
+        if !(scale.is_finite() && (0.1..=10.0).contains(&scale)) {
+            return Err(ApiError::invalid("scale must be 0.1..10"));
+        }
+        if !(50..=10_000).contains(&ms) {
+            return Err(ApiError::invalid("duration_ms must be 50..10000"));
+        }
+        let (_, record) = self.device_kind(id)?;
+        let w = self.screen_of(&record).width;
+        let at = |d: f64| -> [(f64, f64); 2] {
+            [((x - d / 2.0).max(0.0), y), ((x + d / 2.0).min(w - 0.5), y)]
+        };
+        let (d0, d1) = (100.0, 100.0 * scale);
+        let steps = ((ms as f64) / 1000.0 * 60.0).ceil().max(2.0) as u64;
+        let step = Duration::from_millis(ms / steps);
+        let mut lines = vec![(Self::touches("began", &at(d0)), step)];
+        for i in 1..=steps {
+            let d = d0 + (d1 - d0) * i as f64 / steps as f64;
+            let pause = if i == steps {
+                Duration::from_millis(100)
+            } else {
+                step
+            };
+            lines.push((Self::touches("moved", &at(d)), pause));
+        }
+        lines.push((Self::touches("ended", &at(d1)), Duration::ZERO));
+        self.input(&app, lines)
+    }
+
+    fn key_line(usage: u32, down: bool) -> String {
+        format!("{{\"type\":\"key\",\"usage\":{usage},\"down\":{down}}}")
+    }
+
+    fn key_press(usage: u32, shift: bool) -> Vec<(String, Duration)> {
+        let gap = Duration::from_millis(12);
+        let mut v = Vec::new();
+        if shift {
+            v.push((Self::key_line(0xE1, true), gap));
+        }
+        v.push((Self::key_line(usage, true), gap));
+        v.push((Self::key_line(usage, false), gap));
+        if shift {
+            v.push((Self::key_line(0xE1, false), gap));
+        }
+        v
+    }
+
+    /// Type ASCII text as US-keyboard key presses.
+    pub fn type_text(&self, id: &str, text: &str) -> Result<Json, ApiError> {
+        let app = self.live(id, "type_text")?;
+        if text.is_empty() || text.len() > 2000 {
+            return Err(ApiError::invalid("text must be 1..2000 characters"));
+        }
+        let mut lines = Vec::new();
+        let mut bad = Vec::new();
+        for c in text.chars() {
+            match crate::keys::usage_for_char(c) {
+                Some((usage, shift)) => lines.extend(Self::key_press(usage, shift)),
+                None => bad.push(c),
+            }
+        }
+        if !bad.is_empty() {
+            return Err(ApiError::invalid(format!(
+                "type_text types ASCII on a US keyboard layout; cannot type {bad:?}"
+            ))
+            .hint(
+                "send those characters another way, or type only printable ASCII, tab and newline",
+            ));
+        }
+        self.input(&app, lines)
+            .map(|j| j.set("characters", text.chars().count()))
+    }
+
+    /// Press a named key (return, delete, escape, tab, space, arrows) or a single character.
+    pub fn press_key(&self, id: &str, key: &str) -> Result<Json, ApiError> {
+        let app = self.live(id, "press_key")?;
+        let (usage, shift) = crate::keys::usage_for_name(key).ok_or_else(|| {
+            ApiError::invalid(format!("unknown key {key:?}")).hint(format!(
+                "keys: {} or one ASCII character",
+                crate::keys::NAMES.join(", ")
+            ))
+        })?;
+        self.input(&app, Self::key_press(usage, shift))
+    }
+
+    pub fn press_button(&self, id: &str, button: &str) -> Result<Json, ApiError> {
+        let app = self.live(id, "press_button")?;
+        match button {
+            "home" | "lock" => {}
+            "volume_up" | "volume_down" => {
+                return Err(ApiError::not_supported(
+                    "press_button: volume buttons are not supported: there is no system volume service under Sable",
+                ));
+            }
+            _ => {
+                return Err(ApiError::invalid(format!("unknown button {button:?}"))
+                    .hint("buttons: home, lock"));
+            }
+        }
+        let line = |down: bool| {
+            (
+                format!("{{\"type\":\"button\",\"button\":\"{button}\",\"down\":{down}}}"),
+                Duration::from_millis(80),
+            )
+        };
+        self.input(&app, vec![line(true), line(false)])
+    }
+
+    pub fn rotate(&self, id: &str, orientation: &str) -> Result<Json, ApiError> {
+        let app = self.live(id, "rotate")?;
+        if !matches!(
+            orientation,
+            "portrait" | "portrait_upside_down" | "landscape_left" | "landscape_right"
+        ) {
+            return Err(ApiError::invalid(
+                "orientation must be portrait, portrait_upside_down, landscape_left or landscape_right",
+            ));
+        }
+        let line = format!("{{\"type\":\"orientation\",\"orientation\":\"{orientation}\"}}");
+        self.input(&app, vec![(line, Duration::ZERO)])
+    }
+
+    /// Fail with not_supported when this device's runtime cannot do `op`.
+    pub fn require_op(&self, id: &str, op: &str) -> Result<(), ApiError> {
+        let (_, record) = self.device_kind(id)?;
+        require(&self.caps_for(&record), op)
+    }
+
     /// Operations the API defines but this device's runtime cannot do yet.
     pub fn unsupported(&self, id: &str, op: &str) -> Result<Json, ApiError> {
-        let (kind, _) = self.device_kind(id)?;
-        require(&capabilities(&kind), op)?;
+        let (_, record) = self.device_kind(id)?;
+        require(&self.caps_for(&record), op)?;
         Err(ApiError::internal(format!(
             "{op} is marked supported but has no implementation"
         )))
@@ -1134,8 +1482,12 @@ impl Daemon {
             .set(
                 "backends",
                 Json::obj()
-                    .set("profile", capabilities("profile"))
-                    .set("ios-simulator", capabilities("ios-simulator")),
+                    .set("profile", capabilities("profile", false))
+                    .set("ios-simulator", capabilities("ios-simulator", true))
+                    .set(
+                        "ios-simulator-without-agent",
+                        capabilities("ios-simulator", false),
+                    ),
             )
     }
 }
@@ -1519,6 +1871,8 @@ fn route(
                 dyld_cache: b.str("dyld_cache").map(PathBuf::from),
                 accept_license: b.bool("accept_apple_license").unwrap_or(false),
                 with_apps: b.bool("with_apps").unwrap_or(false),
+                agent: b.str("agent").map(PathBuf::from),
+                device_type: b.str("device_type").map(PathBuf::from),
             };
             ok(runtime::import(&d.paths, &o)?)
         }
@@ -1527,6 +1881,10 @@ fn route(
         ("POST", ["v1", "devices"]) => {
             let b = body_json(req)?;
             let dev = d.create_device(b.str("name"), b.str("runtime"), b.str("engine"))?;
+            let dev = match b.num("scale") {
+                Some(sc) => d.set_device_scale(dev.str("id").unwrap_or(""), sc)?,
+                None => dev,
+            };
             Ok(Some(Reply::Json(201, dev)))
         }
         ("POST", ["v1", "run"]) => {
@@ -1576,15 +1934,43 @@ fn route(
                     let out = d.long_press(id, need_num(&b, "x")?, need_num(&b, "y")?, ms)?;
                     ok(with_screenshot(d, id, req, &b, out)?)
                 }
-                ("POST", [op @ ("swipe" | "type" | "key" | "button" | "open_url")]) => {
-                    let op = match *op {
+                ("POST", [op @ ("swipe" | "pinch" | "type" | "key" | "button" | "rotate")]) => {
+                    // the capability first: an unsupported action is 501 whatever the body
+                    let cap = match *op {
                         "type" => "type_text",
                         "key" => "press_key",
                         "button" => "press_button",
                         o => o,
                     };
-                    ok(d.unsupported(id, op)?)
+                    d.require_op(id, cap)?;
+                    let b = body_json(req)?;
+                    let ms = |dflt: f64| b.num("duration_ms").unwrap_or(dflt).max(0.0) as u64;
+                    let s = |k: &str| {
+                        b.str(k)
+                            .ok_or_else(|| ApiError::invalid(format!("{k} is required")))
+                    };
+                    let out = match *op {
+                        "swipe" => d.swipe(
+                            id,
+                            (need_num(&b, "start_x")?, need_num(&b, "start_y")?),
+                            (need_num(&b, "end_x")?, need_num(&b, "end_y")?),
+                            ms(300.0),
+                        )?,
+                        "pinch" => d.pinch(
+                            id,
+                            need_num(&b, "x")?,
+                            need_num(&b, "y")?,
+                            need_num(&b, "scale")?,
+                            ms(500.0),
+                        )?,
+                        "type" => d.type_text(id, s("text")?)?,
+                        "key" => d.press_key(id, s("key")?)?,
+                        "button" => d.press_button(id, s("button")?)?,
+                        _ => d.rotate(id, s("orientation")?)?,
+                    };
+                    ok(with_screenshot(d, id, req, &b, out)?)
                 }
+                ("POST", ["open_url"]) => ok(d.unsupported(id, "open_url")?),
                 ("GET", ["screenshot"]) => {
                     let frame = d.screenshot(id)?;
                     let format = req.q("format").unwrap_or("png");

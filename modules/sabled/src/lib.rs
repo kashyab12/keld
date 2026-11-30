@@ -14,6 +14,7 @@ pub mod fuzz;
 pub mod http;
 pub mod instance;
 pub mod json;
+pub mod keys;
 pub mod mcp;
 pub mod plist;
 pub mod runtime;

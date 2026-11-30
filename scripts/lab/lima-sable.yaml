@@ -1,0 +1,26 @@
+# Lima VM for Sable on the EC2 Mac host: Linux arm64 under Apple's Virtualization.framework,
+# so Sable and the real Simulator run on identical hardware. `lab up mac` creates it.
+vmType: vz
+arch: aarch64
+cpus: 8
+memory: 16GiB
+disk: 120GiB
+images:
+  - location: https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-arm64.img
+    arch: aarch64
+mounts:
+  - location: ~/lab-share
+    mountPoint: /mnt/lab-share
+    writable: false
+mountType: virtiofs
+containerd:
+  system: false
+  user: false
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y -qq build-essential clang lld curl ca-certificates rsync zstd python3-numpy python3-pil ffmpeg fonts-dejavu-core sysstat
+      mkdir -p /lab && chown {{.User}} /lab

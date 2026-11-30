@@ -76,6 +76,11 @@ pub struct ImportOptions {
     pub dyld_cache: Option<PathBuf>,
     pub accept_license: bool,
     pub with_apps: bool,
+    /// Sable's agent dylib (modules/sable/agent, built for the simulator):
+    /// it gives real-runtime apps a scene, frames and input.
+    pub agent: Option<PathBuf>,
+    /// A CoreSimulator device type (NAME.simdevicetype): screen and MobileGestalt answers.
+    pub device_type: Option<PathBuf>,
 }
 
 /// Built-in profile runtime plus every imported runtime.
@@ -264,11 +269,20 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
     let id = format!("ios-{product}-{build}").to_ascii_lowercase();
     let dir = paths.runtimes().join(&id);
     if dir.join("runtime.json").exists() {
+        if o.agent.is_some() || o.device_type.is_some() {
+            // Re-importing with --agent/--device-type adds them to the runtime.
+            let record = store::read_json(&dir.join("runtime.json")).map_err(ApiError::internal)?;
+            let record = attach_agent_and_device(&dir, record, o)?;
+            store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
+            let ready = check(&record).is_ok();
+            return Ok(record.set("updated", true).set("ready", ready));
+        }
         return Err(ApiError::new(
             409,
             "conflict",
             format!("runtime {id} is already imported (sable runtime rm {id} first)"),
-        ));
+        )
+        .hint("to add the agent or a device type to it, re-run the import with --agent DYLIB or --device-type DIR"));
     }
     let libs_src = match &o.host_libs {
         Some(d) => Some(d.clone()),
@@ -369,6 +383,7 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
                 .map(|p| p.strip_prefix(&root).unwrap_or(p).display().to_string())
                 .collect::<Vec<_>>(),
         );
+    let record = attach_agent_and_device(&dir, record, o)?;
     store::write_json(&dir.join("runtime.json"), &record).map_err(ApiError::internal)?;
     let no_cache = needs_cache && stored_cache.is_none();
     let mut out = record.set("ready", missing.is_empty() && !no_cache);
@@ -431,4 +446,172 @@ pub fn remove(paths: &Paths, id: &str) -> Result<Json, ApiError> {
     }
     std::fs::remove_dir_all(&dir).map_err(ApiError::internal)?;
     Ok(Json::obj().set("removed", id))
+}
+
+/// Sable's agent source, for building it on a Mac with Xcode.
+fn agent_source() -> Option<PathBuf> {
+    let mut c = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../sable/agent/SableAgent.m")];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        c.push(dir.join("../share/sable/agent/SableAgent.m"));
+    }
+    c.into_iter().find(|p| p.is_file())
+}
+
+/// Build the agent with the iphonesimulator SDK (macOS with Xcode only).
+fn build_agent(out: &Path) -> Result<(), String> {
+    let src = agent_source().ok_or("Sable's agent source (SableAgent.m) was not found")?;
+    let status = std::process::Command::new("xcrun")
+        .args([
+            "--sdk",
+            "iphonesimulator",
+            "clang",
+            "-arch",
+            "arm64",
+            "-mios-simulator-version-min=17.0",
+            "-fobjc-arc",
+            "-O1",
+            "-dynamiclib",
+        ])
+        .args([
+            "-framework",
+            "Foundation",
+            "-framework",
+            "CoreGraphics",
+            "-framework",
+            "QuartzCore",
+            "-framework",
+            "UIKit",
+        ])
+        .args(["-install_name", "/sable/agent/libSableAgent.dylib"])
+        .arg(&src)
+        .arg("-o")
+        .arg(out)
+        .status()
+        .map_err(|e| format!("running xcrun: {e}"))?;
+    if !status.success() {
+        return Err(format!("building the agent failed ({status})"));
+    }
+    let _ = std::process::Command::new("codesign")
+        .args(["-s", "-", "-f"])
+        .arg(out)
+        .output();
+    Ok(())
+}
+
+/// The newest iPhone Pro device type CoreSimulator has on this Mac.
+fn default_device_type() -> Option<PathBuf> {
+    let dir = Path::new("/Library/Developer/CoreSimulator/Profiles/DeviceTypes");
+    let preferred = dir.join("iPhone 18 Pro.simdevicetype");
+    if preferred.is_dir() {
+        return Some(preferred);
+    }
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("iPhone") && n.ends_with(" Pro.simdevicetype"))
+        })
+        .collect();
+    v.sort();
+    v.pop()
+}
+
+/// The main screen (pixels, scale) a device type's capabilities describe.
+fn device_screen(caps: &Json) -> Option<(u32, u32, u32)> {
+    match caps {
+        Json::Obj(m) => {
+            if let (Some(w), Some(h), Some(s)) =
+                (caps.num("width"), caps.num("height"), caps.num("scale"))
+                && caps.num("screenID").unwrap_or(1.0) == 1.0
+            {
+                return Some((w as u32, h as u32, s as u32));
+            }
+            m.values().find_map(device_screen)
+        }
+        Json::Arr(a) => a.iter().find_map(device_screen),
+        _ => None,
+    }
+}
+
+/// Copy the agent and device type into the runtime's directory and record them.
+fn attach_agent_and_device(
+    dir: &Path,
+    mut record: Json,
+    o: &ImportOptions,
+) -> Result<Json, ApiError> {
+    let agent_dir = dir.join("agent");
+    std::fs::create_dir_all(&agent_dir).map_err(ApiError::internal)?;
+    let agent_dst = agent_dir.join("libSableAgent.dylib");
+    let mut agent_note = None;
+    match &o.agent {
+        Some(src) => {
+            std::fs::copy(src, &agent_dst)
+                .map_err(|e| ApiError::invalid(format!("{}: {e}", src.display())))?;
+        }
+        None if record.str("agent").is_none() && cfg!(target_os = "macos") => {
+            if let Err(e) = build_agent(&agent_dst) {
+                agent_note = Some(e);
+            }
+        }
+        None => {}
+    }
+    if agent_dst.is_file() {
+        record = record.set("agent", agent_dst.display().to_string());
+    } else if record.str("agent").is_none() {
+        record = record.set(
+            "agent_problem",
+            agent_note.unwrap_or_else(|| {
+                "no agent: apps run headless (no frames or input). Build it on a Mac (scripts/build-sim-agent.sh) and re-import with --agent DYLIB".into()
+            }),
+        );
+    }
+    let src = o.device_type.clone().or_else(|| {
+        if cfg!(target_os = "macos") && record.str("device_type").is_none() {
+            default_device_type()
+        } else {
+            None
+        }
+    });
+    if let Some(src) = src {
+        let caps = src.join("Contents/Resources/capabilities.plist");
+        if !caps.is_file() {
+            return Err(ApiError::invalid(format!(
+                "{} is not a device type (no Contents/Resources/capabilities.plist)",
+                src.display()
+            )));
+        }
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "device.simdevicetype".into());
+        let dst = dir.join("devicetypes").join(&name);
+        let res = dst.join("Contents/Resources");
+        std::fs::create_dir_all(&res).map_err(ApiError::internal)?;
+        for f in ["capabilities.plist", "profile.plist"] {
+            let p = src.join("Contents/Resources").join(f);
+            if p.is_file() {
+                std::fs::copy(&p, res.join(f)).map_err(ApiError::internal)?;
+            }
+        }
+        record = record.set("device_type", dst.display().to_string());
+        if let Some((w, h, s)) = std::fs::read(&caps)
+            .ok()
+            .and_then(|b| crate::plist::parse(&b).ok())
+            .and_then(|c| device_screen(&c))
+        {
+            record = record.set(
+                "screen",
+                Json::obj()
+                    .set("width_px", w)
+                    .set("height_px", h)
+                    .set("scale", s),
+            );
+        }
+    }
+    Ok(record)
 }

@@ -46,7 +46,7 @@ pub fn load(dir: &str, root: &str) -> Result<usize, String> {
         .map_err(|e| format!("{path}: image records: {e}"))?;
     let mut ids = HashMap::new();
     let mut name = Vec::new();
-    for r in recs.chunks_exact(32) {
+    for r in recs.as_chunks::<32>().0 {
         let q = |o: usize| u64::from_le_bytes(r[o..o + 8].try_into().unwrap());
         let (mtime, inode) = (q(8), q(16));
         if mtime == 0 && inode == 0 {
