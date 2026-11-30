@@ -1,0 +1,568 @@
+/* libsystem_kernel: BSD calls that need more than a syscall stub (variadic
+ * arguments, which Darwin arm64 passes on the stack; values passed by
+ * pointer; return conventions), and libproc, posix_spawn, work intervals. */
+#include "sable_libsystem.h"
+
+static long ret(struct sys_ret r) {
+  if (r.err) {
+    errno = r.err;
+    return -1;
+  }
+  return r.v;
+}
+/* calls that return an error number instead of setting errno */
+static int ret_err(struct sys_ret r) { return r.err; }
+
+#define AT_FDCWD (-2)
+#define O_CREAT 0x00000200
+
+static int mode_arg(int flags, va_list ap) {
+  return (flags & O_CREAT) ? va_arg(ap, int) : 0;
+}
+
+EXPORT int open(const char *path, int flags, ...) {
+  va_list ap;
+  va_start(ap, flags);
+  int mode = mode_arg(flags, ap);
+  va_end(ap);
+  return (int)ret(sys3(SYS_open, path, flags, mode));
+}
+EXPORT int open$NOCANCEL(const char *path, int flags, ...) {
+  va_list ap;
+  va_start(ap, flags);
+  int mode = mode_arg(flags, ap);
+  va_end(ap);
+  return (int)ret(sys3(SYS_open_nocancel, path, flags, mode));
+}
+EXPORT int openat(int fd, const char *path, int flags, ...) {
+  va_list ap;
+  va_start(ap, flags);
+  int mode = mode_arg(flags, ap);
+  va_end(ap);
+  return (int)ret(sys4(SYS_openat, fd, path, flags, mode));
+}
+EXPORT int openat$NOCANCEL(int fd, const char *path, int flags, ...) {
+  va_list ap;
+  va_start(ap, flags);
+  int mode = mode_arg(flags, ap);
+  va_end(ap);
+  return (int)ret(sys4(SYS_openat_nocancel, fd, path, flags, mode));
+}
+EXPORT int open_dprotected_np(const char *path, int flags, int cls, int dpflags, ...) {
+  va_list ap;
+  va_start(ap, dpflags);
+  int mode = mode_arg(flags, ap);
+  va_end(ap);
+  return (int)ret(sys5(SYS_open_dprotected_np, path, flags, cls, dpflags, mode));
+}
+EXPORT int guarded_open_np(const char *path, const uint64_t *guard, unsigned guardflags, int flags, ...) {
+  va_list ap;
+  va_start(ap, flags);
+  int mode = mode_arg(flags, ap);
+  va_end(ap);
+  return (int)ret(sys5(SYS_guarded_open_np, path, guard, guardflags, flags, mode));
+}
+EXPORT int openat_authenticated_np(int fd, const char *path, int flags, int authfd) {
+  return (int)ret(sys4(SYS_openat_authenticated_np, fd, path, flags, authfd));
+}
+EXPORT int shm_open(const char *name, int oflag, ...) {
+  va_list ap;
+  va_start(ap, oflag);
+  int mode = va_arg(ap, int);
+  va_end(ap);
+  return (int)ret(sys3(SYS_shm_open, name, oflag, mode));
+}
+EXPORT void *sem_open(const char *name, int oflag, ...) {
+  int mode = 0;
+  unsigned value = 0;
+  if (oflag & O_CREAT) {
+    va_list ap;
+    va_start(ap, oflag);
+    mode = va_arg(ap, int);
+    value = va_arg(ap, unsigned);
+    va_end(ap);
+  }
+  struct sys_ret r = sys4(SYS_sem_open, name, oflag, mode, value);
+  if (r.err) {
+    errno = r.err;
+    return (void *)-1; /* SEM_FAILED */
+  }
+  return (void *)r.v;
+}
+/* unnamed POSIX semaphores do not exist on Darwin */
+EXPORT int sem_init(void *sem, int pshared, unsigned value) {
+  (void)sem; (void)pshared; (void)value;
+  errno = ENOSYS;
+  return -1;
+}
+EXPORT int sem_destroy(void *sem) {
+  (void)sem;
+  errno = ENOSYS;
+  return -1;
+}
+
+EXPORT int fcntl(int fd, int cmd, ...) {
+  va_list ap;
+  va_start(ap, cmd);
+  long arg = va_arg(ap, long);
+  va_end(ap);
+  return (int)ret(sys3(SYS_fcntl, fd, cmd, arg));
+}
+EXPORT int fcntl$NOCANCEL(int fd, int cmd, ...) {
+  va_list ap;
+  va_start(ap, cmd);
+  long arg = va_arg(ap, long);
+  va_end(ap);
+  return (int)ret(sys3(SYS_fcntl_nocancel, fd, cmd, arg));
+}
+EXPORT int ioctl(int fd, unsigned long request, ...) {
+  va_list ap;
+  va_start(ap, request);
+  void *arg = va_arg(ap, void *);
+  va_end(ap);
+  return (int)ret(sys3(SYS_ioctl, fd, request, arg));
+}
+
+EXPORT int kill(pid_t pid, int sig) { return (int)ret(sys3(SYS_kill, pid, sig, 1)); }
+
+typedef uint32_t sigset_t;
+EXPORT int sigsuspend(const sigset_t *mask) { return (int)ret(sys1(SYS_sigsuspend, *mask)); }
+EXPORT int sigsuspend$NOCANCEL(const sigset_t *mask) { return (int)ret(sys1(SYS_sigsuspend_nocancel, *mask)); }
+
+EXPORT int posix_madvise(void *addr, size_t len, int advice) {
+  return ret_err(sys3(SYS_madvise, addr, len, advice));
+}
+
+EXPORT int pthread_getugid_np(uid_t *uid, gid_t *gid) { return ret_err(sys2(286, uid, gid)); }
+EXPORT int pthread_setugid_np(uid_t uid, gid_t gid) { return ret_err(sys2(285, uid, gid)); }
+
+EXPORT int clonefile(const char *src, const char *dst, uint32_t flags) {
+  return (int)ret(sys5(SYS_clonefileat, AT_FDCWD, src, AT_FDCWD, dst, flags));
+}
+EXPORT int renamex_np(const char *from, const char *to, unsigned flags) {
+  return (int)ret(sys5(SYS_renameatx_np, AT_FDCWD, from, AT_FDCWD, to, flags));
+}
+
+/* utimensat through setattrlistat: modification then access time */
+struct attrlist { uint16_t bitmapcount, reserved; uint32_t commonattr, volattr, dirattr, fileattr, forkattr; };
+#define UTIME_NOW (-1)
+#define UTIME_OMIT (-2)
+int __gettimeofday(struct timeval *, void *);
+EXPORT int utimensat(int fd, const char *path, const struct timespec times[2], int flags) {
+  struct timespec now, t[2];
+  struct timeval tv;
+  if (__gettimeofday(&tv, NULL) != 0) return -1;
+  now.tv_sec = tv.tv_sec;
+  now.tv_nsec = (long)tv.tv_usec * 1000;
+  t[0] = times ? times[0] : now;
+  t[1] = times ? times[1] : now;
+  struct attrlist al;
+  sable_bzero(&al, sizeof(al));
+  al.bitmapcount = 5;
+  struct timespec buf[2];
+  int n = 0;
+  if (t[1].tv_nsec != UTIME_OMIT) {
+    al.commonattr |= 0x00000400; /* ATTR_CMN_MODTIME */
+    buf[n++] = t[1].tv_nsec == UTIME_NOW ? now : t[1];
+  }
+  if (t[0].tv_nsec != UTIME_OMIT) {
+    al.commonattr |= 0x00001000; /* ATTR_CMN_ACCTIME */
+    buf[n++] = t[0].tv_nsec == UTIME_NOW ? now : t[0];
+  }
+  if (!n) return 0;
+  unsigned opts = (flags & 0x20) ? 0x1 : 0; /* AT_SYMLINK_NOFOLLOW -> FSOPT_NOFOLLOW */
+  return (int)ret(sys6(SYS_setattrlistat, fd, (long)path, (long)&al, (long)buf, n * (long)sizeof(buf[0]), opts));
+}
+
+/* select(2) on Darwin: fd sets are limited unless _DARWIN_UNLIMITED_SELECT */
+EXPORT int __darwin_check_fd_set_overflow(int fd, const void *set, int unlimited) {
+  (void)set;
+  return fd >= 0 && (unlimited || fd < 1024);
+}
+EXPORT int __darwin_check_fd_set(int fd, const void *set) {
+  return __darwin_check_fd_set_overflow(fd, set, 0);
+}
+
+EXPORT int csr_check(uint32_t mask) {
+  return (int)ret(sys3(SYS_csrctl, 0 /* CSR_SYSCALL_CHECK */, &mask, sizeof(mask)));
+}
+EXPORT int csr_get_active_config(uint32_t *config) {
+  return (int)ret(sys3(SYS_csrctl, 1 /* CSR_SYSCALL_GET_ACTIVE_CONFIG */, config, sizeof(*config)));
+}
+
+struct iopol { int type, scope, policy; };
+EXPORT int getiopolicy_np(int type, int scope) {
+  struct iopol p = {type, scope, 0};
+  struct sys_ret r = sys2(SYS_iopolicysys, 0 /* IOPOL_CMD_GET */, &p);
+  if (r.err) {
+    errno = r.err;
+    return -1;
+  }
+  return p.policy;
+}
+EXPORT int setiopolicy_np(int type, int scope, int policy) {
+  struct iopol p = {type, scope, policy};
+  return (int)ret(sys2(SYS_iopolicysys, 1 /* IOPOL_CMD_SET */, &p));
+}
+
+EXPORT int __carbon_delete(const char *path) {
+  (void)path;
+  errno = ENOTSUP;
+  return -1;
+}
+
+EXPORT int reboot_np(int howto, const char *msg) {
+  (void)howto; (void)msg;
+  errno = EPERM;
+  return -1;
+}
+
+EXPORT int fs_snapshot_create(int dirfd, const char *name, uint32_t flags) {
+  return (int)ret(sys6(SYS_fs_snapshot, 0x01, dirfd, (long)name, 0, 0, flags));
+}
+EXPORT int fs_snapshot_delete(int dirfd, const char *name, uint32_t flags) {
+  return (int)ret(sys6(SYS_fs_snapshot, 0x02, dirfd, (long)name, 0, 0, flags));
+}
+EXPORT int fs_snapshot_list(int dirfd, struct attrlist *al, void *buf, size_t size, uint32_t flags) {
+  (void)dirfd; (void)al; (void)buf; (void)size; (void)flags;
+  errno = ENOTSUP;
+  return -1;
+}
+
+/* personas: Sable has none */
+EXPORT int kpersona_find(const char *name, uid_t uid, uid_t *ids, size_t *count) {
+  (void)name; (void)uid; (void)ids; (void)count;
+  return (int)ret(sys6(SYS_persona, 5 /* PERSONA_OP_FIND */, 0, 0, 0, 0, 0));
+}
+EXPORT int kpersona_find_by_type(int type, uid_t *ids, size_t *count) {
+  (void)type; (void)ids; (void)count;
+  return (int)ret(sys6(SYS_persona, 7 /* PERSONA_OP_FIND_BY_TYPE */, 0, 0, 0, 0, 0));
+}
+EXPORT int kpersona_get(uid_t *id) {
+  (void)id;
+  return (int)ret(sys6(SYS_persona, 3 /* PERSONA_OP_GET */, 0, 0, 0, 0, 0));
+}
+EXPORT int kpersona_getpath(uid_t id, char *path) {
+  (void)id; (void)path;
+  return (int)ret(sys6(SYS_persona, 8 /* PERSONA_OP_GETPATH */, 0, 0, 0, 0, 0));
+}
+EXPORT int kpersona_info(uid_t id, void *info) {
+  (void)id; (void)info;
+  return (int)ret(sys6(SYS_persona, 4 /* PERSONA_OP_INFO */, 0, 0, 0, 0, 0));
+}
+EXPORT int kpersona_pidinfo(pid_t pid, void *info) {
+  (void)pid; (void)info;
+  return (int)ret(sys6(SYS_persona, 6 /* PERSONA_OP_PIDINFO */, 0, 0, 0, 0, 0));
+}
+
+/* abort/terminate with a reason: the kernel ends the process */
+EXPORT NORETURN void abort_with_payload(uint32_t ns, uint64_t code, void *payload, uint32_t size,
+                                        const char *reason, uint64_t flags) {
+  sys6(SYS_abort_with_payload, ns, (long)code, (long)payload, size, (long)reason, (long)flags);
+  __builtin_trap();
+}
+EXPORT NORETURN void abort_with_reason(uint32_t ns, uint64_t code, const char *reason, uint64_t flags) {
+  abort_with_payload(ns, code, NULL, 0, reason, flags);
+}
+int terminate_with_payload(int, uint32_t, uint64_t, void *, uint32_t, const char *, uint64_t);
+EXPORT int terminate_with_reason(int pid, uint32_t ns, uint64_t code, const char *reason, uint64_t flags) {
+  return terminate_with_payload(pid, ns, code, NULL, 0, reason, flags);
+}
+
+/* ---- libproc ---- */
+
+#define PROC_INFO_CALL_LISTPIDS 1
+#define PROC_INFO_CALL_PIDINFO 2
+#define PROC_INFO_CALL_PIDFDINFO 3
+#define PROC_INFO_CALL_SETCONTROL 5
+#define PROC_INFO_CALL_DIRTYCONTROL 7
+#define PROC_INFO_CALL_PIDRUSAGE 9
+#define PROC_PIDPATHINFO 11
+#define PROC_PIDT_SHORTBSDINFO 13
+
+static int proc_info(int call, int pid, int flavor, uint64_t arg, void *buf, int size) {
+  return (int)ret(sys6(SYS_proc_info, call, pid, flavor, (long)arg, (long)buf, size));
+}
+
+EXPORT int proc_listpids(uint32_t type, uint32_t typeinfo, void *buf, int size) {
+  int n = proc_info(PROC_INFO_CALL_LISTPIDS, (int)type, (int)typeinfo, 0, buf, size);
+  return n < 0 ? 0 : n;
+}
+EXPORT int proc_listallpids(void *buf, int size) {
+  int n = proc_listpids(1 /* PROC_ALL_PIDS */, 0, buf, size);
+  return n / (int)sizeof(int);
+}
+EXPORT int proc_listpidspath(uint32_t type, uint32_t typeinfo, const char *path, uint32_t pathflags, void *buf,
+                             int size) {
+  (void)type; (void)typeinfo; (void)path; (void)pathflags; (void)buf; (void)size;
+  errno = ENOTSUP;
+  return -1;
+}
+EXPORT int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buf, int size) {
+  int n = proc_info(PROC_INFO_CALL_PIDINFO, pid, flavor, arg, buf, size);
+  return n < 0 ? 0 : n;
+}
+EXPORT int proc_pidfdinfo(int pid, int fd, int flavor, void *buf, int size) {
+  int n = proc_info(PROC_INFO_CALL_PIDFDINFO, pid, flavor, (uint64_t)fd, buf, size);
+  return n < 0 ? 0 : n;
+}
+EXPORT int proc_name(int pid, void *buf, uint32_t size) {
+  unsigned char info[64];
+  if (size < 16) {
+    errno = ENOMEM;
+    return 0;
+  }
+  if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 1, info, sizeof(info)) != (int)sizeof(info)) return 0;
+  const char *comm = (const char *)info + 16;
+  size_t n = 0;
+  while (n < 16 && comm[n]) n++;
+  sable_copy(buf, comm, n);
+  if (n < size) ((char *)buf)[n] = 0;
+  return (int)n;
+}
+EXPORT int proc_pidpath(int pid, void *buf, uint32_t size) {
+  if (proc_info(PROC_INFO_CALL_PIDINFO, pid, PROC_PIDPATHINFO, 0, buf, (int)size) < 0) return 0;
+  return (int)sable_strlen(buf);
+}
+EXPORT int proc_pidpath_audittoken(void *token, void *buf, uint32_t size) {
+  int pid = ((int *)token)[5];
+  if ((int)ret(sys6(SYS_proc_info_extended_id, PROC_INFO_CALL_PIDINFO, 0, pid, PROC_PIDPATHINFO, (long)buf, size)) < 0)
+    return proc_pidpath(pid, buf, size);
+  return (int)sable_strlen(buf);
+}
+EXPORT int proc_pid_rusage(int pid, int flavor, void *buf) {
+  return proc_info(PROC_INFO_CALL_PIDRUSAGE, pid, flavor, 0, buf, 0) < 0 ? -1 : 0;
+}
+EXPORT int proc_regionfilename(int pid, uint64_t addr, void *buf, uint32_t size) {
+  (void)pid; (void)addr; (void)buf; (void)size;
+  errno = ENOTSUP;
+  return 0;
+}
+EXPORT int proc_set_dirty(pid_t pid, bool dirty) {
+  return proc_info(PROC_INFO_CALL_DIRTYCONTROL, pid, 2 /* SET */, dirty, NULL, 0) < 0 ? errno : 0;
+}
+EXPORT int proc_get_dirty(pid_t pid, uint32_t *flags) {
+  int r = proc_info(PROC_INFO_CALL_DIRTYCONTROL, pid, 3 /* GET */, 0, NULL, 0);
+  if (r < 0) return errno;
+  *flags = (uint32_t)r;
+  return 0;
+}
+EXPORT int proc_track_dirty(pid_t pid, uint32_t flags) {
+  return proc_info(PROC_INFO_CALL_DIRTYCONTROL, pid, 1 /* TRACK */, flags, NULL, 0) < 0 ? errno : 0;
+}
+EXPORT int proc_clear_dirty(pid_t pid, uint32_t flags) {
+  return proc_info(PROC_INFO_CALL_DIRTYCONTROL, pid, 4 /* CLEAR */, flags, NULL, 0) < 0 ? errno : 0;
+}
+static int rlimit_control(pid_t pid, int flavor, void *arg) {
+  return (int)ret(sys3(SYS_proc_rlimit_control, pid, flavor, arg));
+}
+EXPORT int proc_set_cpumon_params(pid_t pid, int percentage, int interval) {
+  (void)percentage; (void)interval;
+  return rlimit_control(pid, 2 /* RLIMIT_CPU_USAGE_MONITOR */, NULL);
+}
+EXPORT int proc_set_cpumon_params_fatal(pid_t pid, int percentage, int interval) {
+  return proc_set_cpumon_params(pid, percentage, interval);
+}
+EXPORT int proc_get_cpumon_params(pid_t pid, int *percentage, int *interval) {
+  (void)pid;
+  *percentage = 0;
+  *interval = 0;
+  return 0;
+}
+EXPORT int proc_set_cpumon_defaults(pid_t pid) { return rlimit_control(pid, 2, NULL); }
+EXPORT int proc_disable_cpumon(pid_t pid) { return rlimit_control(pid, 2, NULL); }
+EXPORT int proc_set_wakemon_defaults(pid_t pid) { return rlimit_control(pid, 1 /* RLIMIT_WAKEUPS_MONITOR */, NULL); }
+EXPORT int proc_disable_wakemon(pid_t pid) { return rlimit_control(pid, 1, NULL); }
+EXPORT int proc_reset_footprint_interval(pid_t pid) {
+  return proc_info(PROC_INFO_CALL_SETCONTROL, pid, 5, 0, NULL, 0) < 0 ? -1 : 0;
+}
+EXPORT int proc_setthread_cpupercent(uint8_t percentage, uint32_t ms_refill) {
+  (void)percentage; (void)ms_refill;
+  return (int)ret(sys6(SYS_process_policy, 1, 0, 0, 0, 0, 0));
+}
+EXPORT int proc_list_uptrs(pid_t pid, uint64_t *buf, uint32_t size) {
+  (void)pid; (void)buf; (void)size;
+  errno = ENOTSUP;
+  return -1;
+}
+
+/* ---- posix_spawn ---- */
+
+/* The attribute and file-action objects are this library's own: posix
+ * spawning is not available under Sable's single-process kernel, so
+ * posix_spawn reports the system call's error. They are allocated with
+ * mmap so this library needs no allocator. */
+struct spawnattr {
+  short flags;
+  uint32_t sigdefault, sigmask;
+  int qos, binpref_count;
+  int binpref[4];
+  bool use_sec_transition_shims, use_sanitizers;
+};
+struct spawn_actions { int count; };
+
+void *mmap(void *, size_t, int, int, int, off_t);
+int munmap(void *, size_t);
+static void *page_alloc(void) {
+  void *p = mmap(NULL, PAGE16K, 3, 0x1002 /* MAP_ANON|MAP_PRIVATE */, -1, 0);
+  return p == (void *)-1 ? NULL : p;
+}
+
+EXPORT int posix_spawnattr_init(void **attr) {
+  void *p = page_alloc();
+  if (!p) return ENOMEM;
+  *attr = p;
+  return 0;
+}
+EXPORT int posix_spawnattr_destroy(void **attr) {
+  if (!attr || !*attr) return EINVAL;
+  munmap(*attr, PAGE16K);
+  *attr = NULL;
+  return 0;
+}
+#define ATTR(a) ((struct spawnattr *)*(void **)(a))
+EXPORT int posix_spawnattr_setflags(void **attr, short flags) {
+  if (!attr || !*attr) return EINVAL;
+  ATTR(attr)->flags = flags;
+  return 0;
+}
+EXPORT int posix_spawnattr_setsigdefault(void **attr, const sigset_t *s) {
+  if (!attr || !*attr) return EINVAL;
+  ATTR(attr)->sigdefault = *s;
+  return 0;
+}
+EXPORT int posix_spawnattr_setsigmask(void **attr, const sigset_t *s) {
+  if (!attr || !*attr) return EINVAL;
+  ATTR(attr)->sigmask = *s;
+  return 0;
+}
+EXPORT int posix_spawnattr_setbinpref_np(void **attr, size_t count, int *pref, size_t *ocount) {
+  if (!attr || !*attr) return EINVAL;
+  size_t n = count > 4 ? 4 : count;
+  for (size_t i = 0; i < n; i++) ATTR(attr)->binpref[i] = pref[i];
+  ATTR(attr)->binpref_count = (int)n;
+  if (ocount) *ocount = n;
+  return 0;
+}
+EXPORT int posix_spawnattr_setarchpref_np(void **attr, size_t count, int *pref, int *subpref, size_t *ocount) {
+  (void)subpref;
+  return posix_spawnattr_setbinpref_np(attr, count, pref, ocount);
+}
+EXPORT int posix_spawnattr_setexceptionports_np(void **attr, uint32_t mask, mach_port_t port, int behavior,
+                                                int flavor) {
+  (void)mask; (void)port; (void)behavior; (void)flavor;
+  return (attr && *attr) ? 0 : EINVAL;
+}
+EXPORT int posix_spawnattr_set_use_sec_transition_shims_np(void **attr, uint32_t flags) {
+  if (!attr || !*attr) return EINVAL;
+  ATTR(attr)->use_sec_transition_shims = flags != 0;
+  return 0;
+}
+EXPORT int posix_spawnattr_set_use_sanitizers_np(void **attr, bool use) {
+  if (!attr || !*attr) return EINVAL;
+  ATTR(attr)->use_sanitizers = use;
+  return 0;
+}
+/* set by libpthread's posix_spawnattr_set_qos_class_np */
+EXPORT int __sable_spawnattr_set_qos(void **attr, int qos) {
+  if (!attr || !*attr) return EINVAL;
+  ATTR(attr)->qos = qos;
+  return 0;
+}
+
+EXPORT int posix_spawn_file_actions_init(void **fa) {
+  void *p = page_alloc();
+  if (!p) return ENOMEM;
+  *fa = p;
+  return 0;
+}
+EXPORT int posix_spawn_file_actions_destroy(void **fa) {
+  if (!fa || !*fa) return EINVAL;
+  munmap(*fa, PAGE16K);
+  *fa = NULL;
+  return 0;
+}
+static int add_action(void **fa) {
+  if (!fa || !*fa) return EINVAL;
+  ((struct spawn_actions *)*fa)->count++;
+  return 0;
+}
+EXPORT int posix_spawn_file_actions_addclose(void **fa, int fd) { (void)fd; return add_action(fa); }
+EXPORT int posix_spawn_file_actions_adddup2(void **fa, int fd, int newfd) { (void)fd; (void)newfd; return add_action(fa); }
+EXPORT int posix_spawn_file_actions_addopen(void **fa, int fd, const char *path, int flags, mode_t mode) {
+  (void)fd; (void)path; (void)flags; (void)mode;
+  return add_action(fa);
+}
+EXPORT int posix_spawn_file_actions_addchdir_np(void **fa, const char *path) { (void)path; return add_action(fa); }
+EXPORT int posix_spawn_file_actions_addfchdir_np(void **fa, int fd) { (void)fd; return add_action(fa); }
+EXPORT int posix_spawn_file_actions_addchdir(void **fa, const char *path) { (void)path; return add_action(fa); }
+EXPORT int posix_spawn_file_actions_addfchdir(void **fa, int fd) { (void)fd; return add_action(fa); }
+
+EXPORT int posix_spawn(pid_t *pid, const char *path, void **fa, void **attr, char *const argv[], char *const envp[]) {
+  (void)fa; (void)attr;
+  return ret_err(sys5(SYS_posix_spawn, pid, path, 0, argv, envp));
+}
+
+/* ---- statfs_ext and friends ---- */
+
+int statfs(const char *, void *);
+int fstatfs(int, void *);
+EXPORT int statfs_ext(const char *path, void *buf, int flags) { (void)flags; return statfs(path, buf); }
+EXPORT int fstatfs_ext(int fd, void *buf, int flags) { (void)flags; return fstatfs(fd, buf); }
+
+/* ---- work intervals (no scheduler support for them in Sable) ---- */
+
+EXPORT int work_interval_create(void **interval, uint32_t flags) {
+  struct { uint64_t id; uint32_t flags, port; } params = {0, flags, 0};
+  int r = (int)ret(sys4(SYS_work_interval_ctl, 9 /* WORK_INTERVAL_OPERATION_CREATE2 */, 0, &params, sizeof(params)));
+  if (r == 0) *interval = NULL;
+  return r;
+}
+EXPORT int work_interval_destroy(void *interval) {
+  (void)interval;
+  errno = EINVAL;
+  return -1;
+}
+EXPORT int work_interval_copy_port(void *interval, mach_port_t *port) {
+  (void)interval; (void)port;
+  errno = EINVAL;
+  return -1;
+}
+EXPORT int work_interval_join(void *interval) { (void)interval; errno = EINVAL; return -1; }
+EXPORT int work_interval_join_port(mach_port_t port) {
+  return (int)ret(sys4(SYS_work_interval_ctl, 6 /* JOIN */, port, 0, 0));
+}
+EXPORT int work_interval_leave(void) {
+  return (int)ret(sys4(SYS_work_interval_ctl, 6, 0, 0, 0));
+}
+EXPORT void *work_interval_instance_alloc(void *interval) { (void)interval; return NULL; }
+EXPORT void work_interval_instance_free(void *i) { (void)i; }
+EXPORT void work_interval_instance_clear(void *i) { (void)i; }
+EXPORT void work_interval_instance_set_start(void *i, uint64_t t) { (void)i; (void)t; }
+EXPORT void work_interval_instance_set_deadline(void *i, uint64_t t) { (void)i; (void)t; }
+EXPORT void work_interval_instance_set_finish(void *i, uint64_t t) { (void)i; (void)t; }
+EXPORT void work_interval_instance_set_complexity(void *i, uint8_t c) { (void)i; (void)c; }
+EXPORT int work_interval_instance_start(void *i) { (void)i; errno = EINVAL; return -1; }
+EXPORT int work_interval_instance_update(void *i) { (void)i; errno = EINVAL; return -1; }
+EXPORT int work_interval_instance_finish(void *i) { (void)i; errno = EINVAL; return -1; }
+
+/* ---- Skywalk channels: not available ---- */
+
+EXPORT void *os_channel_attr_create(void) { return NULL; }
+EXPORT void os_channel_attr_destroy(void *a) { (void)a; }
+EXPORT int os_channel_attr_get(void *a, int t, uint64_t *v) { (void)a; (void)t; (void)v; errno = ENOTSUP; return -1; }
+EXPORT int os_channel_attr_set(void *a, int t, uint64_t v) { (void)a; (void)t; (void)v; errno = ENOTSUP; return -1; }
+EXPORT void *os_channel_create_extended(const void *uuid, uint32_t port, int dir, int ring, void *attr) {
+  (void)uuid; (void)port; (void)dir; (void)ring; (void)attr;
+  errno = ENOTSUP;
+  return NULL;
+}
+EXPORT int os_channel_get_fd(void *c) { (void)c; return -1; }
+EXPORT int os_channel_read_attr(void *c, void *a) { (void)c; (void)a; errno = ENOTSUP; return -1; }
+EXPORT void *os_channel_rx_ring(void *c, uint32_t i) { (void)c; (void)i; return NULL; }
+EXPORT void *os_channel_tx_ring(void *c, uint32_t i) { (void)c; (void)i; return NULL; }
+EXPORT uint32_t os_channel_ring_id(void *c, int t) { (void)c; (void)t; return 0; }
+EXPORT void *os_channel_get_next_slot(void *r, void *s, void *p) { (void)r; (void)s; (void)p; return NULL; }
+EXPORT int os_channel_advance_slot(void *r, void *s) { (void)r; (void)s; errno = ENOTSUP; return -1; }
+EXPORT void os_channel_set_slot_properties(void *r, void *s, void *p) { (void)r; (void)s; (void)p; }
+EXPORT int os_channel_sync(void *c, int m) { (void)c; (void)m; errno = ENOTSUP; return -1; }

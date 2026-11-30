@@ -4,9 +4,11 @@
 //! libSystem providers (the FirstFrame UI profile). It runs on every host.
 //!
 //! An `ios-simulator` runtime is Apple's iOS Simulator runtime (dyld_sim and the
-//! simulator shared cache) plus three macOS host libraries. Sable never ships
-//! these: `sable runtime import` copies them from files the user already has
-//! into `$SABLE_HOME/runtimes/<id>` (or records where they are, `--reference`).
+//! simulator shared cache). Sable never ships it: `sable runtime import` copies
+//! it from files the user already has into `$SABLE_HOME/runtimes/<id>` (or
+//! records where it is, `--reference`). The three host libraries a simulator
+//! process loads from macOS are Sable's own (docs/libsystem.md); `--host-libs
+//! DIR` makes a runtime use other copies instead, for comparisons.
 use crate::error::ApiError;
 use crate::json::Json;
 use crate::store::{self, PROFILE_RUNTIME, Paths};
@@ -82,13 +84,15 @@ pub fn check(runtime: &Json) -> Result<(), String> {
     if !root.join("usr/lib/dyld_sim").is_file() {
         return Err(format!("{} has no usr/lib/dyld_sim", root.display()));
     }
-    let libs = Path::new(runtime.str("host_libs").unwrap_or(""));
-    for lib in HOST_LIBS {
-        if !libs.join(lib).is_file() {
-            return Err(format!(
-                "host library {lib} is missing (re-import with --host-libs DIR containing {})",
-                HOST_LIBS.join(", ")
-            ));
+    // host libraries other than Sable's are an opt-in (--host-libs)
+    if let Some(libs) = runtime.str("host_libs").filter(|d| !d.is_empty()) {
+        for lib in HOST_LIBS {
+            if !Path::new(libs).join(lib).is_file() {
+                return Err(format!(
+                    "host library {lib} is missing from {libs} (re-import without --host-libs to use Sable's own, or with a DIR containing {})",
+                    HOST_LIBS.join(", ")
+                ));
+            }
         }
     }
     Ok(())
@@ -222,23 +226,17 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         )
         .hint("to add the agent or a device type to it, re-run the import with --agent DYLIB or --device-type DIR"));
     }
-    let libs_src = match &o.host_libs {
-        Some(d) => Some(d.clone()),
-        None if cfg!(target_os = "macos") => Some(PathBuf::from("/usr/lib/system")),
-        None => None,
-    };
-    std::fs::create_dir_all(dir.join("hostlib")).map_err(ApiError::internal)?;
+    std::fs::create_dir_all(&dir).map_err(ApiError::internal)?;
     let mut missing = Vec::new();
-    for lib in HOST_LIBS {
-        match libs_src
-            .as_ref()
-            .map(|d| d.join(lib))
-            .filter(|p| p.is_file())
-        {
-            Some(p) => {
+    if let Some(src) = &o.host_libs {
+        std::fs::create_dir_all(dir.join("hostlib")).map_err(ApiError::internal)?;
+        for lib in HOST_LIBS {
+            let p = src.join(lib);
+            if p.is_file() {
                 std::fs::copy(&p, dir.join("hostlib").join(lib)).map_err(ApiError::internal)?;
+            } else {
+                missing.push(lib);
             }
-            None => missing.push(lib),
         }
     }
     let mut unreadable: Vec<PathBuf> = Vec::new();
@@ -276,7 +274,15 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         .set("source_form", form)
         .set("mode", if o.reference { "reference" } else { "copy" })
         .set("root", stored_root.display().to_string())
-        .set("host_libs", dir.join("hostlib").display().to_string())
+        .set(
+            "host_libs",
+            if o.host_libs.is_some() {
+                dir.join("hostlib").display().to_string()
+            } else {
+                String::new()
+            },
+        )
+        .set("libsystem", if o.host_libs.is_some() { "host_libs" } else { "sable" })
         .set("bytes_copied", bytes)
         .set("imported_at", store::now_unix())
         .set("license", "Apple software under the Xcode and Apple SDKs Agreement; local use only, never redistributed by Sable")
@@ -295,7 +301,7 @@ fn import_inner(paths: &Paths, o: &ImportOptions, work: &Path) -> Result<Json, A
         out = out.set(
             "problem",
             format!(
-                "host libraries {} were not found; copy them from a Mac's /usr/lib/system and re-import with --host-libs DIR",
+                "host libraries {} were not found in --host-libs DIR; re-import without --host-libs to use Sable's own",
                 missing.join(", ")
             ),
         );

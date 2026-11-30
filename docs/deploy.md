@@ -39,22 +39,24 @@ image you distribute. You can make it available in two ways:
 ```sh
 # Mount read-only, register by reference (nothing is copied):
 docker run -d -v "/path/to/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot":/sim/root:ro \
-  -v /path/to/hostlib:/sim/hostlib:ro -e SABLE_TOKEN=... sable
-docker exec <ctr> sable runtime import /sim/root --reference --host-libs /sim/hostlib --accept-apple-license
+  -e SABLE_TOKEN=... sable
+docker exec <ctr> sable runtime import /sim/root --reference --accept-apple-license
 
 # Or copy into the /data volume once (iOS 27.2: 16.6 GB in 227 s on this Mac's
 # arm64 Docker; a few root-only private/var databases are skipped and recorded):
-docker exec <ctr> sable runtime import /mnt/iOS.simruntime --host-libs /mnt/hostlib --accept-apple-license
+docker exec <ctr> sable runtime import /mnt/iOS.simruntime --accept-apple-license
 
 # Or from an Xcode .xip that bundles a runtime. Sable reads xar, pbzx and cpio
 # itself and needs only xz (in the image). Only RuntimeRoot is written: a 7.6 GB
 # archive took 95 s.
-docker exec <ctr> sable runtime import /mnt/Xcode.xip --host-libs /mnt/hostlib --accept-apple-license
+docker exec <ctr> sable runtime import /mnt/Xcode.xip --accept-apple-license
 ```
 
-`hostlib` holds `libsystem_kernel.dylib`, `libsystem_platform.dylib` and
-`libsystem_pthread.dylib` from a Mac's `/usr/lib/system`. A simulator process
-loads them from the host. Copy mode skips the runtime's built-in apps
+The runtime is the only Apple software the host needs. The three libraries a
+simulator process loads from macOS (`libsystem_kernel`, `libsystem_platform`,
+`libsystem_pthread`) are Sable's own, built into the `sable` binary
+([libsystem.md](libsystem.md)); `--host-libs DIR` uses other copies instead,
+for comparisons. Copy mode skips the runtime's built-in apps
 (`Applications/`, about 1 GB) unless you pass `--with-apps`.
 
 ## Sandbox platforms

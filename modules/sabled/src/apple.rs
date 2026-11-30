@@ -18,7 +18,7 @@ use crate::store::{self, Paths};
 use std::path::{Path, PathBuf};
 
 pub const LICENSE_NOTICE: &str = "\
-Apple's iOS Simulator runtime, iPhoneSimulator SDK, toolchain and the macOS host
+Apple's iOS Simulator runtime, iPhoneSimulator SDK, toolchain and any macOS host
 libraries are Apple software licensed to you under the Xcode and Apple SDKs
 Agreement. Sable does not include or redistribute any of it. Importing copies
 files you already have into a local store on this machine ($SABLE_HOME/apple) so

@@ -5,11 +5,16 @@
 #     iphonesimulator SDK, unmodified;
 #  2. run them on the real Simulator (simctl spawn) and check their stdout
 #     against fixtures/sim/*.expected (--update rewrites those files);
-#  3. build Sable and run tests/real_runtime.rs and tests/zygote.rs (the fork
-#     server: tools, per-launch identity, and the UIKit template and SwiftUI
-#     SandboxDemo apps from scripts/build-sim-apps.sh rendering the same first
-#     frame with and without it) in linux/arm64 Docker (native, no Rosetta),
-#     with this Mac's installed simulator runtime mounted read-only.
+#  3. build the milestone-2 apps (scripts/build-sim-apps.sh) and Sable's agent,
+#     and record their frames in linux/arm64 Docker with this Mac's own host
+#     libraries (/usr/lib/system/libsystem_{kernel,platform,pthread}.dylib,
+#     mounted only for this comparison);
+#  4. build Sable and run tests/real_runtime.rs and tests/zygote.rs (the fork
+#     server: tools, per-launch identity, and the apps rendering the same first
+#     frame with and without it) in linux/arm64 Docker (native, no Rosetta)
+#     with no macOS file in the container: the simulator runtime is mounted
+#     read-only and the host libraries are Sable's own. The apps' frames must
+#     equal step 3's.
 #
 # Apple's runtime, SDK and the binaries built here stay on this Mac: they live
 # under $SABLE_SIM_WORK (default: a temp dir) and are only bind-mounted into
@@ -36,7 +41,7 @@ done
 export DEVELOPER_DIR
 IMAGE=${SABLE_DEV_IMAGE:-sable-arm-dev:latest}
 WORK=${SABLE_SIM_WORK:-$(mktemp -d "${TMPDIR:-/tmp}/sable-sim.XXXXXX")}
-mkdir -p "$WORK/bin" "$WORK/zbin" "$WORK/hostlib" "$WORK/cache" "$WORK/target" "$WORK/apps" "$WORK/agent"
+mkdir -p "$WORK/bin" "$WORK/zbin" "$WORK/hostlib" "$WORK/cache" "$WORK/target" "$WORK/apps" "$WORK/agent" "$WORK/frames"
 
 # A Simulator device of our own (unless --device names one): created here on
 # the newest iOS runtime and deleted on exit, so other users' devices are never
@@ -93,11 +98,16 @@ for src in modules/sable/fixtures/sim/zygote/*.m; do
   xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -fobjc-arc -O1 \
     -framework Foundation "$src" -o "$WORK/zbin/$(basename "$src" .m)"
 done
+# Sable reads the device type's plists; its macOS executable (a CoreSimulator
+# plug-in) stays out of the containers
+rm -rf "$WORK/devicetype"
+mkdir -p "$WORK/devicetype/Contents"
+cp -R "$DTYPE_DIR/Contents/Resources" "$DTYPE_DIR/Contents/Info.plist" "$WORK/devicetype/Contents/"
 APP_ENV="-e SABLE_SIM_NO_APPS=1"
 if [ "$APPS" = 1 ]; then
   scripts/build-sim-apps.sh "$WORK/apps" >/dev/null
   scripts/build-sim-agent.sh "$WORK/agent" >/dev/null
-  APP_ENV="-e SABLE_SIM_APPS=/sim/apps -e SABLE_SIM_AGENT=/sim/agent/libSableAgent.dylib -e SABLE_SIM_DEVICE_TYPE=/sim/devicetype"
+  APP_ENV="-e SABLE_SIM_APPS=/sim/apps -e SABLE_SIM_AGENT=/sim/agent/libSableAgent.dylib -e SABLE_SIM_DEVICE_TYPE=/sim/devicetype -e SABLE_SIM_FRAMES=/sim/frames"
 fi
 
 # 2. oracle
@@ -114,29 +124,37 @@ for src in modules/sable/fixtures/sim/*.m; do
   fi
 done
 
-# The simulator loads three macOS host libraries from /usr/lib/system; Docker
-# cannot bind SIP-protected files, so they are copied next to the binaries.
-cp /usr/lib/system/libsystem_kernel.dylib /usr/lib/system/libsystem_platform.dylib \
-   /usr/lib/system/libsystem_pthread.dylib "$WORK/hostlib/"
-
 # the fork-server test runs the Simulator fixtures and the zygote tools together
 cp "$WORK"/zbin/* "$WORK/bin/"
 
-# 3. Sable, natively on linux/arm64
-# shellcheck disable=SC2086
-docker run --rm --platform linux/arm64 $APP_ENV \
-  -v "$REPO":/src -w /src \
-  -v "$WORK/target":/target -e CARGO_TARGET_DIR=/target \
-  -v "$ROOT":/sim/root:ro \
-  -v "$WORK/bin":/sim/bin:ro \
-  -v "$WORK/hostlib":/sim/hostlib:ro \
-  -v "$WORK/cache":/sim/cache \
-  -v "$WORK/apps":/sim/apps:ro \
-  -v "$WORK/agent":/sim/agent:ro \
-  -v "$DTYPE_DIR":/sim/devicetype:ro \
-  -e SABLE_SIM_ROOT=/sim/root -e SABLE_SIM_FIXTURES=/sim/bin -e SABLE_SIM_HOST_LIBS=/sim/hostlib \
-  -e SABLE_SIM_CACHE=/sim/cache -e SABLE_REQUIRE_SIM=1 \
-  "$IMAGE" sh -c 'uname -m && cargo test --release -p sable --test real_runtime --test zygote -- --nocapture' || status=1
+sim_docker() {
+  # shellcheck disable=SC2086
+  docker run --rm --platform linux/arm64 $APP_ENV \
+    -v "$REPO":/src -w /src \
+    -v "$WORK/target":/target -e CARGO_TARGET_DIR=/target \
+    -v "$ROOT":/sim/root:ro \
+    -v "$WORK/bin":/sim/bin:ro \
+    -v "$WORK/cache":/sim/cache \
+    -v "$WORK/apps":/sim/apps:ro \
+    -v "$WORK/agent":/sim/agent:ro \
+    -v "$WORK/devicetype":/sim/devicetype:ro \
+    -v "$WORK/frames":/sim/frames \
+    -e SABLE_SIM_ROOT=/sim/root -e SABLE_SIM_FIXTURES=/sim/bin \
+    -e SABLE_SIM_CACHE=/sim/cache -e SABLE_REQUIRE_SIM=1 "$@"
+}
+
+# 3. reference frames with Apple's host libraries (Docker cannot bind
+# SIP-protected files, so they are copied next to the build, on the Mac)
+if [ "$APPS" = 1 ]; then
+  cp /usr/lib/system/libsystem_kernel.dylib /usr/lib/system/libsystem_platform.dylib \
+     /usr/lib/system/libsystem_pthread.dylib "$WORK/hostlib/"
+  sim_docker -v "$WORK/hostlib":/sim/hostlib:ro -e SABLE_SIM_HOST_LIBS=/sim/hostlib -e SABLE_SIM_FRAMES_WRITE=1 \
+    "$IMAGE" sh -c 'cargo test --release -p sable --test real_runtime -- --nocapture apps_' || status=1
+fi
+
+# 4. Sable natively on linux/arm64, its own host libraries, no macOS files
+sim_docker -e SABLE_REQUIRE_NO_MACOS=1 "$IMAGE" \
+  sh -c 'uname -m && cargo test --release -p sable --test real_runtime --test zygote -- --nocapture --test-threads 1' || status=1
 
 echo "work dir: $WORK"
 exit $status

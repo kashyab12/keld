@@ -1,0 +1,60 @@
+{
+ "role": "arm",
+ "started_at": "2026-11-29T23:45:51.466112+00:00",
+ "instance_type": "c7g.large",
+ "instance_id": "i-09bb7dacee5a84a5d",
+ "availability_zone": "us-east-1b",
+ "ami": "ami-06091221e434950ae",
+ "uname": "Linux ip-172-31-86-105 7.0.0-1018-aws #19~24.04.1-Ubuntu SMP PREEMPT Thu Nov 12 17:51:09 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux",
+ "kernel": "7.0.0-1018-aws",
+ "os_release": "Ubuntu 24.04.5 LTS",
+ "cpu_model": "Neoverse-V1",
+ "nproc": "2",
+ "memory": "Mem:            3800         554        1834           0        1587        3245",
+ "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
+ "clocksource": "arch_sys_counter"
+}
+cargo build --release: {'returncode': 0, 'seconds': 17.4}
+arm  elf    coremark  native      rep=-1    8.576s ok
+arm  elf    zlib      native      rep=-1    6.598s ok
+arm  elf    json      native      rep=-1    6.991s ok
+arm  elf    atomics   native      rep=-1    1.452s ok
+arm  macho  compute   sable-native rep=-1    0.007s ok
+arm  macho  checksum  sable-native rep=-1    0.007s ok
+arm  macho  workload  sable-native rep=-1    0.003s ok
+arm  elf    coremark  native      rep=0     8.557s ok
+arm  elf    zlib      native      rep=0     6.601s ok
+arm  elf    json      native      rep=0     7.007s ok
+arm  elf    atomics   native      rep=0     1.291s ok
+arm  macho  compute   sable-native rep=0     0.007s ok
+arm  macho  checksum  sable-native rep=0     0.007s ok
+arm  macho  workload  sable-native rep=0     0.003s ok
+arm  elf    coremark  native      rep=1     8.566s ok
+arm  elf    zlib      native      rep=1     6.589s ok
+arm  elf    json      native      rep=1     6.998s ok
+arm  elf    atomics   native      rep=1     1.286s ok
+arm  macho  compute   sable-native rep=1     0.007s ok
+arm  macho  checksum  sable-native rep=1     0.007s ok
+arm  macho  workload  sable-native rep=1     0.003s ok
+arm  elf    coremark  native      rep=2     8.561s ok
+arm  elf    zlib      native      rep=2     6.594s ok
+arm  elf    json      native      rep=2     7.024s ok
+arm  elf    atomics   native      rep=2     1.462s ok
+arm  macho  compute   sable-native rep=2     0.007s ok
+arm  macho  checksum  sable-native rep=2     0.007s ok
+arm  macho  workload  sable-native rep=2     0.003s ok
+arm  elf    coremark  native      rep=3     8.563s ok
+arm  elf    zlib      native      rep=3     6.594s ok
+arm  elf    json      native      rep=3     7.004s ok
+arm  elf    atomics   native      rep=3     1.274s ok
+arm  macho  compute   sable-native rep=3     0.007s ok
+arm  macho  checksum  sable-native rep=3     0.007s ok
+arm  macho  workload  sable-native rep=3     0.003s ok
+arm  elf    coremark  native      rep=4     8.581s ok
+arm  elf    zlib      native      rep=4     6.595s ok
+arm  elf    json      native      rep=4     6.975s ok
+arm  elf    atomics   native      rep=4     1.391s ok
+arm  macho  compute   sable-native rep=4     0.007s ok
+arm  macho  checksum  sable-native rep=4     0.007s ok
+arm  macho  workload  sable-native rep=4     0.003s ok
+remote done

@@ -105,13 +105,16 @@ def to_linux(lab, st, target, src, dest, sudo=False):
 
 
 def main(o, lab):
-    """`lab apps`: build on the Mac host, take references, copy runtime + builds to every Linux box that is up."""
+    """`lab apps`: build on the Mac host, take references, copy runtime + builds to every Linux box
+    that is up (or only --target; --no-build reuses what the Mac host built last). Device types go
+    as plists only, and the Mac's host libraries never: Sable has its own."""
     st = lab.load('mac')
-    lab.sync('mac', type('O', (), {'ref': getattr(o, 'ref', 'main'), 'apple': False})())
-    print(provision(lab, st))
-    build_apps(lab, st)
-    references(lab, st)
-    for target in ('graviton', 'x86'):
+    if not getattr(o, 'no_build', False):
+        lab.sync('mac', type('O', (), {'ref': getattr(o, 'ref', 'main'), 'apple': False})())
+        print(provision(lab, st))
+        build_apps(lab, st)
+        references(lab, st)
+    for target in ([o.target] if getattr(o, 'target', None) else lab.LINUX):
         lst = lab.load(target)
         if not lst.get('address') or not lab.owned(['Name=tag:KeldLab,Values=' + target]):
             continue
@@ -121,12 +124,13 @@ def main(o, lab):
             lab.remote(lst, 'rm -rf /lab/apple/runtime && mkdir -p /lab/apple/runtime')
             to_linux(lab, st, target, root, '/lab/apple/runtime', sudo=True)
             lab.remote(lst, f'echo {build} > /lab/apple/runtime/BUILD; echo {version} > /lab/apple/runtime/VERSION')
-        sh(lab, st, 'rm -rf ~/lab/built/devicetypes ~/lab/built/hostlib && mkdir -p ~/lab/built/devicetypes ~/lab/built/hostlib && '
+        # plists only: a device type's executable is a macOS CoreSimulator plug-in
+        sh(lab, st, 'rm -rf ~/lab/built/devicetypes ~/lab/built/hostlib && mkdir -p ~/lab/built/devicetypes && '
                     'for d in /Library/Developer/CoreSimulator/Profiles/DeviceTypes ' + DEV + '/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/DeviceTypes; do '
-                    '[ -d "$d" ] && cp -R "$d"/iP*.simdevicetype ~/lab/built/devicetypes/ 2>/dev/null; done; '
-                    'cp /usr/lib/system/libsystem_kernel.dylib /usr/lib/system/libsystem_platform.dylib /usr/lib/system/libsystem_pthread.dylib ~/lab/built/hostlib/; '
+                    '[ -d "$d" ] && for t in "$d"/iP*.simdevicetype; do n=$(basename "$t"); mkdir -p ~/lab/built/devicetypes/"$n"/Contents; '
+                    'cp -R "$t"/Contents/Resources "$t"/Contents/Info.plist ~/lab/built/devicetypes/"$n"/Contents/ 2>/dev/null; done; done; '
                     'ls ~/lab/built/devicetypes | wc -l')
-        for sub in ('agent', 'apps', 'ref', 'devicetypes', 'hostlib'):
+        for sub in ('agent', 'apps', 'ref', 'devicetypes'):
             lab.remote(lst, f'rm -rf /lab/apple/{sub}')
             to_linux(lab, st, target, f'/Users/ec2-user/lab/built/{sub}', '/lab/apple')
 
@@ -138,7 +142,7 @@ def vm(lab, st, cmd, check=True, stream=False, input=None):
 
 
 def vm_prepare(lab, st, o):
-    """Runtime, device types, host libs, agent and apps into the VM's own disk (/lab/apple), the
+    """Runtime, device types, agent and apps into the VM's own disk (/lab/apple), the
     source into /lab/src, and a release build: the VM then looks like a Linux lab box."""
     root, build, version, _ = runtime_root(lab, st, '24B8117')
     have = vm(lab, st, 'cat /lab/apple/runtime/BUILD 2>/dev/null', check=False).decode().strip()
@@ -149,7 +153,6 @@ def vm_prepare(lab, st, o):
     dt = f'{DEV}/Platforms/iPhoneOS.platform/Library/Developer/CoreSimulator/Profiles/DeviceTypes'
     sh(lab, st, f'D="{dt}"; [ -d "$D" ] || D=/Library/Developer/CoreSimulator/Profiles/DeviceTypes; '
                 '(cd "$D/.." && tar -cf - DeviceTypes) | limactl shell sable -- bash -c "rm -rf /lab/apple/devicetypes; mkdir -p /lab/apple && tar -xf - -C /lab/apple && mv /lab/apple/DeviceTypes /lab/apple/devicetypes"; '
-                'tar -cf - -C /usr/lib/system libsystem_kernel.dylib libsystem_platform.dylib libsystem_pthread.dylib | limactl shell sable -- bash -c "mkdir -p /lab/apple/hostlib && tar -xf - -C /lab/apple/hostlib"; '
                 'tar -cf - -C ~/lab/built agent apps ref | limactl shell sable -- bash -c "rm -rf /lab/apple/agent /lab/apple/apps /lab/apple/ref; tar -xf - -C /lab/apple"', stream=True)
     sha, tar, _ = lab.source_tar(o.ref if hasattr(o, 'ref') else 'HEAD')
     vm(lab, st, 'rm -rf /lab/src && mkdir -p /lab/src /lab/out /lab/bin && tar -xz -C /lab/src', input=tar)

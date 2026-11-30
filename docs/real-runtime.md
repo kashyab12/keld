@@ -4,8 +4,10 @@
 IOSSIMULATOR, built with the `iphonesimulator` SDK) on Linux arm64, natively,
 with Apple's own simulator runtime: `dyld_sim`, the simulator dyld shared
 cache (libSystem, libdispatch, libobjc, libxpc, CoreFoundation, Foundation,
-UIKit, SwiftUI, ...) and the three macOS host libraries a simulator process
-loads (`libsystem_kernel`, `libsystem_platform`, `libsystem_pthread`). Sable
+UIKit, SwiftUI, ...). The three libraries a simulator process loads from the
+macOS host (`libsystem_kernel`, `libsystem_platform`, `libsystem_pthread`)
+are Sable's own ([libsystem.md](libsystem.md)), so the host needs no macOS
+files. Sable
 plays the two roles the Mac normally plays: the XNU kernel and the macOS host
 dyld. Code: `modules/sable/src/darwin/`.
 
@@ -13,7 +15,12 @@ Status (iOS 27.2 runtime 24B8117, Docker linux/arm64 on an Apple-silicon Mac):
 
 - Milestone 1 is done. Two unmodified command-line tools that use the real
   Foundation print exactly what the real Simulator prints
-  (`scripts/real-runtime.sh`, `tests/real_runtime.rs`).
+  (`scripts/real-runtime.sh`, `tests/real_runtime.rs`), and so does a probe
+  of the host libraries' observable behaviour (`libsystem_probe`).
+- No macOS files: the three host libraries are Sable's own
+  ([libsystem.md](libsystem.md)). The tests run in a container with no macOS
+  binary in it, and the apps' frames equal those rendered with Apple's host
+  libraries.
 - Milestone 2: the Xcode-template UIKit app and the SwiftUI SandboxDemo get
   a real `UIWindowScene` through FrontBoard's local workspace, lay out, and
   render on the CPU into Sable's frame ring at the device's screen size.
@@ -25,12 +32,12 @@ Status (iOS 27.2 runtime 24B8117, Docker linux/arm64 on an Apple-silicon Mac):
 ## Running
 
 ```sh
-# on the Mac: build fixtures, check them on the real Simulator, run the test in arm64 Docker
+# on the Mac: build fixtures and apps, check the fixtures on the real Simulator, run the tests in arm64 Docker
 scripts/real-runtime.sh                 # --update rewrites fixtures/sim/*.expected from the Simulator
 scripts/build-sim-apps.sh OUT_DIR       # UIKitTemplate.app and SandboxDemo.app
 
 # inside linux/arm64 (the runtime root mounted read-only)
-SABLE_SIM_HOST_LIBS=/sim/hostlib SABLE_SIM_CACHE=/sim/cache \
+SABLE_SIM_CACHE=/sim/cache \
   sable sim --root /sim/root /path/to/tool [args]
 
 # an app, with the agent, a frame ring and touch input
@@ -82,7 +89,7 @@ Environment:
 
 | variable | meaning |
 |---|---|
-| `SABLE_SIM_HOST_LIBS` | directory with the macOS `libsystem_{kernel,platform,pthread}.dylib` (dyld_sim loads them from `/usr/lib/system`; Docker cannot bind those SIP files, so the script copies them next to the build, on the Mac) |
+| `SABLE_SIM_HOST_LIBS` | use the `libsystem_{kernel,platform,pthread}.dylib` in this directory instead of Sable's own, e.g. copies of a Mac's `/usr/lib/system` to compare ([libsystem.md](libsystem.md)) |
 | `SABLE_SIM_CACHE` | writable directory for the TPIDRRO rewrite index (the 2 GB cache text is scanned once, later launches reuse the list) |
 | `SABLE_SIM_HOME` | the simulated device's home (`HOME`, `CFFIXED_USER_HOME`, `TMPDIR`); default `/tmp/sable-sim-home` |
 | `SIMCTL_CHILD_X=v` | passes `X=v` to the guest, as `simctl spawn` does |
@@ -148,7 +155,7 @@ bytes into zeroed storage, because `__pthread_init` takes `TPIDRRO_EL0 -
 0xe0` as the main thread's `pthread_s`. The guest sees the container's file
 system. The runtime root is passed in `DYLD_ROOT_PATH`/`IPHONE_SIMULATOR_ROOT`
 as CoreSimulator does, and paths to the three host libraries are redirected
-to `SABLE_SIM_HOST_LIBS`.
+to Sable's own, embedded in the binary (`hostlibs.rs`).
 
 Address space: the commpage at 0xF_FFFF_C000 and 0xF_FFFF_4000 (time base,
 CPU count and capabilities, page shift), the low 4 GiB left unmapped as
@@ -797,10 +804,6 @@ in neither mode.
   drawn; glass and backdrop materials are not rendered.
 - Launch and CPU numbers come from a heavily loaded shared Mac; they were
   not repeated on a quiet machine or on Graviton.
-- The three macOS host libraries (`libsystem_kernel`, `libsystem_platform`,
-  `libsystem_pthread`) come from macOS, not from the simulator runtime. A
-  Linux-only host needs them supplied too, or replaced by Sable's own
-  implementation.
 - Runtime versions: `sable sim` reads `SystemVersion.plist` and refuses
   runtimes other than iOS 27 unless `SABLE_ALLOW_UNTESTED_RUNTIME=1` is set.
   Only 27.2 (24B8117) was run.
