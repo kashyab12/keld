@@ -101,6 +101,8 @@ pub struct Instance {
     /// Set when sabled stops the app (terminate, relaunch, shutdown).
     stopping: std::sync::atomic::AtomicBool,
     touches: Mutex<Touches>,
+    /// Set when the app last used the CPU without presenting frames.
+    pub warning: Mutex<Option<String>>,
 }
 
 /// An open frame ring and its geometry (ui::FrameRing's header).
@@ -231,6 +233,7 @@ impl Instance {
             events: Mutex::new(0),
             stopping: std::sync::atomic::AtomicBool::new(false),
             touches: Mutex::new(Touches::default()),
+            warning: Mutex::new(None),
         });
         let sentinel = match &notify {
             Some(n) => Some(n.try_clone().map_err(|e| e.to_string())?),
@@ -582,6 +585,16 @@ impl Instance {
 
     /// The most recent gesture, for a still screenshot: where its fingers
     /// ended, plus a faint trail for drags.
+    /// CPU time the app's process has used so far (Linux), in seconds.
+    pub fn cpu_seconds(&self) -> Option<f64> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid)).ok()?;
+        // fields after the parenthesised command: state is field 3, utime 14, stime 15
+        let rest = stat.rsplit_once(')')?.1;
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let ticks: f64 = f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?;
+        Some(ticks / 100.0)
+    }
+
     pub fn recent_touches(&self) -> Vec<crate::frame::Touch> {
         let t = self.touches.lock().unwrap();
         let mut v: Vec<crate::frame::Touch> = Vec::new();
@@ -696,6 +709,60 @@ fn describe_status(status: std::process::ExitStatus) -> String {
 }
 
 /// Last non-empty lines of a log, for error messages.
+/// Engine lines that say a call is missing, repeated often and rarely the cause.
+pub fn is_engine_noise(line: &str) -> bool {
+    line.starts_with("[sable ")
+        && (line.contains("unimplemented mach") || line.contains("unimplemented MIG"))
+        || line.contains("IOSurface not available")
+}
+
+/// Why an app stopped, from its latest launch's log: the lines that name a
+/// failure (a Swift fatal error, an uncaught exception, an assertion, a
+/// signal) first, then the last lines, without engine noise.
+pub fn log_diagnosis(path: &Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let launch = text
+        .rfind("[sabled] launch")
+        .map_or(&text[..], |i| &text[i..]);
+    let lines: Vec<&str> = launch
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !is_engine_noise(l))
+        .collect();
+    const KEYS: &[&str] = &[
+        "fatal error",
+        "terminating app",
+        "uncaught exception",
+        "assertion failed",
+        "precondition failed",
+        "abort",
+        "error:",
+        "exception",
+        "signal ",
+        "dyld",
+        "library not loaded",
+    ];
+    let mut key: Vec<&str> = Vec::new();
+    for l in &lines {
+        let low = l.to_ascii_lowercase();
+        if KEYS.iter().any(|k| low.contains(k))
+            && !key.contains(l)
+            && !l.starts_with("[sabled] launch")
+        {
+            key.push(l);
+        }
+    }
+    let key = &key[key.len().saturating_sub(4)..];
+    let tail = &lines[lines.len().saturating_sub(4)..];
+    let mut out = String::new();
+    if !key.is_empty() {
+        out.push_str("What failed:\n");
+        out.push_str(&key.join("\n"));
+        out.push_str("\nLast lines:\n");
+    }
+    out.push_str(&tail.join("\n"));
+    out
+}
+
 pub fn log_tail(path: &Path, lines: usize) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();

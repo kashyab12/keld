@@ -8,6 +8,7 @@ Today the built-in `sable-profile` runtime runs apps written against Sable's own
 
 Install: `curl -fsSL https://raw.githubusercontent.com/kashyab12/keld/main/scripts/install.sh | sh`, then `sable demo`. Links below are relative to the repository root, online at https://github.com/kashyab12/keld/blob/main/, and installed with sable (`sable docs` lists and prints them offline).
 
+- [Running real iOS apps](docs/real-apps.md): import your Xcode's runtime and device types, create an 'iPhone 17 Pro', run, drive and debug apps
 - [Quick start](docs/quickstart.md): `sable run FirstFrame.app`, `sable screenshot`, `sable tap X Y`, connecting an MCP client
 - [AGENTS.md](AGENTS.md): the agent loop, conventions and error meanings
 - [API](docs/api.md): HTTP routes, MCP tools, errors, how the daemon drives the engine

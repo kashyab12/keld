@@ -38,7 +38,7 @@ fn tools() -> Json {
  {{"name": "press_key", "description": "Press a key (return, delete, escape, tab, arrows...). Supported where list_phones shows it (the imported iOS runtime with Sable's agent); otherwise not_supported.", "inputSchema": {{"type": "object", "properties": {{"key": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["key"]}}}},
  {{"name": "press_button", "description": "Press a hardware button: home, lock, volume_up, volume_down. Supported where list_phones shows it (the imported iOS runtime with Sable's agent); otherwise not_supported.", "inputSchema": {{"type": "object", "properties": {{"button": {{"type": "string"}}, {PHONE}, {SHOT}}}, "required": ["button"]}}}},
  {{"name": "open_url", "description": "Open a URL on the phone. Not supported by any runtime yet: returns not_supported (list_phones shows capabilities).", "inputSchema": {{"type": "object", "properties": {{"url": {{"type": "string"}}, {PHONE}}}, "required": ["url"]}}}},
- {{"name": "get_logs", "description": "The phone's log since the most recent launch: the app's stdout/stderr, the engine's errors, and Sable's [sabled] launch/exit lines, newest last.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "tail": {{"type": "number", "description": "Lines (default 100)."}}, "all": {{"type": "boolean", "description": "Every launch on this phone, not just the latest."}}}}}}}}
+ {{"name": "get_logs", "description": "The phone's log since the most recent launch: the app's stdout/stderr, the engine's errors, and Sable's [sabled] launch/exit lines, newest last.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "tail": {{"type": "number", "description": "Lines (default 100)."}}, "all": {{"type": "boolean", "description": "Every launch on this phone, not just the latest."}}, "verbose": {{"type": "boolean", "description": "Include the engine's repeated 'unimplemented' lines (hidden by default, with a count)."}}}}}}}}
 ]"#
     );
     Json::parse(&text).expect("tool table is valid JSON")
@@ -416,7 +416,12 @@ fn call(d: &Arc<Daemon>, name: &str, args: &Json) -> Result<Vec<Json>, ApiError>
             let id = d.resolve(phone)?;
             let tail = args.num("tail").unwrap_or(100.0).max(1.0) as usize;
             let all = args.bool("all").unwrap_or(false);
-            Ok(vec![text_item(&d.logs(&id, tail, all)?)])
+            Ok(vec![text_item(&d.logs(
+                &id,
+                tail,
+                all,
+                args.bool("verbose").unwrap_or(false),
+            )?)])
         }
         _ => crate::ext::all()
             .iter()

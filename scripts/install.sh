@@ -108,9 +108,13 @@ install -m 644 "$SRC"/docs/*.md "$PREFIX/share/sable/docs/docs/"
 say "installed in $(( $(now) - T0 ))s (build $(( T2 - T1 ))s): $PREFIX/bin/sable"
 case ":$PATH:" in
   *":$PREFIX/bin:"*) ;;
-  *) say "$PREFIX/bin is not on your PATH. Run this (and add it to your shell profile):"
-     say "  export PATH=\"$PREFIX/bin:\$PATH\""
-     say "next: sable demo"
-     exit 0;;
+  *) if [ "$PREFIX" = "$HOME/.local" ] && grep -qs '\.local/bin' "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.zprofile" 2>/dev/null; then
+       say "new login shells will find sable (your profile adds ~/.local/bin); in this shell run:"
+       say "  export PATH=\"$PREFIX/bin:\$PATH\""
+     else
+       say "$PREFIX/bin is not on your PATH yet. Run this, and add the same line to your shell profile:"
+       say "  export PATH=\"$PREFIX/bin:\$PATH\""
+     fi;;
 esac
-say "next: sable demo   (then: sable tap 300 400; sable screenshot shot.png)"
+say "next: sable demo   (Sable's own example app)"
+say "real iOS apps (Linux arm64): import your Xcode's iOS runtime, see \`sable docs real-apps\`"

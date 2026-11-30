@@ -329,7 +329,7 @@ pub fn linked_libraries(executable: &Path) -> Vec<String> {
 
 fn real_runtime_advice() -> &'static str {
     if crate::store::sim_backend_available() {
-        "This host (Linux arm64) can run Apple's runtime: copy the iOS .simruntime from a Mac (or an Xcode .xip), then `sable runtime import RUNTIME --accept-apple-license`, `sable device create ios --runtime ID` and `sable run APP -d ios`. Apps reach their run loop there but do not render yet."
+        "This host (Linux arm64) can run Apple's runtime: copy the iOS runtime from a Mac (the .simruntime, its RuntimeRoot, or an Xcode .xip), then `sable runtime import PATH --agent DYLIB --device-type DIR --accept-apple-license`, `sable device create ios --type 'iPhone 17 Pro' --runtime 'iOS 27.2'` and `sable run APP -d ios`. Unmodified UIKit and SwiftUI apps render and take input there: `sable docs real-apps`."
     } else {
         "Apple's runtime runs only on Linux arm64 hosts, so on this host only Sable's UIKit subset is available."
     }
@@ -532,6 +532,7 @@ impl Daemon {
                     .set("running", exited.is_none())
                     .set("exit", exited)
                     .set("frames", app.frames())
+                    .set("warning", app.warning.lock().unwrap().clone())
                     .set("log", app.log.display().to_string()),
             );
         }
@@ -1084,10 +1085,11 @@ impl Daemon {
         };
         if let Some(status) = inst.exited() {
             let mut err = ApiError::app_failed(format!(
-                "{} exited during launch ({status}). Last log lines:\n{}",
+                "{} exited during launch ({status}).\n{}",
                 app.bundle_id,
-                instance::log_tail(&log, 6)
-            ));
+                instance::log_diagnosis(&log)
+            ))
+            .hint(REAL_APP_FAILED_HINT);
             if kind == "profile" {
                 err = err.hint(format!(
                     "the lines above are the engine's reason: usually the app uses UIKit beyond Sable's subset. {} (The app stays installed: `sable app uninstall {}`, MCP uninstall_app.)",
@@ -1227,6 +1229,7 @@ impl Daemon {
     /// has been still for 0.4 s (at most 5 s).
     fn input(&self, app: &Instance, lines: Vec<(String, Duration)>) -> Result<Json, ApiError> {
         let before = app.frames();
+        let (cpu0, t0) = (app.cpu_seconds(), std::time::Instant::now());
         for (line, pause) in &lines {
             app.send_events(std::slice::from_ref(line))
                 .map_err(|e| ApiError::new(409, "no_app", e))?;
@@ -1254,15 +1257,36 @@ impl Daemon {
         };
         if let Some(status) = app.exited() {
             return Err(ApiError::app_failed(format!(
-                "the app exited while handling input ({status}). Last log lines:\n{}",
-                instance::log_tail(&app.log, 6)
-            )));
+                "the app exited while handling input ({status}).\n{}",
+                instance::log_diagnosis(&app.log)
+            ))
+            .hint(if app.backend == "profile" {
+                "read `sable logs` (MCP: get_logs) for the whole log"
+            } else {
+                REAL_APP_FAILED_HINT
+            }));
+        }
+        // Busy without drawing: the app's main thread is likely stuck.
+        let busy = match (cpu0, app.cpu_seconds()) {
+            (Some(a), Some(b)) => (b - a) / t0.elapsed().as_secs_f64().max(0.05),
+            _ => 0.0,
+        };
+        let warning = (app.backend != "profile" && after == before && busy > 0.8).then(|| {
+            format!(
+                "the app presented no new frame while using {:.0}% of a CPU core: its main thread looks stuck (input is delivered but not drawn). This is a known engine problem, most often after typing and then swiping. Relaunch the app (`sable app launch {}`, MCP launch_app) to recover; `sable logs` shows what it last did.",
+                busy * 100.0,
+                app.bundle_id
+            )
+        });
+        if after > before || warning.is_some() {
+            *app.warning.lock().unwrap() = warning.clone();
         }
         Ok(Json::obj()
             .set("events", lines.len())
             .set("frame", after)
             .set("frames_presented", after - before)
-            .set("settled", settled))
+            .set("settled", settled)
+            .set("warning", warning))
     }
 
     pub fn tap(&self, id: &str, x: f64, y: f64) -> Result<Json, ApiError> {
@@ -1572,7 +1596,16 @@ impl Daemon {
 
     /// The device log: from the most recent launch (or all of it), newest
     /// `tail` lines. The engine's exit counters are labelled.
-    pub fn logs(&self, id: &str, tail: usize, all: bool) -> Result<String, ApiError> {
+    /// The log since the latest launch (or every launch with `all`), last
+    /// `tail` lines. Repeated engine "unimplemented" lines are left out
+    /// unless `verbose`, with a count.
+    pub fn logs(
+        &self,
+        id: &str,
+        tail: usize,
+        all: bool,
+        verbose: bool,
+    ) -> Result<String, ApiError> {
         self.device_kind(id)?;
         let path = self.paths.device(id).join("logs/app.log");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -1584,7 +1617,12 @@ impl Daemon {
         {
             lines.drain(..start);
         }
-        let shown: Vec<String> = lines[lines.len().saturating_sub(tail)..]
+        let before = lines.len();
+        if !verbose {
+            lines.retain(|l| !instance::is_engine_noise(l));
+        }
+        let hidden = before - lines.len();
+        let mut shown: Vec<String> = lines[lines.len().saturating_sub(tail)..]
             .iter()
             .map(|l| {
                 if l.starts_with("instructions=") && l.contains(" syscalls=") {
@@ -1594,6 +1632,11 @@ impl Daemon {
                 }
             })
             .collect();
+        if hidden > 0 {
+            shown.push(format!(
+                "[sabled] {hidden} engine \"unimplemented\" lines hidden (calls the runtime does not have yet; usually harmless): `sable logs --verbose` shows them"
+            ));
+        }
         Ok(shown.join("\n"))
     }
 
@@ -2400,6 +2443,8 @@ fn route(
                         ("X-Sable-Width", (frame.width / frame.scale).to_string()),
                         ("X-Sable-Height", (frame.height / frame.scale).to_string()),
                         ("X-Sable-Units", "points".to_string()),
+                        ("X-Sable-Image-Width", p.w.to_string()),
+                        ("X-Sable-Image-Height", p.h.to_string()),
                         (
                             "X-Sable-Screen-Rect",
                             format!(
@@ -2455,7 +2500,8 @@ fn route(
                 ("GET", ["logs"]) => {
                     let tail = req.q("tail").and_then(|t| t.parse().ok()).unwrap_or(200);
                     let all = matches!(req.q("all"), Some("1" | "true"));
-                    let text = d.logs(id, tail, all)?;
+                    let verbose = matches!(req.q("verbose"), Some("1" | "true"));
+                    let text = d.logs(id, tail, all, verbose)?;
                     if matches!(req.q("follow"), Some("1" | "true")) {
                         follow_logs(&d.paths.device(id).join("logs/app.log"), &text, stream);
                         return Ok(None);
@@ -2487,18 +2533,26 @@ fn route(
 /// Encoded images of the screen whenever it changes: a new app frame, or
 /// (with touches drawn) a finger moving or a lifted finger's circle fading.
 /// `emit` returns false to stop.
+/// Live images of a phone as `look` asks, rendered incrementally: `emit`
+/// gets the whole current image (BGRA), its size, the region that changed
+/// since the last call (None: anywhere) and the frame number, only when
+/// something visible changed. Opaque on `bg` when `opaque`. Idle phones
+/// cost one wake-up every half second.
 fn live_images(
     app: &Instance,
     spec: &crate::frame::DeviceSpec,
     look: Look,
-    (format, quality): (&str, u8),
+    opaque: bool,
     fps: f64,
     stop: &dyn Fn() -> bool,
-    emit: &mut dyn FnMut(Vec<u8>, u64) -> bool,
+    emit: &mut dyn FnMut(&[u8], usize, usize, Option<crate::frame::PxRect>, u64) -> bool,
 ) {
     let (mut last_frame, mut last_seq) = (0u64, 0u64);
     let mut was_animating = false;
+    let mut had_touches = false;
+    let mut shown = 0u64;
     let tick = Duration::from_secs_f64(1.0 / fps);
+    let mut r = crate::frame::Renderer::new(spec, look.frame, look.k, opaque.then_some(look.bg));
     while !stop() {
         let animating = look.touches && app.touches_animating();
         let timeout = if animating || was_animating {
@@ -2510,23 +2564,40 @@ fn live_images(
         if app.exited().is_some() && f <= last_frame {
             break;
         }
-        let changed =
-            f > last_frame || (look.touches && (s > last_seq || animating || was_animating));
+        let touch_changed = look.touches && (s > last_seq || animating || was_animating);
         was_animating = animating;
         last_seq = s;
-        if !changed {
-            continue;
+        let mut dirty = None;
+        if f > last_frame {
+            let Ok(frame) = app.latest_frame() else {
+                continue;
+            };
+            last_frame = frame.number.max(f);
+            shown = frame.number;
+            dirty = r.update(&frame.bgra, frame.width, frame.height);
         }
-        let Ok(frame) = app.latest_frame() else {
-            continue;
+        let touches = if look.touches {
+            app.live_touches()
+        } else {
+            Vec::new()
         };
-        last_frame = frame.number.max(f);
-        let Ok((bytes, _, _)) =
-            encode_look(spec, &frame, look, &app.live_touches(), format, quality)
-        else {
-            break;
+        let draw_touches = !touches.is_empty() || had_touches;
+        if dirty.is_none() && !(touch_changed && draw_touches) {
+            continue; // nothing visible changed (an identical frame, or idle)
+        }
+        had_touches = !touches.is_empty();
+        let ok = if touches.is_empty() {
+            emit(
+                r.image(),
+                r.w,
+                r.h,
+                if draw_touches { None } else { dirty },
+                shown,
+            )
+        } else {
+            emit(&r.with_touches(&touches), r.w, r.h, None, shown)
         };
-        if !emit(bytes, frame.number) {
+        if !ok {
             break;
         }
         std::thread::sleep(tick);
@@ -2564,10 +2635,11 @@ fn stream_mjpeg(
         app,
         spec,
         look,
-        ("jpeg", quality),
+        true,
         fps,
         &|| false,
-        &mut |jpeg, n| {
+        &mut |img, w, h, _, n| {
+            let jpeg = codec::jpeg_from_bgra(img, w, h, quality);
             let head = format!(
                 "--sableframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Sable-Frame: {n}\r\n\r\n",
                 jpeg.len()
@@ -2716,14 +2788,36 @@ fn websocket(
     let look = Look::parse(Some(req), None)?;
     let spec = d.spec_for(id)?;
     let stop = || closed.load(std::sync::atomic::Ordering::SeqCst);
+    // tiles=1: only changed rectangles (see tiles.rs); else whole images
+    let tiled = format == "jpeg" && matches!(req.q("tiles"), Some("1" | "true"));
+    let fps: f64 = req
+        .q("fps")
+        .and_then(|q| q.parse().ok())
+        .unwrap_or(30.0f64)
+        .clamp(0.1, 60.0);
+    let mut tiles: Option<crate::tiles::Tiles> = None;
     live_images(
         app,
         &spec,
         look,
-        (format, quality),
-        30.0,
+        format == "jpeg",
+        fps,
         &stop,
-        &mut |bytes, _| ws_send(&writer, 0x2, &bytes).is_ok(),
+        &mut |img, w, h, dirty, n| {
+            let bytes = if tiled {
+                let t = tiles.get_or_insert_with(|| crate::tiles::Tiles::new(w, h));
+                let rects = t.changes(img, dirty);
+                if rects.is_empty() {
+                    return true;
+                }
+                crate::tiles::message(img, w, h, &rects, n, quality)
+            } else if format == "png" {
+                codec::png_from_bgra(img, w, h)
+            } else {
+                codec::jpeg_from_bgra(img, w, h, quality)
+            };
+            ws_send(&writer, 0x2, &bytes).is_ok()
+        },
     );
     if let Some(status) = app.exited() {
         let _ = ws_send(
@@ -2739,6 +2833,9 @@ fn websocket(
     let _ = ws_send(&writer, 0x8, &[]);
     Ok(())
 }
+
+/// What to do when an app on the real runtime exits.
+const REAL_APP_FAILED_HINT: &str = "a Swift \"Fatal error\", an uncaught exception or an assertion above is the app's own failure: fix the app (often a missing Info.plist key, resource or configuration), reinstall and relaunch. A signal inside a system framework, or `unimplemented` engine lines, means the runtime lacks something the app uses (`sable docs support-matrix`). The whole log: `sable logs` (MCP: get_logs).";
 
 const VIEWER: &str = include_str!("viewer.html");
 const DASHBOARD: &str = include_str!("dashboard.html");

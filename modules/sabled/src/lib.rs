@@ -21,6 +21,7 @@ pub mod mcp;
 pub mod plist;
 pub mod runtime;
 pub mod store;
+pub mod tiles;
 pub mod ws;
 pub mod xip;
 pub mod zip;

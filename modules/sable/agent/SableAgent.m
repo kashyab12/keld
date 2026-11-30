@@ -1561,6 +1561,10 @@ __attribute__((constructor)) static void sable_agent_init(void) {
         sable_start_input();
         return;
     }
+    // Under Sable the app's stdout is a log file, so stdio would buffer it
+    // fully and lose the last lines when the app crashes (Swift print()
+    // before a fatalError). Xcode's console is a terminal: line-buffer, as there.
+    setvbuf(stdout, NULL, _IOLBF, 0);
     sable_local_contexts();
     sable_cadisplay();
     sable_display_links();

@@ -625,6 +625,308 @@ pub fn overlay_touches(bgra: &mut Vec<u8>, w: usize, h: usize, k: f64, touches: 
     *bgra = c.px;
 }
 
+/// A pixel rectangle `[x0, x1) x [y0, y1)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PxRect {
+    pub x0: usize,
+    pub y0: usize,
+    pub x1: usize,
+    pub y1: usize,
+}
+
+impl PxRect {
+    pub fn is_empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+    pub fn union(self, o: PxRect) -> PxRect {
+        if self.is_empty() {
+            return o;
+        }
+        if o.is_empty() {
+            return self;
+        }
+        PxRect {
+            x0: self.x0.min(o.x0),
+            y0: self.y0.min(o.y0),
+            x1: self.x1.max(o.x1),
+            y1: self.y1.max(o.y1),
+        }
+    }
+}
+
+/// Where one BGRA image differs from another of the same size (`stride` bytes
+/// per row): the bounding rectangle of the changed pixels, or None.
+pub fn diff_rect(a: &[u8], b: &[u8], w: usize, h: usize) -> Option<PxRect> {
+    let row = w * 4;
+    let mut r: Option<PxRect> = None;
+    for y in 0..h {
+        let (ra, rb) = (&a[y * row..(y + 1) * row], &b[y * row..(y + 1) * row]);
+        if ra == rb {
+            continue;
+        }
+        let first = ra.iter().zip(rb).position(|(p, q)| p != q).unwrap_or(0) / 4;
+        let last = row
+            - 1
+            - ra.iter()
+                .rev()
+                .zip(rb.iter().rev())
+                .position(|(p, q)| p != q)
+                .unwrap_or(0);
+        let last = last / 4 + 1;
+        r = Some(match r {
+            None => PxRect {
+                x0: first,
+                y0: y,
+                x1: last,
+                y1: y + 1,
+            },
+            Some(r) => PxRect {
+                x0: r.x0.min(first),
+                y0: r.y0,
+                x1: r.x1.max(last),
+                y1: y + 1,
+            },
+        });
+    }
+    r
+}
+
+/// Live rendering of one phone for streams: the device art is drawn once,
+/// and each new screen image redraws only the region that changed. With a
+/// background colour the image is opaque (ready for JPEG); without one,
+/// the area around the device is transparent.
+pub struct Renderer {
+    pub w: usize,
+    pub h: usize,
+    pub k: f64,
+    /// The screen's rectangle in the image, in points (x, y, width, height).
+    pub screen: (f64, f64, f64, f64),
+    base: Vec<u8>,
+    out: Vec<u8>,
+    // the screen's pixel bounding box and per-pixel coverage (rounded corners)
+    sb: PxRect,
+    cov: Vec<u8>,
+    // cutout art (island, notch) drawn over the screen: premultiplied BGRA in `ob`
+    ob: PxRect,
+    over: Vec<u8>,
+    // source sample ranges per output column and row, for the current source size
+    src: (usize, usize),
+    xs: Vec<(u32, u32)>,
+    ys: Vec<(u32, u32)>,
+    prev: Vec<u8>,
+}
+
+impl Renderer {
+    pub fn new(d: &DeviceSpec, framed: bool, k: f64, bg: Option<[u8; 3]>) -> Renderer {
+        let (wpt, hpt, sx, sy, radius, body, cutouts) = if framed {
+            let l = layout(d);
+            (
+                l.width,
+                l.height,
+                l.screen_x,
+                l.screen_y,
+                l.screen_radius,
+                body_shapes(d, &l),
+                cutout_shapes(d, &l),
+            )
+        } else {
+            (d.width, d.height, 0.0, 0.0, 0.0, Vec::new(), Vec::new())
+        };
+        let mut c = Canvas::new(wpt, hpt, k);
+        if let Some([r, g, b]) = bg {
+            for p in c.px.as_chunks_mut::<4>().0 {
+                *p = [b, g, r, 255];
+            }
+        }
+        for s in &body {
+            c.draw(s);
+        }
+        let dst = RRect(sx, sy, d.width, d.height, radius);
+        let sb = PxRect {
+            x0: (sx * k).floor().max(0.0) as usize,
+            y0: (sy * k).floor().max(0.0) as usize,
+            x1: (((sx + d.width) * k).ceil() as usize).min(c.w),
+            y1: (((sy + d.height) * k).ceil() as usize).min(c.h),
+        };
+        let mut cov = Vec::with_capacity((sb.x1 - sb.x0) * (sb.y1 - sb.y0));
+        for y in sb.y0..sb.y1 {
+            for x in sb.x0..sb.x1 {
+                let (px, py) = ((x as f64 + 0.5) / k, (y as f64 + 0.5) / k);
+                cov.push(
+                    ((0.5 - rrect_sdf(px, py, &dst) * k).clamp(0.0, 1.0) * 255.0).round() as u8,
+                );
+            }
+        }
+        let mut layer = Canvas {
+            w: c.w,
+            h: c.h,
+            px: vec![0; c.w * c.h * 4],
+            k,
+        };
+        for s in &cutouts {
+            layer.draw(s);
+        }
+        let mut ob = PxRect {
+            x0: 0,
+            y0: 0,
+            x1: 0,
+            y1: 0,
+        };
+        for y in 0..c.h {
+            for x in 0..c.w {
+                if layer.px[(y * c.w + x) * 4 + 3] != 0 {
+                    ob = ob.union(PxRect {
+                        x0: x,
+                        y0: y,
+                        x1: x + 1,
+                        y1: y + 1,
+                    });
+                }
+            }
+        }
+        let mut over = Vec::new();
+        for y in ob.y0..ob.y1 {
+            over.extend_from_slice(&layer.px[(y * c.w + ob.x0) * 4..(y * c.w + ob.x1) * 4]);
+        }
+        Renderer {
+            w: c.w,
+            h: c.h,
+            k,
+            screen: (sx, sy, d.width, d.height),
+            out: c.px.clone(),
+            base: c.px,
+            sb,
+            cov,
+            ob,
+            over,
+            src: (0, 0),
+            xs: Vec::new(),
+            ys: Vec::new(),
+            prev: Vec::new(),
+        }
+    }
+
+    /// The current image (BGRA, premultiplied), `w` x `h`.
+    pub fn image(&self) -> &[u8] {
+        &self.out
+    }
+
+    /// Show a new screen image (`sw` x `sh` BGRA). Returns the part of the
+    /// output image that changed, or None when the screen is the same.
+    pub fn update(&mut self, src: &[u8], sw: usize, sh: usize) -> Option<PxRect> {
+        if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
+            return None;
+        }
+        let dirty_src = if self.src != (sw, sh) {
+            self.tables(sw, sh);
+            self.prev = vec![0; sw * sh * 4];
+            PxRect {
+                x0: 0,
+                y0: 0,
+                x1: sw,
+                y1: sh,
+            }
+        } else {
+            diff_rect(&self.prev, src, sw, sh)?
+        };
+        // copy the changed rows into prev
+        let row = sw * 4;
+        self.prev[dirty_src.y0 * row..dirty_src.y1 * row]
+            .copy_from_slice(&src[dirty_src.y0 * row..dirty_src.y1 * row]);
+        // output columns/rows whose samples overlap the changed source pixels
+        let overlap = |t: &[(u32, u32)], lo: usize, hi: usize| -> Option<(usize, usize)> {
+            let a = t
+                .iter()
+                .position(|&(s0, s1)| (s1 as usize) > lo && (s0 as usize) < hi)?;
+            let b = t
+                .iter()
+                .rposition(|&(s0, s1)| (s1 as usize) > lo && (s0 as usize) < hi)?;
+            Some((a, b + 1))
+        };
+        let (cx0, cx1) = overlap(&self.xs, dirty_src.x0, dirty_src.x1)?;
+        let (cy0, cy1) = overlap(&self.ys, dirty_src.y0, dirty_src.y1)?;
+        let r = PxRect {
+            x0: self.sb.x0 + cx0,
+            y0: self.sb.y0 + cy0,
+            x1: self.sb.x0 + cx1,
+            y1: self.sb.y0 + cy1,
+        };
+        self.draw_screen(src, sw, r);
+        Some(r)
+    }
+
+    fn tables(&mut self, sw: usize, sh: usize) {
+        let (sx, sy, dw, dh) = self.screen;
+        let k = self.k;
+        let (fx, fy) = (sw as f64 / (dw * k), sh as f64 / (dh * k));
+        let axis = |lo: usize, hi: usize, origin: f64, f: f64, n: usize| -> Vec<(u32, u32)> {
+            (lo..hi)
+                .map(|x| {
+                    let s0 = (((x as f64 - origin * k) * f).floor().max(0.0) as usize).min(n - 1);
+                    let s1 = ((((x + 1) as f64 - origin * k) * f).ceil() as usize).clamp(s0 + 1, n);
+                    (s0 as u32, s1 as u32)
+                })
+                .collect()
+        };
+        self.xs = axis(self.sb.x0, self.sb.x1, sx, fx, sw);
+        self.ys = axis(self.sb.y0, self.sb.y1, sy, fy, sh);
+        self.src = (sw, sh);
+    }
+
+    fn draw_screen(&mut self, src: &[u8], sw: usize, r: PxRect) {
+        let bw = self.sb.x1 - self.sb.x0;
+        for y in r.y0..r.y1 {
+            let (s0y, s1y) = self.ys[y - self.sb.y0];
+            for x in r.x0..r.x1 {
+                let c = self.cov[(y - self.sb.y0) * bw + (x - self.sb.x0)] as u32;
+                let i = (y * self.w + x) * 4;
+                if c == 0 {
+                    continue;
+                }
+                let (s0x, s1x) = self.xs[x - self.sb.x0];
+                let mut acc = [0u32; 3];
+                for sy in s0y..s1y {
+                    let rowp = &src[(sy as usize * sw + s0x as usize) * 4
+                        ..(sy as usize * sw + s1x as usize) * 4];
+                    for p in rowp.as_chunks::<4>().0 {
+                        acc[0] += p[0] as u32;
+                        acc[1] += p[1] as u32;
+                        acc[2] += p[2] as u32;
+                    }
+                }
+                let n = (s1x - s0x) * (s1y - s0y);
+                let base = &self.base[i..i + 4];
+                let px = &mut self.out[i..i + 4];
+                for ch in 0..3 {
+                    px[ch] = ((acc[ch] / n * c + base[ch] as u32 * (255 - c) + 127) / 255) as u8;
+                }
+                px[3] = ((255 * c + base[3] as u32 * (255 - c) + 127) / 255) as u8;
+                // cutout art over the screen
+                if x >= self.ob.x0 && x < self.ob.x1 && y >= self.ob.y0 && y < self.ob.y1 {
+                    let j = ((y - self.ob.y0) * (self.ob.x1 - self.ob.x0) + (x - self.ob.x0)) * 4;
+                    let o = &self.over[j..j + 4];
+                    let ia = 255 - o[3] as u32;
+                    for ch in 0..4 {
+                        px[ch] = (o[ch] as u32 + (px[ch] as u32 * ia + 127) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The current image with touch circles drawn on a copy.
+    pub fn with_touches(&self, touches: &[Touch]) -> Vec<u8> {
+        let mut c = Canvas {
+            w: self.w,
+            h: self.h,
+            px: self.out.clone(),
+            k: self.k,
+        };
+        draw_touches(&mut c, touches, self.screen.0, self.screen.1);
+        c.px
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +992,62 @@ mod tests {
         );
         let touch = at(l.screen_x + 20.0, l.screen_y + 40.0);
         assert!(touch[0] > 30, "touch circle lightens the screen: {touch:?}");
+    }
+    #[test]
+    fn renderer_matches_compose_and_updates_incrementally() {
+        let d = DeviceSpec::from_capabilities("iPhone 18 Pro", &caps(true, 2, 62.0)).unwrap();
+        let (sw, sh) = (1206usize, 2622usize);
+        let mut src: Vec<u8> = (0..sw * sh)
+            .flat_map(|i| {
+                [
+                    (i % 251) as u8,
+                    (i / 7 % 241) as u8,
+                    (i / 13 % 239) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        for k in [0.5, 1.0] {
+            let (want, w, h, _) = compose(&d, &src, sw, sh, &[], k);
+            let mut r = Renderer::new(&d, true, k, None);
+            assert_eq!((r.w, r.h), (w, h));
+            let first = r.update(&src, sw, sh).unwrap();
+            assert!(first.x1 > first.x0 && first.y1 > first.y0);
+            let off = r
+                .image()
+                .iter()
+                .zip(&want)
+                .filter(|(a, b)| (**a as i32 - **b as i32).abs() > 2)
+                .count();
+            assert!(
+                off < w * h / 500,
+                "k={k}: {off} channels differ from compose"
+            );
+            assert_eq!(
+                r.update(&src, sw, sh),
+                None,
+                "same screen: nothing to redraw"
+            );
+            // change a 30x30 pixel patch: only its region is redrawn, and the
+            // result equals a fresh render of the new screen
+            for y in 900..930 {
+                for x in 600..630 {
+                    src[(y * sw + x) * 4] ^= 0x80;
+                }
+            }
+            let dirty = r.update(&src, sw, sh).unwrap();
+            assert!(
+                (dirty.x1 - dirty.x0) as f64 <= 12.0 * k + 2.0
+                    && (dirty.y1 - dirty.y0) as f64 <= 12.0 * k + 2.0,
+                "{dirty:?}"
+            );
+            let mut fresh = Renderer::new(&d, true, k, None);
+            fresh.update(&src, sw, sh);
+            assert!(r.image() == fresh.image(), "incremental equals fresh");
+        }
+        // opaque on a background, and unframed at the screen's size
+        let r = Renderer::new(&d, false, 1.0, Some([1, 2, 3]));
+        assert_eq!((r.w, r.h), (402, 874));
+        assert!(r.image().chunks(4).all(|p| p == [3, 2, 1, 255]));
     }
 }
