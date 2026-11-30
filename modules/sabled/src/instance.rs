@@ -14,7 +14,12 @@ use std::time::{Duration, Instant, SystemTime};
 pub const PROFILE_WIDTH: usize = 390;
 pub const PROFILE_HEIGHT: usize = 844;
 const RING_HEADER: u64 = 4096;
-const RING_SLOTS: u32 = 4;
+/// Frames the ring keeps. A reader copies one slot (12.6 MB at 3x, about
+/// 2.5 ms) and checks its frame number did not change, retrying otherwise,
+/// so two give it a whole frame interval. The app maps its ring, so each
+/// slot is private memory it carries, and each present rewrites the rows
+/// changed since that slot was last written: fewer slots, fewer rows.
+const RING_SLOTS: u32 = 2;
 
 #[cfg(target_os = "macos")]
 type ModeT = u16;
