@@ -111,6 +111,35 @@ fn requirement(req: &Json) -> Result<String, ApiError> {
 /// Local package directories with the products their manifests declare
 /// (a light scan of `.library(name: "X"` in Package.swift).
 fn declared_products(dir: &Path) -> Vec<String> {
+    let mut out = scanned_products(dir);
+    // Products the manifest computes (names built in Swift) are not in its
+    // text; SwiftPM evaluates the manifest and lists them.
+    if let Ok(o) = std::process::Command::new("swift")
+        .args(["package", "--package-path"])
+        .arg(dir)
+        .arg("dump-package")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        && let Ok(j) = Json::parse(&String::from_utf8_lossy(&o.stdout))
+    {
+        for p in j
+            .get("products")
+            .map(|p| p.as_array().to_vec())
+            .unwrap_or_default()
+        {
+            if let Some(n) = p.str("name")
+                && !out.iter().any(|x| x == n)
+            {
+                out.push(n.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Library product names written literally in a package manifest.
+fn scanned_products(dir: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(dir.join("Package.swift")).unwrap_or_default();
     let mut out = Vec::new();
     let mut rest = text.as_str();
@@ -211,6 +240,32 @@ fn swift_build_args(env: &Env, scratch: &Path, whole_module: bool) -> Vec<String
     a
 }
 
+/// pkg-config files for the libraries the iOS SDK ships (libxml2, sqlite3,
+/// zlib), so system-library targets compile against the SDK.
+fn sdk_pkg_config(env: &Env) -> Result<PathBuf, ApiError> {
+    let dir = env.derived.join("SourcePackages/pkgconfig");
+    fsutil::mkdirs(&dir)?;
+    let inc = env.sdk.sdk.join("usr/include");
+    for (name, lib, sub, version) in [
+        ("libxml-2.0", "xml2", "libxml2", "2.9.13"),
+        ("sqlite3", "sqlite3", "", "3.43.2"),
+        ("zlib", "z", "", "1.2.12"),
+    ] {
+        let cflags = if sub.is_empty() {
+            format!("-I{}", inc.display())
+        } else {
+            format!("-I{}", inc.join(sub).display())
+        };
+        fsutil::write_if_changed(
+            &dir.join(format!("{name}.pc")),
+            format!(
+                "Name: {name}\nDescription: {name} from the iOS SDK\nVersion: {version}\nCflags: {cflags}\nLibs: -l{lib}\n"
+            ),
+        )?;
+    }
+    Ok(dir)
+}
+
 fn swift_build(env: &Env, package: &Path, args: Vec<String>) -> Result<(), ApiError> {
     let mut path = std::env::var("PATH").unwrap_or_default();
     if let Some(t) = crate::toolchain::tools_dir() {
@@ -235,7 +290,14 @@ fn swift_build(env: &Env, package: &Path, args: Vec<String>) -> Result<(), ApiEr
     } else {
         PathBuf::from("swift")
     };
+    let pc = sdk_pkg_config(env)?;
     Tool::new(&swift, "Swift package build")
+        // Manifests are evaluated on this Linux host, so `#if os(Linux)`
+        // system-library targets ask pkg-config; answer with the SDK's
+        // libraries, never the host's.
+        .env("PKG_CONFIG_LIBDIR", &pc)
+        // SwiftPM reads .pc files itself, PKG_CONFIG_PATH first.
+        .env("PKG_CONFIG_PATH", &pc)
         .args(args)
         .arg("--package-path")
         .arg(package)
@@ -490,7 +552,11 @@ pub fn build_for_xcode(
                 ),
             ),
             None => {
-                let found = locals.iter().find(|d| declared_products(d).contains(&pp.product)).ok_or_else(|| {
+                let found = locals
+                    .iter()
+                    .find(|d| scanned_products(d).contains(&pp.product))
+                    .or_else(|| locals.iter().find(|d| declared_products(d).contains(&pp.product)))
+                    .ok_or_else(|| {
                     fail(format!("package product {} is not provided by any package reference in the project", pp.product))
                 })?;
                 (

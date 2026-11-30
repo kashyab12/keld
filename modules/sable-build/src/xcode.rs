@@ -392,6 +392,22 @@ impl Project {
             })
             .filter_map(|(id, _)| self.file_path(id))
             .filter(|p| p.join("Package.swift").is_file())
+            .chain(
+                // Packages inside file-system-synchronized folders (Xcode 16+
+                // treats them as local packages): the folder or its subfolders.
+                self.objects
+                    .iter()
+                    .filter(|(_, o)| o.str("isa") == Some("PBXFileSystemSynchronizedRootGroup"))
+                    .filter_map(|(id, _)| self.file_path(id))
+                    .flat_map(|d| {
+                        let mut v = vec![d.clone()];
+                        if let Ok(rd) = std::fs::read_dir(&d) {
+                            v.extend(rd.flatten().map(|e| e.path()));
+                        }
+                        v
+                    })
+                    .filter(|p| p.join("Package.swift").is_file()),
+            )
             .collect()
     }
 
