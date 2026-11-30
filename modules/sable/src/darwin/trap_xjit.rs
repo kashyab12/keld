@@ -237,6 +237,19 @@ fn snapshot(uc: *mut u8) -> Option<(State, u64)> {
 }
 
 extern "C" fn signal(sig: i32, info: *mut u8, uc: *mut u8) {
+    if sig == sys::SIGSEGV || sig == sys::SIGBUS {
+        // A tagged (top-byte) guest pointer reached a translated access: arm64
+        // EL0 ignores the top byte, x86-64 raises #GP. Redo that one access.
+        let cur = CURRENT.with(|c| c.get());
+        if !cur.is_null()
+            && let Some(j) = JIT.get()
+            && j.in_code(greg(uc, REG_RIP))
+            // SAFETY: this thread's ucontext gregs and its live state.
+            && unsafe { j.retry_untagged(uc.add(GREGS) as *mut u64, &mut *cur) }
+        {
+            return;
+        }
+    }
     let Some((mut st, rip)) = snapshot(uc) else {
         if matches!(sig, sys::SIGUSR1 | sys::SIGUSR2 | sys::SIGPROF) {
             return;

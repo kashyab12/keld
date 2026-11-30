@@ -59,7 +59,9 @@ pub(crate) struct Block {
     /// their flag store must save it before entering).
     pub reads_flags: bool,
     /// (code offset, guest PC) at each instruction start, ascending.
-    pub pc_map: Vec<(u32, u64)>,
+    pub pc_map: Vec<(u32, u64, u32)>,
+    /// Block-local register allocation (guest -> host, 0xff none).
+    pub local: [u8; 32],
     /// Offset of the stub an invalidated block's entry is redirected to.
     pub dead_off: usize,
 }
@@ -275,7 +277,7 @@ struct Tr<'o> {
     block_pc: u64,
     /// A direct branch back to this block's start was emitted.
     self_loop: bool,
-    pc_map: Vec<(u32, u64)>,
+    pc_map: Vec<(u32, u64, u32)>,
     dead_off: usize,
     thunks: Vec<usize>,
     /// Per instruction: its flag store is pending (kept in EFLAGS); the value
@@ -408,7 +410,9 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         let mut ended = false;
         for (i, &w) in words.iter().enumerate() {
             t.pc = pc + 4 * i as u64;
-            t.pc_map.push((t.a.len() as u32, t.pc));
+            // which block-local registers hold current values here
+            let valid = t.local_load | t.dirty;
+            t.pc_map.push((t.a.len() as u32, t.pc, valid));
             t.cur = i;
             t.word = w;
             t.store_flags = store[i];
@@ -455,6 +459,7 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         guest_len: words.len(),
         reads_flags,
         pc_map: t.pc_map,
+        local: t.local,
         dead_off: t.dead_off,
     })
 }

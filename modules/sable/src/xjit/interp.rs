@@ -80,8 +80,10 @@ pub(crate) fn setxsp(st: &mut State, r: u32, v: u64, sf: bool) {
 
 // ---------- memory ----------
 #[inline]
+/// Host pointer for a guest data address. The top byte is ignored (TBI), as
+/// Linux and Darwin configure EL0 on arm64.
 pub(crate) fn host(st: &State, addr: u64) -> *mut u8 {
-    st.mem_base.wrapping_add(addr) as *mut u8
+    st.mem_base.wrapping_add(addr & 0x00ff_ffff_ffff_ffff) as *mut u8
 }
 pub(crate) fn load(st: &State, addr: u64, size: u32) -> u64 {
     let p = host(st, addr);

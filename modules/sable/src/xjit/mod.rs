@@ -511,7 +511,8 @@ mod runtime {
         end: usize,
         guest_len: usize,
         dead_off: usize,
-        pc_map: Vec<(u32, u64)>,
+        pc_map: Vec<(u32, u64, u32)>,
+        local: [u8; 32],
     }
 
     /// Bumped by every invalidation; each thread clears its indirect table
@@ -609,8 +610,94 @@ mod runtime {
             if off >= b.end {
                 return None;
             }
-            let i = b.pc_map.partition_point(|&(o, _)| o as usize <= off - b.at);
-            b.pc_map.get(i.checked_sub(1)?).map(|&(_, pc)| pc)
+            let i = b
+                .pc_map
+                .partition_point(|&(o, _, _)| o as usize <= off - b.at);
+            b.pc_map.get(i.checked_sub(1)?).map(|&(_, pc, _)| pc)
+        }
+
+        /// A translated memory access faulted on a non-canonical (tagged) address:
+        /// re-run that guest instruction in the interpreter, which ignores the
+        /// top byte as arm64 EL0 does, and resume at the next instruction.
+        /// `gregs` is the signal context's register array (Linux x86-64 order);
+        /// `st` the thread's live state. False if it can't be done.
+        ///
+        /// # Safety
+        /// `gregs` points at the 23 general registers of the interrupted
+        /// thread's ucontext, and `st` is that thread's state.
+        pub unsafe fn retry_untagged(&self, gregs: *mut u64, st: &mut State) -> bool {
+            // host register number -> index in gregs
+            const GI: [usize; 16] = [13, 14, 12, 11, 15, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7];
+            let Ok(inner) = self.inner.try_lock() else {
+                return false;
+            };
+            // SAFETY: caller contract.
+            let g = |i: usize| unsafe { *gregs.add(i) };
+            let rip = g(16);
+            let rx = inner.cache.rx as u64;
+            if rip < rx || rip >= rx + inner.cache.used as u64 {
+                return false;
+            }
+            let off = (rip - rx) as usize;
+            let Some((_, b)) = inner.infos.range(..=off).next_back() else {
+                return false;
+            };
+            if off >= b.end {
+                return false;
+            }
+            let i = b
+                .pc_map
+                .partition_point(|&(o, _, _)| o as usize <= off - b.at);
+            let (Some(&(_, pc, valid)), Some(&(next, _, _))) =
+                (b.pc_map.get(i.wrapping_sub(1)), b.pc_map.get(i))
+            else {
+                return false;
+            };
+            let fixed: &[(u8, u8)] = if self.opts.identity {
+                &translate::MAP_ID
+            } else {
+                &translate::MAP
+            };
+            let mut gs = st.clone();
+            for &(gr, hr) in fixed {
+                let v = g(GI[hr as usize]);
+                if gr == 31 {
+                    gs.sp = v
+                } else {
+                    gs.x[gr as usize] = v
+                }
+            }
+            for gr in 0..31usize {
+                let hr = b.local[gr];
+                if hr != 0xff && valid & (1 << gr) != 0 {
+                    gs.x[gr] = g(GI[hr as usize]);
+                }
+            }
+            // SAFETY: the guest instruction at `pc` was translated from mapped code.
+            let word = unsafe { (st.mem_base.wrapping_add(pc) as *const u32).read_unaligned() };
+            if interp::exec(&mut gs, word, pc) != Ok(interp::Flow::Next) {
+                return false;
+            }
+            for &(gr, hr) in fixed {
+                let v = if gr == 31 { gs.sp } else { gs.x[gr as usize] };
+                // SAFETY: caller contract.
+                unsafe { *gregs.add(GI[hr as usize]) = v };
+            }
+            for gr in 0..31usize {
+                let hr = b.local[gr];
+                if hr != 0xff {
+                    // SAFETY: caller contract.
+                    unsafe { *gregs.add(GI[hr as usize]) = gs.x[gr] };
+                }
+            }
+            let resume = rx + (b.at + next as usize) as u64;
+            let (ibtc, flags) = (st.ibtc, st.flags);
+            *st = gs;
+            st.ibtc = ibtc;
+            st.flags = flags;
+            // SAFETY: caller contract.
+            unsafe { *gregs.add(16) = resume };
+            true
         }
 
         /// Is `rip` inside translated code?
@@ -719,6 +806,7 @@ mod runtime {
                     guest_len: block.guest_len,
                     dead_off: block.dead_off,
                     pc_map: block.pc_map,
+                    local: block.local,
                 },
             );
             inner.translated += 1;
