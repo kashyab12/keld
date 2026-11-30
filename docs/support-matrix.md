@@ -142,6 +142,11 @@ version difference is handled: [real-runtime.md](real-runtime.md#runtime-version
   HTTP API, MCP, WebSocket, MJPEG, the CLI, bundle validation, launch failures,
   runtime import, device types (import, version checks, `--type`) and framed
   screenshots with touches.
+- Fresh agents on real apps, lab Graviton: two rounds of three agents each,
+  given only AGENTS.md, llms.txt and the tool. Each installed Sable, imported
+  the runtime, made an iPhone 17 Pro, drove SandboxDemo and InputLab and fixed
+  a broken app, in 225–401 s, with friction fixed between rounds
+  ([evidence](../evidence/lab/2026-11-30-agent-experience.md)).
 - Device frames and types against iOS 27.2 in linux/arm64 Docker, with all 89
   Xcode device types imported: iPhone 17 Pro (Dynamic Island), iPhone 11
   (notch) and iPhone SE 3rd generation (home button) running SandboxDemo and

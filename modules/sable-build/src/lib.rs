@@ -208,6 +208,7 @@ fn build_cli(raw: &[String]) -> Result<i32, Fail> {
             "-v",
             "--verbose",
             "--json",
+            "--progress",
             "--list",
         ],
         &["--simulator"],
@@ -237,7 +238,8 @@ fn build_cli(raw: &[String]) -> Result<i32, Fail> {
             .transpose()?,
         skip_scripts: a.flag(&["--skip-scripts"]),
         verbose: a.flag(&["-v", "--verbose"]),
-        quiet: json,
+        // --progress keeps the step lines on stderr with --json (sabled's build jobs)
+        quiet: json && !a.flag(&["--progress"]),
     };
     let paths = Paths::from_env();
     if a.flag(&["--list"]) {

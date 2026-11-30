@@ -13,7 +13,10 @@ is at `share/sable/examples/FirstFrame.app` under the install prefix
 (`/usr/local` or `~/.local`), or `/usr/local/share/sable/examples` in the image.
 
 Connect over MCP (`sable mcp` on stdio, or `POST http://127.0.0.1:7480/mcp`) or
-use the `sable` CLI. Both start the daemon when it isn't running. CLI commands
+use the `sable` CLI. `sable mcp` and the CLI start the daemon when it isn't
+running; an HTTP client needs it running first (`sable daemon status` starts
+nothing, any other CLI command such as `sable device ls` does). The address is
+`SABLE_ADDR` (default `127.0.0.1:7480`); `sable run` prints it. CLI commands
 take `--json` for machine-readable output.
 
 Loop:
@@ -41,8 +44,9 @@ Conventions:
 - **One app per phone.** Launching replaces the running app. A launch that is
   refused before it starts (`app_failed` with "Nothing was started") leaves
   the running app alone.
-- **Screenshots from actions:** MCP actions attach one. In the CLI use
-  `sable tap X Y --output shot.png`, or `sable screenshot` afterwards.
+- **Screenshots from actions:** MCP actions attach one. In the CLI every
+  action takes `--output shot.png` (with `--frame`, `--touches`), or use
+  `sable screenshot` afterwards.
 - **`phone`** can be left out when exactly one phone exists or is booted.
 - **`not_supported:`** errors mean the phone's runtime cannot do this yet. They
   are not transient, so don't retry; change your plan. `list_phones` shows
@@ -53,12 +57,16 @@ Conventions:
 - **Real-runtime limits:** swipes scroll without momentum (no fling), and
   `type_text` takes printable ASCII without autocorrect. The software keyboard
   is not drawn in screenshots, but text still reaches the focused field. Tab
-  bars in SwiftUI apps do not switch tabs yet.
+  bars in SwiftUI apps do not switch tabs yet. An app can stop drawing after
+  typing and then swiping: actions then return a `warning`; relaunch it.
 - **`app_failed`** says why the app could not start: either Sable's own check
-  before launch (for example "not an iOS UI app"), or the engine's last log
-  lines when the app started and then exited. Usually the app uses something the runtime lacks: the built-in
-  runtime launches only scene-based apps written against Sable's UIKit subset.
-  Read it before you relaunch, because a relaunch fails the same way.
+  before launch (for example "not an iOS UI app"), or, when the app started
+  and exited, the log lines that name the failure ("What failed:") and the
+  last lines. A Swift `Fatal error:`, an uncaught exception or an assertion is
+  the app's own bug or missing configuration (often an Info.plist key): fix
+  the app (an edited copy of the `.app` is fine; signatures aren't checked)
+  and reinstall. A crash inside a system framework means the runtime lacks
+  something. Read it before you relaunch, because a relaunch fails the same way.
 
 Debugging: every error has a stable `code`, a `message` saying what failed and
 why, and a `hint` naming the next step. That includes usage errors (code `usage`)
@@ -73,8 +81,10 @@ tool) use JSON-RPC codes. The CLI prints the hint on its own
    that Sable stopped says `stopped by sabled`.
 2. `list_phones` (CLI: `sable device ls --json`) shows whether the app is
    running, its frame count and exit status, and what the phone can do.
-3. `frames_presented` / `settled` on a tap say whether the app redrew. A tap
-   that presents no frame means the app is not handling input.
+3. `frames_presented` / `settled` on an action say whether the app redrew. No
+   frame means the touch hit nothing that redraws, or the app is stuck: then
+   the result carries a `warning` (the app used the CPU without drawing) and
+   `list_phones` shows it on the app. Relaunch the app to recover.
 
 Runtimes: the built-in `sable-profile` runs apps written against Sable's
 UIKit subset (the example is FirstFrame: red screen, tap left for blue, tap
@@ -84,7 +94,8 @@ unmodified UIKit and SwiftUI apps with frames and input. Never import or copy
 Apple runtimes yourself unless the user asked you to and accepted Apple's
 licence.
 
-Docs ship with sable: `sable docs` lists them, and `sable docs NAME` prints
+Real apps from scratch (import, device types, driving, failures):
+`sable docs real-apps`. Docs ship with sable: `sable docs` lists them, and `sable docs NAME` prints
 one (for example `sable docs support-matrix`). Hints refer to them that way.
 
 References: [docs/api.md](docs/api.md) (HTTP routes, MCP tools, errors),
