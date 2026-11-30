@@ -8,18 +8,18 @@ Linux timings come from linux/arm64 Docker on this Mac (Apple silicon, 14 cores,
 
 | Project | Kind | Linux platform | Xcode clean | sable clean | Xcode incremental | sable incremental | Launches | Screens | Pixels differing (Xcode vs sable) | Xcode vs Xcode (noise) | Result |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| Hackers | SwiftUI, 6 local SPM packages, iOS 26 | linux/arm64 | 62.3s | 34.3s | 6.2s | 1.5s | yes | launch | 0.204% | 0.204% | PASS |
+| Hackers | SwiftUI, 6 local SPM packages, iOS 26 | linux/arm64 | 70.7s | 108.3s | 11.4s | 5.5s | yes | launch | 0.068% | 0.068% | PASS |
 | PackageShowcase | SwiftPM app package: executable target, Bundle.module resources, asset catalog, remote dependency (original) | linux/arm64 | n/a | 65.8s | - | 7.7s | yes | launch | no reference | - | PASS |
 | SandboxDemo | Plain Swift sources (iphone-sandbox demo-app), SwiftUI | linux/arm64 | 4.2s | 12.9s | - | 1.8s | yes | launch | 0.000% | 0.000% | PASS |
 | SimpleLogin | SwiftUI, 9 SPM packages, extensions, iOS 15 | linux/amd64 | 159.0s | 953.1s | 19.3s | 28.9s | yes | launch | 0.480% | 10.654% | PASS |
-| SimpleLogin | SwiftUI, 9 SPM packages, extensions, iOS 15 | linux/arm64 | 72.0s | 66.1s | 11.7s | 4.0s | yes | launch | 0.480% | 0.000% | PASS |
+| SimpleLogin | SwiftUI, 9 SPM packages, extensions, iOS 15 | linux/arm64 | 42.3s | 83.2s | 4.1s | 10.7s | yes | launch | 0.480% | 0.000% | PASS |
 | StoryboardShowcase | UIKit storyboards, xib, asset catalog (original) | linux/amd64 | 41.3s | 95.1s | 5.5s | 15.8s | yes | controls, detail, list | 1.249% | 1.249% | PASS |
-| StoryboardShowcase | UIKit storyboards, static table cells, storyboard references, xib, asset catalog (original) | linux/arm64 | 5.8s | 1.2s | 2.0s | 0.5s | yes | about, controls, detail, list, more, settings | 0.048% | 0.000% | PASS |
-| SwiftDataTemplate | Xcode SwiftUI template with SwiftData storage (@Model, @Query) | linux/arm64 | 17.6s | 51.1s | 6.0s | 2.8s | yes | launch | 0.000% | 0.000% | PASS |
+| StoryboardShowcase | UIKit storyboards, static table cells, storyboard references, xib, asset catalog (original) | linux/arm64 | 22.0s | 5.1s | 8.7s | 1.0s | yes | about, controls, detail, list, more, settings | 0.048% | 1.249% | PASS |
+| SwiftDataTemplate | Xcode SwiftUI template with SwiftData storage (@Model, @Query) | linux/arm64 | 22.7s | 5.1s | 6.5s | 0.8s | yes | launch | 0.000% | 0.000% | PASS |
 | SwiftUITemplate | Xcode SwiftUI template | linux/amd64 | 53.0s | 75.8s | 4.7s | 12.6s | yes | launch | 0.000% | 0.000% | PASS |
-| SwiftUITemplate | Xcode SwiftUI template | linux/arm64 | 35.6s | 10.4s | 30.4s | 1.1s | yes | launch | 0.000% | 0.000% | PASS |
+| SwiftUITemplate | Xcode SwiftUI template | linux/arm64 | 74.5s | 220.6s | 23.2s | 1.0s | yes | launch | 0.000% | 0.000% | PASS |
 | UIKitTemplate | Xcode UIKit storyboard template | linux/amd64 | 23.3s | 15.2s | 6.9s | 8.2s | yes | launch | 0.000% | 0.000% | PASS |
-| UIKitTemplate | Xcode UIKit storyboard template | linux/arm64 | 14.0s | 2.5s | 5.7s | 1.0s | yes | launch | 0.000% | 0.000% | PASS |
+| UIKitTemplate | Xcode UIKit storyboard template | linux/arm64 | 23.0s | 1.8s | 4.1s | 0.6s | yes | launch | 0.000% | 0.000% | PASS |
 | Zeitgeist | SwiftUI, 4 SPM packages, widgets | linux/arm64 | 91.5s | 30.2s | 25.4s | 15.6s | yes | launch | 7.163% | 8.067% | PASS |
 | iOSSampleApp | UIKit, SPM (FeedKit), launch storyboard, asset catalog | linux/arm64 | 39.9s | 8.2s | 10.1s | 1.9s | no | launch | 0.195% | 0.000% | SAME (both crash) |
 
