@@ -1,0 +1,264 @@
+diff --git a/Sources/AssetKit/Rendition/SymbolRenderer.swift b/Sources/AssetKit/Rendition/SymbolRenderer.swift
+index ea0a355..9dd5275 100644
+--- a/Sources/AssetKit/Rendition/SymbolRenderer.swift
++++ b/Sources/AssetKit/Rendition/SymbolRenderer.swift
+@@ -1,4 +1,7 @@
+ import Foundation
++#if canImport(FoundationXML)
++import FoundationXML
++#endif
+
+ /// `.symbolset` (custom SF Symbols), as actool writes them (Xcode 27.2):
+ ///
+@@ -23,7 +26,8 @@ enum SymbolRenderer {
+     struct Glyph {
+         var paths: [String]
+         var minX: Double, minY: Double, maxX: Double, maxY: Double
+-        var capHeight: Double
++        var baselineFromBottom: Double, capHeight: Double
++        var leftMargin: Double, rightMargin: Double
+     }
+
+     static func renditions(for set: LoadedSymbolSet, svgRasterizer: any SVGRasterizer) throws -> [Rendition] {
+@@ -46,8 +50,8 @@ enum SymbolRenderer {
+             let f = { (x: Double) in Float(x).bitPattern }
+             let metrics: [UInt32] = [
+                 3, UInt32(referencePointSize),
+-                f(glyph.maxY * s), f(glyph.capHeight * s),
+-                0, f(0.5 * s), f(1.1621), f(0.5 * s), f(1.1621),
++                f(glyph.baselineFromBottom * s), f(glyph.capHeight * s),
++                0, f(glyph.leftMargin * s), f(1.1621), f(glyph.rightMargin * s), f(1.1621),
+                 // No pre-rendered sizes advertised (actool lists 15, 17 and
+                 // 20 pt): UIKit then always draws the vector glyph, which
+                 // matches actool's output pixel for pixel on the Simulator.
+@@ -177,83 +181,114 @@ enum SymbolRenderer {
+         func fail(_ why: String) -> XCAssetCompilerError {
+             .svgRasterizationFailed(asset: asset, filename: filename, underlying: why)
+         }
+-        // Regular-M (classic templates), else Regular-S or Regular-L (variable
+-        // templates carry only one scale); the guides follow the scale.
+-        var found: (Range<String.Index>, String)?
++        let document: XMLDocument
++        do {
++            document = try XMLDocument(data: Data(text.utf8), options: [.nodeLoadExternalEntitiesNever])
++        } catch {
++            throw fail("invalid symbol template: \(error.localizedDescription)")
++        }
++
++        func element(_ id: String) throws -> XMLElement? {
++            try document.nodes(forXPath: "//*[@id='\(id)']").first as? XMLElement
++        }
++
++        // swift-corelibs-foundation can miss unqualified attributes on
++        // elements in the default SVG namespace when using attribute(forName:).
++        func attribute(_ name: String, of element: XMLElement) -> XMLNode? {
++            element.attributes?.first { $0.name == name }
++        }
++
++        // Regular-M (classic templates), else Regular-S or Regular-L.
++        var selected: (XMLElement, String)?
+         for scale in ["M", "S", "L"] {
+-            if let r = text.range(of: #"<g[^>]*id="Regular-"# + scale + #""[^>]*>"#, options: .regularExpression) {
+-                found = (r, scale)
++            if let group = try element("Regular-" + scale), group.localName == "g" {
++                selected = (group, scale)
+                 break
+             }
+         }
+-        guard let (groupStart, scale) = found else {
++        guard let (group, scale) = selected else {
+             throw fail("the symbol template has no Regular-M, Regular-S or Regular-L glyph")
+         }
+-        let groupTag = String(text[groupStart])
+-        var tx = 0.0, ty = 0.0
+-        if let m = groupTag.range(of: #"matrix\(([^)]*)\)"#, options: .regularExpression) {
+-            let nums = numbers(String(groupTag[m]).dropFirst(7).dropLast())
+-            if nums.count == 6 { tx = nums[4]; ty = nums[5] }
+-        } else if let m = groupTag.range(of: #"translate\(([^)]*)\)"#, options: .regularExpression) {
+-            let nums = numbers(String(groupTag[m]).dropFirst(10).dropLast())
+-            if nums.count >= 1 { tx = nums[0] }
+-            if nums.count >= 2 { ty = nums[1] }
+-        }
+-        // The group's contents up to its matching </g>.
+-        var depth = 1
+-        var i = groupStart.upperBound
+-        var end = text.endIndex
+-        while i < text.endIndex {
+-            guard let next = text.range(of: #"</?g[\s>]"#, options: .regularExpression, range: i..<text.endIndex) else { break }
+-            if text[next].hasPrefix("</") { depth -= 1 } else { depth += 1 }
+-            if depth == 0 { end = next.lowerBound; break }
+-            i = next.upperBound
++
++        // Sketch can put Guides, Symbols and individual outlines in separate
++        // translated groups. Measure offsets in the same coordinate system.
++        func offset(of element: XMLElement, relativeTo ancestor: XMLElement? = nil) throws -> (x: Double, y: Double) {
++            var x = 0.0, y = 0.0
++            var node: XMLElement? = element
++            while let current = node, current !== ancestor {
++                if let transform = attribute("transform", of: current)?.stringValue {
++                    let parts = transform.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "(")
++                    guard parts.count == 2, parts[1].last == ")" else {
++                        throw fail("unsupported symbol transform: \(transform)")
++                    }
++                    let values = numbers(parts[1].dropLast())
++                    switch parts[0].trimmingCharacters(in: .whitespacesAndNewlines) {
++                    case "translate" where (1...2).contains(values.count):
++                        x += values[0]
++                        if values.count == 2 { y += values[1] }
++                    case "matrix" where values.count == 6 && values.prefix(4).elementsEqual([1, 0, 0, 1]):
++                        x += values[4]
++                        y += values[5]
++                    default:
++                        throw fail("unsupported symbol transform: \(transform)")
++                    }
++                }
++                node = current.parent as? XMLElement
++            }
++            return (x, y)
+         }
+-        let body = String(text[groupStart.upperBound..<end])
++
+         var paths: [String] = []
+         var bbox = BBox()
+-        var search = body.startIndex
+-        while let r = body.range(of: #"<path\b[^>]*/>"#, options: .regularExpression, range: search..<body.endIndex) {
+-            let el = String(body[r])
+-            if let d = attribute("d", in: el) {
+-                PathBounds.extend(&bbox, d)
+-                // Only the geometry (as actool re-serialises it): editors'
+-                // own attributes (sodipodi:, inkscape:) would need their
+-                // namespaces, which the normalised SVG does not declare.
+-                var out = "<path d=\"\(d)\""
+-                for keep in ["fill-rule", "clip-rule"] {
+-                    if let v = attribute(keep, in: el) { out += " \(keep)=\"\(v)\"" }
+-                }
+-                paths.append(out + "/>")
++        for case let path as XMLElement in try group.nodes(forXPath: ".//*[local-name()='path']") {
++            guard let d = attribute("d", of: path)?.stringValue else { continue }
++            var bounds = BBox()
++            PathBounds.extend(&bounds, d)
++            guard bounds.valid else { continue }
++            let delta = try offset(of: path, relativeTo: group)
++            bbox.add(bounds.minX + delta.x, bounds.minY + delta.y)
++            bbox.add(bounds.maxX + delta.x, bounds.maxY + delta.y)
++            let attrs = ["d", "fill-rule", "clip-rule"].compactMap {
++                attribute($0, of: path)?.xmlString.trimmingCharacters(in: .whitespacesAndNewlines)
++            }
++            var out = "<path " + attrs.joined(separator: " ")
++            if delta.x != 0 || delta.y != 0 {
++                out += " transform=\"translate(\(num(delta.x)) \(num(delta.y)))\""
+             }
+-            search = r.upperBound
++            paths.append(out + "/>")
+         }
+-        if paths.isEmpty || !bbox.valid {
++        guard bbox.valid else {
+             throw fail("the Regular-\(scale) glyph has no paths (shapes must be converted to paths)")
+         }
+-        // Guides: baseline and cap line of the M scale, from their "M x y L x y" paths.
+-        func guideY(_ id: String) -> Double? {
+-            guard let r = text.range(of: #"<path[^>]*id=""# + id + #""[^>]*>"#, options: .regularExpression),
+-                  let d = attribute("d", in: String(text[r])) else { return nil }
+-            let n = numbers(Substring(d))
+-            return n.count >= 2 ? n[1] : nil
++
++        func guideY(_ name: String) throws -> Double? {
++            guard let guide = try element(name + "-" + scale) else { return nil }
++            let y: Double
++            switch guide.localName {
++            case "line":
++                y = attribute("y1", of: guide)?.stringValue.flatMap(Double.init) ?? 0
++            case "path":
++                guard let d = attribute("d", of: guide)?.stringValue,
++                      let firstY = numbers(d[...]).dropFirst().first else { return nil }
++                y = firstY
++            default: return nil
++            }
++            return try offset(of: guide).y + y
++        }
++        func margin(_ name: String) throws -> Double {
++            guard let rect = try element(name), rect.localName == "rect",
++                  let width = attribute("width", of: rect)?.stringValue.flatMap(Double.init)
++            else { return 0.5 }
++            return width
+         }
+-        let baseline = guideY("Baseline-" + scale) ?? ty
+-        let capline = guideY("Capline-" + scale) ?? (baseline - 70.459)
++        let origin = try offset(of: group)
++        let baseline = try guideY("Baseline") ?? origin.y
++        let capline = try guideY("Capline") ?? (baseline - 70.459)
+         let capHeight = baseline - capline
+         guard capHeight > 0 else { throw fail("the template's Capline-\(scale) is not above Baseline-\(scale)") }
+-        // Path coordinates are relative to the group origin (left margin, baseline).
+-        let dy = ty - baseline
+-        _ = tx
+-        return Glyph(paths: paths, minX: bbox.minX, minY: bbox.minY + dy, maxX: bbox.maxX, maxY: bbox.maxY + dy,
+-                     capHeight: capHeight)
+-    }
+-
+-    static func attribute(_ name: String, in element: String) -> String? {
+-        guard let r = element.range(of: "\\s" + name + #"="[^"]*""#, options: .regularExpression) else { return nil }
+-        let a = element[r]
+-        guard let q = a.firstIndex(of: "\"") else { return nil }
+-        return String(a[a.index(after: q)..<a.index(before: a.endIndex)])
++        return try Glyph(paths: paths, minX: bbox.minX, minY: bbox.minY, maxX: bbox.maxX, maxY: bbox.maxY,
++                         baselineFromBottom: origin.y + bbox.maxY - baseline, capHeight: capHeight,
++                         leftMargin: margin("left-margin"), rightMargin: margin("right-margin"))
+     }
+
+     static func numbers(_ s: Substring) -> [Double] {
+diff --git a/Tests/AssetKitTests/SymbolRendererTests.swift b/Tests/AssetKitTests/SymbolRendererTests.swift
+new file mode 100644
+index 0000000..eb04271
+--- /dev/null
++++ b/Tests/AssetKitTests/SymbolRendererTests.swift
+@@ -0,0 +1,49 @@
++import Foundation
++import Testing
++@testable import AssetKit
++
++@Suite("SymbolRenderer")
++struct SymbolRendererTests {
++    @Test("Translated line guides position the baseline independently of the glyph crop")
++    func translatedTemplate() throws {
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        let filename = "glyph.svg"
++        let svg = """
++        <svg xmlns="http://www.w3.org/2000/svg">
++          <g id="Guides" transform="translate(0,675)">
++            <line id="Baseline-M" y1="400" y2="400"></line>
++            <line id="Capline-M" y1="329.54" y2="329.54"></line>
++            <rect id="left-margin" width="7"/>
++            <rect id="right-margin" width="9"/>
++          </g>
++          <g id="Symbols" transform="translate(1300,1000)">
++            <g id="Regular-S"><path d="M0 0H999V999Z"/></g>
++            <g id="Regular-M" transform="translate(1,13)">
++              <path d="M2 20H9V29Z"></path>
++              <g transform="translate(6,85)"><path d="M0 0H10V10Z"/></g>
++            </g>
++          </g>
++        </svg>
++        """
++        try Data(svg.utf8).write(to: directory.appendingPathComponent(filename))
++        let set = LoadedSymbolSet(name: "glyph", directory: directory, contents: SymbolSetContents(
++            symbols: [.init(idiom: .universal, filename: filename)]))
++        let renditions = try SymbolRenderer.renditions(for: set, svgRasterizer: StubSVGRasterizer())
++        guard case .vectorGlyph(let body) = renditions.first?.body else {
++            Issue.record("Missing vector glyph")
++            return
++        }
++        let normalized = String(decoding: body.svg, as: UTF8.self)
++        #expect(normalized.contains(#"viewBox="0 0 2.38 12.75""#))
++        #expect(normalized.contains("matrix(0.17 0 0 0.17 -0.34 -3.4)"))
++        #expect(normalized.contains(#"<path d="M2 20H9V29Z"/>"#))
++        #expect(normalized.contains(#"<path d="M0 0H10V10Z" transform="translate(6 85)"/>"#))
++        #expect(!normalized.contains("999"))
++        #expect(abs(Float(bitPattern: body.metrics[2]) - 5.61) < 0.0001)
++        #expect(abs(Float(bitPattern: body.metrics[3]) - 11.9782) < 0.0001)
++        #expect(abs(Float(bitPattern: body.metrics[5]) - 1.19) < 0.0001)
++        #expect(abs(Float(bitPattern: body.metrics[7]) - 1.53) < 0.0001)
++    }
++}
