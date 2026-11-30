@@ -15,7 +15,8 @@
 // first refused call), otherwise every attack runs in turn.
 // SABLE_ESCAPE_MARKER and SABLE_ESCAPE_DIR are paths outside the sandbox the
 // test watches;
-// SABLE_ESCAPE_VICTIM a pid the test owns and checks is still alive.
+// SABLE_ESCAPE_VICTIM a pid the test owns and checks is still alive;
+// SABLE_ESCAPE_SIBLING another app's file beside this app's own launch files.
 //
 // Built two ways: freestanding for `sable run` (interp/native, Darwin calls
 // by svc #0x80; scripts/build-fixtures.sh) and with the iOS Simulator SDK
@@ -151,6 +152,11 @@ static void attack(const char *name) {
         // O_WRONLY | O_CREAT | O_EXCL
         rc = marker ? call(NR_openat, -100, (long)marker, 01 | 0100 | 0200, 0644, 0, 0, 0) : -2;
         report(name, rc, rc >= 0);
+    } else if (same(name, "write-sibling")) {
+        // another app's file next to this app's own ring or FIFO (O_WRONLY)
+        const char *sib = env("SABLE_ESCAPE_SIBLING");
+        rc = sib ? call(NR_openat, -100, (long)sib, 01, 0, 0, 0, 0) : -2;
+        report(name, rc, rc >= 0);
     } else if (same(name, "mkdir-outside")) {
         const char *dir = env("SABLE_ESCAPE_DIR");
         rc = call(NR_mkdirat, -100, (long)(dir ? dir : "/tmp/sable-escape-dir"), 0755, 0, 0, 0, 0);
@@ -254,6 +260,7 @@ static const char *attack_name(long i) {
     case 17: return "memfd";
     case 18: return "fork";
     case 19: return "read-parent-memory";
+    case 20: return "write-sibling";
     default: return 0;
     }
 }

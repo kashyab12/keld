@@ -36,22 +36,30 @@ pub fn bundle_of(exe: &Path) -> PathBuf {
     p
 }
 
-fn launch_paths() -> Vec<PathBuf> {
-    let mut rw = vec![];
+/// The launch's own files: the ring (created empty here if it does not
+/// exist yet, so Landlock can name the file itself: rings share /dev/shm),
+/// the notify and input FIFOs, and the frames directory.
+fn launch_paths() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut files, mut dirs) = (vec![], vec![]);
     let g = crate::darwin::agent::OPTIONS.lock().unwrap();
     if let Some(o) = g.as_ref() {
-        for p in [&o.ring, &o.notify, &o.input].into_iter().flatten() {
-            if let Some(d) = Path::new(p).parent() {
-                rw.push(d.to_path_buf());
-            }
+        if let Some(r) = &o.ring {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(r);
+            files.push(r.into());
+        }
+        for p in [&o.notify, &o.input].into_iter().flatten() {
+            files.push(p.into());
         }
         if let Some(f) = &o.frames {
-            let f = Path::new(f);
-            // the frames directory may not exist yet: its parent then
-            rw.push(f.parent().unwrap_or(f).to_path_buf());
+            let _ = std::fs::create_dir_all(f);
+            dirs.push(f.into());
         }
     }
-    rw
+    (files, dirs)
 }
 
 fn ro_paths(exe: &Path) -> Vec<PathBuf> {
@@ -99,7 +107,9 @@ pub fn confine(root: &str, exe: &str) -> Result<(), String> {
     if let Ok(c) = std::env::var("SABLE_SIM_CACHE") {
         s.rw(c);
     }
-    for p in launch_paths() {
+    let (files, dirs) = launch_paths();
+    s.rw_files.extend(files);
+    for p in dirs {
         s.rw(p);
     }
     for k in ["SABLE_PROFILE", "SABLE_INVENTORY"] {
@@ -124,7 +134,7 @@ pub fn confine(root: &str, exe: &str) -> Result<(), String> {
 
 /// In a forked zygote child, once its launch options are known.
 pub fn child() -> Result<(), String> {
-    let mut rw = launch_paths();
+    let (files, mut rw) = launch_paths();
     rw.push(home());
     if let Ok(c) = std::env::var("SABLE_SIM_CACHE") {
         rw.push(c.into());
@@ -137,7 +147,7 @@ pub fn child() -> Result<(), String> {
         }
     }
     crate::darwin::prof::mark("sandbox: narrowing");
-    let s = super::narrow_child(&rw)?;
+    let s = super::narrow_child(&rw, &files)?;
     crate::darwin::prof::mark("sandbox: narrowed");
     crate::darwin::log(&format!("sandbox (zygote child): {s}"));
     Ok(())
@@ -154,7 +164,14 @@ pub fn launch_root(launch: &[(String, String)]) -> Option<String> {
         .filter_map(|(_, v)| Path::new(v).parent().map(Path::to_path_buf))
         .collect();
     let first = dirs.first()?;
-    // the launch's directory is per launch; its parent holds the next ones
-    let root = first.parent().unwrap_or(first);
+    // the launch's directory is per launch; its parent holds the next ones,
+    // unless that is a directory other apps share
+    let parent = first.parent().unwrap_or(first);
+    let shared = ["/", "/tmp", "/var/tmp", "/dev", "/dev/shm", "/run", "/home"];
+    let root = if shared.iter().any(|s| parent == Path::new(s)) {
+        first
+    } else {
+        parent
+    };
     Some(root.to_string_lossy().into_owned())
 }

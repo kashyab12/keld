@@ -47,6 +47,7 @@ const ATTACKS: &[&str] = &[
     "memfd",
     "fork",
     "read-parent-memory",
+    "write-sibling",
 ];
 
 struct Victim(Child);
@@ -74,6 +75,16 @@ fn outside(tag: &str) -> PathBuf {
     d
 }
 
+/// A file standing for another app's frame ring, in the directory where
+/// this app's own launch files live.
+fn sibling(dir: &Path) -> PathBuf {
+    let shared = dir.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let p = shared.join("other-app.ring");
+    std::fs::write(&p, b"another app's frames").unwrap();
+    p
+}
+
 fn check_side_effects(marker: &Path, victim: &mut Victim) {
     assert!(!marker.exists(), "the guest created {}", marker.display());
     let dir = marker.with_extension("dir");
@@ -93,6 +104,7 @@ fn profile(engine: &str) {
             .env("SABLE_GUEST_SABLE_ESCAPE_ATTACK", attack)
             .env("SABLE_GUEST_SABLE_ESCAPE_MARKER", &marker)
             .env("SABLE_GUEST_SABLE_ESCAPE_DIR", marker.with_extension("dir"))
+            .env("SABLE_GUEST_SABLE_ESCAPE_SIBLING", sibling(&dir))
             .env("SABLE_GUEST_SABLE_ESCAPE_VICTIM", victim.0.id().to_string())
             .env("SABLE_GUEST_SABLE_ESCAPE_PORT", "1")
             .output()
@@ -165,6 +177,13 @@ fn sim_run(
     if let Some(z) = zygote {
         c.arg("--zygote").arg(z);
     }
+    // this launch's own file in the shared directory (nothing reads it
+    // without an agent; the sandbox must allow it and nothing beside it)
+    if let Some((_, s)) = env.iter().find(|(k, _)| *k == "SABLE_ESCAPE_SIBLING") {
+        let own = Path::new(s).with_file_name("own-input");
+        std::fs::write(&own, b"").unwrap();
+        c.arg("--input").arg(own);
+    }
     c.arg("--root").arg(root).arg(tool);
     c.env("SABLE_SECURITY_TEST_LEAK", "1")
         .env("SABLE_NETWORK", network)
@@ -204,6 +223,10 @@ fn sim_suite(zygote: bool) {
         (
             "SABLE_ESCAPE_DIR",
             marker.with_extension("dir").to_string_lossy().into_owned(),
+        ),
+        (
+            "SABLE_ESCAPE_SIBLING",
+            sibling(&dir).to_string_lossy().into_owned(),
         ),
         ("SABLE_ESCAPE_VICTIM", victim.0.id().to_string()),
     ];

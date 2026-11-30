@@ -71,6 +71,9 @@ pub struct Spec {
     pub network: Network,
     pub ro: Vec<PathBuf>,
     pub rw: Vec<PathBuf>,
+    /// Single files read-write (frame ring, FIFOs) in directories shared
+    /// with other apps.
+    pub rw_files: Vec<PathBuf>,
     /// Real runtime: the host's executable ranges, snapshotted before any
     /// guest image was mapped.
     pub host_ranges: Option<Vec<(u64, u64)>>,
@@ -85,6 +88,7 @@ impl Spec {
             network: network(),
             ro: vec![],
             rw: vec![],
+            rw_files: vec![],
             host_ranges: None,
             deny: bpf::RET_TRAP,
         }
@@ -217,6 +221,12 @@ pub fn apply(spec: &Spec) -> Result<Report, String> {
     for p in &spec.rw {
         rules.add(p, landlock::RW);
     }
+    for p in &spec.rw_files {
+        rules.add(
+            p,
+            landlock::READ_FILE | landlock::WRITE_FILE | landlock::TRUNCATE,
+        );
+    }
     match landlock::apply(&rules) {
         Ok(a) => {
             r.ok(format!("landlock ABI {}", a.abi));
@@ -286,7 +296,7 @@ fn route_only(spec: &Spec, r: &mut Report) -> Result<(), String> {
 
 /// A narrowing layer for a forked zygote child: no more fork, and Landlock
 /// limited to its own launch's files.
-pub fn narrow_child(rw: &[PathBuf]) -> Result<String, String> {
+pub fn narrow_child(rw: &[PathBuf], rw_files: &[PathBuf]) -> Result<String, String> {
     if mode() == Mode::Off {
         return Ok("sandbox off".into());
     }
@@ -300,6 +310,12 @@ pub fn narrow_child(rw: &[PathBuf]) -> Result<String, String> {
     rules.add(&cfg.root, landlock::RO);
     for p in rw {
         rules.add(p, landlock::RW);
+    }
+    for p in rw_files {
+        rules.add(
+            p,
+            landlock::READ_FILE | landlock::WRITE_FILE | landlock::TRUNCATE,
+        );
     }
     for p in narrow_ro() {
         rules.add(p, landlock::RO);
