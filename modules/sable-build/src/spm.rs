@@ -620,6 +620,32 @@ fn compile_bundles(env: &Env, out: &mut Outputs) -> Result<(), ApiError> {
             )?;
             out.warnings.extend(res.warnings);
         }
+        // Xcode gives package resource bundles an Info.plist; CoreUI needs the
+        // bundle identifier to find the bundle's asset catalog.
+        if !dest.join("Info.plist").is_file() {
+            let name = fsutil::stem(b);
+            let (pkg, target) = name
+                .split_once('_')
+                .unwrap_or((name.as_str(), name.as_str()));
+            let info = crate::plistw::Plist::dict()
+                .set("CFBundleDevelopmentRegion", "en")
+                .set(
+                    "CFBundleIdentifier",
+                    format!("{}.{target}.resources", pkg.to_lowercase()),
+                )
+                .set("CFBundleInfoDictionaryVersion", "6.0")
+                .set("CFBundleName", name.as_str())
+                .set("CFBundlePackageType", "BNDL")
+                .set(
+                    "CFBundleSupportedPlatforms",
+                    vec![crate::plistw::Plist::from("iPhoneSimulator")],
+                )
+                .set("DTPlatformName", "iphonesimulator")
+                .set("DTPlatformVersion", env.sdk.version.as_str())
+                .set("DTSDKName", format!("iphonesimulator{}", env.sdk.version))
+                .set("MinimumOSVersion", env.deployment_target);
+            fsutil::write(&dest.join("Info.plist"), info.to_xml())?;
+        }
         result.push(dest);
     }
     out.all.resource_bundles = result;
@@ -680,9 +706,9 @@ pub fn build_package_app(
     // Sources for the generated app target.
     let (product, objects_dir, sources_dir) = if is_package {
         let desc = Tool::new(&tc.swift, "swift package describe")
-            .args(["package", "describe", "--type", "json"])
-            .arg("--package-path")
+            .args(["package", "--package-path"])
             .arg(dir)
+            .args(["describe", "--type", "json"])
             .run(false)?;
         let j = Json::parse(&desc).map_err(|e| fail(format!("swift package describe: {e}")))?;
         let exes: Vec<String> = j
@@ -741,9 +767,23 @@ pub fn build_package_app(
             },
             &exe,
         );
+        // SwiftPM renames an executable target's entry point to `<module>_main`
+        // (so tests can link it); the app links it with `-alias`.
+        let manifest = std::fs::read_to_string(scratch.join(format!(
+            "{}.yaml",
+            if config.eq_ignore_ascii_case("debug") {
+                "debug"
+            } else {
+                "release"
+            }
+        )))
+        .unwrap_or_default();
         let entry = yaml_args
             .windows(2)
-            .any(|w| w[0] == "-Xfrontend" && w[1] == "-entry-point-function-name");
+            .any(|w| w[0] == "-Xfrontend" && w[1] == "-entry-point-function-name")
+            || manifest.contains(&format!(
+                "\"-entry-point-function-name\",\"-Xfrontend\",\"{exe}_main\""
+            ));
         (Some((exe, out, entry)), None, None::<PathBuf>)
     } else {
         (None, None::<PathBuf>, Some(dir.to_path_buf()))

@@ -48,7 +48,16 @@ pub fn call(d: &Arc<Daemon>, name: &str, args: &Json) -> Option<Result<Vec<Json>
                 .unwrap_or("")
                 .to_string();
             let out = Json::obj().set("build", product.json()).set("run", run);
-            sabled::mcp::with_shot(d, &id, args, out)
+            match sabled::mcp::with_shot(d, &id, args, out.clone()) {
+                Ok(content) => Ok(content),
+                // The app is built and running; this runtime cannot take a
+                // screenshot yet. Say so instead of failing the whole call.
+                Err(e) if e.code == "not_supported" => Ok(vec![sabled::mcp::text_item(
+                    &out.set("screenshot", Json::obj().set("error", e.json()))
+                        .to_string(),
+                )]),
+                Err(e) => Err(e),
+            }
         })()),
         _ => None,
     }

@@ -180,6 +180,8 @@ def linux_build(entry, src, work, args):
         cmd += ["--configuration", entry["configuration"]]
     if entry.get("clean_linux", True):
         cmd += ["--clean"]
+    if args.jobs:
+        cmd += ["-j", str(args.jobs)]
     t = time.time()
     r = sh(cmd)
     wall = time.time() - t
@@ -275,6 +277,7 @@ def main():
     ap.add_argument("--only", default=None)
     ap.add_argument("--wait", type=float, default=6)
     ap.add_argument("--keep-sim", action="store_true")
+    ap.add_argument("--jobs", type=int, default=None, help="parallel compile jobs inside Docker (lower for emulated amd64)")
     ap.add_argument("--evidence", default=os.path.join(ROOT, "evidence/build"))
     args = ap.parse_args()
     args.image = args.image or ("sable-build:" + args.platform.split("/")[1])
