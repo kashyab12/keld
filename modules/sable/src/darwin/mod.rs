@@ -264,6 +264,14 @@ fn fault(sig: i32, info: *mut u8, frame: &mut trap::Frame) -> ! {
     unsafe { sys::_exit(128 + sig) }
 }
 
+/// How many frames the watchdog prints (SABLE_WATCHDOG_DEPTH, default 40).
+fn watchdog_depth() -> usize {
+    std::env::var("SABLE_WATCHDOG_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40)
+}
+
 /// Return addresses along the guest frame-pointer chain.
 pub fn backtrace(mut fp: u64, depth: usize) -> String {
     let mut s = String::new();
@@ -407,7 +415,7 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
                 "running at {} lr={}{} (sable: darwin::fault is at {:#x})",
                 describe(frame.pc()),
                 describe(frame.x(30)),
-                backtrace(frame.x(29), 40),
+                backtrace(frame.x(29), watchdog_depth()),
                 fault as *const () as usize
             )
         };
@@ -426,7 +434,7 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
             log(&format!(
                 "backtrace for call {}{}",
                 frame.x(16) as i64,
-                backtrace(frame.x(29), 40)
+                backtrace(frame.x(29), watchdog_depth())
             ));
         }
     }

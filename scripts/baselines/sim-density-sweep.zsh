@@ -9,6 +9,7 @@ limactl stop sable >/dev/null 2>&1
 cd $HOME/lab/src-lab   # its own tree: other Fins sync ~/lab/src
 for n in 1 2 4 6 8 10 12 14 16; do
   echo "== N=$n start $(date -u +%FT%TZ) load $(sysctl -n vm.loadavg)" >> $L
+  first_line=$(( $(wc -l < "$L") + 1 ))
   perl -e 'alarm shift; exec @ARGV' 2400 python3 scripts/baselines/sim_density.py $n --app $HOME/lab/built/apps/SandboxDemo.app \
     --agent $HOME/lab/built/agent/libSableAgent.dylib --load-wait 600 >> $L 2>&1
   rc=$?
@@ -18,7 +19,7 @@ for n in 1 2 4 6 8 10 12 14 16; do
       xcrun simctl shutdown $u >/dev/null 2>&1; xcrun simctl delete $u >/dev/null 2>&1; done
     echo "== stopped at N=$n (exit $rc)" >> $L; break
   fi
-  grep -q "^N=$n .*holds30=True" $L || { echo "== N=$n does not hold 30 fps: stop" >> $L; break; }
+  tail -n "+$first_line" "$L" | grep -q "^N=$n .*holds30=True" || { echo "== N=$n does not hold 30 fps: stop" >> $L; break; }
 done
 limactl start sable >/dev/null 2>&1
 echo "done $(date -u +%FT%TZ)" > $S

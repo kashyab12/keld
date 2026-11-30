@@ -944,6 +944,339 @@ static void sable_locale(void) {
     [d setVolatileDomain:args forName:NSArgumentDomain];
 }
 
+// SABLE_AGENT_LOG_METHODS="Class:sel,+Class:sel,..." (debugging): log calls of
+// Objective-C methods that take and return pointer-sized values, with their
+// first argument and the caller. Retries for classes loaded later.
+static void sable_log_methods(void) {
+    const char *list = getenv("SABLE_AGENT_LOG_METHODS");
+    if (!list) return;
+    static NSMutableSet *done;
+    if (!done) done = [NSMutableSet set];
+    int pending = 0;
+    for (NSString *item in [@(list) componentsSeparatedByString:@","]) {
+        if ([done containsObject:item]) continue;
+        BOOL meta = [item hasPrefix:@"+"];
+        NSArray *kv = [[item stringByReplacingOccurrencesOfString:@"+" withString:@""] componentsSeparatedByString:@":"];
+        if (kv.count < 2) continue;
+        Class c = NSClassFromString(kv[0]);
+        NSString *selname = [[kv subarrayWithRange:NSMakeRange(1, kv.count - 1)] componentsJoinedByString:@":"];
+        SEL sel = NSSelectorFromString(selname);
+        Method m = c ? (meta ? class_getClassMethod(c, sel) : class_getInstanceMethod(c, sel)) : NULL;
+        if (!m) { pending++; continue; }
+        [done addObject:item];
+        __block void *(*orig)(id, SEL, void *, void *, void *, void *) = (void *(*)(id, SEL, void *, void *, void *, void *))method_getImplementation(m);
+        NSString *label = item;
+        method_setImplementation(m, imp_implementationWithBlock(^void *(id me, void *a, void *b, void *c2, void *d) {
+            void *ret = __builtin_return_address(0);
+            Dl_info info;
+            NSString *caller = ret && dladdr(ret, &info) && info.dli_sname ? @(info.dli_sname) : [NSString stringWithFormat:@"%p", ret];
+            sable_log([NSString stringWithFormat:@"method %@ on %@ arg %p from %@", label, [me class], a, caller]);
+            return orig(me, sel, a, b, c2, d);
+        }));
+        sable_log([NSString stringWithFormat:@"method: logging %@", label]);
+    }
+    if (pending) {
+        static int tries;
+        if (tries++ < 60) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), dispatch_get_main_queue(), ^{ sable_log_methods(); });
+    }
+}
+
+// SABLE_AGENT_DLOPEN=path (experiment): dlopen an image at startup and report
+static void sable_dlopen_experiment(void) {
+    const char *p = getenv("SABLE_AGENT_DLOPEN");
+    if (!p) return;
+    double t0 = CACurrentMediaTime();
+    struct timespec c0, c1;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+    void *h = dlopen(p, RTLD_NOW);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+    sable_log([NSString stringWithFormat:@"dlopen %s -> %p %s in %.0f ms (cpu %.0f ms); class %@", p, h, h ? "" : dlerror(), (CACurrentMediaTime() - t0) * 1000,
+                                         ((c1.tv_sec - c0.tv_sec) * 1e9 + (c1.tv_nsec - c0.tv_nsec)) / 1e6,
+                                         NSClassFromString(@"_UIColorPickerContentViewController")]);
+    // SABLE_AGENT_DUMP_CLASSES=A,B,@Proto: methods, properties and ivars (debugging)
+    const char *list = getenv("SABLE_AGENT_DUMP_CLASSES");
+    for (NSString *n in list ? [@(list) componentsSeparatedByString:@","] : @[]) {
+        NSMutableString *out = [NSMutableString stringWithFormat:@"class %@:", n];
+        if ([n hasPrefix:@"@"]) {
+            Protocol *pr = NSProtocolFromString([n substringFromIndex:1]);
+            for (int req = 0; req < 2 && pr; req++)
+                for (int inst = 0; inst < 2; inst++) {
+                    unsigned k = 0;
+                    struct objc_method_description *d = protocol_copyMethodDescriptionList(pr, req, inst, &k);
+                    for (unsigned i = 0; i < k; i++) [out appendFormat:@"\n  %s%s %s %s", req ? "req " : "opt ", inst ? "-" : "+", sel_getName(d[i].name), d[i].types];
+                    free(d);
+                }
+        } else {
+            Class c = NSClassFromString(n);
+            [out appendFormat:@" super %@", class_getSuperclass(c)];
+            for (int meta = 0; meta < 2 && c; meta++) {
+                unsigned k = 0;
+                Method *ms = class_copyMethodList(meta ? object_getClass(c) : c, &k);
+                for (unsigned i = 0; i < k; i++) [out appendFormat:@"\n  %s%s %s", meta ? "+" : "-", sel_getName(method_getName(ms[i])), method_getTypeEncoding(ms[i])];
+                free(ms);
+            }
+            unsigned k = 0;
+            Ivar *iv = c ? class_copyIvarList(c, &k) : NULL;
+            for (unsigned i = 0; i < k; i++) [out appendFormat:@"\n  ivar %s %s", ivar_getName(iv[i]), ivar_getTypeEncoding(iv[i])];
+            free(iv);
+            Protocol *__unsafe_unretained *ps = c ? class_copyProtocolList(c, &k) : NULL;
+            for (unsigned i = 0; i < k; i++) [out appendFormat:@"\n  conforms %s", protocol_getName(ps[i])];
+            free(ps);
+        }
+        sable_log(out);
+    }
+}
+
+// --- View services, in process ---
+// System view services (the color picker, the share sheet) are apps of their
+// own on a device; UIKit hosts their scene in the app (scene hosting) and the
+// app never sees their process. Sable has no second process for them yet:
+// a service host loads the service's executable into the app (Sable presents
+// it to dyld as a bundle, darwin/mem.rs) and puts the service's own view
+// controller where UIKit would show the remote scene, wired to the same
+// delegate protocol, so what the app observes (delegate callbacks, results,
+// dismissal) is the same. One host per service, behind this table, so an
+// out-of-process host can replace one later. Services that must stay out of
+// process (the photo and document pickers: the app may only see what the
+// user picked) are refused with a clear not_supported log line instead.
+static BOOL sable_service_load(const char *executable) {
+    static NSMutableDictionary *loaded;
+    if (!loaded) loaded = [NSMutableDictionary dictionary];
+    NSString *k = @(executable);
+    if (loaded[k]) return [loaded[k] boolValue];
+    const char *root = getenv("DYLD_ROOT_PATH");
+    // Frameworks the service soft-links (dlopen on first use) are loaded
+    // first: once the service image (outside the shared cache) is loaded,
+    // each later dlopen walks its dependency graph, and the color picker's
+    // cells soft-link AccessibilityUIUtilities while laying out.
+    dlopen("/System/Library/PrivateFrameworks/AccessibilityUIUtilities.framework/AccessibilityUIUtilities", RTLD_NOW);
+    NSString *path = [NSString stringWithFormat:@"%s%s", root ? root : "", executable];
+    void *h = dlopen(path.UTF8String, RTLD_NOW);
+    Dl_info info = {0};
+    void *sym = h ? dlsym(h, "_mh_execute_header") : NULL;
+    if (sym) dladdr(sym, &info);
+    sable_log([NSString stringWithFormat:@"service host: loaded %@ in process: %s (image at %p)", path, h ? "yes" : dlerror(), info.dli_fbase ?: sym]);
+    loaded[k] = @(h != NULL);
+    return h != NULL;
+}
+
+// The color picker (UIColorPickerViewController): its hosting impl
+// (_UIColorPickerSceneHostingImpl) gets the service's
+// _UIColorPickerContentViewController as the picker's child, with the impl
+// as its _UIColorPickerViewProvidingDelegate (as the remote scene's actions
+// arrive there on a device).
+static const char sable_cp_content_key = 0;
+static void sable_cp_set_color(id impl, SEL _cmd, UIColor *color);
+static void sable_cp_set_configuration(id impl, SEL _cmd, id configuration);
+static id sable_cp_content(id impl) { return objc_getAssociatedObject(impl, &sable_cp_content_key); }
+static void sable_cp_setup(id impl, SEL _cmd) {
+    UIViewController *picker = MSG(id)(impl, sel_registerName("delegateColorPickerViewController"));
+    // the service scene's root view controller: a navigation controller
+    // around the picker (title, close and eyedropper buttons, the content)
+    Class cls = sable_service_load("/Applications/ColorPickerUIService.app/ColorPickerUIService")
+                    ? NSClassFromString(@"_UIColorPickerUIServiceViewController")
+                    : Nil;
+    if (!cls || !picker) {
+        sable_log(@"service host: color picker not available in process");
+        return;
+    }
+    UIViewController *content = [[cls alloc] init];
+    [content loadViewIfNeeded];
+    id container = nil;
+    @try { container = [content valueForKey:@"_containerViewController"]; } @catch (id e) {}
+    if (!container || ![container respondsToSelector:sel_registerName("_setDelegate:")]) {
+        sable_log(@"service host: color picker: no container to wire");
+        return;
+    }
+    // what the service sends its host (selection, finish) reaches UIKit's
+    // hosting impl directly, as the remote scene's actions do on a device
+    MSG(void, id)(container, sel_registerName("_setDelegate:"), impl);
+    objc_setAssociatedObject(impl, &sable_cp_content_key, content, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    MSG(void, id)(picker, sel_registerName("_setChildViewController:"), content);
+    // what -clientIsReady sends the service once its scene connects: the
+    // configuration and the color selected now
+    id configuration = MSG(id)(picker, sel_registerName("_remoteConfiguration"));
+    if (configuration) sable_cp_set_configuration(impl, NULL, configuration);
+    sable_cp_set_color(impl, NULL, MSG(id)(picker, sel_registerName("_selectedColor")));
+    // and again once the sheet is on screen: the service's view applies the
+    // selection after it appears (a remote scene connects after that too)
+    __weak id weak_impl = impl;
+    __weak UIViewController *weak_picker = picker;
+    for (int i = 1; i <= 2; i++)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (weak_impl && weak_picker) sable_cp_set_color(weak_impl, NULL, MSG(id)(weak_picker, sel_registerName("_selectedColor")));
+        });
+    sable_log(@"service host: color picker in process");
+}
+static void sable_cp_set_color(id impl, SEL _cmd, UIColor *color) {
+    id content = sable_cp_content(impl);
+    if (getenv("SABLE_AGENT_LOG_SERVICES")) sable_log([NSString stringWithFormat:@"service host: color picker: selected color %@ (content %p)", color, content]);
+    if (!content || !color) return;
+    // on a device the color crosses to the service process encoded: a
+    // concrete color, not a dynamic (catalog) one
+    color = [UIColor colorWithCGColor:color.CGColor];
+    CGColorSpaceRef space = CGColorGetColorSpace(color.CGColor);
+    NSString *name = space ? (__bridge NSString *)CGColorSpaceGetName(space) : nil;
+    MSG(void, id, id)(content, sel_registerName("_setSelectedColor:colorSpace:"), color, name);
+}
+static void sable_cp_set_configuration(id impl, SEL _cmd, id configuration) {
+    id content = sable_cp_content(impl);
+    if (content && configuration) MSG(void, id)(content, sel_registerName("_setConfiguration:"), configuration);
+}
+static void sable_cp_dismiss_eyedropper(id impl, SEL _cmd, BOOL animated) {
+    id content = sable_cp_content(impl);
+    if (content) MSG(void, BOOL)(content, sel_registerName("dismissEyedropper:"), animated);
+}
+static id sable_cp_remote_sheet(id impl, SEL _cmd) { return nil; }
+// On a device the service sends the start and end of a selection across
+// processes. In process they can reach UIKit's color queue in the same
+// display update. Deliver those boundaries before another selection or
+// dismissal can replace the queue's last value. UIKit still coalesces moves.
+static const char sable_cp_tracking_key = 0;
+static void (*sable_cp_original_pick)(id, SEL, id, id, BOOL);
+static void sable_cp_pick(id impl, SEL cmd, id color, id space, BOOL changing) {
+    BOOL began = changing && !objc_getAssociatedObject(impl, &sable_cp_tracking_key);
+    objc_setAssociatedObject(impl, &sable_cp_tracking_key, changing ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    sable_cp_original_pick(impl, cmd, color, space, changing);
+    if (began || !changing) {
+        UIColorPickerViewController *picker = MSG(id)(impl, sel_registerName("delegateColorPickerViewController"));
+        // A color well already shows the starting color. Its first queued
+        // value coalesces with the touch, so it sends valueChanged only for
+        // the chosen swatch.
+        if (began && [picker.delegate isKindOfClass:UIColorWell.class]) return;
+        SEL getQueue = sel_registerName("colorQueue");
+        id queue = [picker respondsToSelector:getQueue] ? MSG(id)(picker, getQueue) : nil;
+        SEL fire = sel_registerName("_updateLinkFired");
+        if ([queue respondsToSelector:fire]) MSG(void)(queue, fire);
+    }
+}
+static void sable_cp_install(void) {
+    Class impl = objc_getClass("_UIColorPickerSceneHostingImpl");
+    SEL selected = sel_registerName("_pickerDidSelectColor:colorSpace:isVolatile:");
+    Method pick = class_getInstanceMethod(impl, selected);
+    if (pick) sable_cp_original_pick = (void *)method_setImplementation(pick, (IMP)sable_cp_pick);
+    struct { const char *sel; IMP imp; } m[] = {
+        {"setupRemoteHosting", (IMP)sable_cp_setup},
+        {"setRemoteSelectedColor:", (IMP)sable_cp_set_color},
+        {"setRemoteConfiguration:", (IMP)sable_cp_set_configuration},
+        {"dismissEyedropper:", (IMP)sable_cp_dismiss_eyedropper},
+        {"_remoteSheet", (IMP)sable_cp_remote_sheet},
+    };
+    for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) {
+        Method x = impl ? class_getInstanceMethod(impl, sel_registerName(m[i].sel)) : NULL;
+        if (x) method_setImplementation(x, m[i].imp);
+        else sable_log([NSString stringWithFormat:@"service host: color picker: no -%s", m[i].sel]);
+    }
+}
+
+// ShareSheet already has a local content controller. Ask the session to
+// use it when UIKit builds the presentation context.
+static BOOL sable_bool_no(id self, SEL _cmd);
+// The local view model consumes the same action proxies that sharingd
+// normally returns. Keep UIKit's activity matching and execution paths.
+static void sable_share_update(id interactor, SEL _cmd) {
+    id session = MSG(id)(interactor, sel_registerName("session"));
+    id manager = MSG(id)(session, sel_registerName("activitiesManager"));
+    id context = MSG(id)(session, sel_registerName("_createActivityMatchingContext"));
+    MSG(void, id)(manager, sel_registerName("updateActivitiesWithContext:"), context);
+    NSMutableArray *actions = [NSMutableArray array], *shares = [NSMutableArray array];
+    for (UIActivity *activity in MSG(id)(manager, sel_registerName("orderedActivities"))) {
+        // AirDrop requires the system transfer service and a destination.
+        if ([activity.activityType isEqualToString:UIActivityTypeAirDrop]) continue;
+        id proxy = MSG(id, id)([objc_getClass("_UIHostActivityProxy") alloc],
+                               sel_registerName("initWithActivity:"), activity);
+        if (!proxy) continue;
+        id title = MSG(id, id)([objc_getClass("SFProxyText") alloc], sel_registerName("initWithText:"), activity.activityTitle);
+        MSG(void, id)(proxy, sel_registerName("setActivityTitle:"), title);
+        NSMutableArray *group = [[activity class] activityCategory] == UIActivityCategoryShare ? shares : actions;
+        [group addObject:proxy];
+    }
+    id config = [objc_getClass("UISDShareSheetSessionConfiguration") new];
+    MSG(void, id)(config, sel_registerName("setActionProxies:"), actions);
+    MSG(void, id)(config, sel_registerName("setShareProxies:"), shares);
+    MSG(void, id)(config, sel_registerName("setPeopleProxies:"), @[]);
+    MSG(void, id)(session, sel_registerName("setConfiguration:"), config);
+    sable_log([NSString stringWithFormat:@"service host: share sheet, %lu actions, %lu shares", (unsigned long)actions.count, (unsigned long)shares.count]);
+}
+static void sable_share_perform(id interactor, SEL _cmd, id identifier) {
+    id session = MSG(id)(interactor, sel_registerName("session"));
+    id manager = MSG(id)(session, sel_registerName("activitiesManager"));
+    id activity = MSG(id, id)(manager, sel_registerName("activityForIdentifier:"), identifier);
+    if (activity) MSG(void, id)(interactor, sel_registerName("performActivity:"), activity);
+}
+// UIKit's Copy activity reports success even if its pasteboard connection
+// failed. Until each phone has a working pasteboard, finish the real
+// activity through UIKit's failure path, preserving its completion handler.
+static void sable_share_copy(id activity, SEL cmd) {
+    sable_call(6, 3, 0, 0, 0);
+    NSError *error = [NSError errorWithDomain:@"SableViewServiceError" code:3
+        userInfo:@{NSLocalizedDescriptionKey: @"not_supported: Copy requires this phone's pasteboard service"}];
+    MSG(void, BOOL, id, id)(activity, sel_registerName("activityDidFinish:items:error:"), NO, nil, error);
+}
+
+static void sable_share_install(void) {
+    Class context = objc_getClass("SHSheetContext"), interactor = objc_getClass("SHSheetInteractor");
+    Method remote = class_getInstanceMethod(context, sel_registerName("useRemoteUIService"));
+    Method update = class_getInstanceMethod(interactor, sel_registerName("requestServiceUpdate"));
+    Method action = class_getInstanceMethod(interactor, sel_registerName("performActionActivityWithIdentifier:"));
+    Method share = class_getInstanceMethod(interactor, sel_registerName("performShareActivityWithIdentifier:"));
+    Method copy = class_getInstanceMethod(objc_getClass("UICopyToPasteboardActivity"), @selector(performActivity));
+    if (!remote || !update || !action || !share || !copy) {
+        sable_log(@"not_supported: this ShareSheet framework has no local activity presenter");
+        return;
+    }
+    class_replaceMethod(objc_getClass("UICopyToPasteboardActivity"), @selector(performActivity),
+                        (IMP)sable_share_copy, method_getTypeEncoding(copy));
+    method_setImplementation(remote, (IMP)sable_bool_no);
+    method_setImplementation(update, (IMP)sable_share_update);
+    method_setImplementation(action, (IMP)sable_share_perform);
+    method_setImplementation(share, (IMP)sable_share_perform);
+}
+
+// Install when the class is loaded. Some pickers set up their host during
+// initialization, before the app asks to present them.
+static struct {
+    const char *controller;
+    void (*install)(void);
+    dispatch_once_t once;
+} sable_services[] = {
+    {"UIColorPickerViewController", sable_cp_install, 0},
+    {"UIActivityViewController", sable_share_install, 0},
+};
+
+static void sable_prepare_services(UIViewController *controller) {
+    if (getenv("SABLE_NO_SERVICE_HOSTS")) return;
+    for (size_t i = 0; i < sizeof sable_services / sizeof sable_services[0]; i++) {
+        Class cls = objc_lookUpClass(sable_services[i].controller);
+        if (cls && (!controller || [controller isKindOfClass:cls])) {
+            dispatch_once(&sable_services[i].once, ^{ sable_services[i].install(); });
+        }
+    }
+}
+
+// These controllers broker access to user files or photos. They cannot
+// share an address space with the requesting app.
+static void (*sable_present)(id, SEL, UIViewController *, BOOL, void (^)(void));
+static void sable_present_service(id self, SEL cmd, UIViewController *controller, BOOL animated, void (^completion)(void)) {
+    int service = 0;
+    if ([controller isKindOfClass:NSClassFromString(@"UIDocumentPickerViewController")]) service = 1;
+    else if ([controller isKindOfClass:NSClassFromString(@"PHPickerViewController")]) service = 2;
+    else if ([controller isKindOfClass:UIImagePickerController.class] &&
+             ((UIImagePickerController *)controller).sourceType != UIImagePickerControllerSourceTypeCamera) service = 2;
+    if (service) {
+        sable_call(6, service, 0, 0, 0);
+        return;
+    }
+    sable_prepare_services(controller);
+    sable_present(self, cmd, controller, animated, completion);
+}
+
+static void sable_service_hosts(void) {
+    Method present = class_getInstanceMethod(UIViewController.class, @selector(presentViewController:animated:completion:));
+    sable_present = (void *)method_setImplementation(present, (IMP)sable_present_service);
+    sable_prepare_services(nil);
+}
+
 static void sable_display_links(void) {
     Class base = objc_getClass("CADisplayLink");
     if (!base || getenv("SABLE_VDISPLAY")) return; // with a display server, CADisplayLink is real
@@ -1172,6 +1505,22 @@ static size_t sable_stride; // bytes per row of sable_pixels
 static CGContextRef sable_ctx;
 static unsigned long sable_frames;
 
+static BOOL sable_hardware_keyboard_mode(void) {
+    const char *mode = getenv("SABLE_KEYBOARD");
+    return mode && !strcmp(mode, "hardware");
+}
+
+static __weak UIWindow *sable_keyboard_window;
+static void sable_watch_keyboard_window(void) {
+    [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeVisibleNotification object:nil queue:nil usingBlock:^(NSNotification *note) {
+        UIWindow *w = note.object;
+        if ([w isKindOfClass:objc_getClass("UIRemoteKeyboardWindow")]) sable_keyboard_window = w;
+    }];
+}
+static UIWindow *sable_visible_keyboard(void) {
+    UIWindow *w = sable_keyboard_window;
+    return w && !w.hidden && w.alpha > 0 ? w : nil;
+}
 static UIWindow *sable_key_window(void) {
     for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
         if (![sc isKindOfClass:UIWindowScene.class]) continue;
@@ -1378,6 +1727,29 @@ static BOOL sable_car_setup(UIWindow *win, uint8_t *pixels, size_t w, size_t h, 
     sable_ogl = ogl;
     sable_log([NSString stringWithFormat:@"ca renderer: software CARenderer on context %@", ctx]);
     return YES;
+}
+static void sable_composite_keyboard(void) {
+    static CALayer *host;
+    static uint32_t attached;
+    UIWindow *w = sable_visible_keyboard();
+    uint32_t context = w ? MSG(uint32_t)(w, sel_registerName("_contextId")) : 0;
+    if (attached == context) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [host removeFromSuperlayer];
+    host = nil;
+    if (context) {
+        CALayer *root = MSG(id)(sable_display_context, sel_registerName("layer"));
+        host = [objc_getClass("CALayerHost") layer];
+        host.anchorPoint = CGPointZero;
+        host.position = CGPointZero;
+        host.bounds = w.bounds;
+        MSG(void, unsigned)(host, sel_registerName("setContextId:"), context);
+        [root addSublayer:host];
+    }
+    [CATransaction commit];
+    [CATransaction flush];
+    attached = context;
 }
 // returns the changed rectangle in points (empty: nothing changed)
 static CGRect sable_car_render(void) {
@@ -1635,6 +2007,7 @@ static void sable_render(void) {
             }
             double t0 = CACurrentMediaTime();
             sable_last_frame = t0;
+            sable_composite_keyboard();
             CGRect dirty = sable_car_render();
             double ms = 1000 * (CACurrentMediaTime() - t0);
             if (getenv("SABLE_AGENT_STATS") && !CGRectIsEmpty(dirty)) {
@@ -1727,6 +2100,7 @@ static void sable_render(void) {
     // BeforeWaiting would render again, forever).
     [CATransaction begin];
     [win.layer renderInContext:sable_ctx];
+    [sable_visible_keyboard().layer renderInContext:sable_ctx];
     [CATransaction commit];
     last_seed = sable_commit_seed(); // after our own (empty) commit
     CGContextRestoreGState(sable_ctx);
@@ -1825,6 +2199,12 @@ static void sable_enqueue(HIDEvent e) {
 
 enum { PHASE_BEGAN = 1, PHASE_MOVED = 2, PHASE_ENDED = 3, PHASE_CANCELLED = 4 };
 
+static double sable_ticks_ms(uint64_t t) {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (double)t * tb.numer / tb.denom / 1e6;
+}
+
 // One digitizer report: n fingers (identities 2..n+1) all in the same phase.
 static void sable_inject_touches(uint64_t now, int phase, int n, const double *xs, const double *ys) {
     if (!sable_hid_load() || n < 1 || n > 5) return;
@@ -1844,13 +2224,19 @@ static void sable_inject_touches(uint64_t now, int phase, int n, const double *x
     hid.set_int(hand, (11 << 16) | 25, 1); // kIOHIDEventFieldDigitizerIsDisplayIntegrated
     if (hid.set_sender) hid.set_sender(hand, sable_sender);
     UIWindow *win = sable_key_window();
+    static __weak UIWindow *touchWindow;
+    if (phase == PHASE_BEGAN) {
+        UIWindow *keyboard = sable_visible_keyboard();
+        if (keyboard && [keyboard hitTest:CGPointMake(xs[0], ys[0]) withEvent:nil]) win = keyboard;
+        touchWindow = win;
+    } else if (touchWindow) win = touchWindow;
     uint32_t ctx = win && [win respondsToSelector:sel_registerName("_contextId")] ? MSG(uint32_t)(win, sel_registerName("_contextId")) : 0;
     if (hid.digitizer_info && ctx) hid.digitizer_info(hand, ctx, 0, 0, NULL, 0, 0);
     sable_enqueue(hand);
     CFRelease(hand);
     if (getenv("SABLE_AGENT_LOG_INPUT"))
-        sable_log([NSString stringWithFormat:@"touch phase %d x%d at (%g, %g) context %u window %@ key %@", phase, n, xs[0], ys[0], ctx,
-                   win.class, win.windowScene.keyWindow.class]);
+        sable_log([NSString stringWithFormat:@"touch phase %d x%d at (%g, %g) t=%.2f ms now=%.2f ms context %u window %@ key %@", phase, n, xs[0], ys[0],
+                   sable_ticks_ms(now), sable_ticks_ms(mach_absolute_time()), ctx, win.class, win.windowScene.keyWindow.class]);
 }
 
 // A hardware keyboard key (HID usage page 7). The IOHIDEvent is turned into
@@ -2195,6 +2581,67 @@ static void sable_start_input(void) {
     pthread_detach(t);
 }
 
+// iOS 27 asks FrontBoard's keyboard workspace for a scene paired with the
+// app's. Fulfil that request locally and return the client FBSScene to UIKit.
+// The keyboard scene's delegate owns its window, input views and dismissal.
+typedef void (^SableSceneReply)(id, NSError *);
+static void (*sable_workspace_request)(id, SEL, id, SableSceneReply);
+static NSString *const sable_keyboard_scene_id = @"KeyboardInputScene-sable-main-scene";
+
+static id sable_keyboard_client_scene(void) {
+    for (UIScene *scene in MSG(id, BOOL)(UIScene.class, sel_registerName("_scenesIncludingInternal:"), YES)) {
+        if ([scene.session.persistentIdentifier isEqualToString:sable_keyboard_scene_id])
+            return MSG(id)(scene, sel_registerName("_FBSScene"));
+    }
+    return nil;
+}
+
+static void sable_pair_keyboard(UIWindowScene *app) {
+    id manager = MSG(id)(cls("FBSceneManager"), sel_registerName("sharedInstance"));
+    if (MSG(id, id)(manager, sel_registerName("sceneWithIdentifier:"), sable_keyboard_scene_id)) return;
+    id fbs = MSG(id)(app, sel_registerName("_FBSScene"));
+    id token = MSG(id)(fbs, sel_registerName("identityToken"));
+    id display = MSG(id)(MSG(id)(fbs, sel_registerName("settings")), sel_registerName("displayConfiguration"));
+    id spec = MSG(id)(cls("_UIKeyboardInputSceneSpecification"), sel_registerName("specification"));
+    id def = MSG(id)(cls("FBSMutableSceneDefinition"), sel_registerName("definition"));
+    MSG(void, id)(def, sel_registerName("setIdentity:"),
+                  MSG(id, id)(cls("FBSSceneIdentity"), sel_registerName("identityForIdentifier:"), sable_keyboard_scene_id));
+    MSG(void, id)(def, sel_registerName("setClientIdentity:"), MSG(id)(cls("FBSSceneClientIdentity"), sel_registerName("localIdentity")));
+    MSG(void, id)(def, sel_registerName("setSpecification:"), spec);
+    id params = MSG(id, id)(cls("FBSMutableSceneParameters"), sel_registerName("parametersForSpecification:"), spec);
+    MSG(void, id)(params, sel_registerName("updateSettingsWithBlock:"), ^(id settings) {
+        MSG(void, id)(settings, sel_registerName("setPairedSceneIdentityToken:"), token);
+        MSG(void, CGRect)(settings, sel_registerName("setFrame:"), app.coordinateSpace.bounds);
+        MSG(void, BOOL)(settings, sel_registerName("setForeground:"), YES);
+        MSG(void, long)(settings, sel_registerName("setInterfaceOrientation:"), app.interfaceOrientation);
+        MSG(void, id)(settings, sel_registerName("setDisplayConfiguration:"), display);
+    });
+    MSG(void, id)(params, sel_registerName("updateClientSettingsWithBlock:"), ^(id settings) {
+        MSG(void, long)(settings, sel_registerName("setPairedSceneInterfaceOrientation:"), app.interfaceOrientation);
+        MSG(void, id)(settings, sel_registerName("setPairedSceneDisplayConfiguration:"), display);
+        MSG(void, BOOL)(settings, sel_registerName("setPairedSceneIsForeground:"), YES);
+    });
+    MSG(void, id)(params, sel_registerName("setDisplay:"), display);
+    MSG(id, id, id)(manager, sel_registerName("createSceneWithDefinition:initialParameters:"), def, params);
+}
+
+static void sable_local_scene_request(id service, SEL cmd, id options, SableSceneReply reply) {
+    if (![options isKindOfClass:objc_getClass("_UIKeyboardInputWorkspaceSceneRequestOptions")]) {
+        sable_workspace_request(service, cmd, options, reply);
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindowScene *app = sable_key_window().windowScene;
+        if (app) sable_pair_keyboard(app);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id scene = sable_keyboard_client_scene();
+            NSError *error = scene ? nil : [NSError errorWithDomain:@"SableKeyboard" code:1
+                userInfo:@{NSLocalizedDescriptionKey: @"The keyboard scene did not connect"}];
+            if (error) sable_log(error.localizedDescription);
+            reply(scene, error);
+        });
+    });
+}
 static void sable_host_scene(void) {
     sable_log([NSString stringWithFormat:@"run loop reached at %.0f ms", sable_ms()]);
     if (!dlopen("/System/Library/PrivateFrameworks/FrontBoard.framework/FrontBoard", RTLD_NOW)) {
@@ -2278,6 +2725,12 @@ static void sable_host_scene(void) {
     sable_log([NSString stringWithFormat:@"created scene at %.0f ms", sable_ms()]);
     // createSceneWithDefinition:initialParameters: activates the scene itself
     sable_log(@"scene activated");
+    if (!sable_hardware_keyboard_mode()) dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindowScene *app = sable_key_window().windowScene;
+        id remote = MSG(id)(objc_getClass("_UIRemoteKeyboards"), sel_registerName("sharedRemoteKeyboards"));
+        if (app && [remote respondsToSelector:sel_registerName("setRequiredScene:")])
+            MSG(void, id)(remote, sel_registerName("setRequiredScene:"), MSG(id)(app, sel_registerName("_FBSScene")));
+    });
     sable_start_frames();
     sable_render();
     sable_start_input();
@@ -2529,19 +2982,24 @@ static void sable_probe_mig_routines(void) {
 
 static BOOL sable_bool_no(id self, SEL _cmd) { return NO; }
 
-// Sable's keyboard is a hardware keyboard: keys arrive as HID usage-page 7
-// events (sable_inject_key). Report one as attached, as the Simulator does
-// with the Mac's keyboard connected: UIKit asks -[UIDevice
-// _isHardwareKeyboardAvailable] (backboardd's state; there is no backboardd).
-// Without it a focused text field brings up the software keyboard, which
-// iOS 26 builds inside the app as a window over the bottom of the screen:
-// Sable does not draw it, but it takes the touches there.
-static BOOL sable_bool_yes(id self, SEL _cmd) { return YES; }
+// iOS normally gets hardware attachment and event deferral from backboardd.
+static BOOL sable_hw_keyboard_imp(id self, SEL cmd) { return sable_hardware_keyboard_mode(); }
+static BOOL sable_keyboard_focus(id self, SEL cmd) { return sable_foreground; }
 
 static void sable_hardware_keyboard(void) {
-    Method m = class_getInstanceMethod(objc_getClass("UIDevice"), sel_registerName("_isHardwareKeyboardAvailable"));
-    if (m) method_setImplementation(m, (IMP)sable_bool_yes);
-    else sable_log(@"probe: no -[UIDevice _isHardwareKeyboardAvailable]; the software keyboard may appear");
+    Method attachment = class_getInstanceMethod(UIDevice.class, sel_registerName("_isHardwareKeyboardAvailable"));
+    if (attachment) method_setImplementation(attachment, (IMP)sable_hw_keyboard_imp);
+    if (sable_hardware_keyboard_mode()) return;
+    Method focus = class_getInstanceMethod(objc_getClass("_UIKeyboardFocusAssistant"), sel_registerName("isFinalSceneInDeferringTargetChain"));
+    if (focus) method_setImplementation(focus, (IMP)sable_keyboard_focus);
+    // InputUI is a separate system process. Use UIKit's in-process keyboard.
+    Method oop = class_getClassMethod(objc_getClass("UIKeyboard"), sel_registerName("inputUIOOP"));
+    if (oop) method_setImplementation(oop, (IMP)sable_bool_no);
+    if (objc_getClass("_UIKeyboardInputSceneSpecification")) {
+        Method request = class_getInstanceMethod(objc_getClass("FBSWorkspaceService"), sel_registerName("requestSceneWithOptions:completion:"));
+        if (request) sable_workspace_request = (void (*)(id, SEL, id, SableSceneReply))method_setImplementation(request, (IMP)sable_local_scene_request);
+    }
+    sable_watch_keyboard_window();
 }
 
 // No dictation runs under Sable (no assistant daemon), so its availability
@@ -2566,9 +3024,12 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     sable_log([NSString stringWithFormat:@"loaded at %.0f ms", sable_ms()]);
     sable_trace_getter();
     sable_dump_layers_later();
+    sable_log_methods();
+    sable_dlopen_experiment();
     if (!getenv("SABLE_AGENT_HOST")) {
         // On the real Simulator (for comparisons) the agent only observes
         // (SABLE_AGENT_PROBE) or replays touches (SABLE_AGENT_INPUT).
+        if (getenv("SABLE_AGENT_INPUT")) sable_watch_keyboard_window();
         sable_trace_links();
         if (getenv("SABLE_AGENT_PROBE")) sable_probe();
         sable_start_input();
@@ -2600,6 +3061,7 @@ __attribute__((constructor)) static void sable_agent_init(void) {
     sable_display_links();
     sable_no_dictation_churn();
     sable_glass_fallback();
+    sable_service_hosts();
     sable_trace_update_time();
     sable_count_install();
     sable_display_corners();

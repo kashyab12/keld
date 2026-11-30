@@ -26,6 +26,7 @@ Quick start:
   sable logs -f                       the app's output
 
 Devices and apps:
+  sable device keyboard NAME software|hardware
   sable device ls | create [NAME] [--type 'iPhone 17 Pro'] [--runtime 'iOS 27.2'] [--scale 1|3] | boot D | shutdown D | rm D
   sable devicetype ls | import DIR             device types from your Xcode data (screen, frame art)
   sable app install PATH | ls | launch BUNDLE_ID | terminate [BUNDLE_ID] | uninstall BUNDLE_ID
@@ -193,6 +194,7 @@ Use one with `sable device create NAME --type 'iPhone 17 Pro' --runtime 'iOS 27.
   sable device ls [--json]                        id, name, state, device type, runtime, the running app
   sable device create [NAME] --type T --runtime R a phone of type T on runtime R (`sable devicetype ls`, `sable runtime ls`)
                      [--scale 1]                  render at 1x: much cheaper frames, same points
+  sable device keyboard NAME software|hardware    keyboard for subsequent app launches
   sable device boot D | shutdown D | rm D".into(),
         "app" | "apps" => "Apps on a phone (-d DEVICE when there are several).
   sable app install PATH        .app, .zip or .ipa on this host; prints the bundle id
@@ -211,7 +213,7 @@ or the app is stuck: a warning says which).".into(),
   sable pinch X Y SCALE [--duration MS]   SCALE > 1 zooms in".into(),
         "type" => "Type text into the focused field (tap the field first): printable ASCII, tab, newline.
   sable type 'hello world' [--output shot.png]
-  No autocorrect; the software keyboard is not drawn in screenshots, but the text arrives.".into(),
+  Sends hardware key presses without autocorrect. You can also tap the on-screen keyboard.".into(),
         "key" => format!(
             "Press one key on the hardware keyboard.\n  sable key KEY [--output shot.png]\n  KEY: {} or one ASCII character",
             crate::keys::NAMES.join(", ")
@@ -1168,6 +1170,17 @@ fn run(o: &Opts) -> Result<(), Fail> {
                             d.str("id").unwrap_or(""),
                             d.str("runtime").unwrap_or("")
                         )
+                    });
+                }
+                "keyboard" => {
+                    let usage =
+                        || Fail::Usage("sable device keyboard NAME software|hardware".into());
+                    let device = o.pos.get(2).ok_or_else(usage)?;
+                    let mode = o.pos.get(3).ok_or_else(usage)?;
+                    let path = format!("/v1/devices/{}/keyboard", http::percent_encode(device));
+                    let v = c.call("POST", &path, Some(Json::obj().set("mode", mode.as_str())))?;
+                    out(o, &v, |_| {
+                        format!("{device} will use the {mode} keyboard on its next app launch")
                     });
                 }
                 verb @ ("boot" | "shutdown" | "rm" | "delete") => {

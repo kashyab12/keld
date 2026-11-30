@@ -21,6 +21,7 @@ fn tools() -> Json {
  {{"name": "list_devices", "description": "What you can start: the runtimes on this host (the built-in sable-profile and any imported iOS runtime), their screen size in points, whether they are ready, and which actions each supports; plus device_types: every iPhone and iPad type imported from Xcode (screen, cutout, home button, the iOS versions it runs). Pass a type name and an iOS version to start_phone.", "inputSchema": {{"type": "object", "properties": {{}}}}}},
  {{"name": "list_phones", "description": "Phones (device instances) on this host: id, name, state, runtime, screen in points, the running app and its frame count, and per-action capabilities.", "inputSchema": {{"type": "object", "properties": {{}}}}}},
  {{"name": "start_phone", "description": "Turn a phone on and wait until it is ready. {{device, ios}} picks the device type and iOS runtime (\"iPhone 17 Pro\", \"27.2\"; list_devices lists them) and reuses a matching phone or makes one. Without arguments: the only phone, or a new one on the built-in sable-profile runtime.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "device": {{"type": "string", "description": "Device type, e.g. iPhone 17 Pro."}}, "ios": {{"type": "string", "description": "iOS version or runtime name, e.g. 27.2."}}, "runtime": {{"type": "string", "description": "Runtime id (alternative to ios)."}}, "engine": {{"type": "string", "enum": ["interp", "jit", "native"]}}}}}}}},
+ {{"name": "set_keyboard_mode", "description": "Select the keyboard for the next app launch on a real-runtime phone. Software (default) shows a tappable iOS keyboard when a field is focused. Hardware hides it.", "inputSchema": {{"type": "object", "properties": {{{PHONE}, "mode": {{"type": "string", "enum": ["software", "hardware"]}}}}, "required": ["mode"]}}}},
  {{"name": "stop_phone", "description": "Turn a phone off (its running app is terminated).", "inputSchema": {{"type": "object", "properties": {{{PHONE}}}}}}},
  {{"name": "delete_phone", "description": "Delete a phone and everything installed on it.", "inputSchema": {{"type": "object", "properties": {{"phone": {{"type": "string", "description": "Device id or name (required: deleting is never implicit)."}}}}, "required": ["phone"]}}}},
  {{"name": "install_app", "description": "Install a simulator build: a path on the Sable host to an .app directory, or a .zip/.ipa containing one. Returns its bundle_id.", "inputSchema": {{"type": "object", "properties": {{"path": {{"type": "string"}}, {PHONE}}}, "required": ["path"]}}}},
@@ -325,6 +326,9 @@ fn call(d: &Arc<Daemon>, name: &str, args: &Json) -> Result<Vec<Json>, ApiError>
                 },
             };
             text(d.boot(&id)?)
+        }
+        "set_keyboard_mode" => {
+            text(d.set_keyboard_mode(&d.resolve(phone)?, string(args, "mode")?)?)
         }
         "stop_phone" => text(d.shutdown(&d.resolve(phone)?)?),
         "delete_phone" => text(d.delete_device(&d.resolve(Some(string(args, "phone")?))?)?),

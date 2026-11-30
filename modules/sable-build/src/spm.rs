@@ -76,7 +76,7 @@ fn identity(url: &str) -> String {
     last.trim_end_matches(".git").to_string()
 }
 
-fn swift_string(s: &str) -> String {
+pub fn swift_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -512,6 +512,15 @@ pub fn clean(derived: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The path of a `.package(path: "...")` line.
+fn local_path(line: &str) -> Option<PathBuf> {
+    let rest = line.strip_prefix(".package(path: \"")?;
+    let end = rest.rfind('"')?;
+    Some(PathBuf::from(
+        rest[..end].replace("\\\"", "\"").replace("\\\\", "\\"),
+    ))
+}
+
 /// The generated wrapper package that depends on the project's package
 /// products (and the project's Package.resolved, so versions match Xcode's).
 fn write_wrapper(
@@ -567,6 +576,34 @@ fn swift_resolve(env: &Env, wrapper: &Path, scratch: &Path) -> Result<(), ApiErr
         .arg("resolve")
         .run(env.log.verbose)
         .map(|_| ())
+}
+
+/// Resolve first so resource discovery sees SwiftPM's remote checkouts too.
+fn prepare_resources(
+    env: &Env,
+    package: &Path,
+    scratch: &Path,
+    locals: &[PathBuf],
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<PathBuf, PathBuf>, ApiError> {
+    swift_resolve(env, package, scratch)?;
+    let checkouts = scratch.join("checkouts");
+    let checkouts: Vec<_> = if checkouts.is_dir() {
+        std::fs::read_dir(&checkouts)
+            .map_err(fsutil::io(&checkouts))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let swift = if env.tc.swift.is_file() {
+        env.tc.swift.as_path()
+    } else {
+        Path::new("swift")
+    };
+    crate::pkgres::apply(swift, env.derived, locals, &checkouts, warnings)
 }
 
 pub fn build_for_xcode(
@@ -707,7 +744,6 @@ pub fn build_for_xcode(
     if products.is_empty() {
         return Ok(out);
     }
-    write_wrapper(env, &wrapper, input, &deps, &products)?;
     env.log.step(format!(
         "  Swift packages: {} package(s), products {}",
         deps.len(),
@@ -730,12 +766,7 @@ pub fn build_for_xcode(
         a
     };
     let key = crate::sha::hex(&crate::sha::sha256(
-        format!(
-            "{}\n{}",
-            fsutil::read_text(&wrapper.join("Package.swift"))?,
-            args.join(" ")
-        )
-        .as_bytes(),
+        format!("{deps:?}\n{products:?}\n{}", args.join(" ")).as_bytes(),
     ));
     let stamp = root.join(format!("sable-packages-{}.stamp", env.config));
     let stamp_time = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok();
@@ -748,6 +779,24 @@ pub fn build_for_xcode(
     if fresh {
         env.log.step("  Swift packages are up to date");
     } else {
+        write_wrapper(env, &wrapper, input, &deps, &products)?;
+        let local_paths: Vec<PathBuf> = deps.values().filter_map(|l| local_path(l)).collect();
+        let mirrors = prepare_resources(env, &wrapper, &scratch, &local_paths, &mut out.warnings)?;
+        if !mirrors.is_empty() {
+            let mirrored: BTreeMap<String, String> = deps
+                .iter()
+                .map(|(k, l)| {
+                    let line = local_path(l)
+                        .and_then(|p| mirrors.get(&std::fs::canonicalize(&p).unwrap_or(p)))
+                        .map(|m| {
+                            format!(".package(path: {})", swift_string(&m.display().to_string()))
+                        })
+                        .unwrap_or_else(|| l.clone());
+                    (k.clone(), line)
+                })
+                .collect();
+            write_wrapper(env, &wrapper, input, &mirrored, &products)?;
+        }
         swift_build(env, &wrapper, args)?;
         fsutil::write(&stamp, &key)?;
     }
@@ -782,7 +831,10 @@ fn compile_bundles(env: &Env, out: &mut Outputs) -> Result<(), ApiError> {
         {
             let p = entry.path();
             let e = fsutil::ext(&p);
-            if matches!(e.as_str(), "xcassets" | "storyboard" | "xib" | "xcstrings") {
+            if matches!(
+                e.as_str(),
+                "xcassets" | "storyboard" | "xib" | "xcstrings" | "xcdatamodeld" | "xcdatamodel"
+            ) {
                 items.push(crate::xcode::FileItem {
                     path: p.clone(),
                     region: None,
@@ -964,7 +1016,15 @@ pub fn build_package_app(
         let mut args = swift_build_args(&env, &scratch, false);
         args.push("--target".into());
         args.push(exe.clone());
-        swift_build(&env, dir, args)?;
+        let dir = std::fs::canonicalize(dir).map_err(fsutil::io(dir))?;
+        let mirrors = prepare_resources(
+            &env,
+            &dir,
+            &scratch,
+            std::slice::from_ref(&dir),
+            &mut warnings,
+        )?;
+        swift_build(&env, mirrors.get(&dir).unwrap_or(&dir), args)?;
         let mut out = Outputs::default();
         collect_outputs(&env, &scratch, &[], &mut out)?;
         compile_bundles(&env, &mut out)?;

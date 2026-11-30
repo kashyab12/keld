@@ -57,6 +57,7 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `POST /v1/devices` | `{"name"?, "runtime"?, "type"?, "engine"?, "scale"?}`: `runtime` is an id, `iOS 27.2` or `27.2`; `type` a device type name (case-insensitive), checked against the iOS versions it runs (scale 1 renders a real-runtime phone at 1x: much cheaper) | the device (201) |
 | `GET`, `DELETE /v1/devices/{d}` | | |
 | `POST /v1/devices/{d}/boot`, `/shutdown` | | the device |
+| `POST /v1/devices/{d}/keyboard` | `{"mode":"software"}` (default) or `{"mode":"hardware"}` | the device with its saved `keyboard_mode`, effective on the next app launch |
 | `GET /v1/devices/{d}/apps` | | installed apps |
 | `POST /v1/devices/{d}/apps` | `{"path": "/on/the/daemon/host/My.app"}`, or a `.zip`/`.ipa` request body | `{"bundle_id", ...}` |
 | `DELETE /v1/devices/{d}/apps/{bundle}` | | |
@@ -143,7 +144,7 @@ exactly this (`tileStream` in their source). Costs with 50 phones are in
 use the HTTP endpoint directly. Tools:
 
 `list_devices` (runtimes and device types you can start), `list_phones`, `start_phone`,
-`stop_phone`, `delete_phone`, `install_app`, `list_apps`, `launch_app`,
+`set_keyboard_mode` (`phone`, `mode`), `stop_phone`, `delete_phone`, `install_app`, `list_apps`, `launch_app`,
 `terminate_app`, `uninstall_app`, `screenshot`, `tap`, `long_press`, `swipe`,
 `pinch`, `type_text`, `press_key`, `press_button`, `rotate`, `open_url`, `get_logs`.
 

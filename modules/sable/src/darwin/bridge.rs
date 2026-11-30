@@ -611,18 +611,15 @@ pub fn serve(conn: u32, sender: Option<[u32; 8]>, on_hello: impl Fn(&str) -> Opt
                 Some((dest, m)) => deliver(dest, m, sender.clone()),
                 None => crate::trace!("bridge: bad message on connection {conn}"),
             },
-            F_DEAD => {
-                if p.len() >= 4 {
-                    let n = u32::from_le_bytes(p[0..4].try_into().unwrap());
-                    let proxy =
-                        with(|s| s.conns.get_mut(&conn).and_then(|c| c.proxy_for.remove(&n)));
-                    if let Some(px) = proxy {
-                        died(px);
-                    } else if matches!(mach::kind_of(n), Some(Kind::Remote { conn: c, moved: true, .. }) if c == conn)
-                    {
-                        // a receive right we moved there, by our own name
-                        died(n);
-                    }
+            F_DEAD if p.len() >= 4 => {
+                let n = u32::from_le_bytes(p[0..4].try_into().unwrap());
+                let proxy = with(|s| s.conns.get_mut(&conn).and_then(|c| c.proxy_for.remove(&n)));
+                if let Some(px) = proxy {
+                    died(px);
+                } else if matches!(mach::kind_of(n), Some(Kind::Remote { conn: c, moved: true, .. }) if c == conn)
+                {
+                    // a receive right we moved there, by our own name
+                    died(n);
                 }
             }
             _ => {}

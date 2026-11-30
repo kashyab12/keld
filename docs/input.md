@@ -27,7 +27,7 @@ still works.
 ## Delivery
 
 - **Touches** become IOHIDEvent digitizer events: a hand with one finger child
-  per touch, display integrated, aimed at the key window's CAContext, with
+  per touch, display integrated, aimed at the app or keyboard window's CAContext, with
   per-phase masks. They are enqueued with `-[UIApplication _enqueueHIDEvent:]`.
   Each event carries the time it arrived from Sable, so a busy main thread does
   not distort gesture velocities.
@@ -36,12 +36,15 @@ still works.
   keeps for the sender) and handles them through `_handleKeyboardPressEvent:`,
   so key commands and `pressesBegan:` work. A plain enqueued key event is
   dropped, because no keyboard device is registered for the sender.
-  - The keyboard's input manager lives in the InputUI process
-    (`com.apple.inputservice.keyboardui`), which Sable does not provide, so
-    UIKit produces no text. The agent therefore delivers the key's text to the
-    first responder through `UIKeyInput`. It first asks
-    `keyboardInput:shouldInsertText:isMarkedText:`, as the keyboard does, which
-    is how return reaches `textFieldShouldReturn:`.
+  When UIKit does not insert the key itself, the agent asks
+  `keyboardInput:shouldInsertText:isMarkedText:` and sends the text through
+  `UIKeyInput`. Return reaches `textFieldShouldReturn:` through that path.
+- **Software keyboard.** UIKit presents its in-process keyboard in a
+  `UIRemoteKeyboardWindow`. On iOS 27 the agent handles FrontBoard's request
+  for a keyboard input scene and pairs it with the app scene. Sable composites
+  the keyboard window above the app and sends a touch sequence to the window
+  hit by its first contact. `sable device keyboard NAME hardware` hides the
+  software keyboard on subsequent app launches. `software` restores it.
 - **Home and lock** update the scene's settings (`foreground`), as SpringBoard
   does. **Orientation** would set `interfaceOrientation` and the frame, but the
   render path draws portrait only, so sabled refuses `rotate` for now.

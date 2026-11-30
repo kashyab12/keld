@@ -196,7 +196,7 @@ pub fn getcwd_into(buf: u64, size: u64) -> Result<(), i32> {
 
 pub fn realpath_into(path: u64, out: u64) -> Result<(), i32> {
     let path = read_cstr(path);
-    let p = std::ffi::CString::new(framework_bundle_path(&path).unwrap_or(path)).map_err(|_| 22)?;
+    let p = std::ffi::CString::new(guest_file_path(&path).unwrap_or(path)).map_err(|_| 22)?;
     let mut tmp = vec![0u8; 4096];
     let r = unsafe { sys::realpath(p.as_ptr(), tmp.as_mut_ptr() as *mut std::ffi::c_char) };
     if r.is_null() {
@@ -255,29 +255,23 @@ pub fn syscall(n: u64, frame: &mut Frame) -> Ret {
     r
 }
 
-/// CoreFoundation opens its localization bundle by the absolute system path,
-/// including during Core Data migrations. Serve the imported runtime's copy.
-fn framework_bundle_path(path: &str) -> Option<String> {
-    let bundle = std::path::Path::new("/System/Library/Frameworks/CoreFoundation.framework");
-    let suffix = std::path::Path::new(path).strip_prefix(bundle).ok()?;
-    if suffix
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
-        return None;
-    }
-    Some(format!(
-        "{}{path}",
-        super::config().root.trim_end_matches('/')
-    ))
+/// Resolve absolute paths used by guest frameworks. CoreFoundation, for
+/// example, looks up its localization bundle by its system path.
+fn guest_file_path(path: &str) -> Option<String> {
+    super::hostlibs::redirect(path).or_else(|| {
+        if path != "/System" && !path.starts_with("/System/") {
+            return None;
+        }
+        let root = super::CONFIG.get()?.root.trim_end_matches('/');
+        Some(format!("{root}{path}"))
+    })
 }
 
-fn runtime_path(p: u64) -> Option<u64> {
+fn redirected_path(p: u64) -> Option<u64> {
     if p == 0 {
         return None;
     }
-    let path = read_cstr(p);
-    let full = super::hostlibs::redirect(&path).or_else(|| framework_bundle_path(&path))? + "\0";
+    let full = guest_file_path(&read_cstr(p))? + "\0";
     thread_local! { static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
     Some(BUF.with(|b| {
         let mut b = b.borrow_mut();
@@ -317,12 +311,12 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
     let mut a = *a;
     match n {
         5 | 398 | 33 | 338 | 340 | 58 | 220 | 216 | 345 | 441 => {
-            if let Some(p) = runtime_path(a[0]) {
+            if let Some(p) = redirected_path(a[0]) {
                 a[0] = p;
             }
         }
         463 | 464 | 466 | 469 | 470 | 473 | 476 => {
-            if let Some(p) = runtime_path(a[1]) {
+            if let Some(p) = redirected_path(a[1]) {
                 a[1] = p;
             }
         }
@@ -457,7 +451,18 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             wr_bytes(a[1], &[0u8; 144]);
             ok(0)
         }
-        153 | 414 => lx(nr::PREAD64, [a[0], a[1], a[2], a[3], 0, 0]),
+        153 | 414 => {
+            let r = lx(nr::PREAD64, [a[0], a[1], a[2], a[3], 0, 0]);
+            // a view service's executable reads as a bundle (mem.rs)
+            if let Ret::Ok(n) = r
+                && a[3] < 16
+                && n >= 16 - a[3]
+                && mem::fd_path(a[0] as i32).is_some_and(|p| mem::is_in_process_service(&p))
+            {
+                mem::bundle_header(a[1], a[3], n);
+            }
+            r
+        }
         154 | 415 => lx(nr::PWRITE64, [a[0], a[1], a[2], a[3], 0, 0]),
         120 | 411 => lx(nr::READV, [a[0], a[1], a[2], 0, 0, 0]),
         121 | 412 => lx(nr::WRITEV, [a[0], a[1], a[2], 0, 0, 0]),

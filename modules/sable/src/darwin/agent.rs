@@ -15,6 +15,8 @@
 //!   BASE+5 display(width_px, height_px, scale * 1000): the screen the app
 //!          runs on (from its device type), for input bounds
 //!
+//!   BASE+6 unsupported_service(kind): 1 for documents, 2 for photos, 3 for Copy.
+//!
 //! Frames go to the shared-memory frame ring (`--frame-ring`/`--frame-notify`,
 //! ui::FrameRing, sized to the app's real screen) or, without a ring, to
 //! `--frames DIR` as NNNN.bgra files. Pixels are BGRA8, premultiplied,
@@ -23,7 +25,7 @@
 use super::trap::Frame;
 use super::{Ret, log, rd_bytes, read_cstr, wr_bytes};
 use crate::ui::{Event, FrameRing};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::sync::Mutex;
 
 pub const BASE: u64 = 0x0AB2_0000;
@@ -68,11 +70,22 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
     if w == 0 || h == 0 || w > 16384 || h > 16384 || stride < w * 4 {
         return Ret::Raw(u64::MAX);
     }
-    // changed rows; the whole frame when no region is given
-    let (y0, y1) = if dirty[2] == 0 || dirty[3] == 0 {
-        (0, h)
+    // the changed rectangle; the whole frame when no region is given
+    let (x0, x1, y0, y1) = if dirty[2] == 0 || dirty[3] == 0 {
+        (0, w, 0, h)
     } else {
-        (dirty[1].min(h), (dirty[1] + dirty[3]).min(h))
+        // The agent passes CGRect origins as signed machine words.
+        let clip = |origin: u64, size: u64, limit: u64| {
+            let lo = origin as i64;
+            let hi = lo.saturating_add_unsigned(size);
+            (
+                lo.clamp(0, limit as i64) as u64,
+                hi.clamp(0, limit as i64) as u64,
+            )
+        };
+        let (x0, x1) = clip(dirty[0], dirty[2], w);
+        let (y0, y1) = clip(dirty[1], dirty[3], h);
+        (x0, x1, y0, y1)
     };
     // tightly packed frames are used in place; others are packed first
     let packed: Vec<u8>;
@@ -123,7 +136,7 @@ fn present(ptr: u64, w: u64, h: u64, stride: u64, dirty: [u64; 4]) -> Ret {
             ));
             return Ret::Raw(u64::MAX);
         }
-        if let Err(e) = ring.present_rows(n, pixels, y0, y1) {
+        if let Err(e) = ring.present_rect(n, pixels, x0, x1, y0, y1) {
             log(&format!("agent: present: {e}"));
             return Ret::Raw(u64::MAX);
         }
@@ -308,6 +321,28 @@ pub fn call(n: u64, frame: &mut Frame) -> Ret {
         5 => {
             if a[0] > 0 && a[1] > 0 && a[2] > 0 {
                 *DISPLAY.lock().unwrap() = Some((a[0] as f64, a[1] as f64, a[2] as f64 / 1000.0));
+            }
+            Ret::Raw(0)
+        }
+        6 => {
+            let (service, reason) = match a[0] {
+                1 => (
+                    "document_picker",
+                    "file selection requires a separate picker process",
+                ),
+                2 => (
+                    "photo_picker",
+                    "the photo library requires a separate picker process",
+                ),
+                3 => (
+                    "pasteboard_copy",
+                    "Copy requires this phone's pasteboard service",
+                ),
+                _ => return Ret::Raw(u64::MAX),
+            };
+            log(&format!("not_supported: {service}: {reason}"));
+            if let Some(ring) = STATE.lock().unwrap().ring.as_mut() {
+                let _ = writeln!(ring.notify, "not_supported {service}");
             }
             Ret::Raw(0)
         }

@@ -207,6 +207,7 @@ fn apps_render_the_same_frames_and_take_taps() {
             &dtype,
             &agent,
             &apps.join(format!("{app}.app/{app}")),
+            &[],
             tap_on(&dtype, tap),
         );
         assert!(
@@ -248,6 +249,37 @@ fn apps_render_the_same_frames_and_take_taps() {
     }
 }
 
+#[test]
+fn private_pickers_refuse_presentation() {
+    if std::env::var_os("SABLE_SIM_NO_APPS").is_some() {
+        return;
+    }
+    let (Some(root), Some(apps), Some(dtype), Some(agent)) = (
+        env_dir("SABLE_SIM_ROOT"),
+        env_dir("SABLE_SIM_APPS"),
+        env_dir("SABLE_SIM_DEVICE_TYPE"),
+        std::env::var_os("SABLE_SIM_AGENT"),
+    ) else {
+        return skip("FlowLab, the device type and the simulator agent");
+    };
+    for (flow, service) in [("photo", "photo_picker"), ("document", "document_picker")] {
+        let run = run_app(
+            &root,
+            &dtype,
+            Path::new(&agent),
+            &apps.join("FlowLab.app/FlowLab"),
+            &["-flow", flow],
+            tap_on(&dtype, (201.0, 437.0)),
+        );
+        assert!(
+            run.log.contains(&format!("not_supported: {service}:")),
+            "{}",
+            tail(&run.log)
+        );
+        assert!(!run.log.contains("flow: file picker presented"));
+    }
+}
+
 struct AppRun {
     first: Vec<u8>,
     last: Vec<u8>,
@@ -255,7 +287,14 @@ struct AppRun {
 }
 
 /// Launch, wait for the first frame to settle, tap, wait again, quit.
-fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64)) -> AppRun {
+fn run_app(
+    root: &Path,
+    dtype: &Path,
+    agent: &Path,
+    exe: &Path,
+    args: &[&str],
+    tap: (f64, f64),
+) -> AppRun {
     let dir = std::env::temp_dir().join(format!(
         "sable-app-{}-{}",
         std::process::id(),
@@ -285,6 +324,7 @@ fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64))
         .arg("--input")
         .arg(&fifo)
         .arg(exe)
+        .args(args)
         .env("SABLE_EXIT_AFTER", "180")
         .env("SIMCTL_CHILD_SABLE_AGENT_LOG_EVENTS", "1")
         .stdout(std::fs::File::create(&log).unwrap())

@@ -252,6 +252,7 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         "pinch",
         "type_text",
         "press_key",
+        "set_keyboard_mode",
         "press_button",
     ] {
         assert_eq!(
@@ -342,6 +343,16 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         Some(Json::obj().set("x", field.0).set("y", field.1)),
     );
     wait_log(&d, &dev, "lab: editing began");
+    // InputLab's lower quarter is static until UIKit presents the keyboard.
+    let lower_quarter = blank.len() * 3 / 4;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while raw_screen(&d, &dev)[lower_quarter..] == blank[lower_quarter..] {
+        assert!(
+            Instant::now() < deadline,
+            "the software keyboard did not appear in the frame"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
     ok(
         &d,
         "POST",
