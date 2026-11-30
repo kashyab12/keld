@@ -10,6 +10,7 @@ use super::{
 /// Guest register -> host register. Index 0-30 = X0-X30, 31 = SP.
 /// Chosen from register-operand frequency in the iOS frameworks (docs/xjit.md).
 mod fp_native;
+mod int_native;
 
 pub(crate) const MAP: [(u8, u8); 3] = [(0, x86::RBX), (1, x86::RSI), (31, x86::R14)];
 
