@@ -74,7 +74,9 @@
   "rev": "75e0d38706e5ec8eedaecc4c701cbd5c7e7f9c3f",
   "project": "Sources/iOSSampleApp.xcodeproj",
   "scheme": "iOSSampleApp",
-  "license": "MIT"
+  "license": "MIT",
+  "expect": "crash-both",
+  "note": "The app has no UIScene lifecycle; iOS 27 UIKit traps at launch for such apps, in the Xcode build and the sable build alike."
  },
  {
   "name": "SimpleLogin",

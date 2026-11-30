@@ -1023,6 +1023,21 @@ fn build_xcode(
         app_out.ok_or_else(|| fail("the application target produced no bundle"))?;
     let mut warnings = std::mem::take(&mut ctx.packages.warnings);
     warnings.extend(ctx.warnings);
+    // One line per distinct warning; no "missing embed" noise for extensions
+    // already reported as not built.
+    let skipped: Vec<String> = warnings
+        .iter()
+        .filter_map(|w| {
+            w.strip_prefix("app extension ")
+                .and_then(|r| r.split(' ').next())
+                .map(|n| format!("{n}.appex"))
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    warnings.retain(|w| {
+        !(w.ends_with("to embed does not exist") && skipped.iter().any(|s| w.contains(s.as_str())))
+            && seen.insert(w.clone())
+    });
     Ok(Product {
         name: fsutil::stem(&app),
         app,

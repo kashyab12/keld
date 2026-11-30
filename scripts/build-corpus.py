@@ -339,6 +339,12 @@ def main():
                     rx = shoot(udid, x["app"], xa, wait, sc["args"])
                     rl = shoot(udid, lx["app"], la, wait, sc["args"])
                     entry = {"xcode_launch": rx, "linux_launch": rl}
+                    # Noise floor: the Xcode build against itself, a second launch
+                    # (animations and transient system UI differ between launches).
+                    xb = os.path.join(work, "shots", f"{tag}-xcode2.png")
+                    shoot(udid, x["app"], xb, wait, sc["args"])
+                    if os.path.exists(xa) and os.path.exists(xb):
+                        entry["noise"] = compare(xa, xb, os.path.join(work, "shots", f"{tag}-noise.png")).get("fraction")
                     if os.path.exists(xa) and os.path.exists(la):
                         d = compare(xa, la, os.path.join(work, "shots", f"{tag}-diff.png"))
                         entry["diff"] = d
@@ -346,11 +352,16 @@ def main():
                             downscale(os.path.join(work, "shots", f"{tag}-{kind}.png"), os.path.join(shots, f"{tag}-{kind}.png"))
                         log(f"   {sc['name']}: screenshots differ in {d.get('fraction', 1) * 100:.3f}% of pixels")
                     row["screens"][sc["name"]] = entry
-                    ok = ok and rl["ok"] and rx["ok"] and entry.get("diff", {}).get("fraction", 1) <= e.get("max_diff", 0.01)
+                    limit = max(e.get("max_diff", 0.01), (entry.get("noise") or 0) + 0.01)
+                    ok = ok and rl["ok"] and rx["ok"] and entry.get("diff", {}).get("fraction", 1) <= limit
                 first = row["screens"][screens[0]["name"]]
                 row["xcode_launch"], row["linux_launch"] = first["xcode_launch"], first["linux_launch"]
                 row["diff"] = {"fraction": max(v.get("diff", {}).get("fraction", 1) for v in row["screens"].values())}
+                row["noise"] = max((v.get("noise") or 0) for v in row["screens"].values())
                 row["pass"] = bool(ok)
+                if e.get("expect") == "crash-both" and not first["xcode_launch"]["ok"] and not first["linux_launch"]["ok"]:
+                    row["pass"] = True
+                    row["note"] = e.get("note", "") + " Both builds behave the same."
             elif x.get("none") and lx["ok"]:
                 # No reference: the Linux build must launch and stay up; its screenshot is recorded.
                 la = os.path.join(work, "shots", f"{name}-linux.png")
@@ -376,18 +387,18 @@ def write_md(results, evidence):
     lines = ["# sable build corpus", "",
              "Each project is built twice: by Xcode on this Mac (reference) and by `sable build` on Linux in Docker.",
              "Both apps are launched on the same iPhone 17 Pro simulator (iOS 27.2, status bar pinned) and screenshotted.",
-             "A pixel differs when any channel differs by more than 8. Regenerate with `scripts/build-corpus.py`.",
+             "A pixel differs when any channel differs by more than 8. A screen passes when the Linux build differs from the Xcode build by at most 1% more than two launches of the Xcode build differ from each other (animations, transient system UI). Regenerate with `scripts/build-corpus.py`.",
              "Clean builds keep resolved Swift packages (Xcode `clean build`; `sable build --clean`). Incremental builds rebuild after touching one Swift source (`touched` in RESULTS.json).",
              "Linux timings come from linux/arm64 Docker on this Mac (Apple silicon, 14 cores, shared with other work); amd64 rows check correctness only.", "",
-             "| Project | Kind | Linux platform | Xcode clean | sable clean | Xcode incremental | sable incremental | Launches | Screens | Max pixels differing | Result |",
-             "|---|---|---|---|---|---|---|---|---|---|---|"]
+             "| Project | Kind | Linux platform | Xcode clean | sable clean | Xcode incremental | sable incremental | Launches | Screens | Pixels differing (Xcode vs sable) | Xcode vs Xcode (noise) | Result |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for key in sorted(results):
         r = results[key]
         x, l = r.get("xcode", {}), r.get("linux", {})
         d = r.get("diff", {})
         launch = r.get("linux_launch", {})
         inc = lambda v: f"{v:.1f}s" if isinstance(v, (int, float)) else "-"
-        lines.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+        lines.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
             r["name"], r.get("kind", ""), r.get("platform", ""),
             f"{x['seconds']:.1f}s" if x.get("ok") else ("n/a" if x.get("none") else "failed"),
             f"{l['seconds']:.1f}s" if l.get("ok") else "failed",
@@ -395,7 +406,8 @@ def write_md(results, evidence):
             "yes" if launch.get("ok") else ("no" if launch else "-"),
             ", ".join(r.get("screens", {"launch": 0}).keys()),
             f"{d['fraction'] * 100:.3f}%" if "fraction" in d else ("no reference" if x.get("none") else "-"),
-            "PASS" if r.get("pass") else "FAIL"))
+            f"{r['noise'] * 100:.3f}%" if isinstance(r.get("noise"), (int, float)) else "-",
+            ("SAME (both crash)" if r.get("note", "").endswith("Both builds behave the same.") else "PASS") if r.get("pass") else "FAIL"))
     lines += ["", "Screenshots (Xcode, sable build, diff with differing pixels in red) are in `shots/`."]
     fails = [r for r in results.values() if not r.get("pass")]
     if fails:
