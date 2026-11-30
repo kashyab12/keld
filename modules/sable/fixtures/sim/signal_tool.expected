@@ -1,0 +1,10 @@
+raise: hits=1 code=0 pid_ok=1
+kill self: hits=2 code=0
+blocked: hits=2 pending=1
+unblocked: hits=3
+resethand: hits=1 now_default=1
+pthread_kill: on_worker=1 hits=4
+sigsuspend: r=-1 errno_eintr=1 hits=5
+alarm read: n=-1 eintr=1 alarms=1
+restart read: n=1 alarms=2
+ignored: 1

@@ -645,21 +645,46 @@ EXPORT int fstatfs_ext(int fd, void *buf, int flags) { (void)flags; return fstat
 
 /* ---- work intervals (no scheduler support for them in Sable) ---- */
 
+/* A work interval handle, as Apple's: the kernel's id, the create flags and,
+ * for joinable intervals, the port. UIKit allocates instances on it when a
+ * scroll view starts dragging; a NULL handle crashed there. */
+struct work_interval_s {
+  uint64_t thread_id, id;
+  uint32_t flags;
+  mach_port_t port;
+};
 EXPORT int work_interval_create(void **interval, uint32_t flags) {
-  struct { uint64_t id; uint32_t flags, port; } params = {0, flags, 0};
-  int r = (int)ret(sys4(SYS_work_interval_ctl, 9 /* WORK_INTERVAL_OPERATION_CREATE2 */, 0, &params, sizeof(params)));
-  if (r == 0) *interval = NULL;
-  return r;
+  /* struct work_interval_create_params { u64 id; u32 port; u32 create_flags; } */
+  struct { uint64_t id; uint32_t port, flags; } params = {0, 0, flags};
+  int r = (int)ret(sys4(SYS_work_interval_ctl, 5 /* WORK_INTERVAL_OPERATION_CREATE2 */, 0, &params, sizeof(params)));
+  if (r != 0) return r;
+  struct work_interval_s *h = page_alloc();
+  if (!h) {
+    errno = ENOMEM;
+    return -1;
+  }
+  h->id = params.id;
+  h->flags = flags;
+  h->port = params.port;
+  *interval = h;
+  return 0;
 }
 EXPORT int work_interval_destroy(void *interval) {
-  (void)interval;
-  errno = EINVAL;
-  return -1;
+  if (!interval) {
+    errno = EINVAL;
+    return -1;
+  }
+  munmap(interval, PAGE16K);
+  return 0;
 }
 EXPORT int work_interval_copy_port(void *interval, mach_port_t *port) {
-  (void)interval; (void)port;
-  errno = EINVAL;
-  return -1;
+  struct work_interval_s *h = interval;
+  if (!h || !h->port) {
+    errno = EINVAL;
+    return -1;
+  }
+  *port = h->port;
+  return 0;
 }
 EXPORT int work_interval_join(void *interval) { (void)interval; errno = EINVAL; return -1; }
 EXPORT int work_interval_join_port(mach_port_t port) {
@@ -670,8 +695,7 @@ EXPORT int work_interval_leave(void) {
 }
 EXPORT int work_interval_instance_start(void *i) {
   (void)*(volatile const char *)i;
-  errno = EINVAL;
-  return -1;
+  return 0; /* a scheduler hint: accepted */
 }
 EXPORT int work_interval_instance_update(void *i) {
   (void)*(volatile const char *)i;

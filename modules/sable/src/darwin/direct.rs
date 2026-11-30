@@ -215,6 +215,12 @@ unsafe extern "C" {
     fn sable_direct_entry();
 }
 
+/// Whether `pc` is in the island window.
+pub fn in_window(pc: u64) -> bool {
+    let w = WIN.lock().unwrap();
+    w.start != 0 && (w.start..w.start + WINDOW).contains(&pc)
+}
+
 pub fn entry_address() -> u64 {
     sable_direct_entry as *const () as u64
 }

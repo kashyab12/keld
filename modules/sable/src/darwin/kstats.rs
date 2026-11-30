@@ -86,6 +86,7 @@ pub fn report() -> String {
     }
     out += &format!(" | {}", mach::port_kinds());
     out += &format!(" | {}", kq::stats());
+    out += &format!(" | {}", super::thread::wq_stats());
     out
 }
 

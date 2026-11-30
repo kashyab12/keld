@@ -752,6 +752,7 @@ fn key(args: &[String]) -> String {
                         | "SABLE_SECCOMP"
                         | "SABLE_SANDBOX"
                         | "SABLE_TRAP"
+                        | "SABLE_CPUS"
                         | "SABLE_SANDBOX_LAUNCH_ROOT"
                         | "SABLE_NETWORK"
                         | "SABLE_USERNS"

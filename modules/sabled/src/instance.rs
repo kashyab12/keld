@@ -419,6 +419,7 @@ impl Instance {
         if let Some(d) = s.dyld_cache {
             cmd.env("SABLE_SIM_DYLD_CACHE", d);
         }
+        cmd.env("SABLE_CPUS", phone_cpus());
         for (k, v) in &s.env {
             cmd.env(k, v);
         }
@@ -490,6 +491,7 @@ impl Instance {
         if let Some(d) = s.dyld_cache {
             cmd.env("SABLE_SIM_DYLD_CACHE", d);
         }
+        cmd.env("SABLE_CPUS", phone_cpus());
         for (k, v) in &s.env {
             cmd.env(k, v);
         }
@@ -972,6 +974,20 @@ pub fn log_tail(path: &Path, lines: usize) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// The CPUs each phone may use (SABLE_CPUS for the engine: hw.ncpu,
+/// QOS_MAX_PARALLELISM and the workqueue's constrained pool follow it):
+/// the daemon's SABLE_PHONE_CPUS, else 1. A phone is one tenant of a shared
+/// host. With every host CPU, 32 animating phones on a c8g.4xlarge used 3.4x
+/// the CPU for the same frames (CoreAnimation's CPU renderer fans each frame
+/// out with dispatch_apply), and 25 threads each instead of 4. A launch's own
+/// environment (`env`) still overrides it.
+fn phone_cpus() -> String {
+    std::env::var("SABLE_PHONE_CPUS")
+        .ok()
+        .filter(|v| v.parse::<u32>().is_ok_and(|n| n > 0))
+        .unwrap_or_else(|| "1".into())
 }
 
 #[cfg(test)]
