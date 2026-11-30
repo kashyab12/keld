@@ -18,7 +18,7 @@
 //!   Core Data models);
 //! - Core Data models with codegen get their classes generated into the target
 //!   (as Xcode generates them for an app target);
-//! - local packages are mirrored into a tree of symlinks under the build
+//! - local packages are mirrored under the build
 //!   directory, at the same relative positions so `../Package` dependencies
 //!   still resolve, and only the mirror changes; remote checkouts are SwiftPM's
 //!   own copies and change in place.
@@ -228,7 +228,8 @@ fn patched_manifest(original: &str, found: &[Found]) -> Option<String> {
     Some(format!("{base}{}", snippet(found)))
 }
 
-/// Mirror `src` into `dst` as a tree of symlinks; the manifest is written separately.
+/// SwiftPM copies resource symlinks verbatim into the .app. Keep ordinary
+/// files ordinary in the mirror so bundles are portable outside the build host.
 fn mirror(src: &Path, dst: &Path, derived: &Path) -> Result<(), ApiError> {
     fsutil::mkdirs(dst)?;
     let mut want: BTreeSet<String> = BTreeSet::new();
@@ -242,14 +243,33 @@ fn mirror(src: &Path, dst: &Path, derived: &Path) -> Result<(), ApiError> {
         if name == "Package.swift" {
             continue;
         }
-        if s.is_dir() && !s.is_symlink() {
-            if d.is_symlink() {
+        let meta = e.metadata().map_err(fsutil::io(&s))?;
+        if meta.is_symlink() {
+            let link = std::fs::read_link(&s).map_err(fsutil::io(&s))?;
+            if std::fs::read_link(&d).ok().as_ref() != Some(&link) {
+                fsutil::remove(&d)?;
+                std::os::unix::fs::symlink(link, &d).map_err(fsutil::io(&d))?;
+            }
+        } else if meta.is_dir() {
+            if d.is_symlink() || d.is_file() {
                 fsutil::remove(&d)?;
             }
             mirror(&s, &d, derived)?;
-        } else if std::fs::read_link(&d).ok().as_deref() != Some(s.as_path()) {
+        } else if meta.is_file() {
+            let modified = meta.modified().map_err(fsutil::io(&s))?;
+            if std::fs::symlink_metadata(&d).is_ok_and(|m| {
+                m.is_file()
+                    && m.len() == meta.len()
+                    && m.modified().ok() == Some(modified)
+                    && m.permissions() == meta.permissions()
+            }) {
+                continue;
+            }
             fsutil::remove(&d)?;
-            std::os::unix::fs::symlink(&s, &d).map_err(fsutil::io(&d))?;
+            std::fs::copy(&s, &d).map_err(fsutil::io(&d))?;
+            std::fs::File::open(&d)
+                .and_then(|f| f.set_modified(modified))
+                .map_err(fsutil::io(&d))?;
         }
     }
     // Entries gone from the source (and not sable's own) leave the mirror too.
