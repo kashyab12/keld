@@ -9,34 +9,19 @@ use super::{
 /// Chosen from register-operand frequency in the iOS frameworks (docs/xjit.md).
 mod fp_native;
 
-pub(crate) const MAP: [(u8, u8); 9] = [
-    (0, x86::RBX),
-    (1, x86::RSI),
-    (2, x86::RDI),
-    (8, x86::R8),
-    (19, x86::R9),
-    (20, x86::R10),
-    (9, x86::R12),
-    (29, x86::R13),
-    (31, x86::R14),
-];
-const R11: u8 = x86::R11;
-const R15: u8 = x86::R15;
+pub(crate) const MAP: [(u8, u8); 3] = [(0, x86::RBX), (1, x86::RSI), (31, x86::R14)];
 
 /// With guest addresses equal to host addresses (Linux runner, Darwin), R15
 /// needs no memory base and holds X30 (LR).
-pub(crate) const MAP_ID: [(u8, u8); 10] = [
-    (0, x86::RBX),
-    (1, x86::RSI),
-    (2, x86::RDI),
-    (8, x86::R8),
-    (19, x86::R9),
-    (20, x86::R10),
-    (9, x86::R12),
-    (29, x86::R13),
-    (31, x86::R14),
-    (30, x86::R15),
-];
+pub(crate) const MAP_ID: [(u8, u8); 4] =
+    [(0, x86::RBX), (1, x86::RSI), (31, x86::R14), (30, x86::R15)];
+
+/// Host registers allocated per block to the guest registers that block uses
+/// most (loaded at block entry, written back at exits and helper calls).
+const R11: u8 = x86::R11;
+const R15: u8 = x86::R15;
+
+const POOL: [u8; 6] = [x86::RDI, x86::R8, x86::R9, x86::R10, x86::R12, x86::R13];
 
 const fn host_table(map: &[(u8, u8)]) -> [u8; 32] {
     let mut t = [0xffu8; 32];
@@ -246,6 +231,23 @@ struct Tr<'o> {
     /// (code offset right after the store, host source, guest register) of the
     /// last spill to State, for the reload peephole.
     last_put: Option<(usize, u8, u8)>,
+    /// Block-local allocation: guest -> host (0xff none), and which of them
+    /// the block writes (written back at exits).
+    local: [u8; 32],
+    local_written: u32,
+    /// Pass-1 recording of unmapped register uses.
+    uses: [u32; 32],
+    writes: u32,
+    /// Pass 1: registers whose first access is a read (need an entry load).
+    read_first: u32,
+    /// Pass 2: locals that need loading at entry; locals written so far.
+    local_load: u32,
+    dirty: u32,
+    loop_head: Option<usize>,
+    block_pc: u64,
+    /// A direct branch back to this block's start was emitted.
+    self_loop: bool,
+    flushed_at: Option<usize>,
     /// The current instruction's flag result must be stored to State.
     store_flags: bool,
 }
@@ -280,41 +282,83 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             overwritten = true;
         }
     }
-    let mut t = Tr {
-        a: Asm::default(),
-        opts,
-        identity: opts.identity,
-        abs_jumps: Vec::new(),
-        self_addrs: Vec::new(),
-        stubs: Vec::new(),
-        pc,
-        word: 0,
-        flags_live: false,
-        last_put: None,
-        store_flags: true,
+    let pass = |local: [u8; 32], local_written: u32, local_load: u32, looping: bool| {
+        let mut t = Tr {
+            a: Asm::default(),
+            opts,
+            identity: opts.identity,
+            abs_jumps: Vec::new(),
+            self_addrs: Vec::new(),
+            stubs: Vec::new(),
+            pc,
+            word: 0,
+            flags_live: false,
+            last_put: None,
+            local,
+            local_written,
+            uses: [0; 32],
+            writes: 0,
+            read_first: 0,
+            local_load,
+            dirty: if looping { local_written } else { 0 },
+            loop_head: None,
+            block_pc: pc,
+            self_loop: false,
+            flushed_at: None,
+            store_flags: true,
+        };
+        if opts.count {
+            let n = words.len() as i32;
+            t.a.alu_rmi(Alu::Cmp, true, Rm::Mem(Mem::base(RBP, OFF_REMAINING)), n);
+            let skip = t.a.jcc8(cc::AE);
+            t.set_pc(pc);
+            t.exit(reason::BUDGET);
+            let here = t.a.len();
+            t.a.patch8(skip, here);
+            t.a.alu_rmi(Alu::Sub, true, Rm::Mem(Mem::base(RBP, OFF_REMAINING)), n);
+        }
+        t.load_locals(false);
+        if !opts.count {
+            t.loop_head = Some(t.a.len());
+        }
+        let mut ended = false;
+        for (i, &w) in words.iter().enumerate() {
+            t.pc = pc + 4 * i as u64;
+            t.word = w;
+            t.store_flags = store[i];
+            ended = t.insn(w);
+        }
+        if !ended {
+            t.flags_live = false;
+            t.direct(pc + 4 * words.len() as u64);
+        }
+        t.emit_stubs();
+        t
     };
-    if opts.count {
-        let n = words.len() as i32;
-        t.a.alu_rmi(Alu::Cmp, true, Rm::Mem(Mem::base(RBP, OFF_REMAINING)), n);
-        let skip = t.a.jcc8(cc::AE);
-        t.set_pc(pc);
-        t.exit(reason::BUDGET);
-        let here = t.a.len();
-        t.a.patch8(skip, here);
-        t.a.alu_rmi(Alu::Sub, true, Rm::Mem(Mem::base(RBP, OFF_REMAINING)), n);
+    // Pass 1 finds the unmapped guest registers this block uses; pass 2 gives
+    // the most used ones host registers for the whole block.
+    let first = pass([0xff; 32], 0, 0, false);
+    let mut ranked: Vec<u8> = (0..31u8).filter(|&r| first.uses[r as usize] >= 2).collect();
+    ranked.sort_by_key(|&r| (std::cmp::Reverse(first.uses[r as usize]), r));
+    let mut local = [0xffu8; 32];
+    let mut written = 0u32;
+    let mut load = 0u32;
+    for (&g, &h) in ranked.iter().zip(POOL.iter()) {
+        local[g as usize] = h;
+        written |= first.writes & (1 << g);
+        // Around a back-edge every local is live at entry, so a loop block
+        // loads them all and treats every written one as dirty throughout.
+        load |= if first.self_loop {
+            1 << g
+        } else {
+            first.read_first & (1 << g)
+        };
     }
-    let mut ended = false;
-    for (i, &w) in words.iter().enumerate() {
-        t.pc = pc + 4 * i as u64;
-        t.word = w;
-        t.store_flags = store[i];
-        ended = t.insn(w);
-    }
-    if !ended {
-        t.flags_live = false;
-        t.direct(pc + 4 * words.len() as u64);
-    }
-    t.emit_stubs();
+    let t = if ranked.is_empty() {
+        first
+    } else {
+        pass(local, written, load, first.self_loop)
+    };
     Ok(Block {
         code: t.a.code,
         abs_jumps: t.abs_jumps,
@@ -334,7 +378,51 @@ impl Tr<'_> {
         } else {
             HOST[r as usize]
         };
-        (h != 0xff).then_some(h)
+        if h != 0xff {
+            return Some(h);
+        }
+        let l = self.local[r as usize];
+        (l != 0xff).then_some(l)
+    }
+    fn mark_dirty(&mut self, r: u8) {
+        if r < 31 && self.local[r as usize] != 0xff {
+            self.dirty |= 1 << r;
+        }
+    }
+    /// Pass 1: note a use of an unmapped guest register.
+    fn note(&mut self, r: u8, write: bool) {
+        if r < 31 && self.host(r, false).is_none() {
+            if self.uses[r as usize] == 0 && !write {
+                self.read_first |= 1 << r;
+            }
+            self.uses[r as usize] += 1;
+            if write {
+                self.writes |= 1 << r;
+            }
+        }
+    }
+    /// Load block-local registers: at entry only those read before written,
+    /// after a helper all of them (State is current for every one).
+    fn load_locals(&mut self, all: bool) {
+        for g in 0..31u8 {
+            let h = self.local[g as usize];
+            if h != 0xff && (all || self.local_load & (1 << g) != 0) {
+                self.a.mov_rm(true, h, Mem::base(RBP, goff(g)));
+            }
+        }
+    }
+    /// Write block-local registers the block modifies back to State.
+    fn flush_locals(&mut self) {
+        if self.flushed_at == Some(self.a.len()) {
+            return;
+        }
+        for g in 0..31u8 {
+            let h = self.local[g as usize];
+            if h != 0xff && self.local_written & self.dirty & (1 << g) != 0 {
+                self.a.mov_mr(true, Mem::base(RBP, goff(g)), h);
+            }
+        }
+        self.flushed_at = Some(self.a.len());
     }
     /// Load guest register `r` (ZR if 31 and !sp) into host `dst`; 32-bit loads
     /// zero-extend. Never touches EFLAGS.
@@ -357,6 +445,7 @@ impl Tr<'_> {
         } else if let Some(h) = self.host(r, sp) {
             self.a.mov_rr(w, dst, h);
         } else {
+            self.note(r, false);
             self.a.mov_rm(w, dst, Mem::base(RBP, goff(r)));
         }
     }
@@ -366,8 +455,10 @@ impl Tr<'_> {
             return;
         }
         if let Some(h) = self.host(r, sp) {
+            self.mark_dirty(r);
             self.a.mov_rr(w, h, src);
         } else {
+            self.note(r, true);
             if !w {
                 self.a.mov_rr(false, src, src);
             }
@@ -383,6 +474,7 @@ impl Tr<'_> {
         } else if let Some(h) = self.host(r, sp) {
             Rm::Reg(h)
         } else {
+            self.note(r, false);
             Rm::Mem(Mem::base(RBP, goff(r)))
         }
     }
@@ -431,14 +523,36 @@ impl Tr<'_> {
     }
     /// Patchable direct exit to `target`.
     fn direct(&mut self, target: u64) {
+        if target == self.pc_block()
+            && let Some(head) = self.loop_head
+        {
+            // Self loop: block-local registers stay live.
+            self.self_loop = true;
+            let at = self.a.jmp32();
+            self.a.patch32(at, head);
+            return;
+        }
+        self.flush_locals();
         self.a.align(4, 3);
         let field = self.a.jmp32();
         self.stubs.push((field, target));
     }
     fn direct_cond(&mut self, c: u8, target: u64) {
+        if target == self.pc_block()
+            && let Some(head) = self.loop_head
+        {
+            self.self_loop = true;
+            let at = self.a.jcc32(c);
+            self.a.patch32(at, head);
+            return;
+        }
+        self.flush_locals();
         self.a.align(4, 2);
         let field = self.a.jcc32(c);
         self.stubs.push((field, target));
+    }
+    fn pc_block(&self) -> u64 {
+        self.block_pc
     }
     fn emit_stubs(&mut self) {
         for (field, target) in std::mem::take(&mut self.stubs) {
@@ -459,6 +573,7 @@ impl Tr<'_> {
     }
     /// Indirect branch to the guest address in RAX.
     fn indirect(&mut self) {
+        self.flush_locals();
         if self.opts.chain {
             self.a.mov_rr(false, RDX, RAX);
             self.a.shift_ri(Shift::Shr, false, RDX, 2);
@@ -480,6 +595,7 @@ impl Tr<'_> {
     }
     /// Run this instruction in the helper interpreter.
     fn helper(&mut self) {
+        self.flush_locals();
         store_mapped(&mut self.a, self.identity);
         self.a.mov_rr(true, x86::RDI, RBP);
         self.a.mov_ri(x86::RSI, u64::from(self.word));
@@ -487,6 +603,7 @@ impl Tr<'_> {
         self.a.mov_ri(RAX, interp::xjit_helper as *const () as u64);
         self.a.call_r(RAX);
         load_mapped(&mut self.a, self.identity);
+        self.load_locals(true);
         self.exit_if_nonzero_eax();
         self.flags_live = false;
     }
@@ -503,6 +620,7 @@ impl Tr<'_> {
         if let Some(h) = self.host(rn, true) {
             h
         } else {
+            self.note(rn, false);
             self.a.mov_rm(true, scratch, Mem::base(RBP, goff(rn)));
             scratch
         }
@@ -543,6 +661,7 @@ impl Tr<'_> {
                     self.pc.wrapping_add(imm as u64)
                 };
                 if let Some(h) = self.host(rd, false) {
+                    self.mark_dirty(rd);
                     self.a.mov_ri_keep_flags(h, value);
                 } else {
                     self.a.mov_ri_keep_flags(RAX, value);
@@ -559,6 +678,7 @@ impl Tr<'_> {
                     && rd == rn
                     && let Some(h) = self.host(rd, true)
                 {
+                    self.mark_dirty(rd);
                     if imm != 0 {
                         self.a.alu_ri(op, sf, h, imm);
                     } else if !sf {
@@ -569,6 +689,7 @@ impl Tr<'_> {
                 if !s && imm == 0 {
                     // MOV to/from SP
                     if let Some(hd) = self.host(rd, true) {
+                        self.mark_dirty(rd);
                         self.get(hd, rn, true, sf);
                     } else {
                         self.get(RAX, rn, true, sf);
@@ -578,6 +699,7 @@ impl Tr<'_> {
                 }
                 self.get(RAX, rn, true, sf);
                 if !s && let Some(hd) = self.host(rd, true) {
+                    self.mark_dirty(rd);
                     // LEA keeps it to one instruction and doesn't touch flags.
                     let disp = if sub { -imm } else { imm };
                     self.a.lea(sf, hd, Mem::base(RAX, disp));
@@ -637,8 +759,10 @@ impl Tr<'_> {
                             v &= 0xffff_ffff;
                         }
                         if let Some(h) = self.host(rd, false) {
+                            self.mark_dirty(rd);
                             self.a.mov_ri_keep_flags(h, v);
                         } else if rd != 31 {
+                            self.note(rd, true);
                             if (v as i64) >= i32::MIN as i64 && (v as i64) <= i32::MAX as i64 {
                                 self.a.mov_mi32(true, Mem::base(RBP, goff(rd)), v as i32);
                             } else {
@@ -652,6 +776,9 @@ impl Tr<'_> {
                             return;
                         }
                         if self.host(rd, false).is_none() {
+                            // MOVK reads and writes rd.
+                            self.note(rd, false);
+                            self.note(rd, true);
                             // 16-bit store into the in-memory register.
                             self.a.mov_ri_keep_flags(RAX, (w >> 5) as u64 & 0xffff);
                             self.a
@@ -799,6 +926,7 @@ impl Tr<'_> {
             if opc == 1 && !invert && amount == 0 && rn == 31 {
                 // MOV
                 if let Some(hd) = self.host(rd, false) {
+                    self.mark_dirty(rd);
                     self.get(hd, rm, false, sf);
                 } else {
                     self.get(RAX, rm, false, sf);
@@ -848,6 +976,7 @@ impl Tr<'_> {
                 && rd == rn
                 && let Some(hd) = self.host(rd, false)
             {
+                self.mark_dirty(rd);
                 let src = self.operand(rm, false, RCX);
                 self.alu(op, sf, hd, src);
                 return;
@@ -1246,6 +1375,7 @@ impl Tr<'_> {
             } else if rt == 31 {
                 self.a.alu_rr(Alu::Xor, false, RAX, RAX);
             } else {
+                self.note(rt, false);
                 self.a
                     .alu_rmi(Alu::Cmp, sf, Rm::Mem(Mem::base(RBP, goff(rt))), 0);
             }
@@ -1293,18 +1423,21 @@ impl Tr<'_> {
             let ll = w & 31;
             match (opc, ll) {
                 (0, 1) => {
+                    self.flush_locals();
                     self.set_pc(self.pc + 4);
                     self.a.mov_ri(RAX, imm);
                     self.a.mov_mr(true, Mem::base(RBP, OFF_EXIT_INFO), RAX);
                     self.exit(reason::SVC);
                 }
                 (1, 0) => {
+                    self.flush_locals();
                     self.set_pc(self.pc);
                     self.a.mov_ri(RAX, imm);
                     self.a.mov_mr(true, Mem::base(RBP, OFF_EXIT_INFO), RAX);
                     self.exit(reason::BRK);
                 }
                 _ => {
+                    self.flush_locals();
                     self.set_pc(self.pc);
                     self.exit(reason::HALT);
                 }
@@ -1323,6 +1456,7 @@ impl Tr<'_> {
                     _ => false,
                 };
             if !ok {
+                self.flush_locals();
                 self.set_pc(self.pc);
                 self.a.mov_ri(RAX, u64::from(w));
                 self.a.mov_mr(true, Mem::base(RBP, OFF_EXIT_INFO), RAX);
@@ -1449,6 +1583,7 @@ impl Tr<'_> {
     /// Integer load of 1<<size bytes from `m` into guest `rt`.
     fn load_int(&mut self, m: Mem, rt: u8, size: u32, signed: bool, wide: bool) {
         let dst = self.host(rt, false).unwrap_or(RAX);
+        self.mark_dirty(rt);
         let rm = Rm::Mem(m);
         match (size, signed) {
             (0, false) => self.a.movzx8_rm(dst, rm),
@@ -1461,6 +1596,7 @@ impl Tr<'_> {
             _ => unreachable!(),
         }
         if dst == RAX && rt != 31 {
+            self.note(rt, true);
             self.a.mov_mr(true, Mem::base(RBP, goff(rt)), RAX);
         }
     }
@@ -1868,20 +2004,15 @@ impl Tr<'_> {
                         self.helper();
                         return;
                     }
-                    // Load, then open the monitor on (address, size, value).
-                    self.load_int(m, rt, size, false, size == 3);
+                    // One load feeds both the register and the monitor, so a
+                    // concurrent write between them can't be missed by STXR.
+                    self.load_sized(RAX, m, size);
+                    self.a.mov_mr(true, Mem::base(RBP, OFF_EXCL_VAL), RAX);
                     self.a.mov_mr(true, Mem::base(RBP, OFF_EXCL_ADDR), R11);
                     self.a
                         .mov_mi32(true, Mem::base(RBP, OFF_EXCL_SIZE), 1 << size);
-                    // Reload the loaded value (rt may be XZR or in memory).
-                    match size {
-                        0 => self.a.movzx8_rm(RAX, Rm::Mem(m)),
-                        1 => self.a.movzx16_rm(RAX, Rm::Mem(m)),
-                        2 => self.a.mov_rm(false, RAX, m),
-                        _ => self.a.mov_rm(true, RAX, m),
-                    }
                     let _ = rt2;
-                    self.a.mov_mr(true, Mem::base(RBP, OFF_EXCL_VAL), RAX);
+                    self.put(RAX, rt, false, size == 3);
                 } else {
                     if pair {
                         self.helper();

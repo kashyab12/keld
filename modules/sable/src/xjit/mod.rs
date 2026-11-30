@@ -532,7 +532,7 @@ mod runtime {
             inner.cache.write(at, &code);
             if let Some(dir) = std::env::var_os("SABLE_XJIT_DUMP") {
                 // Debug: raw x86 of each block, named by guest PC and host address.
-                let path = std::path::Path::new(&dir).join(format!("{pc:x}-{base:x}.bin"));
+                let path = std::path::Path::new(&dir).join(format!("{at:08x}-{pc:x}.bin"));
                 let _ = std::fs::write(path, &code);
             }
             inner.blocks.insert(pc, at);
