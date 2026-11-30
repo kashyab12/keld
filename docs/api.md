@@ -109,9 +109,13 @@ Without options images are exactly the screen, as before.
 ## Input and frames
 
 A `tap` sends touch began and touch ended (`events: 2`). On the real
-runtime the finger stays down 60 ms, and the call waits until the screen has
-been still for 0.4 s (at most 5 s), since frames are presented only when
-pixels change. Under the profile runtime the app
+runtime the finger stays down 60 ms. The agent confirms UIKit handled the
+last event and had a chance to render. The daemon then waits for 0.4 s
+of quiet (up to 5 s of changing frames). A handled tap can return zero new
+frames. If delivery is unconfirmed after 10 s, the action returns
+`settled: false` and a warning. The input may still take effect. A rotate
+requires a frame in the requested orientation and returns
+`orientation_timeout` (504) when the deadline expires. Under the profile runtime the app
 presents one frame per event it handles, so a tap waits until both frames have
 arrived (`settled: true`), or 10 s. `frames_presented` counts them. A screenshot
 taken after the call shows the app's reaction. Pass `"screenshot": true` to get
