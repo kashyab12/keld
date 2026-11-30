@@ -8,8 +8,8 @@ branch, iOS 27.2 SDK). Candidates for the runtime-compatibility corpus; each has
 | App | Revision | Licence | Setup | `sable build` | What stops it |
 |---|---|---|---|---|---|
 | [IceCubesApp](https://github.com/Dimillian/IceCubesApp) (SwiftUI, 20+ local and remote packages, SwiftData, async/await) | 98098b9c4b59 | AGPL-3.0 | `cp IceCubesApp.xcconfig.template IceCubesApp.xcconfig` | **builds** (76 s, one system-color warning) | the build run exposed a missing SwiftData app group. With per-phone app groups, the same revision now loads server details and public conversations. [Runtime results](../../docs/support-matrix.md#app-compatibility) |
-| [NetNewsWire](https://github.com/Ranchero-Software/NetNewsWire) (UIKit, ObjC + Swift, 15 local packages, dynamic library products) | 43964754dcab | MIT | `buildscripts/gyb.py` generates `SecretKey.swift` | compiles and links, including the three-column storyboard | asset compiler expects a red component in the grayscale variant of `fullScreenBackgroundColor.colorset` |
-| [mastodon-ios](https://github.com/mastodon/mastodon-ios) (UIKit, Core Data, Combine) | f3dc8d37ad81 | GPL-3.0 | - | **builds** (94 s, two intent-related extensions skipped) | launch exits while looking up `Theme/system/navigation.bar.background`. The compiled catalog contains the unqualified name. |
+| [NetNewsWire](https://github.com/Ranchero-Software/NetNewsWire) (UIKit, ObjC + Swift, 15 local packages, dynamic library products) | 43964754dcab | MIT | `buildscripts/gyb.py` generates `SecretKey.swift` | compiles the three-column storyboard and decodes the grayscale color | the symbol compiler reports no paths for the Regular-M glyph in `markAllAsRead2.svg`. The build stops before launch. |
+| [mastodon-ios](https://github.com/mastodon/mastodon-ios) (UIKit, Core Data, Combine) | f3dc8d37ad81 | GPL-3.0 | - | **builds** (209 s, two intent-related extensions skipped) | exits before the first frame while looking up `Theme/system/navigation.bar.background`. The full catalog contains the qualified name, but Apple’s `assetutil` rejects its rendition index (638 entries in a page with capacity 510). |
 | [wikipedia-ios](https://github.com/wikimedia/wikipedia-ios) (UIKit, Core Data, binary xcframework) | 18bc98d389ea | MIT | `scripts/setup_bundle_id ci` | builds `WMFData`, including the generated `CDPage` | `WMFComponents` requires `TipKitMacros.ParameterMacro` |
 | [pocket-casts-ios](https://github.com/Automattic/pocket-casts-ios) (UIKit + SwiftUI, Firebase binary frameworks) | ddee3e46be32 | MPL-2.0 | - | passes package compilation | the watch target lists two missing generated files, `DerivedSources/ApiCredentials.swift` and `podcasts/Strings+Generated.swift` |
 | [DuckDuckGo iOS](https://github.com/duckduckgo/iOS) | 7b3f6010d27a | Apache-2.0 | - | resolve | lottie-spm's manifest: `#if os(Linux) #error("Linux is currently not supported")`; manifests are evaluated on the build host |
@@ -46,3 +46,20 @@ NetNewsWire's `Main.storyboardc` contains `RootSplitViewController.nib`. The thr
 controllers, their titles and the split settings matched the corresponding keys from ibtool.
 
 An earlier NetNewsWire run needed `--clean` after adding a file to a local package.
+
+## Catalog color comparison
+
+Mastodon and NetNewsWire were rebuilt on Linux at `c56bb81` using the same app revisions
+as the table. For the color comparison, Xcode 27.2 compiled each original catalog.
+The Linux compiler also compiled a small catalog containing the two staged color sets and
+their original group hierarchy. UIKit loaded each catalog on Apple's iOS 27.2 Simulator.
+
+| Lookup | Light appearance | Dark appearance |
+|---|---|---|
+| Mastodon, `Theme/system/navigation.bar.background` | sRGB 0.976 on each RGB channel, alpha 0.94 | sRGB 0.114 on each RGB channel, alpha 0.94 |
+| NetNewsWire, `fullScreenBackgroundColor` | Opaque white in both. Xcode retains the system color in extended gray. Sable writes a fixed sRGB white. | Both return gamma 2.2 gray with white 0 and alpha 1. |
+
+The largest component difference after conversion to sRGB was 1.1 × 10⁻⁸.
+The complete Mastodon catalog from the built app failed the separate `assetutil --info`
+check on the size of its `RENDITIONS` page. NetNewsWire's build stopped while compiling
+its symbol set, so neither full app supplied a first frame.

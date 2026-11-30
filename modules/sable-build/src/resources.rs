@@ -377,7 +377,9 @@ fn collect_sets(dir: &Path, ns: &str, colors: &mut Vec<String>, images: &mut Vec
             "" => {
                 // A folder; "provides namespace" prefixes its sets' names.
                 let provides = std::fs::read_to_string(p.join("Contents.json"))
-                    .map(|t| t.contains("\"provides-namespace\"") && t.contains("true"))
+                    .ok()
+                    .and_then(|t| sabled::json::Json::parse(&t).ok())
+                    .and_then(|group| group.get("properties")?.bool("provides-namespace"))
                     .unwrap_or(false);
                 let sub = if provides {
                     format!("{ns}{stem}/")
