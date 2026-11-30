@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod nib;
 pub mod pbx;
 pub mod plistw;
+pub mod png;
 pub mod resources;
 pub mod sdk;
 pub mod settings;
@@ -50,11 +51,13 @@ Build (iOS Simulator apps from SwiftPM packages, .xcodeproj and .xcworkspace):
       [--scheme S] [--target T] [--configuration Debug|Release] [--sdk ID]
       [-o|--output DIR] [--derived-data DIR] [--clean] [-j N] [--skip-scripts] [-v]
       [--run [-d DEVICE] [--engine E]]   then install and launch it on Sable
-      [--simulator [UDID]]               (macOS) then run it on Apple's Simulator";
+      [--simulator [UDID]]               (macOS) then run it on Apple's Simulator
+  sable ibtool --compile OUT [--module M] IN.storyboard|IN.xib
+                             compile one Interface Builder file (open ibtool replacement)";
 
 impl sabled::ext::Extension for Build {
     fn commands(&self) -> &'static [&'static str] {
-        &["sdk", "sdks", "build"]
+        &["sdk", "sdks", "build", "ibtool"]
     }
     fn usage(&self) -> &'static str {
         USAGE
@@ -64,6 +67,7 @@ impl sabled::ext::Extension for Build {
         let result = match args.get(1).map(String::as_str) {
             Some("sdk" | "sdks") => sdk::cli(&args[2..]),
             Some("build") => build_cli(&args[2..]),
+            Some("ibtool") => ibtool_cli(&args[2..]),
             _ => Err(Fail::Usage(USAGE.into())),
         };
         match result {
@@ -264,5 +268,20 @@ fn build_cli(raw: &[String]) -> Result<i32, Fail> {
     } else {
         println!("{}", product.summary());
     }
+    Ok(0)
+}
+
+fn ibtool_cli(raw: &[String]) -> Result<i32, Fail> {
+    let a = Args::parse(raw, &["--compile", "--module"], &["--json"], &[])?;
+    let out = a.value(&["--compile"]).ok_or_else(|| Fail::Usage("sable ibtool --compile OUT [--module M] IN".into()))?;
+    let input = a.positional.first().ok_or_else(|| Fail::Usage("sable ibtool: missing input".into()))?;
+    let module = a.value(&["--module"]).unwrap_or("");
+    let src = std::path::Path::new(input);
+    let result = match fsutil::ext(src).as_str() {
+        "storyboard" => nib::compile_storyboard(src, std::path::Path::new(out), module),
+        "xib" => nib::compile_xib(src, std::path::Path::new(out), module),
+        _ => return Err(Fail::Usage(format!("{input}: expected a .storyboard or .xib"))),
+    };
+    result.map_err(|e| Fail::Api(ApiError::new(422, "build_failed", format!("{input}: {e}"))))?;
     Ok(0)
 }

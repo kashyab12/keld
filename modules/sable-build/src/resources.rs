@@ -153,7 +153,14 @@ fn compile_catalogs(c: &Context, catalogs: &[PathBuf], out: &mut Outcome) -> Res
                 out.warnings.push(format!("asset {n} is defined in more than one catalog; using {}", cat.display()));
                 fsutil::remove(&target)?;
             }
-            std::os::unix::fs::symlink(&p, &target).map_err(fsutil::io(&target))?;
+            // Copied, not symlinked: AssetKit does not follow symlinked set directories.
+            if fsutil::ext(&p) == "appiconset" {
+                if !stage_app_icon(&p, &target, &mut out.warnings)? {
+                    continue;
+                }
+            } else {
+                fsutil::copy_tree(&p, &target, &|rel| fsutil::file_name(rel) == ".DS_Store")?;
+            }
             has_content |= catalog_has_content(&p);
         }
     }
@@ -368,4 +375,54 @@ mod tests {
         assert_eq!(symbol_name("HeroImage", "Image"), "hero");
         assert_eq!(symbol_name("3dLogo", "Image"), "_3dLogo");
     }
+}
+
+/// Stage an app icon set for AssetKit. Sets without image files are dropped
+/// (actool emits nothing for them). A single-size universal 1024 pt icon
+/// (Xcode 14+) is expanded into the sizes actool derives from it: iPhone
+/// 60 pt @2x/@3x, iPad 76 pt @2x and 83.5 pt @2x, and the 1024 marketing icon.
+fn stage_app_icon(src: &Path, dst: &Path, warnings: &mut Vec<String>) -> Result<bool, ApiError> {
+    let text = fsutil::read_text(&src.join("Contents.json"))?;
+    let j = sabled::json::Json::parse(&text).map_err(|e| ApiError::invalid(format!("{}: {e}", src.display())))?;
+    let images = j.get("images").map(|i| i.as_array().to_vec()).unwrap_or_default();
+    let with_files: Vec<&sabled::json::Json> = images.iter().filter(|i| i.str("filename").is_some()).collect();
+    if with_files.is_empty() {
+        return Ok(false);
+    }
+    let single = with_files.iter().find(|i| {
+        i.str("idiom") == Some("universal") && i.str("size") == Some("1024x1024") && i.get("appearances").is_none() && i.str("scale").is_none()
+    });
+    let Some(single) = single else {
+        fsutil::copy_tree(src, dst, &|_| false)?;
+        return Ok(true);
+    };
+    let file = src.join(single.str("filename").unwrap());
+    let img = match crate::png::decode(&fsutil::read(&file)?) {
+        Ok(i) => i,
+        Err(e) => {
+            warnings.push(format!("{}: {e}; app icon skipped", file.display()));
+            return Ok(false);
+        }
+    };
+    fsutil::mkdirs(dst)?;
+    let mut entries = Vec::new();
+    for (idiom, points, scale) in [("iphone", 60.0, 2), ("iphone", 60.0, 3), ("ipad", 76.0, 2), ("ipad", 83.5, 2), ("ios-marketing", 1024.0, 1)] {
+        let px = (points * scale as f64).round() as usize;
+        let name = format!("icon-{idiom}-{points}@{scale}x.png");
+        let bytes = if px == img.width && px == img.height {
+            fsutil::read(&file)?
+        } else {
+            crate::png::encode(&crate::png::resize(&img, px, px))
+        };
+        fsutil::write(&dst.join(&name), bytes)?;
+        let size = if points.fract() == 0.0 { format!("{0}x{0}", points as i64) } else { format!("{0}x{0}", points) };
+        entries.push(format!(
+            "{{\"filename\":\"{name}\",\"idiom\":\"{idiom}\",\"scale\":\"{scale}x\",\"size\":\"{size}\"}}"
+        ));
+    }
+    fsutil::write(
+        &dst.join("Contents.json"),
+        format!("{{\"images\":[{}],\"info\":{{\"author\":\"xcode\",\"version\":1}}}}", entries.join(",")),
+    )?;
+    Ok(true)
 }

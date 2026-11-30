@@ -138,14 +138,14 @@ def bundle_id(app):
     return r.stdout.strip()
 
 
-def shoot(udid, app, png, wait):
+def shoot(udid, app, png, wait, args=()):
     bid = bundle_id(app)
     sh(["xcrun", "simctl", "terminate", udid, bid])
     sh(["xcrun", "simctl", "uninstall", udid, bid])
     r = sh(["xcrun", "simctl", "install", udid, app])
     if r.returncode:
         return {"ok": False, "error": "install: " + tail(r.stderr, 5)}
-    r = sh(["xcrun", "simctl", "launch", udid, bid])
+    r = sh(["xcrun", "simctl", "launch", udid, bid, *args])
     if r.returncode:
         return {"ok": False, "error": "launch: " + tail(r.stderr, 5)}
     time.sleep(wait)
@@ -242,19 +242,30 @@ def main():
             row["xcode"] = {k: v for k, v in x.items() if k != "app"}
             row["linux"] = {k: v for k, v in lx.items() if k != "app"}
             if x["ok"] and lx["ok"]:
-                xa = os.path.join(work, "shots", f"{name}-xcode.png")
-                la = os.path.join(work, "shots", f"{name}-linux.png")
-                os.makedirs(os.path.dirname(xa), exist_ok=True)
-                rx = shoot(udid, x["app"], xa, args.wait + e.get("extra_wait", 0))
-                rl = shoot(udid, lx["app"], la, args.wait + e.get("extra_wait", 0))
-                row["xcode_launch"], row["linux_launch"] = rx, rl
-                if os.path.exists(xa) and os.path.exists(la):
-                    d = compare(xa, la, os.path.join(work, "shots", f"{name}-diff.png"))
-                    row["diff"] = d
-                    for kind in ("xcode", "linux", "diff"):
-                        downscale(os.path.join(work, "shots", f"{name}-{kind}.png"), os.path.join(shots, f"{name}-{kind}.png"))
-                    log(f"   screenshots differ in {d.get('fraction', 1) * 100:.3f}% of pixels")
-                row["pass"] = bool(rl["ok"] and rx["ok"] and row.get("diff", {}).get("fraction", 1) <= e.get("max_diff", 0.01))
+                screens = e.get("screens", [{"name": "launch", "args": []}])
+                row["screens"] = {}
+                ok = True
+                for sc in screens:
+                    tag = name if sc["name"] == "launch" else f"{name}-{sc['name']}"
+                    xa = os.path.join(work, "shots", f"{tag}-xcode.png")
+                    la = os.path.join(work, "shots", f"{tag}-linux.png")
+                    os.makedirs(os.path.dirname(xa), exist_ok=True)
+                    wait = args.wait + e.get("extra_wait", 0)
+                    rx = shoot(udid, x["app"], xa, wait, sc["args"])
+                    rl = shoot(udid, lx["app"], la, wait, sc["args"])
+                    entry = {"xcode_launch": rx, "linux_launch": rl}
+                    if os.path.exists(xa) and os.path.exists(la):
+                        d = compare(xa, la, os.path.join(work, "shots", f"{tag}-diff.png"))
+                        entry["diff"] = d
+                        for kind in ("xcode", "linux", "diff"):
+                            downscale(os.path.join(work, "shots", f"{tag}-{kind}.png"), os.path.join(shots, f"{tag}-{kind}.png"))
+                        log(f"   {sc['name']}: screenshots differ in {d.get('fraction', 1) * 100:.3f}% of pixels")
+                    row["screens"][sc["name"]] = entry
+                    ok = ok and rl["ok"] and rx["ok"] and entry.get("diff", {}).get("fraction", 1) <= e.get("max_diff", 0.01)
+                first = row["screens"][screens[0]["name"]]
+                row["xcode_launch"], row["linux_launch"] = first["xcode_launch"], first["linux_launch"]
+                row["diff"] = {"fraction": max(v.get("diff", {}).get("fraction", 1) for v in row["screens"].values())}
+                row["pass"] = bool(ok)
             else:
                 row["pass"] = False
             results[f"{name}@{args.platform}"] = row
@@ -271,18 +282,19 @@ def write_md(results, evidence):
              "Each project is built twice: by Xcode on this Mac (reference) and by `sable build` on Linux in Docker.",
              "Both apps are launched on the same iPhone 17 Pro simulator (iOS 27.2, status bar pinned) and screenshotted.",
              "A pixel differs when any channel differs by more than 8. Regenerate with `scripts/build-corpus.py`.", "",
-             "| Project | Kind | Linux platform | Xcode build | sable build | Launches | Pixels differing | Result |",
-             "|---|---|---|---|---|---|---|---|"]
+             "| Project | Kind | Linux platform | Xcode build | sable build | Launches | Screens | Max pixels differing | Result |",
+             "|---|---|---|---|---|---|---|---|---|"]
     for key in sorted(results):
         r = results[key]
         x, l = r.get("xcode", {}), r.get("linux", {})
         d = r.get("diff", {})
         launch = r.get("linux_launch", {})
-        lines.append("| {} | {} | {} | {} | {} | {} | {} | {} |".format(
+        lines.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
             r["name"], r.get("kind", ""), r.get("platform", ""),
             f"{x['seconds']:.1f}s" if x.get("ok") else "failed",
             f"{l['seconds']:.1f}s" if l.get("ok") else "failed",
             "yes" if launch.get("ok") else ("no" if launch else "-"),
+            ", ".join(r.get("screens", {"launch": 0}).keys()),
             f"{d['fraction'] * 100:.3f}%" if "fraction" in d else "-",
             "PASS" if r.get("pass") else "FAIL"))
     lines += ["", "Screenshots (Xcode, sable build, diff with differing pixels in red) are in `shots/`."]

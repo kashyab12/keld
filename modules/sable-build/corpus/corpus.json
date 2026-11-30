@@ -1,4 +1,46 @@
 [
-  {"name": "SwiftUITemplate", "kind": "Xcode SwiftUI template", "path": "SwiftUITemplate", "project": "SwiftUITemplate.xcodeproj", "scheme": "SwiftUITemplate", "license": "Xcode template output"},
-  {"name": "UIKitTemplate", "kind": "Xcode UIKit storyboard template", "path": "UIKitTemplate", "project": "UIKitTemplate.xcodeproj", "scheme": "UIKitTemplate", "license": "Xcode template output"}
+ {
+  "name": "SwiftUITemplate",
+  "kind": "Xcode SwiftUI template",
+  "path": "SwiftUITemplate",
+  "project": "SwiftUITemplate.xcodeproj",
+  "scheme": "SwiftUITemplate",
+  "license": "Xcode template output"
+ },
+ {
+  "name": "UIKitTemplate",
+  "kind": "Xcode UIKit storyboard template",
+  "path": "UIKitTemplate",
+  "project": "UIKitTemplate.xcodeproj",
+  "scheme": "UIKitTemplate",
+  "license": "Xcode template output"
+ },
+ {
+  "name": "StoryboardShowcase",
+  "kind": "UIKit storyboards, xib, asset catalog (original)",
+  "path": "StoryboardShowcase",
+  "project": "StoryboardShowcase.xcodeproj",
+  "scheme": "StoryboardShowcase",
+  "license": "MIT (this repository)",
+  "screens": [
+   {
+    "name": "list",
+    "args": []
+   },
+   {
+    "name": "detail",
+    "args": [
+     "-SableDetail",
+     "2"
+    ]
+   },
+   {
+    "name": "controls",
+    "args": [
+     "-SableTab",
+     "1"
+    ]
+   }
+  ]
+ }
 ]

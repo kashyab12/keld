@@ -18,7 +18,10 @@ RUN git clone https://github.com/xtool-org/OpenAppleMacros /oam && cd /oam && \
     cp "$(swift build -c release --show-bin-path)/OpenAppleMacrosServer" /OpenAppleMacrosServer && \
     for m in $(ls -d Sources/*Macros | xargs -n1 basename); do echo $m >> /macro-modules; done
 COPY modules/sable-build/tools /tools
-RUN cd /tools && swift build -c release --product sable-actool --static-swift-stdlib && \
+# patches/: fixes to pinned dependencies, applied to the resolved checkouts.
+RUN cd /tools && swift package resolve && \
+    patch -d .build/checkouts/AssetKit -p1 < patches/assetkit-color-rendition.patch && \
+    swift build -c release --product sable-actool --static-swift-stdlib && \
     cp "$(swift build -c release --show-bin-path)/sable-actool" /sable-actool
 
 FROM swift:6.4.3-bookworm
