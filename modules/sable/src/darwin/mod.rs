@@ -24,6 +24,7 @@ pub mod agent;
 pub mod attrlist;
 pub mod bplist;
 pub mod bsd;
+pub mod cacheopt;
 pub mod commpage;
 #[cfg(target_arch = "aarch64")]
 pub mod direct;
