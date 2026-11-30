@@ -1299,14 +1299,39 @@ impl Daemon {
                 busy = busy_since(c1, t1);
             }
         }
-        let warning = (app.backend != "profile" && after == before && busy > 0.8).then(|| {
-            format!(
-                "the app presented no new frame while using {:.0}% of a CPU core: its main thread looks stuck (input is delivered but not drawn). This is a known engine problem, most often after typing and then swiping. Relaunch the app (`sable app launch {}`, MCP launch_app) to recover; `sable logs` shows what it last did.",
-                busy * 100.0,
-                app.bundle_id
-            )
-        });
-        if after > before || warning.is_some() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let real = app.backend != "profile";
+        let quiet = if real && after == before {
+            app.quiet_actions.fetch_add(1, Relaxed) + 1
+        } else {
+            app.quiet_actions.store(0, Relaxed);
+            0
+        };
+        let relaunch = format!(
+            "Relaunch the app (`sable app launch {}`, MCP launch_app) to recover; `sable logs` shows what it last did.",
+            app.bundle_id
+        );
+        let warning = if quiet == 0 {
+            None
+        } else if busy > 0.8 {
+            Some(format!(
+                "the app presented no new frame while using {:.0}% of a CPU core: its main thread looks stuck (input is delivered but not drawn). This is a known engine problem, most often after typing and then swiping. {relaunch}",
+                busy * 100.0
+            ))
+        } else if quiet >= 3 {
+            Some(format!(
+                "the app has drawn nothing for the last {quiet} actions while idle: it has probably stopped (its main thread is waiting, not working; a known engine problem, most often right after a text field starts editing). {relaunch}"
+            ))
+        } else if lines.iter().any(|(l, _)| l.contains("\"key\"")) {
+            Some(format!(
+                "the app drew nothing after these key presses: no text field has focus (tap one first), or the app has stopped drawing. If a tap on a field also draws nothing: {relaunch}"
+            ))
+        } else {
+            None
+        };
+        if after > before {
+            *app.warning.lock().unwrap() = None;
+        } else if busy > 0.8 || quiet >= 3 {
             *app.warning.lock().unwrap() = warning.clone();
         }
         Ok(Json::obj()

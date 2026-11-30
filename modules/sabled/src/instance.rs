@@ -103,6 +103,8 @@ pub struct Instance {
     touches: Mutex<Touches>,
     /// Set when the app last used the CPU without presenting frames.
     pub warning: Mutex<Option<String>>,
+    /// Input calls in a row that presented no frame (real runtime).
+    pub quiet_actions: std::sync::atomic::AtomicU32,
 }
 
 /// An open frame ring and its geometry (ui::FrameRing's header).
@@ -234,6 +236,7 @@ impl Instance {
             stopping: std::sync::atomic::AtomicBool::new(false),
             touches: Mutex::new(Touches::default()),
             warning: Mutex::new(None),
+            quiet_actions: std::sync::atomic::AtomicU32::new(0),
         });
         let sentinel = match &notify {
             Some(n) => Some(n.try_clone().map_err(|e| e.to_string())?),
