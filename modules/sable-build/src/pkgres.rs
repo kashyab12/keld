@@ -112,12 +112,17 @@ fn undeclared(dir: &Path, j: &Json) -> Vec<Found> {
             Some(p) => dir.join(p),
             None => dir.join("Sources").join(name),
         };
-        let declared: Vec<PathBuf> = t
+        let declared: Vec<(PathBuf, bool)> = t
             .get("resources")
             .map(|r| r.as_array().to_vec())
             .unwrap_or_default()
             .iter()
-            .filter_map(|r| r.str("path").map(|p| tdir.join(p)))
+            .filter_map(|r| {
+                Some((
+                    tdir.join(r.str("path")?),
+                    r.get("rule")?.get("copy").is_some(),
+                ))
+            })
             .collect();
         let excluded: Vec<PathBuf> = t
             .get("exclude")
@@ -126,12 +131,6 @@ fn undeclared(dir: &Path, j: &Json) -> Vec<Found> {
             .iter()
             .filter_map(|r| r.as_str().map(|p| tdir.join(p)))
             .collect();
-        let covered = |p: &Path| {
-            declared
-                .iter()
-                .chain(excluded.iter())
-                .any(|d| p.starts_with(d))
-        };
         let mut found = Found {
             target: name.to_string(),
             dir: tdir.clone(),
@@ -147,25 +146,33 @@ fn undeclared(dir: &Path, j: &Json) -> Vec<Found> {
             entries.sort();
             for p in entries {
                 let name = fsutil::file_name(&p);
-                if name.starts_with('.') || name == GENERATED_DIR {
+                if name.starts_with('.')
+                    || name == GENERATED_DIR
+                    || excluded.iter().any(|d| p.starts_with(d))
+                {
                     continue;
                 }
                 let is_dir = p.is_dir();
                 if xcode_resource(&p, is_dir) {
-                    if !covered(&p)
+                    let declaration = declared.iter().find(|(d, _)| p.starts_with(d));
+                    if declaration.is_none()
                         && let Ok(rel) = p.strip_prefix(&tdir)
                     {
                         found.resources.push(rel.display().to_string());
-                        if matches!(fsutil::ext(&p).as_str(), "xcdatamodeld" | "xcdatamodel") {
-                            found.models.push(p.clone());
-                        }
+                    }
+                    // Xcode also generates classes for models inside .process directories.
+                    // .copy keeps its contents opaque.
+                    if matches!(fsutil::ext(&p).as_str(), "xcdatamodeld" | "xcdatamodel")
+                        && !declaration.is_some_and(|(_, copy)| *copy)
+                    {
+                        found.models.push(p);
                     }
                 } else if is_dir && !p.join("Package.swift").is_file() {
                     stack.push(p);
                 }
             }
         }
-        if !found.resources.is_empty() {
+        if !found.resources.is_empty() || !found.models.is_empty() {
             out.push(found);
         }
     }
@@ -176,7 +183,7 @@ fn undeclared(dir: &Path, j: &Json) -> Vec<Found> {
 fn snippet(found: &[Found]) -> String {
     let mut s =
         format!("\n\n{SENTINEL}\nfor target in package.targets {{\n    switch target.name {{\n");
-    for f in found {
+    for f in found.iter().filter(|f| !f.resources.is_empty()) {
         let list = f
             .resources
             .iter()
@@ -211,6 +218,9 @@ fn patched_manifest(original: &str, found: &[Found]) -> Option<String> {
         .next()
         .unwrap_or(original)
         .trim_end();
+    if found.iter().all(|f| f.resources.is_empty()) {
+        return Some(original.to_string());
+    }
     // The appended loop names the manifest's `package` constant.
     if !base.contains("let package") && !base.contains("var package") {
         return None;
@@ -283,6 +293,14 @@ pub fn apply(
     }
     // Remote checkouts: changed in place.
     for c in checkouts {
+        let manifest = c.join("Package.swift");
+        if !manifest.is_file() {
+            continue;
+        }
+        let previous = fsutil::read_text(&manifest)?;
+        if let Some((base, _)) = previous.split_once(SENTINEL) {
+            fsutil::write_if_changed(&manifest, base.trim_end().to_string() + "\n")?;
+        }
         let Some(j) = dump(swift, c, &cache) else {
             continue;
         };
@@ -290,7 +308,6 @@ pub fn apply(
         if found.is_empty() {
             continue;
         }
-        let manifest = c.join("Package.swift");
         let original = fsutil::read_text(&manifest)?;
         match patched_manifest(&original, &found) {
             Some(text) => {
@@ -367,7 +384,9 @@ mod tests {
         let t = dir.join("Sources/L");
         for d in [
             "Res/Assets.xcassets/A.colorset",
-            "Declared",
+            "Declared/Processed.xcdatamodel",
+            "Copied/Copied.xcdatamodel",
+            "Ignored/Ignored.xcdatamodel",
             "Model.xcdatamodeld/M.xcdatamodel",
         ] {
             std::fs::create_dir_all(t.join(d)).unwrap();
@@ -381,7 +400,7 @@ mod tests {
             std::fs::write(t.join(f), "x").unwrap();
         }
         let j = Json::parse(
-            r#"{"targets":[{"name":"L","type":"regular","resources":[{"rule":{"process":{}},"path":"Declared"}]},
+            r#"{"targets":[{"name":"L","type":"regular","exclude":["Ignored"],"resources":[{"rule":{"process":{}},"path":"Declared"},{"rule":{"copy":{}},"path":"Copied"}]},
                 {"name":"LTests","type":"test"}]}"#,
         )
         .unwrap();
@@ -396,7 +415,13 @@ mod tests {
                 "Res/Localizable.xcstrings"
             ]
         );
-        assert_eq!(found[0].models.len(), 1);
+        assert_eq!(
+            found[0].models,
+            [
+                t.join("Model.xcdatamodeld"),
+                t.join("Declared/Processed.xcdatamodel")
+            ]
+        );
         let text = patched_manifest(
             "import PackageDescription\nlet package = Package(name: \"L\")\n",
             &found,
