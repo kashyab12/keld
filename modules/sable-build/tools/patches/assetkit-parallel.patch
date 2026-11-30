@@ -1,0 +1,68 @@
+diff --git a/Sources/AssetKit/CAR/CARWriter.swift b/Sources/AssetKit/CAR/CARWriter.swift
+index f1a4ca4..b5ede54 100644
+--- a/Sources/AssetKit/CAR/CARWriter.swift
++++ b/Sources/AssetKit/CAR/CARWriter.swift
+@@ -24,10 +24,11 @@ struct CARWriter: Sendable {
+         let headerBlockID = bom.addBlock(CARHeaderBlock.data(renditionCount: UInt32(renditions.count)))
+         bom.setVariable("CARHEADER", blockID: headerBlockID)
+ 
+-        let renditionEntries: [BOMTree.Entry] = renditions.map { rendition in
++        let bodies = try! concurrentMap(renditions) { csiData(for: $0) }
++        let renditionEntries: [BOMTree.Entry] = zip(renditions, bodies).map { rendition, body in
+             BOMTree.Entry(
+                 key: RenditionKey(rendition: rendition).encode(),
+-                value: csiData(for: rendition)
++                value: body
+             )
+         }
+         let renditionsTreeID = BOMTree.insert(into: &bom, entries: renditionEntries)
+diff --git a/Sources/AssetKit/ConcurrentMap.swift b/Sources/AssetKit/ConcurrentMap.swift
+new file mode 100644
+index 0000000..e744cd9
+--- /dev/null
++++ b/Sources/AssetKit/ConcurrentMap.swift
+@@ -0,0 +1,23 @@
++import Dispatch
++import Foundation
++
++/// `map` over independent inputs on every core, results in input order. The
++/// first error (by input order) is rethrown. Rendition work (PNG decoding,
++/// SVG rasterising, LZFSE compression) is independent per asset.
++func concurrentMap<T, R>(_ items: [T], _ transform: (T) throws -> R) throws -> [R] {
++    if items.count < 2 {
++        return try items.map(transform)
++    }
++    var results = [Result<R, Error>?](repeating: nil, count: items.count)
++    let lock = NSLock()
++    results.withUnsafeMutableBufferPointer { buffer in
++        let base = buffer
++        DispatchQueue.concurrentPerform(iterations: items.count) { i in
++            let r = Result { try transform(items[i]) }
++            lock.lock()
++            base[i] = r
++            lock.unlock()
++        }
++    }
++    return try results.map { try $0!.get() }
++}
+diff --git a/Sources/AssetKit/XCAssetCompiler.swift b/Sources/AssetKit/XCAssetCompiler.swift
+index 51dc2ba..21b93df 100644
+--- a/Sources/AssetKit/XCAssetCompiler.swift
++++ b/Sources/AssetKit/XCAssetCompiler.swift
+@@ -82,11 +82,11 @@ public struct XCAssetCompiler: Sendable {
+ 
+         var renditions: [Rendition] = []
+ 
+-        for imageSet in loaded.imageSets {
+-            renditions.append(contentsOf: try ImageRenderer.renditions(
+-                for: imageSet,
+-                svgRasterizer: svgRasterizer
+-            ))
++        let rasterizer = svgRasterizer
++        for sets in try concurrentMap(loaded.imageSets, { imageSet in
++            try ImageRenderer.renditions(for: imageSet, svgRasterizer: rasterizer)
++        }) {
++            renditions.append(contentsOf: sets)
+         }
+         for colorSet in loaded.colorSets {
+             renditions.append(contentsOf: try ColorRenderer.renditions(for: colorSet))
