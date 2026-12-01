@@ -43,6 +43,7 @@ WORK=${SABLE_SIM_WORK:-$OUT/work}
 mkdir -p "$OUT" "$WORK/cache" "$WORK/target" "$WORK/agent" "$WORK/apps"
 OUT=$(cd "$OUT" && pwd)
 
+boot_build=$(xcrun simctl getenv "$DEVICE" SIMULATOR_RUNTIME_BUILD_VERSION)
 info=$(xcrun simctl list -j | python3 -c '
 import json, sys, plistlib
 d = json.load(sys.stdin)
@@ -50,7 +51,7 @@ dev = sys.argv[1]
 for rt, ds in d["devices"].items():
     for x in ds:
         if x["udid"] == dev:
-            r = next(r for r in d["runtimes"] if r["identifier"] == rt)
+            r = next(r for r in d["runtimes"] if r["identifier"] == rt and r["buildversion"] == sys.argv[2])
             t = next(t for t in d["devicetypes"] if t["identifier"] == x["deviceTypeIdentifier"])
             res = t["bundlePath"] + "/Contents/Resources/"
             p = plistlib.load(open(res + "profile.plist", "rb"))
@@ -60,7 +61,7 @@ for rt, ds in d["devices"].items():
             print(r["version"], r["buildversion"], p["modelIdentifier"])
             print(int(s["width"]), int(s["height"]), int(s["scale"]))
             raise SystemExit
-raise SystemExit("no such device")' "$DEVICE")
+raise SystemExit("no such device")' "$DEVICE" "$boot_build")
 ROOT=$(echo "$info" | sed -n 1p)
 DTYPE=$(echo "$info" | sed -n 2p)
 set -- $(echo "$info" | sed -n 3p); VERSION=$1; BUILD=$2; MODEL=$3
@@ -81,7 +82,7 @@ rm -rf "$OUT/m1"; mkdir -p "$OUT/m1/bin"
 for src in modules/sable/fixtures/sim/*.m; do
   name=$(basename "$src" .m)
   xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -fobjc-arc -O1 \
-    -framework Foundation -framework CoreData -lsqlite3 "$src" -o "$OUT/m1/bin/$name"
+    -framework Foundation -framework CoreData -framework Network -framework Security -lsqlite3 "$src" -o "$OUT/m1/bin/$name"
   xcrun simctl spawn "$DEVICE" "$OUT/m1/bin/$name" > "$OUT/m1/$name.simulator" 2>/dev/null || true
 done
 

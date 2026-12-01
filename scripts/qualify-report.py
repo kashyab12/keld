@@ -104,7 +104,9 @@ def main():
 
     m1 = read(os.path.join(out, "m1.log"))
     retry = read(os.path.join(out, "m1-retry.log"))
-    if failed(m1) and retry and not failed(retry):
+    if not re.search(r"^test \S+ \.\.\. (ok|FAILED)", m1, re.M):
+        findings.append(("milestone 1", "no completed fixture tests", m1[-2000:]))
+    elif failed(m1) and retry and not failed(retry):
         lines_ = m1.splitlines()
         i = next((k for k, l in enumerate(lines_) if "guest signal" in l or "panicked" in l), 0)
         notes.append(("milestone 1 failed once and passed on the retry (intermittent)",
@@ -121,7 +123,8 @@ def main():
 
     # 2b. tests/real_input.rs through sabled (when qualify-runtime.sh ran it)
     ri = read(os.path.join(out, "real_input.log"))
-    if ri and ("test result: FAILED" in ri or "panicked" in ri or "error[" in ri):
+    status = read(os.path.join(out, "real_input.status")).strip()
+    if status not in ("", "0") or "test result: FAILED" in ri or "panicked" in ri or "error[" in ri:
         lines = ri.splitlines()
         i = next((k for k, l in enumerate(lines) if "guest signal" in l), None)
         if i is not None:
@@ -130,8 +133,8 @@ def main():
             i = next((k for k, l in enumerate(lines) if "panicked" in l or "error[" in l), 0)
             detail = "\n".join(lines[i:i + 30])
         findings.append(("real_input", "input through sabled (typing, gestures, buttons, rotation) fails", detail))
-    elif ri and "test result: ok" not in ri:
-        notes.append(("real_input", "did not finish: see real_input.log"))
+    elif (ri or status) and not re.search(r"test result: ok\. [1-9]\d* passed", ri):
+        findings.append(("real_input", "no completed input tests", ri[-2000:]))
 
     # 3. apps under Sable
     base_unimpl = set()
@@ -170,10 +173,13 @@ def main():
             findings.append((f"{app} frames", "no frame under Sable", f"result: {json.dumps(r)}"))
         elif app == "SandboxDemo" and f"{app} tap changed sable frame: yes" not in summary:
             findings.append((f"{app} tap", "the tap did not change Sable's frame", f"result: {json.dumps(r)}"))
-        for m in re.finditer(rf"^{app} (before|after): .*identical ([\d.]+)%", summary, re.M):
-            if float(m.group(2)) < 90:
-                findings.append((f"{app} frames", f"{m.group(1)}: only {m.group(2)}% of pixels identical to the Simulator",
-                                 f"see {out}/{app}/diff-{m.group(1)}.png"))
+        for phase in ("before", "after"):
+            m = re.search(rf"^{app} {phase}: .*identical ([\d.]+)%", summary, re.M)
+            if not m:
+                findings.append((f"{app} frames", f"missing {phase}-tap Simulator comparison", "see summary.txt"))
+            elif float(m.group(1)) < 90:
+                findings.append((f"{app} frames", f"{phase}: only {m.group(1)}% of pixels identical to the Simulator",
+                                 f"see {out}/{app}/diff-{phase}.png"))
 
     fatal = findings
     ok = not fatal

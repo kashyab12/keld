@@ -54,7 +54,7 @@ def row(d):
     r = {"key": os.path.basename(d), "version": e.get("VERSION"), "build": e.get("BUILD") or os.path.basename(d),
          "device": e.get("DEVICE_NAME"), "m1": {}, "apps": {}, "windows": {}}
     for m in re.finditer(r"^SandboxDemo window (\d+x\d+): first frame (\S+) s, tap changed sable frame: (yes|no)", s, re.M):
-        r["windows"][m.group(1)] = {"first_frame": m.group(2) != "none", "tap_changed": m.group(3) == "yes"}
+        r["windows"][m.group(1)] = {"first_frame": m.group(2).lower() != "none", "tap_changed": m.group(3) == "yes"}
     for m in re.finditer(r"^test (\S+) \.\.\. (ok|FAILED)", s, re.M):
         r["m1"][m.group(1)] = m.group(2) == "ok"
     r["m1_pass"] = bool(r["m1"]) and all(r["m1"].values())
@@ -91,9 +91,15 @@ def regressions(now, before):
     prev = {r.get("key", r["build"]): r for r in before.get("rows", [])}
     for r in now["rows"]:
         if r.get("new"):
+            if r["qualify"] != "PASS":
+                out.append(f"{r['key']}: {r.get('qualify_first_divergence') or 'qualification failed'}")
             continue
         p = prev.get(r["key"])
         tag = f"iOS {r['version']} ({r['build']}, {r['device']})"
+        if not r["m1"]:
+            out.append(f"{tag}: no milestone-1 results")
+        if (r["device"] or "").startswith("iPad") and len(r["windows"]) != 2:
+            out.append(f"{tag}: expected both multitasking window results")
         for tool, ok in r["m1"].items():
             if not ok and (p is None or p["m1"].get(tool, True)):
                 out.append(f"{tag}: milestone-1 tool {tool} fails")
@@ -102,11 +108,15 @@ def regressions(now, before):
             if not a.get("first_frame_s"):
                 out.append(f"{tag}: {app} shows no frame under Sable")
                 continue
-            if app == "SandboxDemo" and a.get("tap_changed") is False and pa.get("tap_changed") is not False:
+            if app == "SandboxDemo" and a.get("tap_changed") is None:
+                out.append(f"{tag}: missing SandboxDemo tap result")
+            elif app == "SandboxDemo" and a.get("tap_changed") is False and pa.get("tap_changed") is not False:
                 out.append(f"{tag}: the tap on SandboxDemo no longer changes the frame")
             for phase in ("before", "after"):
                 x, y = a.get(f"identical_{phase}"), pa.get(f"identical_{phase}")
-                if x is not None and y is not None and x < y - 1.0:
+                if x is None:
+                    out.append(f"{tag}: missing {app} {phase}-tap frame comparison")
+                elif y is not None and x < y - 1.0:
                     out.append(f"{tag}: {app} {phase}-tap frame {x:.2f}% identical, was {y:.2f}%")
         for w, x in r.get("windows", {}).items():
             pw = (p or {}).get("windows", {}).get(w, {})
@@ -133,7 +143,7 @@ def main():
     rows = []
     names = sorted(n for n in os.listdir(a.rows) if os.path.isfile(os.path.join(a.rows, n, "summary.txt")))
     # the baseline for a new runtime: the newest tested runtime of the same night
-    tested = [n for n in names if n not in new]
+    tested = [n for n in names if env(os.path.join(a.rows, n, "row.env")).get("BUILD") not in new]
     vkey = lambda n: [int(x) for x in re.findall(r"\d+", env(os.path.join(a.rows, n, "row.env")).get("VERSION", "0"))]
     baseline = os.path.join(a.rows, max(tested, key=vkey)) if tested else None
     for name in names:

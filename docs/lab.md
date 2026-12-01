@@ -112,14 +112,17 @@ Two Fins can share a box. Only one `lab up`/`down` runs at a time per target
    installed iOS runtimes. It then looks in Apple's simulator index for any
    runtime newer than every installed one and tries `xcodebuild
    -downloadPlatform` for each (one retry when CoreSimulator is busy).
-2. It brings up `graviton-clean-nightly` (`lab up graviton --clean --name
-   nightly`: an empty, never-snapshotted volume) and builds the ref there.
-3. For each runtime, the real Simulator's half of the row runs on the Mac host
-   (`scripts/version-matrix.sh --phase oracle`, on a device of its own). The
-   runtime, its Mac-built dyld cache (iOS 26) and the row go to the Graviton
-   over the VPC, and Sable's half runs there (`scripts/matrix-sable.sh`). Then
+2. It brings up `graviton-versions-nightly` and builds the ref there. The
+   volume starts from the latest completed `data-arm64-versions` snapshot,
+   or starts empty on the first run.
+3. Each runtime gets an iPhone row and, where supported, an iPad row.
+   The real Simulator runs each row on the Mac host. The oracle results
+   and any missing runtimes or dyld caches go to the Graviton over the VPC.
+   Sable runs the same row there (`scripts/matrix-sable.sh`). The iPad also
+   gets two Sable-only window sizes with a frame and tap check for each. Then
    every runtime goes through sabled (`scripts/lab/versions_remote.sh`).
-4. The box is terminated, and its volume is deleted with it.
+4. A night that added a runtime or cache snapshots the volume. The box
+   terminates and its temporary volume goes with it.
    `scripts/matrix-report.py` writes `evidence/versions/nightly/<date>.md`,
    `<date>.json` and `latest.json` (numbers only) and lists regressions
    against the previous `latest.json`. Runtimes outside `loader::TESTED` get
@@ -128,7 +131,7 @@ Two Fins can share a box. Only one `lab up`/`down` runs at a time per target
 
 ```sh
 python3 scripts/lab/nightly.py --ref main          # from any machine with the lab's AWS profile and ~/.keld-lab
-python3 scripts/lab/nightly.py --only 24B8117 --keep --no-new   # one row; leave the box up
+python3 scripts/lab/nightly.py --only 24B8117 --keep --no-new   # one build, including its iPad row
 ```
 
 Exit status: 0 no regressions, 1 regressions, 2 not run. `--issue` opens a

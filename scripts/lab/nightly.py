@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tarfile
 import io
+import tempfile
 import time
 import urllib.request
 
@@ -148,11 +149,12 @@ mkdir -p $SABLE_SIM_WORK/apps $SABLE_SIM_WORK/agent && cp -R ~/lab/built/apps/*.
 U=$(xcrun simctl create nightly-{rt['key']} {rt['device_type']} {rt['id']})
 trap 'xcrun simctl shutdown $U >/dev/null 2>&1; xcrun simctl delete $U' EXIT
 xcrun simctl boot $U; xcrun simctl bootstatus $U -b >/dev/null 2>&1 || true
+[ "$(xcrun simctl getenv $U SIMULATOR_RUNTIME_BUILD_VERSION)" = {b} ] || {{ echo "CoreSimulator did not boot {b}" >&2; exit 1; }}
 rm -rf {NIGHT}/rows/{rt['key']}
-scripts/version-matrix.sh --device $U --phase oracle {NIGHT}/rows/{rt['key']} | tail -2
+scripts/version-matrix.sh --device $U --phase oracle {NIGHT}/rows/{rt['key']}
 ls -d /Library/Developer/CoreSimulator/Caches/dyld/*/*.{b} 2>/dev/null | tail -1
 """
-    out = mac.sh(lab, st, script, check=False).decode()
+    out = mac.sh(lab, st, script).decode()
     lab.log(out.strip())
     cache = next((l for l in out.splitlines() if l.startswith('/Library/Developer/CoreSimulator/Caches/dyld/')), '')
     return cache
@@ -225,7 +227,7 @@ def fetch_row(lst, b, dest):
             lab.log(f'fetch {b}: {e}')
         if (dest / 'rows' / b / 'summary.txt').is_file():
             return
-    lab.log(f'fetch {b}: no summary after 3 attempts')
+    raise RuntimeError(f'fetch {b}: no summary after 3 attempts')
 
 
 def ci_ingress(open_):
@@ -283,6 +285,9 @@ def night(o, st, date):
     if o.only:
         keep = set(o.only.split(','))
         have = [r for r in have if r['build'] in keep]
+    if not have:
+        lab.log('no installed runtime matches the requested builds')
+        return 2
     lab.log('rows tonight: ' + ', '.join(f"iOS {r['version']} ({r['build']}, {r['device_name']})" for r in have))
     t0 = time.monotonic()
     lab.up_linux(BOX, Opts())
@@ -292,7 +297,8 @@ def night(o, st, date):
         lab.log(f'box up and built in {time.monotonic() - t0:.0f} s')
         added = False
         ship_common(st, lst)
-        work = Path(o.work) / f'nightly-{date}'
+        Path(o.work).mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(dir=o.work, prefix=f'nightly-{date}-'))
         for rt in have:
             cache = oracle(st, rt)
             added |= ship_row(st, lst, rt, cache)

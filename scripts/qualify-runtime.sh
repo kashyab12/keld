@@ -73,6 +73,8 @@ DEVICE=$(xcrun simctl create "sable-qualify-$BUILD-$$" "$DT" "$RT")
 trap 'xcrun simctl shutdown "$DEVICE" >/dev/null 2>&1; xcrun simctl delete "$DEVICE" >/dev/null 2>&1' EXIT INT TERM
 xcrun simctl boot "$DEVICE"
 xcrun simctl bootstatus "$DEVICE" -b >/dev/null 2>&1 || true
+boot_build=$(xcrun simctl getenv "$DEVICE" SIMULATOR_RUNTIME_BUILD_VERSION)
+[ "$boot_build" = "$BUILD" ] || { echo "requested $BUILD but CoreSimulator booted $boot_build" >&2; exit 2; }
 
 # 2. the agent's selectors
 mkdir -p "$OUT/tools"
@@ -93,31 +95,30 @@ SABLE_ALLOW_UNTESTED_RUNTIME=1 scripts/version-matrix.sh --device "$DEVICE" "$OU
 
 ROOT=$(sed -n 's/^runtime root //p' "$OUT/matrix.log" | head -1)
 
-# 3b. tests/real_input.rs through sabled (typing, gestures, buttons and, where
-# the suite has it, rotation), in linux/arm64 Docker with Sable's libsystem
+# 3b. Input and rotation through sabled in Linux arm64 Docker.
 WORK=${SABLE_SIM_WORK:-$OUT/work}
 DTYPE_DIR=$(xcrun simctl list devicetypes -j | python3 -c '
 import json, sys
 print(next(t["bundlePath"] for t in json.load(sys.stdin)["devicetypes"] if t["identifier"] == sys.argv[1]))' "$DT")
-rm -rf "$WORK/devicetypes"; mkdir -p "$WORK/devicetypes/$(basename "$DTYPE_DIR")/Contents"
-cp -R "$DTYPE_DIR/Contents/Resources" "$DTYPE_DIR/Contents/Info.plist" "$WORK/devicetypes/$(basename "$DTYPE_DIR")/Contents/"
+DTYPE_MOUNT="/sim/devicetypes/$(basename "$DTYPE_DIR")"
 CACHE_ARGS=""
 if [ -n "$ROOT" ] && [ ! -f "$ROOT/System/Library/Caches/com.apple.dyld/dyld_sim_shared_cache_arm64" ]; then
   C=$(ls -d /Library/Developer/CoreSimulator/Caches/dyld/*/*."$BUILD" 2>/dev/null | tail -1)
   [ -n "$C" ] && CACHE_ARGS="-v $C:/sim/dyldcache:ro -e SABLE_SIM_DYLD_CACHE=/sim/dyldcache"
 fi
-if [ -n "$ROOT" ]; then
-  # shellcheck disable=SC2086
-  docker run --rm --platform linux/arm64 $CACHE_ARGS -e SABLE_ALLOW_UNTESTED_RUNTIME=1 \
+[ -n "$ROOT" ] || { echo "matrix setup failed (see $OUT/matrix.log)" >&2; exit 2; }
+input_status=0
+# shellcheck disable=SC2086
+docker run --rm --platform linux/arm64 $CACHE_ARGS -e SABLE_ALLOW_UNTESTED_RUNTIME=1 \
     -v "$PWD":/src -w /src -v "$WORK/target":/target -e CARGO_TARGET_DIR=/target \
     -v "$ROOT":/sim/root:ro -v "$WORK/apps":/sim/apps:ro -v "$WORK/agent":/sim/agent:ro \
-    -v "$WORK/devicetypes":/sim/devicetypes:ro -v "$WORK/cache":/sim/cache \
+    -v "$DTYPE_DIR:$DTYPE_MOUNT:ro" -v "$WORK/cache":/sim/cache \
     -e SABLE_SIM_ROOT=/sim/root -e SABLE_SIM_APPS=/sim/apps -e SABLE_SIM_AGENT=/sim/agent/libSableAgent.dylib \
-    -e SABLE_SIM_DEVICE_TYPES=/sim/devicetypes -e SABLE_SIM_DEVICE_TYPE="/sim/devicetypes/$(basename "$DTYPE_DIR")" \
+    -e SABLE_SIM_DEVICE_TYPE="$DTYPE_MOUNT" \
     -e SABLE_SIM_CACHE=/sim/cache -e SABLE_REQUIRE_SIM=1 \
     "${SABLE_DEV_IMAGE:-sable-arm-dev:latest}" sh -c 'cargo test --release -p sable --test real_input -- --nocapture --test-threads 1' \
-    > "$OUT/real_input.log" 2>&1 || true
-fi
+    > "$OUT/real_input.log" 2>&1 || input_status=$?
+echo "$input_status" > "$OUT/real_input.status"
 
 # 4. the verdict
 set -- "$OUT" "$ROOT"

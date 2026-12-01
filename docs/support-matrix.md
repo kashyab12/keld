@@ -189,11 +189,12 @@ scripts/qualify-runtime.sh 27.3 OUT --baseline ROW_OF_A_TESTED_RUNTIME
 
 It creates its own device, checks the agent's selectors against the runtime,
 runs this matrix's row (milestone 1, both apps, frames, a tap) with
-`SABLE_ALLOW_UNTESTED_RUNTIME=1`, and writes `OUT/report.md`. That is either
+`SABLE_ALLOW_UNTESTED_RUNTIME=1`, runs the input and rotation tests through
+sabled in Linux arm64 Docker, and writes `OUT/report.md`. That is either
 PASS or the first divergence: a guest crash, an agent exception or failed
-probe, calls Sable does not implement that the baseline runtime did not make,
-or missing frames or taps, with symbolized context. Milestone 1 is retried
-once so an intermittent failure is told apart. On PASS, add the version to
+probe, a failed input test, or missing frames or taps, with symbolized context
+for guest crashes. The report lists newly observed unimplemented calls as
+notes. On PASS, add the version to
 `loader::TESTED` and a row here. `scripts/lab/versions_remote.sh` then checks
 every runtime under `/lab/apple` through sabled on a lab box.
 
