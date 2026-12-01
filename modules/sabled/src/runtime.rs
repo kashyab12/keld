@@ -764,6 +764,32 @@ fn pick_version<'a>(same: &[&'a Json], device_type: Option<&[String]>) -> Option
         .or_else(|| same.first().copied())
 }
 
+/// The iOS runtime (its version) an app built with an SDK runs on when no
+/// phone is named: an imported runtime of the SDK's version, else the newest
+/// imported one. `sdk` is an SDK id ("iphonesimulator-27.2-24b8118") or a
+/// version. The built-in sable-profile runtime runs only apps written against
+/// Sable's UIKit subset, never an app built from an Xcode project or package.
+pub fn ios_for_sdk(paths: &Paths, sdk: &str) -> Option<String> {
+    let want = if sdk.starts_with("iphonesimulator-") {
+        sdk.split('-').nth(1).unwrap_or("")
+    } else {
+        sdk
+    };
+    let key = |v: &str| -> Vec<u32> { v.split('.').map(|x| x.parse().unwrap_or(0)).collect() };
+    let real: Vec<Json> = list(paths)
+        .into_iter()
+        .filter(|r| r.str("kind") != Some("profile") && r.bool("ready") == Some(true))
+        .collect();
+    let pick = real
+        .iter()
+        .find(|r| r.str("version") == Some(want))
+        .or_else(|| {
+            real.iter()
+                .max_by_key(|r| key(r.str("version").unwrap_or("")))
+        })?;
+    pick.str("version").map(str::to_string)
+}
+
 /// A runtime's display name: "iOS 27.2", or the built-in profile's id.
 pub fn display_name(r: &Json) -> String {
     match (r.str("kind"), r.str("version")) {

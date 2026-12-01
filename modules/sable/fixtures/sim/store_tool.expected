@@ -5,3 +5,4 @@ coredata pass 0: load=ok save=ok fetched=3 [note 0] [note 1] [note 2]
 coredata pass 1: load=ok fetched=3 [note 0] [note 1] [note 2]
 resource: name=notes.store dir=0 regular=1 size>0=1 total>0=1 parent-dir=1
 coredata store non-empty=1 stat-non-empty=1 wal=1 shm=1
+migration resources: CoreFoundation bundle=1 localizations=1

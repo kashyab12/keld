@@ -1,0 +1,286 @@
+[
+  {
+    "series": "app.jsonl",
+    "first_attempt": {
+      "attempt": 1,
+      "ok": true,
+      "phases_ms": {
+        "create": 35.445,
+        "boot": 4.605,
+        "install": 206.713,
+        "launch": 24914.997,
+        "first_red": 142.626,
+        "tap": 186.194,
+        "tapped_blue": 70.92
+      },
+      "stage": "tapped_blue",
+      "first": {
+        "width": 402,
+        "height": 874,
+        "center_bgra": [
+          0,
+          0,
+          255,
+          255
+        ],
+        "sha256": "9b56dbd88e68e7b95a79fbf0e2472f03cafac5e78acf8f56c2fc8ff9d4761e59"
+      },
+      "launch_to_red_ms": 25061.265,
+      "tapped": {
+        "width": 402,
+        "height": 874,
+        "center_bgra": [
+          255,
+          0,
+          0,
+          255
+        ],
+        "sha256": "651e7ab3f105990611bb14fb22cef36717b587ba22ec8d5489fa9c500884c6a2"
+      },
+      "tap_to_blue_ms": 260.331,
+      "workflow_ms": 25568.471,
+      "cleanup_ms": 149.587,
+      "occupied_ms": 25718.073
+    },
+    "runtime": {
+      "id": "ios-27-2",
+      "kind": "ios-simulator",
+      "root": "/sim/root",
+      "version": "27.2",
+      "build": "24B8117",
+      "agent": "/bench/agent/libSableAgent.dylib",
+      "device_type": "/dtype"
+    },
+    "files": [
+      {
+        "file": "ab9bd0e542ec746f.lock",
+        "size": 0,
+        "birth_unix_s": 1796080156.6007748,
+        "mtime_ns": 1796080156600774871,
+        "ms_from_lock": 0.0
+      },
+      {
+        "file": "patch-178f32c328182d4e-74640-1796080156-0-4000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080156.6274254,
+        "mtime_ns": 1796080156627425449,
+        "ms_from_lock": 26.651
+      },
+      {
+        "file": "patch-3109aa2b1422f82f-702368-1792520555-0-5c000.bin",
+        "size": 8,
+        "birth_unix_s": 1796080156.6315396,
+        "mtime_ns": 1796080156631860788,
+        "ms_from_lock": 30.765
+      },
+      {
+        "file": "patch-b65c4737a91a66d9-2039136256-1792520555-0-4000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080156.6576483,
+        "mtime_ns": 1796080156657648232,
+        "ms_from_lock": 56.874
+      },
+      {
+        "file": "patch-e00f2864eb21ee0a-1724612608-1792520555-0-4000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080156.6627543,
+        "mtime_ns": 1796080156662754245,
+        "ms_from_lock": 61.98
+      },
+      {
+        "file": "patch-b65c4737a91a66d9-2039136256-1792520555-0-61d28000.bin",
+        "size": 4,
+        "birth_unix_s": 1796080165.5991352,
+        "mtime_ns": 1796080165600244901,
+        "ms_from_lock": 8998.36
+      },
+      {
+        "file": "patch-e00f2864eb21ee0a-1724612608-1792520555-0-21cb4000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080175.8901227,
+        "mtime_ns": 1796080175890122623,
+        "ms_from_lock": 19289.348
+      },
+      {
+        "file": "patch-1273d2d17bd29430-250576-1796080024-0-24000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080176.7088108,
+        "mtime_ns": 1796080176708810707,
+        "ms_from_lock": 20108.036
+      },
+      {
+        "file": "ab9bd0e542ec746f.pid",
+        "size": 3,
+        "birth_unix_s": 1796080178.581466,
+        "mtime_ns": 1796080178583627676,
+        "ms_from_lock": 21980.691
+      },
+      {
+        "file": "patch-0499b5119e58f248-67968-1792520555-0-c000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080180.067951,
+        "mtime_ns": 1796080180067951034,
+        "ms_from_lock": 23467.176
+      }
+    ],
+    "daemon_first_requests": [
+      "POST /v1/devices 201 24ms",
+      "POST /v1/devices/fc1f0e14/boot 200 1ms",
+      "POST /v1/devices/fc1f0e14/apps 200 205ms",
+      "POST /v1/devices/fc1f0e14/apps/dev.sable.FirstFrame/launch 200 24858ms",
+      "GET /v1/devices/fc1f0e14/screenshot 200 42ms",
+      "POST /v1/devices/fc1f0e14/tap 200 178ms",
+      "GET /v1/devices/fc1f0e14/screenshot 200 40ms",
+      "DELETE /v1/devices/fc1f0e14 200 150ms"
+    ],
+    "template": [
+      "[sable 16] sandbox: landlock ABI 8; host code sealed (6 ranges); seccomp 111 calls (517 instructions, guest calls trap); MISSING cgroup: not applied (SABLE_CGROUP not set); user namespace: not applied (unshare: Operation not permitted (os error 1))",
+      "[sable] sandbox refused Linux syscall 260 from host code at 0x0000ffff82edb924 0xffffffffffffffff 0x0000000000000000 0x0000000000000001: EPERM",
+      "[sable 16] zygote: template ready on /bench/home/zygote/ab9bd0e542ec746f.sock (exits after 1800 s without a launch)",
+      "[sable 25] sandbox (zygote child): landlock ABI 8 (launch files only); seccomp without fork",
+      "[sable 50] sandbox (zygote child): landlock ABI 8 (launch files only); seccomp without fork"
+    ]
+  },
+  {
+    "series": "app-repeat.jsonl",
+    "first_attempt": {
+      "attempt": 1,
+      "ok": true,
+      "phases_ms": {
+        "create": 17.072,
+        "boot": 1.12,
+        "install": 68.023,
+        "launch": 10745.769,
+        "first_red": 17.855,
+        "tap": 63.611,
+        "tapped_blue": 18.885
+      },
+      "stage": "tapped_blue",
+      "first": {
+        "width": 402,
+        "height": 874,
+        "center_bgra": [
+          0,
+          0,
+          255,
+          255
+        ],
+        "sha256": "9b56dbd88e68e7b95a79fbf0e2472f03cafac5e78acf8f56c2fc8ff9d4761e59"
+      },
+      "launch_to_red_ms": 10763.703,
+      "tapped": {
+        "width": 402,
+        "height": 874,
+        "center_bgra": [
+          255,
+          0,
+          0,
+          255
+        ],
+        "sha256": "651e7ab3f105990611bb14fb22cef36717b587ba22ec8d5489fa9c500884c6a2"
+      },
+      "tap_to_blue_ms": 82.528,
+      "workflow_ms": 10932.493,
+      "cleanup_ms": 23.948,
+      "occupied_ms": 10956.451
+    },
+    "runtime": {
+      "id": "ios-27-2",
+      "kind": "ios-simulator",
+      "root": "/sim/root",
+      "version": "27.2",
+      "build": "24B8117",
+      "agent": "/bench/agent/libSableAgent.dylib",
+      "device_type": "/dtype"
+    },
+    "files": [
+      {
+        "file": "88cdbfd6d9ef1eba.lock",
+        "size": 0,
+        "birth_unix_s": 1796080255.1693306,
+        "mtime_ns": 1796080255169330667,
+        "ms_from_lock": 0.0
+      },
+      {
+        "file": "patch-c8902846203d0d56-74640-1796080255-0-4000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080255.1737256,
+        "mtime_ns": 1796080255173725589,
+        "ms_from_lock": 4.395
+      },
+      {
+        "file": "patch-3109aa2b1422f82f-702368-1792520555-0-5c000.bin",
+        "size": 8,
+        "birth_unix_s": 1796080255.174711,
+        "mtime_ns": 1796080255174941102,
+        "ms_from_lock": 5.38
+      },
+      {
+        "file": "patch-b65c4737a91a66d9-2039136256-1792520555-0-4000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080255.1871297,
+        "mtime_ns": 1796080255187129691,
+        "ms_from_lock": 17.799
+      },
+      {
+        "file": "patch-e00f2864eb21ee0a-1724612608-1792520555-0-4000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080255.191726,
+        "mtime_ns": 1796080255191726074,
+        "ms_from_lock": 22.395
+      },
+      {
+        "file": "patch-b65c4737a91a66d9-2039136256-1792520555-0-61d28000.bin",
+        "size": 4,
+        "birth_unix_s": 1796080259.523634,
+        "mtime_ns": 1796080259523840934,
+        "ms_from_lock": 4354.303
+      },
+      {
+        "file": "patch-e00f2864eb21ee0a-1724612608-1792520555-0-21cb4000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080264.8121607,
+        "mtime_ns": 1796080264812160814,
+        "ms_from_lock": 9642.83
+      },
+      {
+        "file": "patch-1273d2d17bd29430-250576-1796080024-0-24000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080264.9222066,
+        "mtime_ns": 1796080264922206580,
+        "ms_from_lock": 9752.876
+      },
+      {
+        "file": "88cdbfd6d9ef1eba.pid",
+        "size": 3,
+        "birth_unix_s": 1796080265.4852386,
+        "mtime_ns": 1796080265485372545,
+        "ms_from_lock": 10315.908
+      },
+      {
+        "file": "patch-0499b5119e58f248-67968-1792520555-0-c000.bin",
+        "size": 0,
+        "birth_unix_s": 1796080265.5837827,
+        "mtime_ns": 1796080265583782560,
+        "ms_from_lock": 10414.452
+      }
+    ],
+    "daemon_first_requests": [
+      "POST /v1/devices 201 8ms",
+      "POST /v1/devices/7f543871/boot 200 0ms",
+      "POST /v1/devices/7f543871/apps 200 67ms",
+      "POST /v1/devices/7f543871/apps/dev.sable.FirstFrame/launch 200 10735ms",
+      "GET /v1/devices/7f543871/screenshot 200 14ms",
+      "POST /v1/devices/7f543871/tap 200 62ms",
+      "GET /v1/devices/7f543871/screenshot 200 18ms",
+      "DELETE /v1/devices/7f543871 200 23ms"
+    ],
+    "template": [
+      "[sable 17] sandbox: landlock ABI 8; host code sealed (6 ranges); seccomp 111 calls (517 instructions, guest calls trap); MISSING cgroup: not applied (SABLE_CGROUP not set); user namespace: not applied (unshare: Operation not permitted (os error 1))",
+      "[sable] sandbox refused Linux syscall 260 from host code at 0x0000ffffbeb2b924 0xffffffffffffffff 0x0000000000000000 0x0000000000000001: EPERM",
+      "[sable 17] zygote: template ready on /bench/repeat-home/zygote/88cdbfd6d9ef1eba.sock (exits after 1800 s without a launch)",
+      "[sable 25] sandbox (zygote child): landlock ABI 8 (launch files only); seccomp without fork",
+      "[sable 49] sandbox (zygote child): landlock ABI 8 (launch files only); seccomp without fork"
+    ]
+  }
+]

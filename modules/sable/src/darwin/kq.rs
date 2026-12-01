@@ -1,7 +1,8 @@
 //! kqueue: kevent, kevent64, kevent_qos and the workqueue kqueue that
 //! libdispatch's event manager and dispatch sources run on.
 //!
-//! Filters: EVFILT_USER, EVFILT_MACHPORT, EVFILT_TIMER, EVFILT_READ/WRITE.
+//! Filters: EVFILT_USER, EVFILT_MACHPORT, EVFILT_TIMER, EVFILT_READ/WRITE,
+//! EVFILT_SOCK (a socket's connection events, from poll and the TCP state).
 //! Others (PROC, SIGNAL, VNODE, VM, EXCEPT, FS) register but never fire.
 //! Knotes on the workqueue kqueue (KEVENT_FLAG_WORKQ) are delivered to
 //! workqueue threads with WQ_FLAG_THREAD_KEVENT, exactly as XNU does, by a
@@ -20,6 +21,7 @@ pub const EVFILT_WRITE: i16 = -2;
 pub const EVFILT_TIMER: i16 = -7;
 pub const EVFILT_MACHPORT: i16 = -8;
 pub const EVFILT_USER: i16 = -10;
+pub const EVFILT_SOCK: i16 = -13;
 
 const EV_ADD: u16 = 0x1;
 const EV_DELETE: u16 = 0x2;
@@ -141,13 +143,13 @@ struct Knote {
     period_ns: u64,
     /// thread port of the workqueue thread handling it (-1: handed out, 0: none)
     owner: i64,
+    /// EVFILT_SOCK with EV_CLEAR: the NOTE_* states already reported
+    sock_seen: u32,
 }
 
 #[derive(Default)]
 struct Kq {
     notes: Vec<Knote>,
-    /// A workloop kqueue (kevent_id): XNU's kqworkloop.
-    workloop: bool,
     wl: Workloop,
 }
 
@@ -176,6 +178,9 @@ struct Kq {
 ///   wakes the waiter.
 #[derive(Default)]
 struct Workloop {
+    /// The create reference keeps an attributed workloop alive between events.
+    explicitly_created: bool,
+    outside_qos: bool,
     request: Option<Kev>,
     request_active: bool,
     bind: Bind,
@@ -204,7 +209,11 @@ struct SyncKnote {
 impl Workloop {
     /// Nothing left: the kernel would free the kqworkloop.
     fn idle(&self) -> bool {
-        self.request.is_none() && self.bind == Bind::None && self.owner == 0 && self.sync.is_empty()
+        !self.explicitly_created
+            && self.request.is_none()
+            && self.bind == Bind::None
+            && self.owner == 0
+            && self.sync.is_empty()
     }
 }
 
@@ -225,6 +234,8 @@ const ESTALE: i32 = 70;
 
 struct State {
     kqs: HashMap<i64, Kq>,
+    /// Dynamic IDs have a separate namespace from file descriptors.
+    workloops: HashMap<i64, Kq>,
     service: bool,
     /// XNU runs at most one event-manager thread at a time.
     manager_active: bool,
@@ -237,6 +248,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap();
     let s = g.get_or_insert_with(|| State {
         kqs: HashMap::new(),
+        workloops: HashMap::new(),
         service: false,
         manager_active: false,
     });
@@ -248,15 +260,20 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 /// pending, no servicer, no owner): work queued there is never run.
 pub fn stats() -> String {
     with(|s| {
-        let wl = s.kqs.values().filter(|k| k.workloop).count();
-        let notes: usize = s.kqs.values().map(|k| k.notes.len()).sum();
-        let sync: usize = s.kqs.values().map(|k| k.wl.sync.len()).sum();
-        let owned = s.kqs.values().filter(|k| k.wl.owner != 0).count();
+        let wl = s.workloops.len();
+        let notes: usize = s
+            .kqs
+            .values()
+            .chain(s.workloops.values())
+            .map(|k| k.notes.len())
+            .sum();
+        let sync: usize = s.workloops.values().map(|k| k.wl.sync.len()).sum();
+        let owned = s.workloops.values().filter(|k| k.wl.owner != 0).count();
         let mut stranded = Vec::new();
-        for (id, k) in &s.kqs {
+        for (id, k) in &s.workloops {
             let w = &k.wl;
             let pending = w.request.is_some() && w.request_active;
-            if !k.workloop || pending || w.bind != Bind::None || w.owner != 0 || w.state_addr == 0 {
+            if pending || w.bind != Bind::None || w.owner != 0 || w.state_addr == 0 {
                 continue;
             }
             let readable = super::mem::SPACE
@@ -281,7 +298,7 @@ pub fn stats() -> String {
             TIMEOUTS.load(o),
             POKES.load(o),
             WAIT_NS.load(o) / loops / 1000,
-            s.kqs.len(),
+            s.kqs.len() + wl,
             stranded.len(),
             stranded.join(",")
         )
@@ -388,7 +405,8 @@ fn timerfd_arm(due: std::time::Duration) -> bool {
 }
 
 /// Wait until a descriptor is ready, a poke arrives or `wait` passes.
-fn poll_wait(fds: &[(i32, bool)], wait: std::time::Duration) {
+/// `fds`: (descriptor, poll events) the service thread waits on.
+fn poll_wait(fds: &[(i32, i32)], wait: std::time::Duration) {
     let poke = POKE_FD.load(std::sync::atomic::Ordering::Relaxed);
     let tfd = TIMER_FD.load(std::sync::atomic::Ordering::Relaxed);
     let mut p: Vec<[i32; 2]> = Vec::with_capacity(fds.len() + 2);
@@ -396,8 +414,8 @@ fn poll_wait(fds: &[(i32, bool)], wait: std::time::Duration) {
     if tfd >= 0 {
         p.push([tfd, 1]);
     }
-    for (fd, write) in fds {
-        p.push([*fd, if *write { 4 } else { 1 }]);
+    for (fd, events) in fds {
+        p.push([*fd, *events]);
     }
     let ts = [wait.as_secs() as i64, wait.subsec_nanos() as i64];
     unsafe {
@@ -668,6 +686,7 @@ fn apply(kq: &mut Kq, c: &Kev) -> i32 {
                 deadline_ns: None,
                 period_ns: 0,
                 owner: 0,
+                sock_seen: 0,
             });
             kq.notes.len() - 1
         }
@@ -796,6 +815,18 @@ fn ready(n: &Knote, now: u64) -> Option<Kev> {
             }
             Some(ev)
         }
+        EVFILT_SOCK => {
+            let mut now = super::socket::sock_events(n.kev.ident) & n.kev.fflags;
+            if n.kev.flags & EV_CLEAR != 0 {
+                now &= !n.sock_seen;
+            }
+            if now == 0 {
+                return None;
+            }
+            ev.fflags = now;
+            ev.data = 0;
+            Some(ev)
+        }
         _ => None,
     }
 }
@@ -813,6 +844,9 @@ fn consumed(kq: &mut Kq, i: usize, owner: i64) -> bool {
     }
     if f & EV_CLEAR != 0 && n.kev.filter == EVFILT_USER {
         n.fired = false;
+    }
+    if n.kev.filter == EVFILT_SOCK {
+        n.sock_seen = super::socket::sock_events(n.kev.ident);
     }
     if n.kev.filter == EVFILT_TIMER {
         // the next expiration on the timer's own schedule (the count of
@@ -851,7 +885,7 @@ fn collect(kq: &mut Kq, max: usize, owner: i64, filter: impl Fn(&Knote) -> bool)
 }
 
 /// The next timer deadline and the descriptors to watch.
-fn next_deadline(kq: &Kq) -> (Option<u64>, Vec<(i32, bool)>) {
+fn next_deadline(kq: &Kq) -> (Option<u64>, Vec<(i32, i32)>) {
     let mut d: Option<u64> = None;
     let mut fds = Vec::new();
     for n in &kq.notes {
@@ -862,7 +896,19 @@ fn next_deadline(kq: &Kq) -> (Option<u64>, Vec<(i32, bool)>) {
             d = Some(d.map_or(t, |x: u64| x.min(t)));
         }
         if matches!(n.kev.filter, EVFILT_READ | EVFILT_WRITE) {
-            fds.push((n.kev.ident as i32, n.kev.filter == EVFILT_WRITE));
+            // POLLOUT / POLLIN
+            fds.push((
+                n.kev.ident as i32,
+                if n.kev.filter == EVFILT_WRITE { 4 } else { 1 },
+            ));
+        }
+        if n.kev.filter == EVFILT_SOCK {
+            // a connect completes as writable (POLLOUT, only while it has
+            // not); closes as POLLRDHUP, resets as POLLERR/POLLHUP (always
+            // reported). Not POLLIN: unread data would wake it for nothing.
+            let fd = n.kev.ident;
+            let connected = super::socket::sock_events(fd) & 0x800 != 0;
+            fds.push((fd as i32, if connected { 0x2000 } else { 0x2000 | 4 }));
         }
     }
     (d, fds)
@@ -883,7 +929,7 @@ fn service() {
     loop {
         let s = g.as_mut().unwrap();
         let mut wait = std::time::Duration::from_millis(500);
-        let mut poll_fds: Vec<(i32, bool)> = Vec::new();
+        let mut poll_fds: Vec<(i32, i32)> = Vec::new();
         if POKE_FD.load(std::sync::atomic::Ordering::Relaxed) >= 0 {
             // from here pokes also count in the eventfd (it was in use last time)
             POLLING.store(true, std::sync::atomic::Ordering::Release);
@@ -932,8 +978,8 @@ fn service() {
         // workloops: one servicer at a time, carrying the thread request and ready knotes
         let s = g.as_mut().unwrap();
         let mut deliveries = Vec::new();
-        for (id, kq) in s.kqs.iter_mut() {
-            if !kq.workloop || kq.wl.bind != Bind::None || kq.wl.owner != 0 {
+        for (id, kq) in &mut s.workloops {
+            if kq.wl.bind != Bind::None || kq.wl.owner != 0 {
                 continue;
             }
             if wants_servicer(kq) {
@@ -1010,24 +1056,43 @@ fn check_enqueued(id: i64, evs: &[Kev]) {
     }
 }
 
+#[derive(Default)]
+pub struct WorkloopDelivery {
+    pub events: Vec<Kev>,
+    pub outside_qos: bool,
+}
+
 /// A workqueue thread (port `port`) took the servicer item for workloop
 /// `id`: bind it and hand it the events, or nothing (it then waits for other
 /// work, as XNU unbinds a servicer that finds nothing to process).
-pub fn workloop_process(id: i64, port: u32) -> Vec<Kev> {
-    let evs = with(|s| match s.kqs.get_mut(&id) {
-        Some(kq) if kq.wl.bind == Bind::Pending => take_delivery(kq, port, 16),
-        _ => vec![],
+pub fn workloop_process(id: i64, port: u32) -> WorkloopDelivery {
+    let delivery = with(|s| {
+        let Some(kq) = s.workloops.get_mut(&id) else {
+            return WorkloopDelivery::default();
+        };
+        if kq.wl.bind != Bind::Pending {
+            return WorkloopDelivery::default();
+        }
+        let events = take_delivery(kq, port, 16);
+        let outside_qos = kq.wl.outside_qos;
+        if events.is_empty() && kq.notes.is_empty() && kq.wl.idle() {
+            s.workloops.remove(&id);
+        }
+        WorkloopDelivery {
+            events,
+            outside_qos,
+        }
     });
-    if evs.is_empty() {
+    if delivery.events.is_empty() {
         poke();
     } else {
         crate::trace!(
-            "kq: servicer {port:#x} takes {} events from workloop {id:#x}: {evs:?}",
-            evs.len()
+            "kq: servicer {port:#x} takes events from workloop {id:#x}: {:?}",
+            delivery.events
         );
-        check_enqueued(id, &evs);
+        check_enqueued(id, &delivery.events);
     }
-    evs
+    delivery
 }
 
 /// The servicer returned (WQOPS_THREAD_WORKLOOP_RETURN) with its deferred
@@ -1038,7 +1103,7 @@ pub fn workloop_process(id: i64, port: u32) -> Vec<Kev> {
 /// stays bound and runs again with those events; it is unbound only when
 /// there is nothing. Unbinding it while libdispatch still accounts the
 /// thread request to it let a second servicer take the same request.
-pub fn workloop_return(id: i64, list: u64, n: usize) -> Vec<Kev> {
+pub fn workloop_return(id: i64, list: u64, n: usize) -> WorkloopDelivery {
     crate::trace!("kq: servicer returned from workloop {id:#x} with {n} changes");
     let changes: Vec<Kev> = if list == 0 {
         vec![]
@@ -1048,10 +1113,11 @@ pub fn workloop_return(id: i64, list: u64, n: usize) -> Vec<Kev> {
             .collect()
     };
     let me = my_port();
-    let evs = with(|s| {
-        let Some(kq) = s.kqs.get_mut(&id) else {
-            return vec![];
+    let delivery = with(|s| {
+        let Some(kq) = s.workloops.get_mut(&id) else {
+            return WorkloopDelivery::default();
         };
+        let outside_qos = kq.wl.outside_qos;
         let mut evs = Vec::new();
         for c in &changes {
             let (err, seen) = if c.filter == EVFILT_WORKLOOP {
@@ -1073,30 +1139,36 @@ pub fn workloop_return(id: i64, list: u64, n: usize) -> Vec<Kev> {
             }
         }
         if kq.wl.bind != Bind::Bound(me) {
-            return evs;
+            return WorkloopDelivery {
+                events: evs,
+                outside_qos,
+            };
         }
         let more = take_delivery(kq, me, 16usize.saturating_sub(evs.len()).max(1));
         evs.extend(more);
         if evs.is_empty() {
             kq.wl.bind = Bind::None;
             if kq.notes.is_empty() && kq.wl.idle() {
-                s.kqs.remove(&id);
+                s.workloops.remove(&id);
             }
         } else {
             kq.wl.bind = Bind::Bound(me);
         }
-        evs
+        WorkloopDelivery {
+            events: evs,
+            outside_qos,
+        }
     });
-    if evs.is_empty() {
+    if delivery.events.is_empty() {
         poke();
     } else {
         crate::trace!(
-            "kq: servicer {me:#x} stays on workloop {id:#x} with {} events: {evs:?}",
-            evs.len()
+            "kq: servicer {me:#x} stays on workloop {id:#x} with events: {:?}",
+            delivery.events
         );
-        check_enqueued(id, &evs);
+        check_enqueued(id, &delivery.events);
     }
-    evs
+    delivery
 }
 
 /// A guest thread exits: it can no longer own a workloop.
@@ -1106,16 +1178,82 @@ pub fn thread_exit(port: u32) {
     }
     let mut any = false;
     with(|s| {
-        for kq in s.kqs.values_mut() {
-            if kq.wl.owner == port {
-                kq.wl.owner = 0;
-                any = true;
+        s.workloops.retain(|_, kq| {
+            if kq.wl.owner != port {
+                return true;
             }
-        }
+            kq.wl.owner = 0;
+            any = true;
+            !kq.notes.is_empty() || !kq.wl.idle()
+        });
     });
     if any {
         poke();
     }
+}
+
+/// kqueue_workloop_ctl creates an attributed workloop before its first
+/// knote. Destroy drops that reference; attached knotes and an active
+/// servicer can keep the ID and its scheduling attributes alive.
+pub fn workloop_ctl(a: &[u64; 8]) -> Ret {
+    let size = a[3];
+    if size < 4 {
+        return Ret::Err(22);
+    }
+    let mut params = [0u8; 36];
+    let len = size.min(params.len() as u64) as usize;
+    if !super::mem::safe_read(a[2], &mut params[..len]) {
+        return Ret::Err(14);
+    }
+    let word = |off: usize| u32::from_le_bytes(params[off..off + 4].try_into().unwrap());
+    let id = i64::from_le_bytes(params[8..16].try_into().unwrap());
+    if word(0) as u64 != size || id == 0 || id == -1 {
+        return Ret::Err(22);
+    }
+    let flags = word(4);
+    crate::trace!(
+        "workloop_ctl cmd={} id={id:#x} flags={flags:#x} pri={} policy={}",
+        a[0],
+        word(16),
+        word(20)
+    );
+    with(|s| match a[0] {
+        1 => {
+            const SCHED_PRI: u32 = 1;
+            const SCHED_POL: u32 = 2;
+            if flags == 0
+                || (flags & SCHED_PRI != 0 && !(1..=63).contains(&word(16)))
+                || (flags & SCHED_POL != 0 && !matches!(word(20), 1 | 2 | 4))
+            {
+                return Ret::Err(22);
+            }
+            // CPU budgets, work intervals and permanently bound threads
+            // need kernel support beyond a normal workloop servicer.
+            if flags & !(SCHED_PRI | SCHED_POL) != 0 {
+                return Ret::Err(45);
+            }
+            let std::collections::hash_map::Entry::Vacant(entry) = s.workloops.entry(id) else {
+                return Ret::Err(17);
+            };
+            let kq = entry.insert(Kq::default());
+            kq.wl.explicitly_created = true;
+            kq.wl.outside_qos = flags & SCHED_PRI != 0;
+            Ret::Ok(0)
+        }
+        2 => {
+            let Some(kq) = s.workloops.get_mut(&id) else {
+                return Ret::Err(ENOENT);
+            };
+            if !std::mem::take(&mut kq.wl.explicitly_created) {
+                return Ret::Err(22);
+            }
+            if kq.notes.is_empty() && kq.wl.idle() {
+                s.workloops.remove(&id);
+            }
+            Ret::Ok(0)
+        }
+        _ => Ret::Err(22),
+    })
 }
 
 /// kevent_id(id, changes, nchanges, events, nevents, data_out, data_avail, flags)
@@ -1133,8 +1271,7 @@ pub fn kevent_id(a: &[u64; 8]) -> Ret {
     let mut out: Vec<Kev> = Vec::new();
     let mut waits: Vec<u64> = Vec::new();
     with(|s| {
-        let kq = s.kqs.entry(id).or_default();
-        kq.workloop = true;
+        let kq = s.workloops.entry(id).or_default();
         for c in &ch {
             let (err, seen) = if c.filter == EVFILT_WORKLOOP {
                 let r = apply_workloop(&mut kq.wl, c, me, read_guest_u64);
@@ -1158,7 +1295,7 @@ pub fn kevent_id(a: &[u64; 8]) -> Ret {
             }
         }
         if waits.is_empty() && kq.notes.is_empty() && kq.wl.idle() {
-            s.kqs.remove(&id);
+            s.workloops.remove(&id);
         }
     });
     ensure_service();
@@ -1171,7 +1308,7 @@ pub fn kevent_id(a: &[u64; 8]) -> Ret {
         loop {
             let s = g.as_mut().unwrap();
             let woken = s
-                .kqs
+                .workloops
                 .get(&id)
                 .and_then(|kq| kq.wl.sync.get(&ident))
                 .is_none_or(|k| k.woken);
@@ -1241,7 +1378,7 @@ pub fn release_owner(port: u32) {
     let tid = port as i64;
     let changed = with(|s| {
         let mut changed = false;
-        for kq in s.kqs.values_mut() {
+        for kq in s.kqs.values_mut().chain(s.workloops.values_mut()) {
             for n in kq.notes.iter_mut() {
                 if n.owner == tid || n.owner == -1 {
                     n.owner = 0;
@@ -1522,7 +1659,6 @@ mod tests {
         /// otherwise.
         fn deliver(&mut self) -> bool {
             let mut kq = Kq {
-                workloop: true,
                 wl: std::mem::take(&mut self.wl),
                 ..Default::default()
             };
@@ -1622,7 +1758,6 @@ mod tests {
         let mut q = Q::new(BASE_WLH | ENQUEUED | QOS_DEFAULT);
         assert_eq!(q.change(C, q.async_(0, 0)).err, 0);
         let mut kq = Kq {
-            workloop: true,
             wl: std::mem::take(&mut q.wl),
             ..Default::default()
         };
@@ -1639,7 +1774,6 @@ mod tests {
         q.state.set(0x0400_0000_0000_0000 | BASE_WLH);
         // the workqueue thread runs now
         let mut kq = Kq {
-            workloop: true,
             wl: std::mem::take(&mut q.wl),
             ..Default::default()
         };

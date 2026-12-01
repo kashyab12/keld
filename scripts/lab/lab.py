@@ -71,7 +71,7 @@ TARGETS = {
     # from its own last snapshot, which holds every iOS runtime it has seen, their
     # dyld caches and the toolchain, so a night copies only what is new
     'graviton-versions': {'arch': 'arm64', 'type': 'c8g.4xlarge', 'volume': 'data-arm64-versions', 'clean': True,
-                          'snapshot_from': 'data-arm64-versions'},
+                          'allow_empty_named': True},
 }
 LINUX = list(TARGETS)
 # Mac types in order of preference. The person accepted about $16-37/day;
@@ -202,6 +202,11 @@ def ssh_args(st, tty=False):
 ENV = 'export RUSTUP_HOME=/lab/rustup CARGO_HOME=/lab/cargo CARGO_TARGET_DIR=/lab/target PATH=/lab/cargo/bin:$PATH LAB=/lab; '
 
 
+def phone_cpu_env():
+    """Forward explicit benchmark CPU settings across SSH and the Mac's VM boundary."""
+    return ''.join(f'{k}={shlex.quote(os.environ[k])} ' for k in ('SABLE_PHONE_CPUS', 'SABLE_CPUS') if k in os.environ)
+
+
 def remote(st, cmd, input=None, check=True, stream=False):
     full = (ENV if st.get('user') == 'ubuntu' else '') + cmd
     if stream:
@@ -245,14 +250,16 @@ def data_volume(target):
     if vols:
         return vols[0]
     spec = TARGETS[kind(target)]
-    snaps = []
+    snaps, source = [], None
     for r in [base] + ([spec['snapshot_from']] if spec.get('snapshot_from') else []):
-        snaps = snaps or aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
-                             'Name=tag:KeldLab,Values=' + r, 'Name=status,Values=completed')['Snapshots']
-    source_clean = any(v.get('clean') for v in TARGETS.values() if v['volume'] == spec.get('snapshot_from'))
+        if not snaps:
+            snaps = aws('ec2', 'describe-snapshots', '--owner-ids', 'self', '--filters', 'Name=tag:Owner,Values=' + OWNER,
+                        'Name=tag:KeldLab,Values=' + r, 'Name=status,Values=completed')['Snapshots']
+            source = r
+    source_clean = source == base or any(v.get('clean') for v in TARGETS.values() if v['volume'] == source)
     if spec.get('clean') and not source_clean:
-        snaps = []  # a clean volume starts empty, or from a clean volume's snapshot, never from one that held macOS files
-    elif named(target) and not snaps and not spec.get('clean'):  # a clean box may start empty
+        snaps = []  # a clean volume can only restore a snapshot from a clean source
+    elif named(target) and not snaps and not spec.get('allow_empty_named'):
         sys.exit(f'no completed {base} snapshot to clone for {target}: run `lab snapshot {kind(target)}` first')
     args = ['ec2', 'create-volume', '--availability-zone', AZ, '--volume-type', 'gp3', '--iops', '6000', '--throughput', '500',
             '--encrypted', '--tag-specifications', tagspec(['volume'], role)]

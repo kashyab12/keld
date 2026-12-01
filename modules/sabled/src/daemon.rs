@@ -73,6 +73,10 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             .set("tap", yes())
             .set("long_press", yes())
             .set("stream", yes())
+            .set(
+                "set_keyboard_mode",
+                no("the sable-profile runtime has no keyboard"),
+            )
             .set("logs", yes())
             .set("swipe", no(touch_only))
             .set("pinch", no(touch_only))
@@ -94,7 +98,7 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
                 no("the sable-profile runtime has no URL handling"),
             )
     } else if store::sim_backend_available() && agent {
-        Json::obj()
+        let mut caps = Json::obj()
             .set("launch", yes())
             .set("terminate", yes())
             .set("logs", yes())
@@ -102,13 +106,18 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             .set("stream", yes())
             .set("tap", yes())
             .set("long_press", yes())
+            .set("set_keyboard_mode", yes())
             .set("swipe", note(SWIPE_NOTE))
             .set("pinch", yes())
             .set("type_text", note("keys go through UIKit's hardware-keyboard path; the text reaches the first responder through UIKeyInput (no autocorrect or predictive text: the keyboard's input manager runs in an InputUI process Sable does not have)"))
             .set("press_key", yes())
             .set("press_button", note("home and lock move the app to the background (lock again, or launch_app, to return); volume buttons are not supported: there is no system volume service"))
-            .set("rotate", no("the real runtime renders portrait frames only for now"))
-            .set("open_url", no("opening URLs needs LaunchServices and SpringBoard, which Sable does not provide yet"))
+            .set("rotate", note("portrait and both landscapes; frames turn with the app (wider than tall in landscape) and taps use the turned screen's points. portrait_upside_down only changes the interface orientation when the app supports it (Face ID iPhones do not)"))
+            .set("open_url", no("opening URLs needs LaunchServices and SpringBoard, which Sable does not provide yet"));
+        for &(service, reason) in instance::VIEW_SERVICE_LIMITS {
+            caps = caps.set(service, no(reason));
+        }
+        caps
     } else if store::sim_backend_available() {
         let why = "this runtime has no Sable agent, so apps run headless: build it on a Mac (scripts/build-sim-agent.sh) and re-import the runtime with --agent DYLIB";
         let mut caps = Json::obj()
@@ -122,6 +131,7 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             "long_press",
             "swipe",
             "pinch",
+            "set_keyboard_mode",
             "type_text",
             "press_key",
             "press_button",
@@ -144,6 +154,7 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
             "long_press",
             "swipe",
             "pinch",
+            "set_keyboard_mode",
             "type_text",
             "press_key",
             "press_button",
@@ -154,6 +165,36 @@ pub fn capabilities(kind: &str, agent: bool) -> Json {
         }
         caps
     }
+}
+
+/// The agent's status bar settings (SABLE_STATUS_*) from a phone's record.
+fn status_bar_env(record: &Json) -> Vec<(String, String)> {
+    let Some(sb) = record.get("status_bar") else {
+        return Vec::new();
+    };
+    let mut v = Vec::new();
+    if let Some(t) = sb.str("time") {
+        v.push(("SABLE_STATUS_TIME", t.to_string()));
+    }
+    for (k, e) in [
+        ("battery", "SABLE_STATUS_BATTERY"),
+        ("wifi", "SABLE_STATUS_WIFI"),
+    ] {
+        if let Some(n) = sb.num(k) {
+            v.push((e, (n as i64).to_string()));
+        }
+    }
+    for (k, e) in [
+        ("charging", "SABLE_STATUS_CHARGING"),
+        ("cellular", "SABLE_STATUS_CELLULAR"),
+    ] {
+        if let Some(b) = sb.bool(k) {
+            v.push((e, if b { "1" } else { "0" }.to_string()));
+        }
+    }
+    v.into_iter()
+        .map(|(k, val)| (format!("SIMCTL_CHILD_{k}"), val))
+        .collect()
 }
 
 fn require(caps: &Json, op: &str) -> Result<(), ApiError> {
@@ -522,6 +563,12 @@ impl Daemon {
                     .map(|r| runtime::display_name(&r)),
             )
             .set("capabilities", self.caps_for(&d.record));
+        if kind != "profile" {
+            j = j.set(
+                "keyboard_mode",
+                d.record.str("keyboard_mode").unwrap_or("software"),
+            );
+        }
         if let Some(app) = &d.app {
             let exited = app.exited();
             j = j.set(
@@ -709,6 +756,57 @@ impl Daemon {
         Ok(j)
     }
 
+    /// The status bar a real-runtime phone shows, as `simctl status_bar
+    /// override` sets the Simulator's: `time` ("9:41", the default, or "live"
+    /// for the clock), `battery` (0-100), `charging`, `wifi` (bars 0-3) and
+    /// `cellular` (the "no service" dots or "Carrier"); `clear` drops the
+    /// overrides. Applied from the app's next launch.
+    pub fn set_status_bar(&self, id: &str, b: &Json) -> Result<Json, ApiError> {
+        let mut devices = self.devices.lock().unwrap();
+        let d = devices
+            .get_mut(id)
+            .ok_or_else(|| ApiError::not_found(format!("no device {id}")))?;
+        let mut sb = if b.bool("clear") == Some(true) {
+            Json::obj()
+        } else {
+            d.record
+                .get("status_bar")
+                .cloned()
+                .unwrap_or_else(Json::obj)
+        };
+        if let Json::Obj(map) = b {
+            for (k, v) in map {
+                match (k.as_str(), v) {
+                    ("clear", Json::Bool(_)) => {}
+                    ("time", Json::Str(t))
+                        if t == "live"
+                            || (!t.is_empty()
+                                && t.len() <= 16
+                                && t.chars().all(|c| c.is_ascii_graphic() || c == ' ')) =>
+                    {
+                        sb = sb.set("time", t.as_str())
+                    }
+                    ("battery", Json::Num(n)) if (0.0..=100.0).contains(n) => {
+                        sb = sb.set("battery", n.round())
+                    }
+                    ("wifi", Json::Num(n)) if (0.0..=3.0).contains(n) => {
+                        sb = sb.set("wifi", n.round())
+                    }
+                    ("charging" | "cellular", Json::Bool(x)) => sb = sb.set(k, *x),
+                    _ => {
+                        return Err(ApiError::invalid(format!(
+                            "status_bar: bad {k}: time is \"H:MM\" or \"live\", battery 0-100, wifi 0-3, charging and cellular true or false"
+                        )));
+                    }
+                }
+            }
+        }
+        d.record = d.record.clone().set("status_bar", sb);
+        store::write_json(&self.paths.device(id).join("device.json"), &d.record)
+            .map_err(ApiError::internal)?;
+        Ok(self.device_json(d))
+    }
+
     /// Render scale for a real-runtime device: 3 (the device's own, default)
     /// or 1 (points: about 6x less CPU per frame).
     pub fn set_device_scale(&self, id: &str, scale: f64) -> Result<Json, ApiError> {
@@ -727,6 +825,25 @@ impl Daemon {
         d.record = d.record.clone().set("scale", scale);
         store::write_json(&self.paths.device(id).join("device.json"), &d.record)
             .map_err(ApiError::internal)?;
+        Ok(self.device_json(d))
+    }
+
+    /// Select the keyboard for subsequent launches on this phone.
+    pub fn set_keyboard_mode(&self, id: &str, mode: &str) -> Result<Json, ApiError> {
+        if !matches!(mode, "software" | "hardware") {
+            return Err(ApiError::invalid(
+                "keyboard mode must be software or hardware",
+            ));
+        }
+        let mut devices = self.devices.lock().unwrap();
+        let d = devices
+            .get_mut(id)
+            .ok_or_else(|| ApiError::not_found(format!("no device {id}")))?;
+        require(&self.caps_for(&d.record), "set_keyboard_mode")?;
+        let record = d.record.clone().set("keyboard_mode", mode);
+        store::write_json(&self.paths.device(id).join("device.json"), &record)
+            .map_err(ApiError::internal)?;
+        d.record = record;
         Ok(self.device_json(d))
     }
 
@@ -1033,7 +1150,7 @@ impl Daemon {
             .as_ref()
             .map(|t| t.dir.clone())
             .or_else(|| rt.str("device_type").map(PathBuf::from));
-        let type_env: Vec<(String, String)> = dtype
+        let mut type_env: Vec<(String, String)> = dtype
             .as_ref()
             .map(|t| {
                 crate::devicetype::agent_env(t)
@@ -1044,6 +1161,11 @@ impl Daemon {
                     .collect()
             })
             .unwrap_or_default();
+        type_env.push((
+            "SIMCTL_CHILD_SABLE_KEYBOARD".into(),
+            record.str("keyboard_mode").unwrap_or("software").into(),
+        ));
+        type_env.extend(status_bar_env(record));
         let ring_path = ring_path(id, seq, run_dir);
         let agent = agent_path.as_deref().map(|a| instance::AgentSetup {
             agent: a,
@@ -1199,6 +1321,17 @@ impl Daemon {
                 instance::log_diagnosis(&log)
             ))
             .hint(REAL_APP_FAILED_HINT);
+            if let Some((symbol, framework)) = instance::missing_symbol(&log, &app.path) {
+                // an API newer than this runtime: the app's deployment target, not Sable
+                let ios = runtime::get(&self.paths, record.str("runtime").unwrap_or(""))
+                    .and_then(|rt| rt.str("version").map(str::to_string))
+                    .unwrap_or_else(|| "this version".into());
+                let min = app.info.str("MinimumOSVersion").unwrap_or("unknown");
+                err = err.hint(format!(
+                    "{} calls {symbol} in {framework}, which iOS {ios} does not have: the app needs a newer iOS than this phone's runtime (its MinimumOSVersion is {min}, below what it really uses). This is the app's build, not Sable: run it on a phone with a newer runtime (`sable device create --runtime 'iOS 27.2'`, `sable runtime ls`), or build it for iOS {ios} (deployment target, `if #available` around the newer API)",
+                    app.bundle_id
+                ));
+            }
             if kind == "profile" {
                 err = err.hint(format!(
                     "the lines above are the engine's reason: usually the app uses UIKit beyond Sable's subset. {} (The app stays installed: `sable app uninstall {}`, MCP uninstall_app.)",
@@ -1292,7 +1425,14 @@ impl Daemon {
 
     fn check_point(&self, id: &str, x: f64, y: f64) -> Result<(), ApiError> {
         let (_, record) = self.device_kind(id)?;
-        let sc = self.screen_of(&record);
+        let mut sc = self.screen_of(&record);
+        // turned to landscape: points are the turned screen's
+        if self
+            .running(id)
+            .is_some_and(|a| matches!(a.frame_orientation(), Some(3 | 4)))
+        {
+            std::mem::swap(&mut sc.width, &mut sc.height);
+        }
         if !(x.is_finite()
             && y.is_finite()
             && x >= 0.0
@@ -1337,7 +1477,7 @@ impl Daemon {
     /// presents when pixels change, so there the call waits until the screen
     /// has been still for 0.4 s (at most 5 s).
     fn input(&self, app: &Instance, lines: Vec<(String, Duration)>) -> Result<Json, ApiError> {
-        self.input_with(app, lines, true)
+        self.input_with(app, lines, true, None)
     }
 
     fn input_with(
@@ -1345,17 +1485,29 @@ impl Daemon {
         app: &Instance,
         lines: Vec<(String, Duration)>,
         settle: bool,
+        orientation: Option<(u32, &str)>,
     ) -> Result<Json, ApiError> {
         let before = app.frames();
         let (cpu0, t0) = (app.cpu_seconds(), std::time::Instant::now());
-        for (line, pause) in &lines {
-            app.send_events(std::slice::from_ref(line))
+        let mut first = None;
+        let real = app.backend != "profile";
+        let mut receipt = None;
+        for (i, (line, pause)) in lines.iter().enumerate() {
+            let (seq, id) = app
+                .send_event(line, real && settle && i + 1 == lines.len())
                 .map_err(|e| ApiError::new(409, "no_app", e))?;
+            receipt = id;
+            first.get_or_insert(seq);
             if !pause.is_zero() {
                 std::thread::sleep(*pause);
             }
         }
-        let (after, settled) = if !settle {
+        let deadline = std::time::Instant::now() + INPUT_TIMEOUT;
+        let confirmed = receipt.is_some_and(|id| app.wait_input_complete(id, INPUT_TIMEOUT));
+        let delivery_timeout = receipt.is_some() && !confirmed;
+        let (after, settled) = if delivery_timeout {
+            (app.frames(), false)
+        } else if !settle {
             // only the first frame after touch-down
             (app.wait_frames(before + 1, Duration::from_secs(2)), false)
         } else if app.backend == "profile" {
@@ -1373,7 +1525,7 @@ impl Daemon {
             loop {
                 let n = app.wait_frames(seen + 1, quiet);
                 if n == seen || app.exited().is_some() {
-                    break (n, true);
+                    break (n, confirmed);
                 }
                 seen = n;
                 if std::time::Instant::now() > deadline {
@@ -1381,17 +1533,6 @@ impl Daemon {
                 }
             }
         };
-        if let Some(status) = app.exited() {
-            return Err(ApiError::app_failed(format!(
-                "the app exited while handling input ({status}).\n{}",
-                instance::log_diagnosis(&app.log)
-            ))
-            .hint(if app.backend == "profile" {
-                "read `sable logs` (MCP: get_logs) for the whole log"
-            } else {
-                REAL_APP_FAILED_HINT
-            }));
-        }
         // Busy without drawing: the app's main thread may be stuck. Some work
         // is slow but finishes (the first focus of a text field loads the
         // keyboard machinery), so give it 3 s more before warning.
@@ -1402,6 +1543,7 @@ impl Daemon {
         let mut busy = busy_since(cpu0, t0);
         let mut after = after;
         if settle
+            && receipt.is_none()
             && app.backend != "profile"
             && after == before
             && busy > 0.8
@@ -1425,9 +1567,40 @@ impl Daemon {
                 busy = busy_since(c1, t1);
             }
         }
+        if let Some((target, name)) = orientation {
+            loop {
+                after = app.frames();
+                if app.exited().is_some() {
+                    break;
+                }
+                if !delivery_timeout && app.frame_orientation() == Some(target) {
+                    break;
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(ApiError::new(504, "orientation_timeout", format!(
+                        "the app did not confirm a {name} frame before the deadline (last frame {after})"
+                    )).hint("Check the current screenshot and app logs. The submitted rotation may still finish."));
+                }
+                app.wait_frames(after + 1, left);
+            }
+        }
+        if let Some(status) = app.exited() {
+            return Err(ApiError::app_failed(format!(
+                "the app exited while handling input ({status}).\n{}",
+                instance::log_diagnosis(&app.log)
+            ))
+            .hint(if app.backend == "profile" {
+                "read `sable logs` (MCP: get_logs) for the whole log"
+            } else {
+                REAL_APP_FAILED_HINT
+            }));
+        }
         use std::sync::atomic::Ordering::Relaxed;
-        let real = app.backend != "profile";
-        let quiet = if real && after == before {
+        if let Some((service, reason)) = app.service_refused_since(t0) {
+            return Err(ApiError::not_supported(format!("{service}: {reason}")));
+        }
+        let quiet = if real && !delivery_timeout && after == before {
             app.quiet_actions.fetch_add(1, Relaxed) + 1
         } else {
             app.quiet_actions.store(0, Relaxed);
@@ -1437,7 +1610,14 @@ impl Daemon {
             "Relaunch the app (`sable app launch {}`, MCP launch_app) to recover; `sable logs` shows what it last did.",
             app.bundle_id
         );
-        let warning = if quiet == 0 {
+        let warning = if delivery_timeout {
+            Some("Input was queued, but the app did not confirm handling it before the deadline. It can still take effect.".into())
+        } else if real && settle && receipt.is_none() {
+            Some(
+                "This runtime agent cannot confirm input delivery. Check the returned frame."
+                    .into(),
+            )
+        } else if quiet == 0 || (confirmed && !lines.iter().any(|(l, _)| l.contains("\"key\""))) {
             None
         } else if busy > 0.8 {
             Some(format!(
@@ -1465,13 +1645,27 @@ impl Daemon {
             .arrived_after(before)
             .filter(|t| *t >= t0)
             .map(|t| ((t - t0).as_secs_f64() * 1e4).round() / 10.0);
-        Ok(Json::obj()
+        let mut result = Json::obj()
             .set("events", lines.len())
             .set("frame", after)
             .set("frames_presented", after - before)
             .set("settled", settled)
             .set("latency_ms", latency)
-            .set("warning", warning))
+            .set("warning", warning);
+        if app.bench_tap_response
+            && !settle
+            && let Some(seq) = first
+        {
+            let mark = Json::obj().set("sequence", seq).set("before_frame", before);
+            let mark = match app.wait_tap_response(seq, before, t0) {
+                Ok((frame, elapsed)) => mark
+                    .set("frame", frame)
+                    .set("latency_ms", elapsed.as_secs_f64() * 1000.0),
+                Err(reason) => mark.set("missing", reason),
+            };
+            result = result.set("tap_response", mark);
+        }
+        Ok(result)
     }
 
     pub fn tap(&self, id: &str, x: f64, y: f64) -> Result<Json, ApiError> {
@@ -1497,6 +1691,7 @@ impl Daemon {
                 (Self::touch("ended", x, y), Duration::ZERO),
             ],
             settle,
+            None,
         )
     }
 
@@ -1682,7 +1877,18 @@ impl Daemon {
             ));
         }
         let line = format!("{{\"type\":\"orientation\",\"orientation\":\"{orientation}\"}}");
-        self.input(&app, vec![(line, Duration::ZERO)])
+        let target = match orientation {
+            "portrait" => 1,
+            "portrait_upside_down" => 2,
+            "landscape_left" => 3,
+            _ => 4,
+        };
+        self.input_with(
+            &app,
+            vec![(line, Duration::ZERO)],
+            true,
+            Some((target, orientation)),
+        )
     }
 
     /// A phone of this device type and runtime, if one exists (booted first).
@@ -1767,7 +1973,7 @@ impl Daemon {
         } else {
             Self::touches(phase, &points)
         };
-        app.send_events(&[line])
+        app.send_event(&line, false)
             .map_err(|e| ApiError::new(409, "no_app", e))?;
         Ok(Json::obj().set("sent", phase))
     }
@@ -2014,6 +2220,50 @@ pub fn render(
     touches: &[crate::frame::Touch],
 ) -> Picture {
     let touches = if look.touches { touches } else { &[] };
+    // A landscape frame (the app upright, the device turned left or right) is
+    // turned back to the device's own portrait for the device drawing, and the
+    // drawing is turned with it: the island and home indicator sit where they
+    // are on the turned device.
+    let turned = matches!(frame.orientation, 3 | 4)
+        && frame.width > frame.height
+        && spec.width < spec.height;
+    if look.frame && turned {
+        let left = frame.orientation == 3; // turned left: the device's top is on the left
+        let (px, pw, ph) = crate::frame::rotate_bgra(&frame.bgra, frame.width, frame.height, left);
+        let (w_pt, h_pt) = (
+            frame.width as f64 / frame.scale as f64,
+            frame.height as f64 / frame.scale as f64,
+        );
+        let ts: Vec<crate::frame::Touch> = touches
+            .iter()
+            .map(|t| {
+                let (x, y) = if left {
+                    (h_pt - t.y, t.x)
+                } else {
+                    (t.y, w_pt - t.x)
+                };
+                crate::frame::Touch {
+                    x,
+                    y,
+                    alpha: t.alpha,
+                }
+            })
+            .collect();
+        let (bgra, cw, ch, l) = crate::frame::compose(spec, &px, pw, ph, &ts, look.k);
+        let (bgra, w, h) = crate::frame::rotate_bgra(&bgra, cw, ch, !left);
+        let (sx, sy, sw, sh) = (
+            l.screen_x * look.k,
+            l.screen_y * look.k,
+            spec.width * look.k,
+            spec.height * look.k,
+        );
+        let screen = if left {
+            (sy, cw as f64 - (sx + sw), sh, sw)
+        } else {
+            (ch as f64 - (sy + sh), sx, sh, sw)
+        };
+        return Picture { bgra, w, h, screen };
+    }
     if look.frame {
         let (bgra, w, h, l) = crate::frame::compose(
             spec,
@@ -2566,7 +2816,15 @@ fn route(
             match (m, rest) {
                 ("GET", []) => ok(d.get_device(id)?),
                 ("DELETE", []) => ok(d.delete_device(id)?),
+                ("POST", ["keyboard"]) => {
+                    let body = body_json(req)?;
+                    let mode = body
+                        .str("mode")
+                        .ok_or_else(|| ApiError::invalid("mode is required"))?;
+                    ok(d.set_keyboard_mode(id, mode)?)
+                }
                 ("POST", ["boot"]) => ok(d.boot(id)?),
+                ("POST", ["status_bar"]) => ok(d.set_status_bar(id, &body_json(req)?)?),
                 ("POST", ["shutdown"]) => ok(d.shutdown(id)?),
                 ("GET", ["apps"]) => ok(d.list_apps(id)?),
                 ("POST", ["apps"]) => {
@@ -2776,6 +3034,7 @@ fn live_images(
     let mut shown = 0u64;
     let tick = Duration::from_secs_f64(1.0 / fps);
     let mut r = crate::frame::Renderer::new(spec, look.frame, look.k, opaque.then_some(look.bg));
+    let mut turned = false;
     while !stop() {
         let animating = look.touches && app.touches_animating();
         let timeout = if animating || was_animating {
@@ -2797,7 +3056,35 @@ fn live_images(
             };
             last_frame = frame.number.max(f);
             shown = frame.number;
+            // a landscape frame: the whole image, drawn turned, each time
+            // (the incremental renderer draws the portrait device)
+            if matches!(frame.orientation, 3 | 4) && frame.width > frame.height {
+                let touches = if look.touches {
+                    app.live_touches()
+                } else {
+                    Vec::new()
+                };
+                let mut p = render(spec, &frame, look, &touches);
+                if opaque {
+                    for px in p.bgra.as_chunks_mut::<4>().0 {
+                        let a = 255 - px[3] as u32;
+                        for (c, bgc) in [(0usize, look.bg[2]), (1, look.bg[1]), (2, look.bg[0])] {
+                            px[c] = (px[c] as u32 + bgc as u32 * a / 255).min(255) as u8;
+                        }
+                        px[3] = 255;
+                    }
+                }
+                turned = true;
+                if !emit(&p.bgra, p.w, p.h, None, shown) {
+                    break;
+                }
+                std::thread::sleep(tick);
+                continue;
+            }
             dirty = r.update(&frame.bgra, frame.width, frame.height);
+            if std::mem::take(&mut turned) {
+                dirty = None; // back from landscape: the whole image
+            }
         }
         let touches = if look.touches {
             app.live_touches()
@@ -3094,3 +3381,35 @@ fn ring_path(id: &str, seq: impl std::fmt::Display, run_dir: &Path) -> PathBuf {
 }
 
 const DASHBOARD: &str = include_str!("dashboard.html");
+
+#[cfg(test)]
+mod status_bar_tests {
+    use super::*;
+
+    #[test]
+    fn status_bar_settings_become_the_agents_environment() {
+        assert!(status_bar_env(&Json::obj()).is_empty());
+        let rec = Json::obj().set(
+            "status_bar",
+            Json::obj()
+                .set("time", "live")
+                .set("battery", 42.0)
+                .set("wifi", 1.0)
+                .set("charging", true)
+                .set("cellular", false),
+        );
+        let mut env = status_bar_env(&rec);
+        env.sort();
+        let want: Vec<(String, String)> = [
+            ("SABLE_STATUS_BATTERY", "42"),
+            ("SABLE_STATUS_CELLULAR", "0"),
+            ("SABLE_STATUS_CHARGING", "1"),
+            ("SABLE_STATUS_TIME", "live"),
+            ("SABLE_STATUS_WIFI", "1"),
+        ]
+        .iter()
+        .map(|(k, v)| (format!("SIMCTL_CHILD_{k}"), v.to_string()))
+        .collect();
+        assert_eq!(env, want);
+    }
+}

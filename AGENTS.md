@@ -53,10 +53,14 @@ Conventions:
   each phone's `capabilities`, with notes on limits.
   - Under the built-in `sable-profile`: `swipe`, `pinch`, `type_text`,
     `press_key`, `press_button`, `rotate` and `open_url`.
-  - On the real runtime: volume buttons, `rotate` and `open_url`.
+  - On the real runtime: volume buttons and `open_url`.
+- **Rotation (real runtime):** after `rotate` to a landscape, screenshots are
+  wider than tall (the app upright) and tap coordinates are the turned
+  screen's points.
 - **Real-runtime limits:** swipes scroll without momentum (no fling), and
   `type_text` takes printable ASCII without autocorrect. The software keyboard
-  is not drawn in screenshots, but text still reaches the focused field. Tab
+  appears when you focus a field and accepts taps. Use `set_keyboard_mode`
+  with `mode: "hardware"` to hide it on subsequent app launches. Tab
   bars in SwiftUI apps do not switch tabs yet. An app can stop drawing after
   typing and then swiping: actions then return a `warning`; relaunch it.
 - **`app_failed`** says why the app could not start: either Sable's own check

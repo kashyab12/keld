@@ -23,9 +23,12 @@
 pub mod agent;
 pub mod attrlist;
 pub mod bplist;
+pub mod bridge;
 pub mod bsd;
 pub mod cacheopt;
+pub mod codesign;
 pub mod commpage;
+pub mod daemons;
 #[cfg(target_arch = "aarch64")]
 pub mod direct;
 pub mod dyldcache;
@@ -38,6 +41,7 @@ pub mod loader;
 pub mod mach;
 pub mod mem;
 pub mod names;
+pub mod net;
 pub mod ports;
 pub mod prefetch;
 pub mod prof;
@@ -260,6 +264,14 @@ fn fault(sig: i32, info: *mut u8, frame: &mut trap::Frame) -> ! {
     unsafe { sys::_exit(128 + sig) }
 }
 
+/// How many frames the watchdog prints (SABLE_WATCHDOG_DEPTH, default 40).
+fn watchdog_depth() -> usize {
+    std::env::var("SABLE_WATCHDOG_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40)
+}
+
 /// Return addresses along the guest frame-pointer chain.
 pub fn backtrace(mut fp: u64, depth: usize) -> String {
     let mut s = String::new();
@@ -321,7 +333,10 @@ pub fn exit(code: i32) -> ! {
     #[cfg(target_arch = "aarch64")]
     direct::report();
     #[cfg(target_arch = "x86_64")]
-    crate::xjit::helper_report();
+    {
+        crate::xjit::helper_report();
+        trap::cache_flush();
+    }
     zygote::report_exit(code);
     write_inventory();
     unsafe { sys::_exit(code) }
@@ -400,7 +415,7 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
                 "running at {} lr={}{} (sable: darwin::fault is at {:#x})",
                 describe(frame.pc()),
                 describe(frame.x(30)),
-                backtrace(frame.x(29), 40),
+                backtrace(frame.x(29), watchdog_depth()),
                 fault as *const () as usize
             )
         };
@@ -419,7 +434,7 @@ pub fn dispatch(sig: i32, info: *mut u8, frame: &mut trap::Frame, guest_tp: u64)
             log(&format!(
                 "backtrace for call {}{}",
                 frame.x(16) as i64,
-                backtrace(frame.x(29), 40)
+                backtrace(frame.x(29), watchdog_depth())
             ));
         }
     }
@@ -591,6 +606,9 @@ pub fn main(args: &[String]) -> i32 {
     let mut zygote_prewarm = false;
     // arguments a template is built from, and per-launch settings
     let mut template_args: Vec<String> = vec![];
+    let mut broker: Option<String> = None;
+    let mut broker_home: Option<String> = None;
+    let mut bridge_fd: Option<u64> = None;
     let mut launch: Vec<(String, String)> = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -643,6 +661,20 @@ pub fn main(args: &[String]) -> i32 {
             }
             "--root" => {
                 root = args.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--broker" => {
+                // the daemon broker (daemons.rs): --broker SOCKET --root R [--home DIR]
+                broker = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--home" => {
+                broker_home = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--bridge-fd" => {
+                // a daemon: its client connections arrive on this descriptor
+                bridge_fd = args.get(i + 1).and_then(|v| v.parse().ok());
                 i += 2;
             }
             "--trace" => {
@@ -726,6 +758,10 @@ pub fn main(args: &[String]) -> i32 {
         }
     }
     let rest = &args[i..];
+    if let Some(sock) = broker {
+        let home = broker_home.unwrap_or_else(|| format!("{sock}.home"));
+        return daemons::broker(&sock, &root, &home);
+    }
     template_args.extend(rest.iter().cloned());
     if let (Some(dir), false) = (&zygote_dir, rest.is_empty() || root.is_empty()) {
         if std::env::var("SABLE_TIMING").is_ok_and(|v| v == "1") {
@@ -746,13 +782,30 @@ pub fn main(args: &[String]) -> i32 {
             "home".into(),
             std::env::var("SABLE_SIM_HOME").unwrap_or_else(|_| "/tmp/sable-sim-home".into()),
         ));
-        return zygote::client(dir, &template_args, &launch, zygote_prewarm);
+        if !zygote_prewarm {
+            daemons::prepare(&root);
+            if let Ok(sock) = std::env::var("SABLE_DAEMON_SOCK") {
+                launch.push(("broker".into(), sock));
+            }
+        }
+        return zygote::client(dir, &template_args, &launch, zygote_prewarm, &rest[0]);
     }
     if rest.is_empty() || root.is_empty() {
         eprintln!(
             "usage: sable sim --root RUNTIME_ROOT [--trace] [--device-type DIR.simdevicetype] [--agent DYLIB] [--frame-ring F --frame-notify FIFO [--frame-slots N] | --frames DIR] [--input FIFO] EXECUTABLE [ARGS...]"
         );
         return 2;
+    }
+    // system daemons: a broker of our own unless sabled gave us one; a
+    // daemon serves the connections its broker hands it
+    if bridge_fd.is_none() {
+        daemons::prepare(&root);
+        if !zygote::serving() {
+            daemons::register_launch(unsafe { sys::getpid() } as u32, &rest[0]);
+        }
+    }
+    if let Some(version) = daemons::start_time(unsafe { sys::getpid() } as u32) {
+        mach::set_pid_version(version as u32);
     }
     // namespaces and cgroup need a single-threaded process (confine/mod.rs)
     prof::mark("sandbox: early layers");
@@ -762,6 +815,9 @@ pub fn main(args: &[String]) -> i32 {
         return 125;
     }
     prof::mark("sandbox: early layers done");
+    if let Some(fd) = bridge_fd {
+        daemons::serve_broker_fd(fd);
+    }
     TRACE.store(trace, Ordering::Relaxed);
     if std::env::var("SABLE_SECURITY_TEST_LEAK").as_deref() == Ok("1") {
         // tests/sandbox.rs: the exploit fixture's stand-in for an info leak

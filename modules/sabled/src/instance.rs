@@ -83,11 +83,36 @@ pub struct Frame {
     pub height: usize,
     /// Pixels per point.
     pub scale: usize,
+    /// 1 portrait; 3 landscape_left, 4 landscape_right (the device turned
+    /// left or right; the app is upright in the frame, which is wider than tall).
+    pub orientation: u32,
     pub bgra: Vec<u8>,
 }
 
+/// Operations the in-process view services can decline while handling input.
+pub const VIEW_SERVICE_LIMITS: &[(&str, &str)] = &[
+    (
+        "document_picker",
+        "file selection requires a separate picker process",
+    ),
+    (
+        "photo_picker",
+        "the photo library requires a separate picker process",
+    ),
+    (
+        "pasteboard_copy",
+        "Copy requires this phone's pasteboard service",
+    ),
+];
+
 #[derive(Default)]
 struct Progress {
+    input_receipts: bool,
+    pending: std::collections::HashMap<u32, bool>,
+    // First visibility of the last benchmark marker (FIFO sequence, frame, arrival, last unread frame).
+    marker: Option<(u64, u64, Instant, u64)>,
+    last_unread: u64,
+    refused: Option<(Instant, &'static str, &'static str)>,
     frames: u64,
     exited: Option<String>,
     /// Bumped on every touch event (for overlays that follow fingers).
@@ -129,6 +154,7 @@ pub struct Instance {
     progress: Mutex<Progress>,
     changed: Condvar,
     events: Mutex<u64>,
+    pub bench_tap_response: bool,
     /// Set when sabled stops the app (terminate, relaunch, shutdown).
     stopping: std::sync::atomic::AtomicBool,
     touches: Mutex<Touches>,
@@ -146,6 +172,79 @@ struct Ring {
     height: usize,
     stride: usize,
     slots: u64,
+}
+
+impl Ring {
+    fn tag(&self, slot: u64) -> std::io::Result<u64> {
+        let mut bytes = [0; 8];
+        self.file.read_exact_at(&mut bytes, 64 + 8 * slot)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn geometry(&self, slot: u64) -> std::io::Result<(usize, usize, usize, u32)> {
+        let mut dims = [0; 8];
+        self.file.read_exact_at(&mut dims, 1024 + 8 * slot)?;
+        let w = u32::from_le_bytes(dims[..4].try_into().unwrap()) as usize;
+        let h = u32::from_le_bytes(dims[4..].try_into().unwrap()) as usize;
+        let (w, h, stride) = if w > 0 && h > 0 && w * h == self.width * self.height {
+            (w, h, w * 4)
+        } else {
+            (self.width, self.height, self.stride)
+        };
+        let mut bytes = [0; 4];
+        self.file.read_exact_at(&mut bytes, 1536 + 4 * slot)?;
+        let orientation = match u32::from_le_bytes(bytes) {
+            o @ (3 | 4) if w > h => o,
+            2 if h > w => 2,
+            _ => 1,
+        };
+        Ok((w, h, stride, orientation))
+    }
+}
+
+// Read the benchmark mark from a particular published slot. If the writer
+// reuses it during the read, the first response frame cannot be certified.
+impl Ring {
+    fn tap_marker(&self, n: u64, scale: usize) -> Result<Option<u64>, ()> {
+        if !(1..=4).contains(&scale)
+            || self.width < 270 * scale
+            || self.height <= 425 * scale
+            || n == 0
+        {
+            return Err(());
+        }
+        let slot = (n - 1) % self.slots;
+        let check_slot = || {
+            let mut tag = [0; 8];
+            self.file
+                .read_exact_at(&mut tag, 64 + 8 * slot)
+                .map_err(|_| ())?;
+            (u64::from_le_bytes(tag) == n).then_some(()).ok_or(())
+        };
+        check_slot()?;
+        let mut row = [0; 640];
+        let at = RING_HEADER
+            + slot * (self.stride * self.height) as u64
+            + (425 * scale * self.stride + 230 * scale * 4) as u64;
+        let cells = &mut row[..40 * scale * 4];
+        self.file.read_exact_at(cells, at).map_err(|_| ())?;
+        check_slot()?;
+        Ok(decode_tap_marker(cells, scale))
+    }
+}
+
+fn decode_tap_marker(row: &[u8], scale: usize) -> Option<u64> {
+    let mut value = 0u64;
+    for cell in row.chunks_exact(scale * 4) {
+        let pixel = &cell[scale / 2 * 4..][..4];
+        let bit = match pixel {
+            [0..=23, 0..=23, 0..=23, 255] => 0,
+            [233..=255, 233..=255, 233..=255, 255] => 1,
+            _ => return None,
+        };
+        value = (value << 1) | bit;
+    }
+    (value >> 32 == 0xa7).then_some(value & 0xffff_ffff)
 }
 
 pub struct ProfileLaunch<'a> {
@@ -191,6 +290,76 @@ pub struct SimLaunch<'a> {
     /// (the sandbox's SABLE_SANDBOX_LAUNCH_ROOT, ':'-separated): the devices
     /// directory and this daemon's ring directory.
     pub launch_root: Option<&'a Path>,
+}
+
+/// The network policy of every phone (the engine's SABLE_NETWORK): this
+/// daemon's SABLE_PHONE_NETWORK, else SABLE_NETWORK if the operator set it,
+/// else "on" (the internet, without the host's private, link-local and
+/// metadata addresses: docs/security.md). off | loopback | on | open.
+pub fn phone_network() -> String {
+    for k in ["SABLE_PHONE_NETWORK", "SABLE_NETWORK"] {
+        if let Ok(v) = std::env::var(k)
+            && matches!(v.as_str(), "off" | "loopback" | "on" | "open")
+        {
+            return v;
+        }
+    }
+    "on".into()
+}
+
+/// The daemon broker for a runtime (`sable sim --broker`, the engine's
+/// darwin/daemons.rs): system daemons such as trustd run once for this
+/// sabled, started on their first lookup and shared by its phones, never by
+/// another sabled's. Its socket is in a directory only this user can enter.
+/// It exits when sabled does (its stdin is a pipe only sabled holds).
+fn daemon_broker(engine_bin: &Path, root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    static BROKERS: std::sync::Mutex<Vec<(PathBuf, PathBuf, std::process::Child)>> =
+        std::sync::Mutex::new(Vec::new());
+    if std::env::var("SABLE_DAEMONS").as_deref() == Ok("off") || root.as_os_str().is_empty() {
+        return None;
+    }
+    let mut g = BROKERS.lock().unwrap();
+    g.retain_mut(|(_, _, c)| matches!(c.try_wait(), Ok(None)));
+    if let Some((_, sock, _)) = g.iter().find(|(r, _, _)| r == root) {
+        return Some(sock.clone());
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&root, &mut h);
+    let dir = crate::store::Paths::from_env()
+        .home
+        .join("daemons")
+        .join(format!("{:016x}", std::hash::Hasher::finish(&h)));
+    std::fs::create_dir_all(dir.join("home")).ok()?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let sock = dir.join("broker.sock");
+    let _ = std::fs::remove_file(&sock);
+    let log = std::fs::File::create(dir.join("broker.log")).ok()?;
+    let child = Command::new(engine_bin)
+        .arg("sim")
+        .arg("--broker")
+        .arg(&sock)
+        .arg("--root")
+        .arg(root)
+        .arg("--home")
+        .arg(dir.join("home"))
+        .env(
+            "SABLE_BROKER_BUNDLES",
+            crate::store::Paths::from_env().home.join("bundles"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .ok()?;
+    for _ in 0..200 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    g.push((root.to_path_buf(), sock.clone(), child));
+    Some(sock)
 }
 
 fn log_files(log: &Path) -> Result<(Stdio, Stdio), String> {
@@ -274,6 +443,8 @@ impl Instance {
             progress: Mutex::new(Progress::default()),
             changed: Condvar::new(),
             events: Mutex::new(0),
+            bench_tap_response: std::env::var_os("SABLE_BENCH_TAP_RESPONSE").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
             stopping: std::sync::atomic::AtomicBool::new(false),
             touches: Mutex::new(Touches::default()),
             warning: Mutex::new(None),
@@ -293,11 +464,50 @@ impl Instance {
                     if line == "exit" {
                         break;
                     }
+                    if line == "input_receipts" {
+                        reader.progress.lock().unwrap().input_receipts = true;
+                        continue;
+                    }
+                    if let Some(id) = line
+                        .strip_prefix("input_complete ")
+                        .and_then(|v| v.parse::<u32>().ok())
+                    {
+                        if let Some(done) = reader.progress.lock().unwrap().pending.get_mut(&id) {
+                            *done = true;
+                            reader.changed.notify_all();
+                        }
+                        continue;
+                    }
+                    if let Some(name) = line.strip_prefix("not_supported ")
+                        && let Some(&(service, reason)) =
+                            VIEW_SERVICE_LIMITS.iter().find(|(key, _)| *key == name)
+                    {
+                        reader.progress.lock().unwrap().refused =
+                            Some((Instant::now(), service, reason));
+                        reader.changed.notify_all();
+                        continue;
+                    }
                     if let Some(n) = line.split(' ').next().and_then(|n| n.parse::<u64>().ok()) {
-                        let _ = reader.open_ring();
+                        let ring = reader.open_ring();
+                        let arrived = Instant::now();
+                        let marker = if reader.bench_tap_response {
+                            ring.ok_or(()).and_then(|r| r.tap_marker(n, reader.scale))
+                        } else {
+                            Ok(None)
+                        };
                         let mut p = reader.progress.lock().unwrap();
                         if n > p.frames {
-                            p.arrived.push_back((n, Instant::now()));
+                            if n > p.frames + 1 {
+                                p.last_unread = n - 1;
+                            }
+                            match marker {
+                                Err(()) => p.last_unread = n,
+                                Ok(Some(id)) if p.marker.is_none_or(|m| m.0 != id) => {
+                                    p.marker = Some((id, n, arrived, p.last_unread));
+                                }
+                                _ => {}
+                            }
+                            p.arrived.push_back((n, arrived));
                             if p.arrived.len() > 64 {
                                 p.arrived.pop_front();
                             }
@@ -363,6 +573,10 @@ impl Instance {
         std::fs::create_dir_all(s.cache).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(s.engine_bin);
         cmd.arg("sim");
+        if let Some(sock) = daemon_broker(s.engine_bin, s.root) {
+            cmd.env("SABLE_DAEMON_SOCK", sock);
+        }
+        cmd.env("SABLE_NETWORK", phone_network());
         let mut pid_file = None;
         if let Some(z) = s.zygote {
             // fork this launch from a template parked before the app's
@@ -462,6 +676,10 @@ impl Instance {
             .arg("--zygote")
             .arg(z)
             .arg("--zygote-prewarm");
+        if let Some(sock) = daemon_broker(s.engine_bin, s.root) {
+            cmd.env("SABLE_DAEMON_SOCK", sock);
+        }
+        cmd.env("SABLE_NETWORK", phone_network());
         if let Some(r) = s.launch_root {
             cmd.env("SABLE_SANDBOX_LAUNCH_ROOT", r);
         }
@@ -592,8 +810,73 @@ impl Instance {
         p.arrived.iter().find(|(m, _)| *m > n).map(|(_, t)| *t)
     }
 
+    /// The first published frame carrying this touch-down's visible token.
+    pub fn wait_tap_response(
+        &self,
+        seq: u64,
+        before: u64,
+        start: Instant,
+    ) -> Result<(u64, Duration), &'static str> {
+        let deadline = start + Duration::from_millis(250);
+        let mut p = self.progress.lock().unwrap();
+        loop {
+            if let Some((id, frame, at, unread)) = p.marker {
+                if id > seq {
+                    return Err("superseded");
+                }
+                if id == seq {
+                    if frame <= before || at < start {
+                        return Err("stale");
+                    }
+                    if unread > before {
+                        return Err("unread_frame");
+                    }
+                    if at > deadline {
+                        return Err("timeout");
+                    }
+                    return Ok((frame, at - start));
+                }
+            }
+            if p.exited.is_some() {
+                return Err("app_exited");
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(if p.last_unread > before {
+                    "unread_frame"
+                } else {
+                    "timeout"
+                });
+            }
+            p = self.changed.wait_timeout(p, remaining).unwrap().0;
+        }
+    }
+
+    pub fn service_refused_since(&self, start: Instant) -> Option<(&'static str, &'static str)> {
+        self.progress
+            .lock()
+            .unwrap()
+            .refused
+            .filter(|(time, _, _)| *time >= start)
+            .map(|(_, service, reason)| (service, reason))
+    }
+
     pub fn frames(&self) -> u64 {
         self.progress.lock().unwrap().frames
+    }
+    /// Orientation from a published slot, including on a late rotate after timeout.
+    pub fn frame_orientation(&self) -> Option<u32> {
+        let ring = self.open_ring()?;
+        for _ in 0..8 {
+            let n = self.frames();
+            let slot = n.checked_sub(1)? % ring.slots;
+            let tag = ring.tag(slot).ok()?;
+            let (width, height, _, orientation) = ring.geometry(slot).ok()?;
+            if tag >= n && ring.tag(slot).ok()? == tag {
+                return (matches!(orientation, 3 | 4) == (width > height)).then_some(orientation);
+            }
+        }
+        None
     }
     pub fn exited(&self) -> Option<String> {
         self.progress.lock().unwrap().exited.clone()
@@ -633,32 +916,27 @@ impl Instance {
             }
             let slot = (n - 1) % ring.slots;
             let size = ring.stride * ring.height;
-            let header_at = 64 + 8 * slot;
-            let mut tag = [0u8; 8];
-            ring.file
-                .read_exact_at(&mut tag, header_at)
-                .map_err(|e| e.to_string())?;
-            let before = u64::from_le_bytes(tag);
+            let before = ring.tag(slot).map_err(|e| e.to_string())?;
             let mut raw = vec![0u8; size];
             ring.file
                 .read_exact_at(&mut raw, RING_HEADER + slot * size as u64)
                 .map_err(|e| e.to_string())?;
-            ring.file
-                .read_exact_at(&mut tag, header_at)
-                .map_err(|e| e.to_string())?;
-            if before == u64::from_le_bytes(tag) && before >= n {
-                let bgra = if ring.stride == ring.width * 4 {
+            let (width, height, stride, orientation) =
+                ring.geometry(slot).map_err(|e| e.to_string())?;
+            if before >= n && before == ring.tag(slot).map_err(|e| e.to_string())? {
+                let bgra = if stride == width * 4 {
                     raw
                 } else {
-                    raw.chunks(ring.stride)
-                        .flat_map(|r| r[..ring.width * 4].to_vec())
+                    raw.chunks(stride)
+                        .flat_map(|r| r[..width * 4].to_vec())
                         .collect()
                 };
                 return Ok(Frame {
                     number: before,
-                    width: ring.width,
-                    height: ring.height,
+                    width,
+                    height,
                     scale: self.scale,
+                    orientation,
                     bgra,
                 });
             }
@@ -790,25 +1068,52 @@ impl Instance {
     }
 
     /// Send JSON-lines input events.
-    pub fn send_events(&self, lines: &[String]) -> Result<(), String> {
+    pub fn send_event(&self, line: &str, confirm: bool) -> Result<(u64, Option<u32>), String> {
         let input = self
             .input
             .as_ref()
             .ok_or("this app takes no input events")?;
-        if let Some(status) = self.exited() {
+        let mut fifo = input.lock().unwrap();
+        let mut events = self.events.lock().unwrap();
+        let mut p = self.progress.lock().unwrap();
+        if let Some(status) = &p.exited {
             return Err(format!("the app is not running ({status})"));
         }
-        let mut f = input.lock().unwrap();
-        for line in lines {
-            f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-            f.write_all(b"\n").map_err(|e| e.to_string())?;
+        let sequence = *events + 1;
+        let id = if confirm && p.input_receipts {
+            let id = u32::try_from(sequence).map_err(|_| "input sequence exhausted")?;
+            p.pending.insert(id, false);
+            Some(id)
+        } else {
+            None
+        };
+        drop(p);
+        let data = match id {
+            Some(id) => format!("{{\"receipt\":{id},{}\n", &line[1..]),
+            None => format!("{line}\n"),
+        };
+        if let Err(e) = fifo.write_all(data.as_bytes()) {
+            if let Some(id) = id {
+                self.progress.lock().unwrap().pending.remove(&id);
+            }
+            return Err(e.to_string());
         }
-        *self.events.lock().unwrap() += lines.len() as u64;
-        drop(f);
-        for line in lines {
-            self.note_touch(line);
-        }
-        Ok(())
+        *events += 1;
+        drop(events);
+        drop(fifo);
+        self.note_touch(line);
+        Ok((sequence, id))
+    }
+
+    pub fn wait_input_complete(&self, id: u32, timeout: Duration) -> bool {
+        let p = self.progress.lock().unwrap();
+        let (mut p, _) = self
+            .changed
+            .wait_timeout_while(p, timeout, |p| {
+                p.exited.is_none() && p.pending.get(&id) == Some(&false)
+            })
+            .unwrap();
+        p.pending.remove(&id) == Some(true)
     }
 
     /// Ask the app to quit (profile: the quit event; otherwise SIGTERM), then
@@ -879,7 +1184,7 @@ fn describe_status(status: std::process::ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
         (Some(0), _) => "exit 0".into(),
-        (Some(125), _) => "exit 125: Sable rejected the app".into(),
+        (Some(125), _) => "exit 125: the app could not start".into(),
         (Some(c), _) => format!("exit {c}"),
         (None, Some(s)) => format!("killed by signal {s}"),
         _ => "unknown".into(),
@@ -928,6 +1233,7 @@ pub fn log_diagnosis(path: &Path) -> String {
         "exception",
         "signal ",
         "library not loaded",
+        "symbol not found",
     ];
     let is_key = |l: &str| {
         let low = l.to_ascii_lowercase();
@@ -970,6 +1276,47 @@ pub fn log_diagnosis(path: &Path) -> String {
     out
 }
 
+/// dyld's "Symbol not found" in the latest launch, for a symbol of a system
+/// framework: (symbol, framework). The app calls an API this iOS version
+/// lacks. The framework is dyld's "Expected in" path when the log has it,
+/// else the Swift module in the mangled name; a module the app bundles
+/// itself (`app/Frameworks/NAME.framework`) is not a system framework.
+pub fn missing_symbol(path: &Path, app: &Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let launch = text
+        .rfind("[sabled] launch")
+        .map_or(&text[..], |i| &text[i..]);
+    let i = launch.find("Symbol not found: ")?;
+    let rest = &launch[i + "Symbol not found: ".len()..];
+    let symbol = rest.lines().next()?.trim().to_string();
+    if let Some(e) = rest.find("Expected in:") {
+        let fw = rest[e + "Expected in:".len()..]
+            .lines()
+            .next()?
+            .split_whitespace()
+            .last()?
+            .to_string();
+        // the runtime's own frameworks (Sable logs their host path, under the
+        // runtime root), not one inside an app bundle
+        let system =
+            !fw.contains(".app/") && (fw.contains("/System/Library/") || fw.contains("/usr/lib/"));
+        return system.then(|| (symbol, fw.rsplit('/').next().unwrap_or(&fw).to_string()));
+    }
+    // _$s7SwiftUI...: the module is the first identifier
+    let m = symbol.trim_start_matches('_').strip_prefix("$s")?;
+    let digits: String = m.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let n: usize = digits.parse().ok()?;
+    let module = m.get(digits.len()..digits.len() + n)?.to_string();
+    if app
+        .join("Frameworks")
+        .join(format!("{module}.framework"))
+        .exists()
+    {
+        return None;
+    }
+    Some((symbol, module))
+}
+
 pub fn log_tail(path: &Path, lines: usize) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let all: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -988,6 +1335,50 @@ fn phone_cpus() -> String {
         .ok()
         .filter(|v| v.parse::<u32>().is_ok_and(|n| n > 0))
         .unwrap_or_else(|| "1".into())
+}
+
+#[cfg(test)]
+mod missing_symbol_tests {
+    #[test]
+    fn finds_a_system_symbol_dyld_could_not_bind() {
+        let dir = std::env::temp_dir().join(format!("sable-sym-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("app.log");
+        let app = dir.join("X.app");
+        std::fs::write(
+            &log,
+            "[sabled] launch dev.x: /a/X\ndyld[42]: Symbol not found: _$s7SwiftUI4ViewPAAE3fooyyF\n  Referenced from: <0A1B> /a/X.app/X\n  Expected in:     <9C8D> /System/Library/Frameworks/SwiftUI.framework/SwiftUI\n[sabled] dev.x exited: signal 6\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::missing_symbol(&log, &app),
+            Some(("_$s7SwiftUI4ViewPAAE3fooyyF".into(), "SwiftUI".into()))
+        );
+        // the runtime's host path, as Sable's log has it
+        std::fs::write(
+            &log,
+            "[sabled] launch dev.x: /a/X\ndyld[7]: Symbol not found: _$s7SwiftUI4TexuV\n  Expected in:     <BC> /lab/apple/runtime/RuntimeRoot/System/Library/Frameworks/SwiftUI.framework/SwiftUI\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::missing_symbol(&log, &app).map(|x| x.1),
+            Some("SwiftUI".into())
+        );
+        // without "Expected in", the module from the mangled name
+        std::fs::write(
+            &log,
+            "[sabled] launch dev.x: /a/X\ndyld[7]: Symbol not found: _$s7SwiftUI4TexuV4fontyAcA4FontVSgF\n[sabled] dev.x exited: exit 125\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::missing_symbol(&log, &app).map(|x| x.1),
+            Some("SwiftUI".into())
+        );
+        // a framework the app ships itself is the app's problem
+        std::fs::create_dir_all(app.join("Frameworks/SwiftUI.framework")).unwrap();
+        assert_eq!(super::missing_symbol(&log, &app), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -1014,5 +1405,30 @@ mod diagnosis_tests {
              Last lines:\n[sabled] launch dev.x: /a/X (real iOS runtime)\n[sabled] dev.x exited: exit 133"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tap_marker_tests {
+    use super::decode_tap_marker;
+
+    #[test]
+    fn decodes_only_opaque_black_and_white_cells_with_the_guard() {
+        let code = 0xa7_8000_00d1_u64;
+        for scale in 1..=4 {
+            let mut row = Vec::new();
+            for shift in (0..40).rev() {
+                let value = if code & (1 << shift) != 0 { 255 } else { 0 };
+                for _ in 0..scale {
+                    row.extend([value, value, value, 255]);
+                }
+            }
+            assert_eq!(decode_tap_marker(&row, scale), Some(0x8000_00d1));
+            let center = 4 * (scale / 2);
+            row[center + 3] = 254;
+            assert_eq!(decode_tap_marker(&row, scale), None);
+            row[center..center + 4].copy_from_slice(&[0, 0, 0, 255]);
+            assert_eq!(decode_tap_marker(&row, scale), None);
+        }
     }
 }

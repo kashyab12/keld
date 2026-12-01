@@ -1,0 +1,593 @@
+{
+ "workload": "SandboxDemo, small compositor animation, two taps per second per phone",
+ "rows": [
+  {
+   "n": 1,
+   "booted": 1,
+   "launched": 1,
+   "host": {
+    "model": "Mac16,10",
+    "name": "Mac mini",
+    "chip": "Apple M4",
+    "cores": 10,
+    "perf_cores": 4,
+    "eff_cores": 6,
+    "ram_gb": 24.0,
+    "macos": "26.7.3"
+   },
+   "waited_for_load_s": 2.0410006982274354e-06,
+   "settled_s": 240.16070162499818,
+   "boot_s_median": 26.2,
+   "boot_s": {
+    "14CE424B-B3FA-4E9F-A6CD-18DD4710FEC3": 26.193666667000798
+   },
+   "fps_median": 40.3,
+   "fps_min": 40.3,
+   "tap_ms_p50": 0.87,
+   "tap_ms_p99": 506.99,
+   "host_mem_used_gb_before": 5.11,
+   "host_mem_used_gb_running": 11.01,
+   "host_mem_per_phone_gb": 5.91,
+   "usage": {
+    "14CE424B-B3FA-4E9F-A6CD-18DD4710FEC3": {
+     "cpu_pct": 55.10010816728985,
+     "rss_mb": 22246.333333333332,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 317,
+     "footprint_mb": 14666.80845424107,
+     "app_footprint_mb": 0.0
+    },
+    "_shared": {
+     "cpu_pct": 2.1516171270759887,
+     "rss_mb": 37.857142857142854
+    },
+    "_host": {
+     "cpu_busy_pct": 18.95238095238095,
+     "mem_used_gb": 11.202091761997767
+    }
+   },
+   "load_after": [
+    27.15576171875,
+    45.97021484375,
+    30.69189453125
+   ],
+   "holds_60": false,
+   "holds_30": true,
+   "run_directory": "20261130-123752"
+  },
+  {
+   "n": 2,
+   "booted": 2,
+   "launched": 2,
+   "host": {
+    "model": "Mac16,10",
+    "name": "Mac mini",
+    "chip": "Apple M4",
+    "cores": 10,
+    "perf_cores": 4,
+    "eff_cores": 6,
+    "ram_gb": 24.0,
+    "macos": "26.7.3"
+   },
+   "waited_for_load_s": 195.0979175839966,
+   "settled_s": 240.12900920900574,
+   "boot_s_median": 39.6,
+   "boot_s": {
+    "9742762F-5EC9-44EE-BEE0-ADF65FF3384D": 39.15082016700035,
+    "7B47A81B-E81A-4BE5-8D40-B478C1E5DAAD": 40.13162587500119
+   },
+   "fps_median": 38.2,
+   "fps_min": 37.9,
+   "tap_ms_p50": 7.1,
+   "tap_ms_p99": 1508.97,
+   "host_mem_used_gb_before": 3.03,
+   "host_mem_used_gb_running": 18.69,
+   "host_mem_per_phone_gb": 7.83,
+   "usage": {
+    "9742762F-5EC9-44EE-BEE0-ADF65FF3384D": {
+     "cpu_pct": 12.901783749919288,
+     "rss_mb": 21448.4873046875,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 275,
+     "footprint_mb": 12884.597493489584,
+     "app_footprint_mb": 0.0
+    },
+    "7B47A81B-E81A-4BE5-8D40-B478C1E5DAAD": {
+     "cpu_pct": -0.2320464703226082,
+     "rss_mb": 21680.287109375,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 278,
+     "footprint_mb": 13017.60400390625,
+     "app_footprint_mb": 0.0
+    },
+    "_shared": {
+     "cpu_pct": 0.46409294064468876,
+     "rss_mb": 34.689453125
+    },
+    "_host": {
+     "cpu_busy_pct": 94.61904761904762,
+     "mem_used_gb": 19.36493492126465
+    }
+   },
+   "load_after": [
+    105.49169921875,
+    124.7880859375,
+    80.9365234375
+   ],
+   "holds_60": false,
+   "holds_30": true,
+   "run_directory": "20261130-124257"
+  },
+  {
+   "n": 4,
+   "booted": 4,
+   "launched": 4,
+   "host": {
+    "model": "Mac16,10",
+    "name": "Mac mini",
+    "chip": "Apple M4",
+    "cores": 10,
+    "perf_cores": 4,
+    "eff_cores": 6,
+    "ram_gb": 24.0,
+    "macos": "26.7.3"
+   },
+   "waited_for_load_s": null,
+   "settled_s": 240.11473112499516,
+   "boot_s_median": 68.8,
+   "boot_s": {
+    "E77DC239-189D-4D01-A0AE-CD8E282FB68C": 44.79495650000172,
+    "DC19A3F6-78E7-4A2E-96A8-4E2149CDD4D2": 46.788182917000086,
+    "FBAF3CC0-5A6C-4FE5-B68C-EBB2665FC5FC": 90.76807541699964,
+    "A648F564-110C-44AB-8997-970A327EB0AB": 92.96574770900042
+   },
+   "fps_median": 30.0,
+   "fps_min": 27.4,
+   "tap_ms_p50": 12.97,
+   "tap_ms_p99": 3015.03,
+   "host_mem_used_gb_before": 4.83,
+   "host_mem_used_gb_running": 19.26,
+   "host_mem_per_phone_gb": 3.61,
+   "usage": {
+    "E77DC239-189D-4D01-A0AE-CD8E282FB68C": {
+     "cpu_pct": 66.77627796293552,
+     "rss_mb": 17037.904891304348,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 287,
+     "footprint_mb": 13139.918701171875,
+     "app_footprint_mb": 0.0
+    },
+    "FBAF3CC0-5A6C-4FE5-B68C-EBB2665FC5FC": {
+     "cpu_pct": 90.54077688503887,
+     "rss_mb": 17566.788722826088,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 289,
+     "footprint_mb": 13169.860107421875,
+     "app_footprint_mb": 0.0
+    },
+    "DC19A3F6-78E7-4A2E-96A8-4E2149CDD4D2": {
+     "cpu_pct": 59.23448656947473,
+     "rss_mb": 14397.520380434782,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 273,
+     "footprint_mb": 11943.8291015625,
+     "app_footprint_mb": 0.0
+    },
+    "A648F564-110C-44AB-8997-970A327EB0AB": {
+     "cpu_pct": 66.02995485629073,
+     "rss_mb": 17816.504755434784,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 292,
+     "footprint_mb": 13337.776489257812,
+     "app_footprint_mb": 0.0
+    },
+    "_shared": {
+     "cpu_pct": 7.934593028536973,
+     "rss_mb": 39.81657608695652
+    },
+    "_host": {
+     "cpu_busy_pct": 45.0,
+     "mem_used_gb": 19.515960693359375
+    }
+   },
+   "load_after": [
+    49.4619140625,
+    490.23193359375,
+    357.017578125
+   ],
+   "holds_60": false,
+   "holds_30": true,
+   "run_directory": "20261130-125151"
+  },
+  {
+   "n": 6,
+   "booted": 6,
+   "launched": 6,
+   "host": {
+    "model": "Mac16,10",
+    "name": "Mac mini",
+    "chip": "Apple M4",
+    "cores": 10,
+    "perf_cores": 4,
+    "eff_cores": 6,
+    "ram_gb": 24.0,
+    "macos": "26.7.3"
+   },
+   "waited_for_load_s": 420.2118737089986,
+   "settled_s": 240.13594966699748,
+   "boot_s_median": 86.0,
+   "boot_s": {
+    "83145B9A-AEA1-4DE5-A7BE-184B80FFC526": 41.56828062500426,
+    "06FF0ADE-EFB9-4AC2-9DA5-6613BB80E576": 81.68905837499915,
+    "F8D7F456-04C8-4488-ABDB-27E8E2F01EEF": 85.85736162499961,
+    "8A01425B-4D7C-4587-96E9-8D595D4085BE": 86.08480299999792,
+    "03668553-C2DF-44A4-9E51-494E8FF70232": 86.13857324999844,
+    "B60D46C1-8CF0-43F0-8327-19252AA05994": 87.63456304199644
+   },
+   "fps_median": 30.0,
+   "fps_min": 2.1,
+   "tap_ms_p50": 13.97,
+   "tap_ms_p99": 6612.99,
+   "host_mem_used_gb_before": 2.28,
+   "host_mem_used_gb_running": 19.62,
+   "host_mem_per_phone_gb": 2.89,
+   "usage": {
+    "F8D7F456-04C8-4488-ABDB-27E8E2F01EEF": {
+     "cpu_pct": 61.94601228561912,
+     "rss_mb": 5901.94921875,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 247,
+     "footprint_mb": 11921.023046875,
+     "app_footprint_mb": 0.0
+    },
+    "B60D46C1-8CF0-43F0-8327-19252AA05994": {
+     "cpu_pct": 1.8022182194059684,
+     "rss_mb": 4208.950520833333,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 222,
+     "footprint_mb": 10939.3953125,
+     "app_footprint_mb": 0.0
+    },
+    "83145B9A-AEA1-4DE5-A7BE-184B80FFC526": {
+     "cpu_pct": 37.553198246221285,
+     "rss_mb": 5111.489583333333,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 232,
+     "footprint_mb": 11608.289453125,
+     "app_footprint_mb": 0.0
+    },
+    "03668553-C2DF-44A4-9E51-494E8FF70232": {
+     "cpu_pct": 27.745778168525007,
+     "rss_mb": 3853.0611979166665,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 236,
+     "footprint_mb": 11342.514453125,
+     "app_footprint_mb": 0.0
+    },
+    "06FF0ADE-EFB9-4AC2-9DA5-6613BB80E576": {
+     "cpu_pct": 29.547996387930976,
+     "rss_mb": 6062.227864583333,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 258,
+     "footprint_mb": 12711.62109375,
+     "app_footprint_mb": 0.0
+    },
+    "8A01425B-4D7C-4587-96E9-8D595D4085BE": {
+     "cpu_pct": 34.703178736463165,
+     "rss_mb": 9239.3203125,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 249,
+     "footprint_mb": 12422.6205078125,
+     "app_footprint_mb": 0.0
+    },
+    "_shared": {
+     "cpu_pct": 5.909599277586481,
+     "rss_mb": 29.477864583333332
+    },
+    "_host": {
+     "cpu_busy_pct": 99.72,
+     "mem_used_gb": 19.986151377360027
+    }
+   },
+   "load_after": [
+    524.2265625,
+    373.42041015625,
+    526.72119140625
+   ],
+   "holds_60": false,
+   "holds_30": true,
+   "run_directory": "20261130-131043"
+  },
+  {
+   "n": 8,
+   "booted": 8,
+   "launched": 8,
+   "host": {
+    "model": "Mac16,10",
+    "name": "Mac mini",
+    "chip": "Apple M4",
+    "cores": 10,
+    "perf_cores": 4,
+    "eff_cores": 6,
+    "ram_gb": 24.0,
+    "macos": "26.7.3"
+   },
+   "waited_for_load_s": 375.1710148339989,
+   "settled_s": 240.1501202080035,
+   "boot_s_median": 85.0,
+   "boot_s": {
+    "D1A84114-DFB4-4E3A-A8AA-5649384E9566": 77.74476820799464,
+    "C8237655-AE60-4431-88C4-6DCCD8B2F137": 79.48279679199914,
+    "AC6A7877-7447-4F4D-A871-8B4F3482E19E": 79.72213116700004,
+    "7013BEFF-8EE0-4668-873F-2AA8CD665F8E": 84.1455950419986,
+    "E17294C5-E9E9-4E19-8961-2E820A1253BE": 85.89348854200216,
+    "EC178EED-3641-4751-BFBF-53F94060C5DD": 108.16601966700546,
+    "158209CF-C881-4CC1-A378-A3144B415121": 111.87970670899813,
+    "660CB011-C9D3-4C0D-A607-A6671E8870AF": 112.38489354099875
+   },
+   "fps_median": 35.3,
+   "fps_min": 25.1,
+   "tap_ms_p50": 12.23,
+   "tap_ms_p99": 1518.95,
+   "host_mem_used_gb_before": 2.92,
+   "host_mem_used_gb_running": 19.75,
+   "host_mem_per_phone_gb": 2.1,
+   "usage": {
+    "C8237655-AE60-4431-88C4-6DCCD8B2F137": {
+     "cpu_pct": 36.68431191362749,
+     "rss_mb": 9384.00822368421,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 225,
+     "footprint_mb": 11378.391880580357,
+     "app_footprint_mb": 0.0
+    },
+    "D1A84114-DFB4-4E3A-A8AA-5649384E9566": {
+     "cpu_pct": 36.85278177316179,
+     "rss_mb": 13099.578947368422,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 252,
+     "footprint_mb": 12369.821707589286,
+     "app_footprint_mb": 0.0
+    },
+    "E17294C5-E9E9-4E19-8961-2E820A1253BE": {
+     "cpu_pct": 37.23183895711445,
+     "rss_mb": 13685.634046052632,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 260,
+     "footprint_mb": 12320.76953125,
+     "app_footprint_mb": 0.0
+    },
+    "158209CF-C881-4CC1-A378-A3144B415121": {
+     "cpu_pct": 46.918855880345355,
+     "rss_mb": 13652.35115131579,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 258,
+     "footprint_mb": 12355.812081473214,
+     "app_footprint_mb": 0.0
+    },
+    "660CB011-C9D3-4C0D-A607-A6671E8870AF": {
+     "cpu_pct": 46.32921137197482,
+     "rss_mb": 11409.915296052632,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 238,
+     "footprint_mb": 11698.32924107143,
+     "app_footprint_mb": 0.0
+    },
+    "7013BEFF-8EE0-4668-873F-2AA8CD665F8E": {
+     "cpu_pct": 40.47488375315213,
+     "rss_mb": 14439.749177631578,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 257,
+     "footprint_mb": 12271.053013392857,
+     "app_footprint_mb": 0.0
+    },
+    "EC178EED-3641-4751-BFBF-53F94060C5DD": {
+     "cpu_pct": 34.45208627479561,
+     "rss_mb": 13169.264802631578,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 261,
+     "footprint_mb": 12596.979910714286,
+     "app_footprint_mb": 0.0
+    },
+    "AC6A7877-7447-4F4D-A871-8B4F3482E19E": {
+     "cpu_pct": 8.21290565230434,
+     "rss_mb": 11841.50740131579,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 258,
+     "footprint_mb": 12397.38755580357,
+     "app_footprint_mb": 0.0
+    },
+    "_shared": {
+     "cpu_pct": 5.938562548589845,
+     "rss_mb": 33.083059210526315
+    },
+    "_host": {
+     "cpu_busy_pct": 55.17391304347826,
+     "mem_used_gb": 20.118166471782484
+    }
+   },
+   "load_after": [
+    126.64697265625,
+    509.4775390625,
+    714.8603515625
+   ],
+   "holds_60": false,
+   "holds_30": true,
+   "run_directory": "20261130-133459"
+  },
+  {
+   "n": 10,
+   "booted": 10,
+   "launched": 10,
+   "host": {
+    "model": "Mac16,10",
+    "name": "Mac mini",
+    "chip": "Apple M4",
+    "cores": 10,
+    "perf_cores": 4,
+    "eff_cores": 6,
+    "ram_gb": 24.0,
+    "macos": "26.7.3"
+   },
+   "waited_for_load_s": 360.2210613750067,
+   "settled_s": 240.1872246250059,
+   "boot_s_median": 132.1,
+   "boot_s": {
+    "144AF323-D993-4523-BA3E-ADBDECE7A9EA": 129.42053124999802,
+    "C925DC0E-8317-45A6-8ECB-AD7983B8CB12": 129.53859974999796,
+    "71068FC8-9DDA-438E-94BB-B289A13D0172": 130.26997945900075,
+    "5E20EC50-507E-48B5-9B00-6EBD58843298": 131.5503090839993,
+    "CE7D2BE4-A7E3-4ECA-BD3C-C0F4008317E4": 131.94492008299858,
+    "4B3EDC8D-0199-466D-8211-6307EC3BF4C4": 132.17336837499897,
+    "6DEDD6C4-7B09-4B1D-BE1D-31A5AF1484EA": 135.7766529579967,
+    "9A6955DD-6C1B-4703-AF2C-D55A92779D37": 136.68240704199707,
+    "09CEC96C-5345-40FA-B80C-59F16544E9A8": 139.99529162499675,
+    "349691B6-859A-4743-97A8-2026F0306D40": 143.56502762500168
+   },
+   "fps_median": 32.9,
+   "fps_min": 26.8,
+   "tap_ms_p50": 11.68,
+   "tap_ms_p99": 2005.98,
+   "host_mem_used_gb_before": 2.97,
+   "host_mem_used_gb_running": 20.04,
+   "host_mem_per_phone_gb": 1.71,
+   "usage": {
+    "6DEDD6C4-7B09-4B1D-BE1D-31A5AF1484EA": {
+     "cpu_pct": 38.5122509889135,
+     "rss_mb": 1290.8349609375,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 222,
+     "footprint_mb": 11426.974283854166,
+     "app_footprint_mb": 0.0
+    },
+    "144AF323-D993-4523-BA3E-ADBDECE7A9EA": {
+     "cpu_pct": 37.64634384676433,
+     "rss_mb": 921.876953125,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 216,
+     "footprint_mb": 10927.646484375,
+     "app_footprint_mb": 0.0
+    },
+    "5E20EC50-507E-48B5-9B00-6EBD58843298": {
+     "cpu_pct": 28.533702017481684,
+     "rss_mb": 1307.8818359375,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 224,
+     "footprint_mb": 11204.001627604166,
+     "app_footprint_mb": 0.0
+    },
+    "4B3EDC8D-0199-466D-8211-6307EC3BF4C4": {
+     "cpu_pct": 41.06873874192443,
+     "rss_mb": 1217.2421875,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 221,
+     "footprint_mb": 10724.913411458334,
+     "app_footprint_mb": 0.0
+    },
+    "9A6955DD-6C1B-4703-AF2C-D55A92779D37": {
+     "cpu_pct": 37.56387649989307,
+     "rss_mb": 2028.7724609375,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 222,
+     "footprint_mb": 10954.296875,
+     "app_footprint_mb": 0.0
+    },
+    "71068FC8-9DDA-438E-94BB-B289A13D0172": {
+     "cpu_pct": 35.172323440624666,
+     "rss_mb": 1102.21484375,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 212,
+     "footprint_mb": 10545.353841145834,
+     "app_footprint_mb": 0.0
+    },
+    "09CEC96C-5345-40FA-B80C-59F16544E9A8": {
+     "cpu_pct": 22.8434550833596,
+     "rss_mb": 1306.1884765625,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 225,
+     "footprint_mb": 11133.779622395834,
+     "app_footprint_mb": 0.0
+    },
+    "CE7D2BE4-A7E3-4ECA-BD3C-C0F4008317E4": {
+     "cpu_pct": 35.749594868723484,
+     "rss_mb": 2298.6884765625,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 220,
+     "footprint_mb": 10973.239583333334,
+     "app_footprint_mb": 0.0
+    },
+    "C925DC0E-8317-45A6-8ECB-AD7983B8CB12": {
+     "cpu_pct": 38.42978364204177,
+     "rss_mb": 1426.2470703125,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 218,
+     "footprint_mb": 10761.606770833334,
+     "app_footprint_mb": 0.0
+    },
+    "349691B6-859A-4743-97A8-2026F0306D40": {
+     "cpu_pct": -59.00538668644032,
+     "rss_mb": 1682.81640625,
+     "app_cpu_pct": 0.0,
+     "app_rss_mb": 0.0,
+     "procs": 234,
+     "footprint_mb": 11950.280598958334,
+     "app_footprint_mb": 0.0
+    },
+    "_shared": {
+     "cpu_pct": 8.53537040118383,
+     "rss_mb": 34.31640625
+    },
+    "_host": {
+     "cpu_busy_pct": 79.16666666666667,
+     "mem_used_gb": 20.164463996887207
+    }
+   },
+   "load_after": [
+    221.6298828125,
+    255.2314453125,
+    425.49658203125
+   ],
+   "holds_60": false,
+   "holds_30": true,
+   "run_directory": "20261130-140026"
+  }
+ ],
+ "timeout": {
+  "n": 12,
+  "run_directory": "20261130-143719",
+  "start_utc": "2026-11-30T14:37:19Z",
+  "end_utc": "2026-11-30T15:17:19Z",
+  "exit_status": 142,
+  "limit_seconds": 2400
+ }
+}

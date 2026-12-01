@@ -57,6 +57,7 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `POST /v1/devices` | `{"name"?, "runtime"?, "type"?, "engine"?, "scale"?}`: `runtime` is an id, `iOS 27.2` or `27.2`; `type` a device type name (case-insensitive), checked against the iOS versions it runs (scale 1 renders a real-runtime phone at 1x: much cheaper) | the device (201) |
 | `GET`, `DELETE /v1/devices/{d}` | | |
 | `POST /v1/devices/{d}/boot`, `/shutdown` | | the device |
+| `POST /v1/devices/{d}/keyboard` | `{"mode":"software"}` (default) or `{"mode":"hardware"}` | the device with its saved `keyboard_mode`, effective on the next app launch |
 | `GET /v1/devices/{d}/apps` | | installed apps |
 | `POST /v1/devices/{d}/apps` | `{"path": "/on/the/daemon/host/My.app"}`, or a `.zip`/`.ipa` request body | `{"bundle_id", ...}` |
 | `DELETE /v1/devices/{d}/apps/{bundle}` | | |
@@ -69,7 +70,8 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | `POST /v1/devices/{d}/type` | `{"text"}`: printable ASCII, tab, newline (US layout) | as tap, plus `characters` |
 | `POST /v1/devices/{d}/key` | `{"key"}`: return, delete, escape, tab, space, up, down, left, right, forward_delete, or one character | as tap |
 | `POST /v1/devices/{d}/button` | `{"button"}`: home, lock (volume: `not_supported`) | as tap |
-| `POST /v1/devices/{d}/rotate` | `{"orientation"}` | `not_supported` on every runtime today |
+| `POST /v1/devices/{d}/status_bar` | `{"time"?, "battery"?, "charging"?, "wifi"?, "cellular"?, "clear"?}` | real runtime: the status bar the phone shows, like `simctl status_bar override`, from the app's next launch. `time` is "H:MM" (default "9:41") or "live" (the clock); `battery` 0-100 (default 100), `wifi` bars 0-3 (default 3), `charging` and `cellular` (the "no service" dots or "Carrier", default true) booleans; `clear` drops the settings. Stored with the phone (`status_bar` in its record) |
+| `POST /v1/devices/{d}/rotate` | `{"orientation"}` | real runtime: `portrait`, `landscape_left` (the device turned left), `landscape_right`, `portrait_upside_down`; landscape frames are wider than tall and points follow them. `not_supported` under sable-profile |
 | `POST /v1/devices/{d}/open_url` | | `not_supported` on every runtime today |
 | `GET /v1/devices/{d}/screenshot` | `format=png` (default), `jpeg`, `raw` (BGRA8), `json` (base64); `quality=`; the look options below | image; headers `X-Sable-Frame`, `X-Sable-Width`, `X-Sable-Height`, `X-Sable-Screen-Rect` (`x y w h` of the screen in the image, in points) |
 | `GET /v1/devices/{d}/stream` | `quality=`, `fps=` (default 30), `frames=N`; the look options | `multipart/x-mixed-replace` MJPEG, one part per new frame (and per touch while touches are drawn) |
@@ -107,9 +109,13 @@ Without options images are exactly the screen, as before.
 ## Input and frames
 
 A `tap` sends touch began and touch ended (`events: 2`). On the real
-runtime the finger stays down 60 ms, and the call waits until the screen has
-been still for 0.4 s (at most 5 s), since frames are presented only when
-pixels change. Under the profile runtime the app
+runtime the finger stays down 60 ms. The agent confirms UIKit handled the
+last event and had a chance to render. The daemon then waits for 0.4 s
+of quiet (up to 5 s of changing frames). A handled tap can return zero new
+frames. If delivery is unconfirmed after 10 s, the action returns
+`settled: false` and a warning. The input may still take effect. A rotate
+requires a frame in the requested orientation and returns
+`orientation_timeout` (504) when the deadline expires. Under the profile runtime the app
 presents one frame per event it handles, so a tap waits until both frames have
 arrived (`settled: true`), or 10 s. `frames_presented` counts them. A screenshot
 taken after the call shows the app's reaction. Pass `"screenshot": true` to get
@@ -143,7 +149,7 @@ exactly this (`tileStream` in their source). Costs with 50 phones are in
 use the HTTP endpoint directly. Tools:
 
 `list_devices` (runtimes and device types you can start), `list_phones`, `start_phone`,
-`stop_phone`, `delete_phone`, `install_app`, `list_apps`, `launch_app`,
+`set_keyboard_mode` (`phone`, `mode`), `stop_phone`, `delete_phone`, `install_app`, `list_apps`, `launch_app`,
 `terminate_app`, `uninstall_app`, `screenshot`, `tap`, `long_press`, `swipe`,
 `pinch`, `type_text`, `press_key`, `press_button`, `rotate`, `open_url`, `get_logs`.
 

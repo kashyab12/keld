@@ -66,6 +66,11 @@ pub(crate) struct Block {
     pub pc_map: Vec<(u32, u64, u32)>,
     /// Block-local register allocation (guest -> host, 0xff none).
     pub local: [u8; 32],
+    /// imm64 fields holding the helper's host address (process-specific).
+    pub helper_sites: Vec<usize>,
+    /// Every guest word the translation depends on, as (PC, word): a stored
+    /// translation is valid where guest memory still holds exactly these.
+    pub check: Vec<(u64, u32)>,
     /// Offset of the stub an invalidated block's entry is redirected to.
     pub dead_off: usize,
 }
@@ -115,8 +120,91 @@ fn store_mapped(a: &mut Asm, identity: bool) {
     }
 }
 
+thread_local! {
+    /// Set while emitting an instruction whose V registers may live in xmm
+    /// (block-local V allocation): State's copy may be stale, so a direct
+    /// State V access there is a translator bug.
+    static VREG_RESIDENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// State V register `n`, for code that is not V-register resident.
 fn vreg(n: u32) -> Mem {
+    assert!(
+        !VREG_RESIDENT.with(|c| c.get()),
+        "xjit: direct State V access in a V-register-resident instruction"
+    );
+    vreg_raw(n)
+}
+fn vreg_raw(n: u32) -> Mem {
     Mem::base(RBP, OFF_V + 16 * n as i32)
+}
+pub(super) fn vreg_resident() -> bool {
+    VREG_RESIDENT.with(|c| c.get())
+}
+
+/// AVX-512VL is present, so xmm16-31 can hold V registers.
+fn evex() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| {
+        std::env::var("SABLE_XJIT_VREGS").map_or(true, |v| v != "0")
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512vl")
+    })
+}
+/// EVEX.128.0F.W1 register to register (xmm0-31): `op` 0x6F with pp 66
+/// (VMOVDQA64 dst, src) or 0x7E with pp F3 (VMOVQ dst, src: upper zeroed).
+fn evex_rr(a: &mut Asm, f3: bool, op: u8, dst: u8, src: u8) {
+    let p0 = ((!(dst >> 3) & 1) << 7)
+        | ((!(src >> 4) & 1) << 6)
+        | ((!(src >> 3) & 1) << 5)
+        | ((!(dst >> 4) & 1) << 4)
+        | 1;
+    let p1 = 0xfc | if f3 { 2 } else { 1 };
+    a.bytes(&[0x62, p0, p1, 0x08, op, 0xc0 | ((dst & 7) << 3) | (src & 7)]);
+}
+/// VMOVDQU64 xmm(0-31) to or from [rbp + disp32].
+fn evex_mem(a: &mut Asm, store: bool, x: u8, disp: i32) {
+    let p0 = ((!(x >> 3) & 1) << 7) | 0x60 | ((!(x >> 4) & 1) << 4) | 1;
+    a.bytes(&[
+        0x62,
+        p0,
+        0xfe,
+        0x08,
+        if store { 0x7f } else { 0x6f },
+        0x80 | ((x & 7) << 3) | 5,
+    ]);
+    a.bytes(&disp.to_le_bytes());
+}
+
+/// The instruction reads or writes SIMD/FP registers.
+fn touches_v(w: u32) -> bool {
+    (w >> 25) & 7 == 7 || (w & 0x0a00_0000 == 0x0800_0000 && w & (1 << 26) != 0)
+}
+/// The V registers an instruction that touches V can name: Rt (and Rt2) for
+/// loads and stores, four consecutive from Rt for structure loads/stores, else
+/// the Rd/Rn/Rm/Ra fields (an over-approximation).
+fn v_fields(w: u32) -> u32 {
+    let bit = |r: u32| 1u32 << (r & 31);
+    let rt = w & 31;
+    if w & 0x0a00_0000 == 0x0800_0000 {
+        if w & 0xbe00_0000 == 0x0c00_0000 {
+            return (0..4).fold(0, |m, k| m | bit(rt + k));
+        }
+        if w & 0x3a00_0000 == 0x2800_0000 {
+            return bit(rt) | bit((w >> 10) & 31);
+        }
+        return bit(rt);
+    }
+    bit(rt) | bit((w >> 5) & 31) | bit((w >> 16) & 31) | bit((w >> 10) & 31)
+}
+
+/// AdvSIMD vector data processing (not copy/DUP/INS): every native emitter
+/// in this group reaches V registers only through vload/vstore/vsrc, so its
+/// V registers can stay in xmm.
+fn v_resident_class(w: u32) -> bool {
+    w & 0x9e00_0000 == 0x0e00_0000 && w & 0x9fe0_8400 != 0x0e00_0400
+        // scalar FP data processing, conversions and fused multiply-add
+        || w & 0x5e00_0000 == 0x1e00_0000
 }
 
 pub(crate) fn sext(value: u64, bits: u32) -> i64 {
@@ -222,6 +310,22 @@ fn flag_use(w: u32) -> FlagUse {
     }
     if w & 0x0a00_0000 == 0x0800_0000 && w & 0x3f00_0000 != 0x0800_0000 {
         // loads and stores other than exclusives/CAS (which don't touch NZCV either)
+        return none;
+    }
+    if (w >> 25) & 7 == 7 {
+        // SIMD/FP data processing: only FCMP/FCMPE, FCCMP and FCSEL use NZCV
+        if w & 0x5f20_3c00 == 0x1e20_2000 {
+            return write;
+        }
+        if w & 0x5f20_0c00 == 0x1e20_0400 {
+            return FlagUse {
+                reads: true,
+                writes: true,
+            };
+        }
+        if w & 0x5f20_0c00 == 0x1e20_0c00 {
+            return read;
+        }
         return none;
     }
     // Everything else (system, FP compares, helpers): assume it may read.
@@ -347,7 +451,8 @@ struct Tr<'o> {
     identity: bool,
     abs_jumps: Vec<(usize, Target)>,
     self_addrs: Vec<usize>,
-    stubs: Vec<(usize, u64, bool, Option<u32>)>,
+    /// (rel32 field, target, deferred NZCV, GPR write-back mask, V write-back mask)
+    stubs: Vec<(usize, u64, bool, Option<u32>, u32)>,
     pc: u64,
     word: u32,
     /// Host EFLAGS hold the guest NZCV image right now.
@@ -396,6 +501,27 @@ struct Tr<'o> {
     vaware: bool,
     /// This instruction has a slow path (helper), so the cache must go.
     vno: bool,
+    /// Block-local V allocation: guest V -> xmm16-31 (0xff: none).
+    vlocal: [u8; 32],
+    /// V locals loaded at entry, and those the block writes.
+    vl_load: u32,
+    /// V locals whose xmm copy is newer than State here.
+    vdirty: u32,
+    /// Pass 1: V register uses through the accessors.
+    vuses: [u16; 32],
+    vread_first: u32,
+    vwrites: u32,
+    /// The previous instruction accessed State V directly: reload the V
+    /// locals before this one. Emitted after this instruction's pc_map entry,
+    /// so a tagged-pointer retry (which resumes there) reloads them too.
+    vreload_pending: u32,
+    /// Pass 1: (instruction index, guest register, is V) of every counted use,
+    /// and the index of the last branch back to the loop head.
+    use_log: Vec<(u16, u8, bool)>,
+    helper_sites: Vec<usize>,
+    last_loop: Option<usize>,
+    /// V locals written through vstore by the current instruction.
+    vstored: u32,
 }
 
 pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block, String> {
@@ -407,12 +533,14 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
     // branches (loop back-edges), so a loop spread over two blocks becomes one
     // self-looping block whose registers stay live.
     let mut pcs = Vec::new();
+    let mut check = Vec::new();
     let mut followed = 0;
     let mut at = pc;
     loop {
         // SAFETY: guest code is mapped at mem_base + pc for every PC the guest
         // can branch to; a bad PC faults like the native fetch would.
         let mut w = unsafe { ((mem_base.wrapping_add(at)) as *const u32).read_unaligned() };
+        check.push((at, w));
         let mut next = at + 4;
         if !opts.count && followed < 2 && is_cond_branch(w) && words.len() + 16 < opts.max_block {
             let target = cond_target(at, w);
@@ -434,7 +562,40 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             break;
         }
     }
-    let uses: Vec<FlagUse> = words.iter().map(|&w| flag_use(w)).collect();
+    // A CBZ/TBZ side exit keeps NZCV live only if its target may read it
+    // before writing it: scan the target (within the branch's own page, so
+    // only memory the guest is running from is read).
+    let peeked = std::cell::RefCell::new(Vec::new());
+    let target_reads = |from: u64, t: u64| -> bool {
+        for k in 0..12u64 {
+            let at = t.wrapping_add(4 * k);
+            if at >> 12 != from >> 12 {
+                return true;
+            }
+            // SAFETY: the page holding the branch itself is mapped guest code.
+            let w = unsafe { ((mem_base.wrapping_add(at)) as *const u32).read_unaligned() };
+            peeked.borrow_mut().push((at, w));
+            let u = flag_use(w);
+            if u.reads || ends_block(w) {
+                return true;
+            }
+            if u.writes {
+                return false;
+            }
+        }
+        true
+    };
+    let uses: Vec<FlagUse> = words
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| {
+            let mut u = flag_use(w);
+            if w & 0x7e00_0000 == 0x3400_0000 || w & 0x7e00_0000 == 0x3600_0000 {
+                u.reads = target_reads(pcs[i], cond_target(pcs[i], w));
+            }
+            u
+        })
+        .collect();
     // A flag result is dead if a later instruction in this block overwrites
     // NZCV before anything reads it.
     let n = words.len();
@@ -473,9 +634,16 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             .then(|| live_from[i + 2])
         })
         .collect();
-    let pass = |local: [u8; 32], local_written: u32, local_load: u32, looping: bool| {
+    let pass = |local: [u8; 32],
+                local_written: u32,
+                local_load: u32,
+                looping: bool,
+                vl: ([u8; 32], u32, u32)| {
         let mut t = Tr {
-            a: Asm::default(),
+            a: Asm {
+                code: Vec::with_capacity(4096),
+                ..Asm::default()
+            },
             opts,
             identity: opts.identity,
             abs_jumps: Vec::new(),
@@ -511,6 +679,17 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             vc_rr: 0,
             vaware: false,
             vno: false,
+            vlocal: vl.0,
+            vl_load: vl.1,
+            vdirty: if looping { vl.2 } else { 0 },
+            vuses: [0; 32],
+            vread_first: 0,
+            vwrites: 0,
+            vreload_pending: 0,
+            use_log: Vec::new(),
+            helper_sites: Vec::new(),
+            last_loop: None,
+            vstored: 0,
         };
         // Patchable entry: an 8-byte NOP that invalidation replaces, in one
         // aligned 8-byte store, with a jump to the dead-block stub.
@@ -540,6 +719,10 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             t.store_flags = store[i];
             ended = t.insn(w);
         }
+        if t.vreload_pending != 0 {
+            let m = std::mem::take(&mut t.vreload_pending);
+            t.vload_regs(m);
+        }
         if !ended {
             t.flags_live = false;
             t.direct(pcs[words.len() - 1] + 4);
@@ -552,9 +735,24 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
     };
     // Pass 1 finds the unmapped guest registers this block uses; pass 2 gives
     // the most used ones host registers for the whole block.
-    let first = pass([0xff; 32], 0, 0, false);
+    let first = pass([0xff; 32], 0, 0, false, ([0xff; 32], 0, 0));
+    // Uses inside the loop body (up to the last branch back to the head)
+    // count 8 times: a loop's carried registers beat the cold tail's temps.
+    let (mut weight, mut vweight) = ([0u32; 32], [0u32; 32]);
+    for &(i, r, v) in &first.use_log {
+        let w = if first.last_loop.is_some_and(|l| i as usize <= l) {
+            8
+        } else {
+            1
+        };
+        if v {
+            vweight[r as usize] += w;
+        } else {
+            weight[r as usize] += w;
+        }
+    }
     let mut ranked: Vec<u8> = (0..31u8).filter(|&r| first.uses[r as usize] >= 2).collect();
-    ranked.sort_by_key(|&r| (std::cmp::Reverse(first.uses[r as usize]), r));
+    ranked.sort_by_key(|&r| (std::cmp::Reverse(weight[r as usize]), r));
     let mut local = [0xffu8; 32];
     let mut written = 0u32;
     let mut load = 0u32;
@@ -569,10 +767,27 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
             first.read_first & (1 << g)
         };
     }
-    let t = if ranked.is_empty() {
+    // V registers: the most used ones get xmm16-31 (EVEX) for the block.
+    let mut vl = ([0xffu8; 32], 0u32, 0u32);
+    if evex() {
+        let mut vr: Vec<u8> = (0..32u8)
+            .filter(|&r| first.vuses[r as usize] >= 2)
+            .collect();
+        vr.sort_by_key(|&r| (std::cmp::Reverse(vweight[r as usize]), r));
+        for (k, &g) in vr.iter().take(16).enumerate() {
+            vl.0[g as usize] = 16 + k as u8;
+            vl.2 |= first.vwrites & (1 << g);
+            vl.1 |= if first.self_loop {
+                1 << g
+            } else {
+                first.vread_first & (1 << g)
+            };
+        }
+    }
+    let t = if ranked.is_empty() && vl.0 == [0xff; 32] {
         first
     } else {
-        pass(local, written, load, first.self_loop)
+        pass(local, written, load, first.self_loop, vl)
     };
     Ok(Block {
         code: t.a.code,
@@ -592,6 +807,11 @@ pub(crate) fn translate(pc: u64, mem_base: u64, opts: &Options) -> Result<Block,
         reads_flags,
         pc_map: t.pc_map,
         local: t.local,
+        helper_sites: t.helper_sites,
+        check: {
+            check.extend(peeked.into_inner());
+            check
+        },
         dead_off: t.dead_off,
     })
 }
@@ -626,6 +846,7 @@ impl Tr<'_> {
                 self.read_first |= 1 << r;
             }
             self.uses[r as usize] += 1;
+            self.use_log.push((self.cur as u16, r, false));
             if write {
                 self.writes |= 1 << r;
             }
@@ -638,6 +859,26 @@ impl Tr<'_> {
             let h = self.local[g as usize];
             if h != 0xff && (all || self.local_load & (1 << g) != 0) {
                 self.a.mov_rm(true, h, Mem::base(RBP, goff(g)));
+            }
+        }
+        let vmask = if all { u32::MAX } else { self.vl_load };
+        self.vload_regs(vmask);
+    }
+    /// Load V locals in `mask` from State into their xmm.
+    fn vload_regs(&mut self, mask: u32) {
+        for g in 0..32u32 {
+            let x = self.vlocal[g as usize];
+            if x != 0xff && mask & (1 << g) != 0 {
+                evex_mem(&mut self.a, false, x, OFF_V + 16 * g as i32);
+            }
+        }
+    }
+    /// Store V locals in `mask` from their xmm to State.
+    fn vstore_regs(&mut self, mask: u32) {
+        for g in 0..32u32 {
+            let x = self.vlocal[g as usize];
+            if x != 0xff && mask & (1 << g) != 0 {
+                evex_mem(&mut self.a, true, x, OFF_V + 16 * g as i32);
             }
         }
     }
@@ -655,6 +896,7 @@ impl Tr<'_> {
                 self.a.mov_mr(true, Mem::base(RBP, goff(g)), h);
             }
         }
+        self.vstore_regs(self.vdirty);
         self.flushed_at = Some(self.a.len());
     }
     /// Load guest register `r` (ZR if 31 and !sp) into host `dst`; 32-bit loads
@@ -662,7 +904,7 @@ impl Tr<'_> {
     fn get(&mut self, dst: u8, r: u8, sp: bool, w: bool) {
         if let Some((end, src, reg)) = self.last_put
             && end == self.a.len()
-            && !self.a.labels.contains(&end)
+            && !self.a.label_set.contains(&end)
             && reg == r
             && (r != 31 || sp)
             && self.host(r, sp).is_none()
@@ -764,6 +1006,7 @@ impl Tr<'_> {
         {
             // Self loop: block-local registers stay live.
             self.self_loop = true;
+            self.last_loop = Some(self.cur);
             let at = self.a.jmp32();
             self.a.patch32(at, head);
             return;
@@ -771,7 +1014,7 @@ impl Tr<'_> {
         self.flush_locals();
         self.a.align(4, 3);
         let field = self.a.jmp32();
-        self.stubs.push((field, target, self.deferred, None));
+        self.stubs.push((field, target, self.deferred, None, 0));
     }
     fn direct_cond(&mut self, c: u8, target: u64) {
         if target == self.pc_block()
@@ -779,6 +1022,7 @@ impl Tr<'_> {
             && let Some(head) = self.loop_head
         {
             self.self_loop = true;
+            self.last_loop = Some(self.cur);
             let at = self.a.jcc32(c);
             self.a.patch32(at, head);
             return;
@@ -787,7 +1031,9 @@ impl Tr<'_> {
         // NZCV live in the out-of-line stub, off the fall-through path.
         let mask = self.local_written & self.dirty;
         let field = self.a.jcc32(c);
-        self.stubs.push((field, target, self.deferred, Some(mask)));
+        let vmask = self.vdirty;
+        self.stubs
+            .push((field, target, self.deferred, Some(mask), vmask));
     }
     /// Before a predicted call: write locals back, keep the shadow stack
     /// bounded (drop all frames when full), push the guest return PC.
@@ -820,7 +1066,7 @@ impl Tr<'_> {
             self.a.patch32(field, here);
             self.indirect_jump_only();
         }
-        for (field, target, deferred, flush) in std::mem::take(&mut self.stubs) {
+        for (field, target, deferred, flush, vmask) in std::mem::take(&mut self.stubs) {
             if let Some(mask) = flush {
                 let here = self.a.len();
                 self.a.patch32(field, here);
@@ -830,6 +1076,7 @@ impl Tr<'_> {
                         self.a.mov_mr(true, Mem::base(RBP, goff(g)), h);
                     }
                 }
+                self.vstore_regs(vmask);
                 if deferred {
                     self.save_flags();
                 }
@@ -929,7 +1176,10 @@ impl Tr<'_> {
         self.a.mov_rr(true, x86::RDI, RBP);
         self.a.mov_ri(x86::RSI, u64::from(self.word));
         self.a.mov_ri(RDX, self.pc);
-        self.a.mov_ri(RAX, interp::xjit_helper as *const () as u64);
+        // MOV RAX, imm64 always (a stored translation patches the address)
+        self.a.bytes(&[0x48, 0xb8]);
+        self.helper_sites.push(self.a.len());
+        self.a.u64(interp::xjit_helper as *const () as u64);
         self.a.call_r(RAX);
         load_mapped(&mut self.a, self.identity);
         self.load_locals(true);
@@ -960,7 +1210,27 @@ impl Tr<'_> {
     fn insn(&mut self, w: u32) -> bool {
         self.vaware = false;
         self.vno = false;
+        if self.vreload_pending != 0 {
+            let m = std::mem::take(&mut self.vreload_pending);
+            self.vload_regs(m);
+        }
+        self.vstored = 0;
+        let resident = v_resident_class(w);
+        let raw_v = touches_v(w) && !resident;
+        let fields = if raw_v { v_fields(w) } else { 0 };
+        if raw_v {
+            // State must be current for the V registers this code reads
+            // there; their xmm copies are reloaded after it
+            let d = self.vdirty & fields;
+            self.vstore_regs(d);
+            self.vdirty &= !fields;
+        }
+        VREG_RESIDENT.with(|c| c.set(resident));
         let ended = self.insn_inner(w);
+        VREG_RESIDENT.with(|c| c.set(false));
+        if raw_v {
+            self.vreload_pending = fields & !self.vstored;
+        }
         if !self.vaware || self.vno {
             self.vc = [0xff; 32];
         }
@@ -1818,7 +2088,7 @@ impl Tr<'_> {
                     self.a.byte(0xe8);
                     let field = self.a.len();
                     self.a.u32(0);
-                    self.stubs.push((field, target, false, None));
+                    self.stubs.push((field, target, false, None, 0));
                     self.after_call();
                     return false;
                 }

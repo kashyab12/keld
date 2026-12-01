@@ -371,6 +371,36 @@ pub fn read_xcconfig(path: &Path, level: &mut Level, depth: usize) -> Result<(),
             path.display()
         )));
     }
+    if !path.is_file() {
+        // Usually a configuration file kept out of git (keys, team IDs) that
+        // the project's README asks you to create from a template.
+        let name = fsutil::file_name(path);
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let template = std::fs::read_dir(dir).ok().and_then(|rd| {
+            rd.flatten()
+                .map(|e| fsutil::file_name(&e.path()))
+                .find(|n| {
+                    n != &name
+                        && n.starts_with(name.trim_end_matches(".xcconfig"))
+                        && n.contains(".xcconfig")
+                })
+        });
+        let mut e = ApiError::new(
+            422,
+            "missing_xcconfig",
+            format!(
+                "the project uses the configuration file {}, which does not exist",
+                path.display()
+            ),
+        );
+        e = match template {
+            Some(t) => e.hint(format!(
+                "create it from {t} in the same folder (cp {t} {name}), as the project's README likely says, then build again"
+            )),
+            None => e.hint("projects usually keep it out of git; create it as the project's README describes, then build again"),
+        };
+        return Err(e);
+    }
     let text = fsutil::read_text(path)?;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     for raw in text.lines() {
@@ -386,13 +416,9 @@ pub fn read_xcconfig(path: &Path, level: &mut Level, depth: usize) -> Result<(),
             } else {
                 dir.join(file)
             };
-            if p.is_file() {
+            // A missing required include gets read_xcconfig's own error and hint.
+            if p.is_file() || !optional {
                 read_xcconfig(&p, level, depth + 1)?;
-            } else if !optional {
-                return Err(ApiError::invalid(format!(
-                    "{}: #include \"{file}\": no such file",
-                    path.display()
-                )));
             }
             continue;
         }

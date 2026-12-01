@@ -610,6 +610,25 @@ pub fn compose(
     (c.px, c.w, c.h, l)
 }
 
+/// A BGRA image turned a quarter, clockwise or not: returns it with its new
+/// width and height (swapped).
+pub fn rotate_bgra(px: &[u8], w: usize, h: usize, clockwise: bool) -> (Vec<u8>, usize, usize) {
+    let mut out = vec![0u8; px.len()];
+    let (nw, nh) = (h, w);
+    for y in 0..h {
+        for x in 0..w {
+            let (nx, ny) = if clockwise {
+                (h - 1 - y, x)
+            } else {
+                (y, w - 1 - x)
+            };
+            let (s, d) = (4 * (y * w + x), 4 * (ny * nw + nx));
+            out[d..d + 4].copy_from_slice(&px[s..s + 4]);
+        }
+    }
+    (out, nw, nh)
+}
+
 /// Touch circles over a bare screenshot (no frame), at `k` pixels per point.
 pub fn overlay_touches(bgra: &mut Vec<u8>, w: usize, h: usize, k: f64, touches: &[Touch]) {
     if touches.is_empty() {
@@ -985,6 +1004,19 @@ mod tests {
         assert!(l.screen_x > 0.0 && l.screen_x + d.width < l.width);
         let svg = svg(&d, None);
         assert!(svg.contains("id=\"screen\"") && svg.contains("<title>iPhone 18 Pro"));
+    }
+    #[test]
+    fn rotate_bgra_quarter_turns() {
+        // 3x2: pixel value = index
+        let px: Vec<u8> = (0..6u8).flat_map(|i| [i, i, i, 255]).collect();
+        let (cw, w, h) = rotate_bgra(&px, 3, 2, true);
+        assert_eq!((w, h), (2, 3));
+        let at = |v: &[u8], x: usize, y: usize, w: usize| v[4 * (y * w + x)];
+        // clockwise: the left column becomes the top row, read bottom to top
+        assert_eq!([at(&cw, 0, 0, 2), at(&cw, 1, 0, 2)], [3, 0]);
+        let (back, w2, h2) = rotate_bgra(&cw, w, h, false);
+        assert_eq!((w2, h2), (3, 2));
+        assert_eq!(back, px);
     }
     #[test]
     fn compose_keeps_the_screen_and_draws_the_frame() {

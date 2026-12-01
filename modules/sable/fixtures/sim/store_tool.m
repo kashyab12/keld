@@ -120,6 +120,10 @@ int main(void) {
     sqlite_run("delete");
     sqlite_run("wal");
     coredata_run();
+    // Core Data searches localized bundle resources for migration mappings.
+    NSBundle *cf = [NSBundle bundleWithPath:@"/System/Library/Frameworks/CoreFoundation.framework"];
+    printf("migration resources: CoreFoundation bundle=%d localizations=%d\n",
+           [cf.bundleIdentifier isEqualToString:@"com.apple.CoreFoundation"], cf.localizations.count > 0);
     [[NSFileManager defaultManager] removeItemAtPath:dir error:NULL];
   }
   return 0;

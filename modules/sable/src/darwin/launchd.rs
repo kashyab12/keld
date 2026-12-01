@@ -265,7 +265,8 @@ pub fn handle(m: &[u8]) -> Option<Vec<u8>> {
                         }
                     }
                 }
-                206 => {
+                // 805: libxpc's check-in of a listener for a MachService (type 6)
+                206 | 805 => {
                     // bootstrap_check_in: the guest provides this service
                     let port = super::services::check_in(&name);
                     crate::trace!("launchd: check-in of service \"{name}\": port {port:#x}");
@@ -278,6 +279,15 @@ pub fn handle(m: &[u8]) -> Option<Vec<u8>> {
                     reply_err(ENOTSUP)
                 }
             }
+        }
+        // Pipe requests can carry a payload we cannot decode (including
+        // libxpc's PID-domain request during dlopen). The sender waits on
+        // the reply port even when the routine is unavailable.
+        (None, 0x4000_0000) if m[12..16] != [0; 4] => {
+            log(&format!(
+                "launchd: unsupported XPC pipe payload for routine {routine}"
+            ));
+            reply_err(ENOTSUP)
         }
         _ => {
             log(&format!(
@@ -313,4 +323,23 @@ pub fn handle(m: &[u8]) -> Option<Vec<u8>> {
     }
     msg.extend(encode(&reply));
     Some(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_pipe_payload_answers_the_waiting_sender() {
+        let mut request = [0u8; 24];
+        request[20..24].copy_from_slice(&0x4000_0322u32.to_le_bytes());
+        assert!(handle(&request).is_none());
+        request[12..16].copy_from_slice(&0x103u32.to_le_bytes());
+        let reply = handle(&request).unwrap();
+        assert_eq!(&reply[20..24], &0x2000_0000u32.to_le_bytes());
+        assert!(matches!(
+            get(&decode(&reply[24..]).unwrap(), "error"),
+            Some(Val::Int(ENOTSUP))
+        ));
+    }
 }

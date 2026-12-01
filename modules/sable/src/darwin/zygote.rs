@@ -108,6 +108,11 @@ pub fn serving() -> bool {
     SERVE.lock().unwrap().is_some()
 }
 
+/// Shared anonymous mappings created by the template would connect later children.
+pub fn before_app_fork() -> bool {
+    serving() && CONN.load(Ordering::SeqCst) < 0
+}
+
 /// Send `data` and file descriptors in one message.
 fn send_fds(fd: i32, data: &[u8], fds: &[i32]) -> std::io::Result<()> {
     let mut iov = IoVec {
@@ -174,6 +179,39 @@ fn recv_fds(fd: i32) -> std::io::Result<(Vec<u8>, Vec<i32>)> {
     Ok((buf, fds))
 }
 
+/// The stream was accepted by the template. SCM_CREDENTIALS identifies
+/// the forked child that wrote the first reply on it. Read the credentials
+/// without consuming the reply line.
+fn reply_sender(stream: &UnixStream) -> Option<i32> {
+    let mut byte = 0u8;
+    let mut iov = IoVec {
+        base: (&mut byte as *mut u8).cast(),
+        len: 1,
+    };
+    let mut control = [0u64; 4];
+    let mut msg = MsgHdr {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        control: control.as_mut_ptr().cast(),
+        controllen: 32,
+        flags: 0,
+    };
+    // With SO_PASSCRED Linux puts SCM_CREDENTIALS first. Its cmsghdr and
+    // ucred fill the control buffer, leaving no room for descriptor rights.
+    if unsafe {
+        recvmsg(stream.as_raw_fd(), &mut msg, 2 /* MSG_PEEK */)
+    } != 1
+        || msg.controllen < 28
+        || control[0] != 28
+        || control[1] != (2u64 << 32) | 1
+    {
+        return None;
+    }
+    Some(control[2] as i32)
+}
+
 /// Per-launch settings, `key=value` lines.
 #[derive(Default, Debug)]
 struct Request {
@@ -188,6 +226,7 @@ struct Request {
     profile: Option<String>,
     t0_us: Option<String>,
     home: Option<String>,
+    broker: Option<String>,
 }
 
 fn parse_request(b: &[u8]) -> Request {
@@ -209,6 +248,7 @@ fn parse_request(b: &[u8]) -> Request {
             "profile" => r.profile = Some(v),
             "t0_us" => r.t0_us = Some(v),
             "home" => r.home = Some(v),
+            "broker" => r.broker = Some(v),
             _ => {}
         }
     }
@@ -412,6 +452,16 @@ fn child(stream: UnixStream, r: Request, fds: &[i32]) {
     }
     let mut s = unsafe { std::fs::File::from_raw_fd(libc_dup(fd)) };
     let _ = writeln!(s, "pid {me}");
+    if let Some(broker) = r.broker {
+        unsafe {
+            std::env::set_var("SABLE_DAEMON_SOCK", broker);
+        }
+        let mut version = [0; 4];
+        if s.read_exact(&mut version).is_err() {
+            super::exit(125);
+        }
+        super::mach::set_pid_version(u32::from_le_bytes(version));
+    }
     // the client went away: so does this launch
     super::thread::spawn_host("zygote-client", move || {
         let mut b = [0u8; 64];
@@ -539,33 +589,9 @@ fn image_path_matches(path: &str, suffix: &str) -> bool {
             .is_some_and(|name| suffix.strip_prefix('/') == Some(name))
 }
 
-/// Read a u32 that may be unmapped: `write` from it into a pipe fails with
-/// EFAULT instead of faulting. (Not process_vm_readv: the sandbox's seccomp
-/// filter refuses it, since it could name another process.)
 pub fn safe_read32(addr: u64) -> Option<u32> {
-    let mut p = [0i32; 2];
-    if unsafe {
-        sys::raw(
-            sys::nr::PIPE2,
-            [p.as_mut_ptr() as u64, 0o2000000, 0, 0, 0, 0],
-        )
-    } != 0
-    {
-        return None;
-    }
-    let mut v = 0u32;
-    let ok = unsafe { sys::raw(sys::nr::WRITE, [p[1] as u64, addr, 4, 0, 0, 0]) } == 4
-        && unsafe {
-            sys::raw(
-                sys::nr::READ,
-                [p[0] as u64, &mut v as *mut u32 as u64, 4, 0, 0, 0],
-            )
-        } == 4;
-    unsafe {
-        close(p[0]);
-        close(p[1]);
-    }
-    ok.then_some(v)
+    let mut b = [0; 4];
+    super::mem::safe_read(addr, &mut b).then(|| u32::from_le_bytes(b))
 }
 
 /// Overwrite `NAME=value` in the guest's environment strings, in place (the
@@ -805,6 +831,7 @@ pub fn client(
     template_args: &[String],
     launch: &[(String, String)],
     prewarm: bool,
+    exe: &str,
 ) -> i32 {
     let _ = std::fs::create_dir_all(dir);
     // the template's sandbox must allow every launch's files (confine/sim.rs)
@@ -842,6 +869,25 @@ pub fn client(
     for (k, v) in launch {
         req.push_str(&format!("{k}={v}\n"));
     }
+    let register = launch.iter().any(|(k, _)| k == "broker");
+    if register {
+        let on = 1u32;
+        if sys::call(
+            sys::nr::SETSOCKOPT,
+            [
+                stream.as_raw_fd() as u64,
+                1,
+                16, /* SO_PASSCRED */
+                &on as *const _ as u64,
+                4,
+                0,
+            ],
+        )
+        .is_err()
+        {
+            return 125;
+        }
+    }
     if let Err(e) = send_fds(stream.as_raw_fd(), req.as_bytes(), &[0, 1, 2]) {
         eprintln!("sable sim: zygote: send: {e}");
         return 125;
@@ -849,8 +895,14 @@ pub fn client(
     for sig in [1, 2, 15] {
         unsafe { signal(sig, forward as *const () as usize) };
     }
+    let sender = if register {
+        reply_sender(&stream)
+    } else {
+        None
+    };
     let mut lines = std::io::BufReader::new(&stream);
     let mut status = 137;
+    let mut record = None;
     loop {
         let mut line = String::new();
         match std::io::BufRead::read_line(&mut lines, &mut line) {
@@ -867,7 +919,17 @@ pub fn client(
                 );
             }
             let pid: i32 = p.parse().unwrap_or(0);
+            if pid <= 0 || CHILD.load(Ordering::SeqCst) != 0 || (register && sender != Some(pid)) {
+                break;
+            }
             CHILD.store(pid, Ordering::SeqCst);
+            if register {
+                record = super::daemons::register_launch(pid as u32, exe);
+                let version = super::daemons::start_time(pid as u32).unwrap_or(1) as u32;
+                if (&stream).write_all(&version.to_le_bytes()).is_err() {
+                    break;
+                }
+            }
             if let Ok(f) = std::env::var("SABLE_ZYGOTE_PIDFILE") {
                 let _ = std::fs::write(f, format!("{pid}\n"));
             }
@@ -877,6 +939,9 @@ pub fn client(
             eprintln!("sable sim: zygote: {e}");
             status = 125;
         }
+    }
+    if let Some(path) = record {
+        let _ = std::fs::remove_file(path);
     }
     status
 }

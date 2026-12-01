@@ -20,6 +20,7 @@ pub mod infoplist;
 pub mod mcp;
 pub mod nib;
 pub mod pbx;
+pub mod pkgres;
 pub mod plistw;
 pub mod png;
 pub mod prebuild;
@@ -55,6 +56,7 @@ Build (iOS Simulator apps from SwiftPM packages, .xcodeproj and .xcworkspace):
       [-o|--output DIR] [--derived-data DIR] [--clean] [-j N] [--skip-scripts] [-v]
       [--run [-d PHONE] [--type T] [--ios V] [--engine E]]  then install and launch it on Sable
       [--simulator [UDID]]               (macOS) then run it on Apple's Simulator
+      [--watch [-d PHONE]]               build and run, then rebuild and relaunch on every save
   sable ibtool --compile OUT [--module M] IN.storyboard|IN.xib|IN.xcdatamodeld
                              compile one Interface Builder file or Core Data model
                              (open ibtool/momc replacement; for a model OUT is a directory)";
@@ -213,6 +215,7 @@ fn build_cli(raw: &[String]) -> Result<i32, Fail> {
             "--json",
             "--progress",
             "--list",
+            "--watch",
         ],
         &["--simulator"],
     )?;
@@ -253,6 +256,9 @@ fn build_cli(raw: &[String]) -> Result<i32, Fail> {
             println!("{}", build::list_text(&listing));
         }
         return Ok(0);
+    }
+    if a.flag(&["--watch"]) {
+        return watch(&a, &request);
     }
     let product = build::build(&paths, &request)?;
     if a.flag(&["--simulator"]) {
@@ -296,6 +302,108 @@ fn build_cli(raw: &[String]) -> Result<i32, Fail> {
         println!("{}", product.summary());
     }
     Ok(0)
+}
+
+/// `sable build --watch`: build and run through sabled's build jobs (so the
+/// viewer shows each build's log and the app), follow the app's log, and on
+/// every saved change build and relaunch again on the same phone.
+fn watch(a: &Args, request: &build::Request) -> Result<i32, Fail> {
+    use std::io::{Read, Write};
+    let paths = Paths::from_env();
+    let project = fsutil::absolute(&request.path);
+    let c = sabled::cli::Client::connect(&paths, true)?;
+    let mut body = Json::obj()
+        .set("path", project.display().to_string())
+        .set("run", true);
+    for (k, v) in [
+        ("scheme", &request.scheme),
+        ("target", &request.target),
+        ("configuration", &request.configuration),
+    ] {
+        if let Some(v) = v {
+            body = body.set(k, v.as_str());
+        }
+    }
+    if let Some(p) = a.value(&["-d", "--device"]) {
+        body = body.set("phone", p);
+    }
+    let snapshot = || build::tree_snapshot(&project).unwrap_or_default();
+    loop {
+        let before = snapshot();
+        let started = std::time::Instant::now();
+        let job = c.call("POST", "/v1/builds", Some(body.clone()))?;
+        let id = job.str("id").unwrap_or("").to_string();
+        if let Ok(resp) = c.raw(
+            "GET",
+            &format!("/v1/builds/{id}/log?follow=1"),
+            "",
+            &[],
+            None,
+        ) {
+            let mut r = resp.reader;
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = std::io::stderr().write_all(&buf[..n]);
+            }
+        }
+        let st = c.call("GET", &format!("/v1/builds/{id}"), None)?;
+        let device = st
+            .get("run")
+            .and_then(|r| r.get("device"))
+            .and_then(|d| d.str("id"))
+            .map(str::to_string);
+        // The app's own output until the next change, on the same phone.
+        let mut log_stream = None;
+        match &device {
+            Some(dev) => {
+                body = body.set("phone", dev.as_str());
+                eprintln!(
+                    "watching {} for changes (built and running in {:.1}s; Ctrl-C stops)",
+                    project.display(),
+                    started.elapsed().as_secs_f64()
+                );
+                if let Ok(resp) = c.raw(
+                    "GET",
+                    &format!("/v1/devices/{dev}/logs?tail=0&follow=1"),
+                    "",
+                    &[],
+                    None,
+                ) {
+                    log_stream = resp.reader.get_ref().try_clone().ok();
+                    let mut r = resp.reader;
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut r, &mut std::io::stdout());
+                    });
+                }
+            }
+            None => eprintln!("build or launch failed (above); fix it and save to try again"),
+        }
+        // Wait for a change, then for the files to settle (editors save in steps).
+        let mut seen = before;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let now = snapshot();
+            if now != seen {
+                seen = now;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    let again = snapshot();
+                    if again == seen {
+                        break;
+                    }
+                    seen = again;
+                }
+                break;
+            }
+        }
+        if let Some(s) = log_stream {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        eprintln!("change detected: rebuilding");
+    }
 }
 
 fn ibtool_cli(raw: &[String]) -> Result<i32, Fail> {

@@ -433,6 +433,7 @@ fn wq_new_thread(item: Item) {
                     unreachable!()
                 }
             };
+            crate::trace!("wq: new thread {port:#x} runs flags {:#x}", item.flags);
             if constrained_qos(item.flags) != 0 {
                 let q = constrained_qos(item.flags) as u8;
                 super::cur(|t| t.wq_qos = q);
@@ -457,20 +458,31 @@ fn take(item: Item, port: u32) -> Option<Item> {
     if item.kqid == 0 {
         return Some(item);
     }
-    let events = super::kq::workloop_process(item.kqid, port);
-    if events.is_empty() {
+    let delivery = super::kq::workloop_process(item.kqid, port);
+    if delivery.events.is_empty() {
         return None;
     }
+    Some(workloop_item(item.kqid, delivery))
+}
+
+fn workloop_item(id: i64, delivery: super::kq::WorkloopDelivery) -> Item {
+    let events = delivery.events;
     let pp = events
         .iter()
         .map(|e| e.qos as u32 as u64)
         .max()
         .unwrap_or(0);
-    Some(Item {
-        flags: wq_flags(pp) | 0x0008_0000 | 0x0040_0000, // KEVENT | WORKLOOP
+    let mut flags = wq_flags(pp);
+    if delivery.outside_qos {
+        // XNU uses OUTSIDEQOS instead of conveying a QoS class when the
+        // workloop has its own scheduler priority.
+        flags = (flags & !0x4fff) | 0x0080_0000;
+    }
+    Item {
+        flags: flags | 0x0008_0000 | 0x0040_0000,
         events,
-        kqid: item.kqid,
-    })
+        kqid: id,
+    }
 }
 
 /// Park as an idle workqueue thread until an item with work arrives, or
@@ -628,6 +640,7 @@ fn wq_park(frame: &mut Frame) -> Ret {
 fn wq_run(frame: &mut Frame, mut item: Item) -> Ret {
     item.flags |= 0x0002_0000; // REUSE
     let (port, stack_lo) = super::cur(|t| (t.port, t.stack.0));
+    crate::trace!("wq: thread {port:#x} runs flags {:#x}", item.flags);
     super::cur(|t| {
         t.servicing = item.kqid;
         t.manager = item.flags & 0x0010_0000 != 0;
@@ -730,21 +743,11 @@ pub fn bsd(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
                     // WQOPS_THREAD_WORKLOOP_RETURN: apply the servicer's
                     // changes; it runs again if the workloop gave it events
                     let id = super::cur(|t| std::mem::take(&mut t.servicing));
-                    let events = super::kq::workloop_return(id, a[1], a[2] as usize);
-                    if events.is_empty() {
+                    let delivery = super::kq::workloop_return(id, a[1], a[2] as usize);
+                    if delivery.events.is_empty() {
                         wq_park(frame)
                     } else {
-                        let pp = events
-                            .iter()
-                            .map(|e| e.qos as u32 as u64)
-                            .max()
-                            .unwrap_or(0);
-                        let item = Item {
-                            flags: wq_flags(pp) | 0x0008_0000 | 0x0040_0000,
-                            events,
-                            kqid: id,
-                        };
-                        wq_run(frame, item)
+                        wq_run(frame, workloop_item(id, delivery))
                     }
                 }
                 op => {
@@ -872,6 +875,21 @@ fn psynch_cvwait(a: &[u64; 8]) -> Ret {
 const FUTEX_WAIT_PRIVATE: u64 = 128;
 const FUTEX_WAKE_PRIVATE: u64 = 129;
 
+/// Waiters per ulock address: adds `delta` and returns the new count.
+fn ulock_waiters(addr: u64, delta: i32) -> u32 {
+    use std::collections::HashMap;
+    static WAITERS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+    let mut g = WAITERS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    let c = m.entry(addr).or_insert(0);
+    *c = (*c as i64 + delta as i64).max(0) as u32;
+    let n = *c;
+    if n == 0 {
+        m.remove(&addr);
+    }
+    n
+}
+
 fn ulock_wait(n: u64, a: &[u64; 8]) -> Ret {
     // ulock_wait(op, addr, value, timeout_us) / ulock_wait2(op, addr, value, timeout_ns, value2)
     let (op, addr, value) = (a[0], a[1], a[2]);
@@ -886,12 +904,18 @@ fn ulock_wait(n: u64, a: &[u64; 8]) -> Ret {
     } else {
         ts.as_ptr() as u64
     };
+    // XNU returns the number of other threads still waiting on the address
+    // (os_unfair_lock keeps its waiters bit by it); libdispatch on iOS 26
+    // treats anything but 0 as an error where only one thread can wait (a
+    // thread's own event, while it dispatch_syncs onto the main queue)
+    ulock_waiters(addr, 1);
     let r = sys::call(
         sys::nr::FUTEX,
         [addr, FUTEX_WAIT_PRIVATE, value & 0xffff_ffff, tsp, 0, 0],
     );
+    let others = ulock_waiters(addr, -1);
     let res = match r {
-        Ok(_) => Ok(1), // woken; there may be more waiters
+        Ok(_) => Ok(others as u64),
         Err(11) => Ok(0),
         Err(110) => Err(60),
         Err(4) => Err(4),

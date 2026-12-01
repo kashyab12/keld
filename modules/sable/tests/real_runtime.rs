@@ -31,6 +31,8 @@ const FIXTURES: &[&str] = &[
     "kevent_tool",
     "mach_ports_tool",
     "signal_tool",
+    "net_tool",
+    "trust_tool",
 ];
 
 fn env_dir(name: &str) -> Option<PathBuf> {
@@ -79,6 +81,75 @@ fn simulator_binaries_match_the_real_simulator() {
             "{name}: stdout differs from the real Simulator"
         );
     }
+}
+
+#[test]
+fn entitled_processes_share_files_and_preferences_on_one_phone() {
+    let (Some(root), Some(bins)) = (env_dir("SABLE_SIM_ROOT"), env_dir("SABLE_SIM_FIXTURES"))
+    else {
+        return skip("the simulator runtime and group fixtures");
+    };
+    let dir = std::env::temp_dir().join(format!("sable-groups-{}", sabled::store::random_hex(8)));
+    // Cold launches use the installed executable, as with SABLE_ZYGOTE=0.
+    // Both phones use the same broker, as every phone on this runtime does.
+    for phone in ["first", "second"] {
+        let apps = dir.join(phone).join("apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        for tool in ["group_tool", "group_reader"] {
+            std::fs::copy(bins.join(tool), apps.join(tool)).unwrap();
+        }
+    }
+    let sock = dir.join("broker.sock");
+    let mut broker = Command::new(env!("CARGO_BIN_EXE_sable"))
+        .args(["sim", "--broker"])
+        .arg(&sock)
+        .arg("--root")
+        .arg(&root)
+        .arg("--home")
+        .arg(dir.join("daemons"))
+        .env("SABLE_BROKER_BUNDLES", dir.join("bundles"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(
+            broker.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "the group fixture broker did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let run = |tool: &str, arg: Option<&str>, phone: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sable"))
+            .arg("sim")
+            .arg("--root")
+            .arg(&root)
+            .arg(dir.join(phone).join("apps").join(tool))
+            .args(arg)
+            .env("SABLE_DAEMON_SOCK", &sock)
+            .env("SABLE_SIM_HOME", dir.join(phone).join("data"))
+            .output()
+            .expect("launch group fixture");
+        assert!(
+            out.status.success(),
+            "{tool}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let mut output = run("group_tool", None, "first");
+    output.push_str(&run("group_reader", Some("read"), "first"));
+    assert_eq!(
+        output,
+        include_str!("../fixtures/sim/groups/groups.expected")
+    );
+    assert_eq!(
+        run("group_reader", Some("empty"), "second"),
+        "other phone empty: yes\n"
+    );
+    drop(broker.stdin.take());
+    assert!(broker.wait().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// (app, tap point in points on an iPhone 18 Pro (402x874), whether the tap
@@ -136,6 +207,7 @@ fn apps_render_the_same_frames_and_take_taps() {
             &dtype,
             &agent,
             &apps.join(format!("{app}.app/{app}")),
+            &[],
             tap_on(&dtype, tap),
         );
         assert!(
@@ -177,6 +249,37 @@ fn apps_render_the_same_frames_and_take_taps() {
     }
 }
 
+#[test]
+fn private_pickers_refuse_presentation() {
+    if std::env::var_os("SABLE_SIM_NO_APPS").is_some() {
+        return;
+    }
+    let (Some(root), Some(apps), Some(dtype), Some(agent)) = (
+        env_dir("SABLE_SIM_ROOT"),
+        env_dir("SABLE_SIM_APPS"),
+        env_dir("SABLE_SIM_DEVICE_TYPE"),
+        std::env::var_os("SABLE_SIM_AGENT"),
+    ) else {
+        return skip("FlowLab, the device type and the simulator agent");
+    };
+    for (flow, service) in [("photo", "photo_picker"), ("document", "document_picker")] {
+        let run = run_app(
+            &root,
+            &dtype,
+            Path::new(&agent),
+            &apps.join("FlowLab.app/FlowLab"),
+            &["-flow", flow],
+            tap_on(&dtype, (201.0, 437.0)),
+        );
+        assert!(
+            run.log.contains(&format!("not_supported: {service}:")),
+            "{}",
+            tail(&run.log)
+        );
+        assert!(!run.log.contains("flow: file picker presented"));
+    }
+}
+
 struct AppRun {
     first: Vec<u8>,
     last: Vec<u8>,
@@ -184,7 +287,14 @@ struct AppRun {
 }
 
 /// Launch, wait for the first frame to settle, tap, wait again, quit.
-fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64)) -> AppRun {
+fn run_app(
+    root: &Path,
+    dtype: &Path,
+    agent: &Path,
+    exe: &Path,
+    args: &[&str],
+    tap: (f64, f64),
+) -> AppRun {
     let dir = std::env::temp_dir().join(format!(
         "sable-app-{}-{}",
         std::process::id(),
@@ -214,6 +324,7 @@ fn run_app(root: &Path, dtype: &Path, agent: &Path, exe: &Path, tap: (f64, f64))
         .arg("--input")
         .arg(&fifo)
         .arg(exe)
+        .args(args)
         .env("SABLE_EXIT_AFTER", "180")
         .env("SIMCTL_CHILD_SABLE_AGENT_LOG_EVENTS", "1")
         .stdout(std::fs::File::create(&log).unwrap())

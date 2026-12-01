@@ -19,7 +19,7 @@
 //!  16 f64 x[5], 56 f64 y[5]
 //!  96 u32 code (key: usage; button: 1 home, 2 lock, 3 volume up, 4 volume down;
 //!               orientation: 1 portrait, 2 upside down, 3 landscape left, 4 landscape right)
-//! 100 u32 flags (0), 104..128 reserved (0)
+//! 100 u32 optional delivery receipt (0 when none), 104..128 reserved (0)
 use crate::Result;
 
 pub const RECORD: usize = 128;
@@ -198,17 +198,28 @@ impl P<'_> {
 /// Parse one input line, with touch coordinates bounded by a `width` x
 /// `height` (points) screen.
 pub fn parse(line: &str, width: f64, height: f64) -> Result<Input> {
+    parse_with_receipt(line, width, height).map(|(event, _)| event)
+}
+
+pub fn parse_with_receipt(line: &str, width: f64, height: f64) -> Result<(Input, u32)> {
     let bad = |why: &str| format!("malformed input event ({why}): {:?}", line.trim_end());
     let text = line.trim_end_matches(['\r', '\n']);
     if text.len() > MAX_LINE {
         return Err(bad("too long"));
     }
-    let fields = P {
+    let mut fields = P {
         b: text.as_bytes(),
         i: 0,
     }
     .object()
     .ok_or_else(|| bad("not a flat JSON object"))?;
+    let mut receipt = 0;
+    if let Some(i) = fields.iter().position(|(key, _)| *key == "receipt") {
+        match fields.remove(i).1 {
+            V::N(n) if n >= 1.0 && n <= u32::MAX as f64 && n.fract() == 0.0 => receipt = n as u32,
+            _ => return Err(bad("receipt must be a positive 32-bit integer")),
+        }
+    }
     let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v);
     let only = |keys: &[&str]| fields.iter().all(|(k, _)| keys.contains(&k.as_str()));
     let s = |k: &str| match get(k) {
@@ -220,7 +231,7 @@ pub fn parse(line: &str, width: f64, height: f64) -> Result<Input> {
         _ => None,
     };
     let inside = |(x, y): (f64, f64)| x >= 0.0 && y >= 0.0 && x < width && y < height;
-    match s("type") {
+    let event = match s("type") {
         Some("quit") if only(&["type"]) => Ok(Input::Quit),
         Some("touch") => {
             let phase = match s("phase") {
@@ -284,12 +295,29 @@ pub fn parse(line: &str, width: f64, height: f64) -> Result<Input> {
             }))
         }
         _ => Err(bad("unknown type or fields")),
-    }
+    }?;
+    Ok((event, receipt))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tagged_input_keeps_its_receipt() {
+        for (field, want) in [
+            ("", Some(0)),
+            (",\"receipt\":37", Some(37)),
+            (",\"receipt\":-1", None),
+            (",\"receipt\":1.5", None),
+        ] {
+            let line = format!(r#"{{"type":"touch","phase":"ended","x":1,"y":1{field}}}"#);
+            assert_eq!(
+                parse_with_receipt(&line, 2.0, 2.0).ok().map(|(_, id)| id),
+                want
+            );
+        }
+    }
+
     #[test]
     fn lines_and_records() {
         let t = parse(

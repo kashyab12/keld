@@ -211,6 +211,72 @@ fn showcase_storyboard_matches_ibtool_layout() {
 }
 
 #[test]
+fn controller_owns_toolbar_and_grouped_navigation_buttons() {
+    let dir = tmp("controller-buttons");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("Main.storyboard");
+    std::fs::write(&src, r#"<document initialViewController="vc"><scenes><scene><objects>
+        <viewController id="vc" sceneMemberID="viewController" storyboardIdentifier="Article">
+            <toolbarItems><barButtonItem id="read" title="Read"><connections>
+                <action selector="toggleRead:" destination="vc"/>
+            </connections></barButtonItem><barButtonItem id="space" systemItem="flexibleSpace"/></toolbarItems>
+            <navigationItem key="navigationItem" id="nav"><rightBarButtonItems>
+                <barButtonItem id="next" title="Next"/><barButtonItem id="previous" title="Previous"/>
+            </rightBarButtonItems></navigationItem>
+            <connections><outlet property="readButton" destination="read"/>
+                <outlet property="previousButton" destination="previous"/></connections>
+        </viewController></objects></scene></scenes></document>"#).unwrap();
+    let out = dir.join("Main.storyboardc");
+    sable_build::nib::compile_storyboard(&src, &out, "Reader").unwrap();
+    let data = std::fs::read(out.join("Article.nib")).unwrap();
+    let (classes, keys) = decode(&data);
+    assert_eq!(
+        classes.iter().filter(|c| *c == "UIBarButtonItem").count(),
+        4
+    );
+    for key in ["UIToolbarItems", "UIRightBarButtonItems"] {
+        assert!(keys.iter().any(|k| k == key), "{key}");
+    }
+    let text = String::from_utf8_lossy(&data);
+    for connection in ["toggleRead:", "readButton", "previousButton"] {
+        assert!(text.contains(connection), "{connection}");
+    }
+    assert!(!text.contains("UpstreamPlaceholder"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn collection_header_and_footer_can_share_a_reuse_identifier() {
+    let dir = tmp("collection-supplementary");
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("Collection.xib");
+    std::fs::write(
+        &src,
+        r#"<document><objects><collectionView id="collection">
+        <collectionReusableView key="sectionHeaderView" id="header" reuseIdentifier="Section"/>
+        <collectionReusableView key="sectionFooterView" id="footer" reuseIdentifier="Section"/>
+    </collectionView></objects></document>"#,
+    )
+    .unwrap();
+    let out = dir.join("Collection.nib");
+    sable_build::nib::compile_xib(&src, &out, "Reader").unwrap();
+    let data = std::fs::read(out).unwrap();
+    let (classes, keys) = decode(&data);
+    assert_eq!(classes.iter().filter(|c| *c == "UINib").count(), 2);
+    for key in [
+        "UICollectionViewSupplementaryViewNibDict",
+        "UICollectionViewSupplementaryViewPrototypeNibExternalObjects",
+    ] {
+        assert!(keys.iter().any(|k| k == key), "{key}");
+    }
+    let text = String::from_utf8_lossy(&data);
+    for kind in ["Header", "Footer"] {
+        assert!(text.contains(&format!("UICollectionElementKindSection{kind}/Section")));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn xib_with_custom_class_and_outlets() {
     let out = tmp("badge").join("BadgeView.nib");
     sable_build::nib::compile_xib(

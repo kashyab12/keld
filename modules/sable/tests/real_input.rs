@@ -252,6 +252,7 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         "pinch",
         "type_text",
         "press_key",
+        "set_keyboard_mode",
         "press_button",
     ] {
         assert_eq!(
@@ -342,6 +343,16 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         Some(Json::obj().set("x", field.0).set("y", field.1)),
     );
     wait_log(&d, &dev, "lab: editing began");
+    // InputLab's lower quarter is static until UIKit presents the keyboard.
+    let lower_quarter = blank.len() * 3 / 4;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while raw_screen(&d, &dev)[lower_quarter..] == blank[lower_quarter..] {
+        assert!(
+            Instant::now() < deadline,
+            "the software keyboard did not appear in the frame"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
     ok(
         &d,
         "POST",
@@ -356,6 +367,8 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
     );
     wait_log(&d, &dev, "lab: return Hi Sable!");
     assert_ne!(raw_screen(&d, &dev), blank, "typed text is not on screen");
+    // InputLab keeps the field focused after Return. Drag the card across
+    // the screen so its center remains above the software keyboard.
     ok(
         &d,
         "POST",
@@ -365,7 +378,7 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
                 .set("start_x", card.0)
                 .set("start_y", card.1)
                 .set("end_x", card.0 + 80)
-                .set("end_y", card.1 + 100)
+                .set("end_y", card.1)
                 .set("duration_ms", 500),
         ),
     );
@@ -377,7 +390,7 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         Some(
             Json::obj()
                 .set("x", card.0 + 70)
-                .set("y", card.1 + 90)
+                .set("y", card.1)
                 .set("duration_ms", 900),
         ),
     );
@@ -389,7 +402,7 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         Some(
             Json::obj()
                 .set("x", card.0 + 70)
-                .set("y", card.1 + 90)
+                .set("y", card.1)
                 .set("scale", 1.6),
         ),
     );
@@ -409,12 +422,247 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
     );
     wait_log(&d, &dev, "lab: scene foreground");
 
-    // Not faked: volume and rotation are refused with the reason.
-    for (op, body) in [
-        ("button", Json::obj().set("button", "volume_up")),
-        ("rotate", Json::obj().set("orientation", "landscape_left")),
-    ] {
-        let (s, v) = call(&d, "POST", &format!("/v1/devices/{dev}/{op}"), Some(body));
-        assert_eq!(s, 501, "{op}: {}", v.pretty());
+    // Not faked: volume is refused with the reason.
+    let (s, v) = call(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/button"),
+        Some(Json::obj().set("button", "volume_up")),
+    );
+    assert_eq!(s, 501, "volume_up: {}", v.pretty());
+
+    // Relaunch the same app on the same phone. The default fork server must
+    // use the new hardware attachment state when the field becomes active.
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/keyboard"),
+        Some(Json::obj().set("mode", "hardware")),
+    );
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/apps/dev.sable.InputLab/launch"),
+        None,
+    );
+    wait_log(&d, &dev, "lab: layout field");
+    let before_focus = raw_screen(&d, &dev);
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/tap"),
+        Some(Json::obj().set("x", field.0).set("y", field.1)),
+    );
+    wait_log(&d, &dev, "lab: editing began");
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/type"),
+        Some(Json::obj().set("text", "hi")),
+    );
+    wait_log(&d, &dev, "lab: text hi");
+    assert!(
+        raw_screen(&d, &dev)[lower_quarter..] == before_focus[lower_quarter..],
+        "hardware mode presented a software keyboard"
+    );
+}
+
+/// A screenshot's size in points and its bytes (raw BGRA, or a PNG with `framed`).
+fn shot(d: &Daemon, dev: &str, query: &str) -> (i64, i64, Vec<u8>) {
+    let r = http::request(
+        &d.addr,
+        "GET",
+        &format!("/v1/devices/{dev}/screenshot?{query}"),
+        "",
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r.status, 200);
+    let num = |k: &str| {
+        r.headers
+            .get(k)
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(-1)
+    };
+    let (w, h) = (num("x-sable-width"), num("x-sable-height"));
+    (w, h, r.body().unwrap())
+}
+
+/// The width and height of a PNG.
+fn png_size(png: &[u8]) -> (u32, u32) {
+    let be = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    (be(16), be(20))
+}
+
+#[test]
+fn real_runtime_rotates_end_to_end() {
+    let Some(e) = env() else { return };
+    let d = start();
+    let mut import = Json::obj()
+        .set("path", e.root.as_str())
+        .set("reference", true);
+    if let Some(h) = &e.host_libs {
+        import = import.set("host_libs", h.as_str());
     }
+    if let Some(c) = &e.dyld_cache {
+        import = import.set("dyld_cache", c.as_str());
+    }
+    let import = import
+        .set("agent", e.agent.as_str())
+        .set("device_type", e.device_type.as_str())
+        .set("accept_apple_license", true);
+    let rt = ok(&d, "POST", "/v1/runtimes/import", Some(import));
+    let rid = rt.str("id").unwrap().to_string();
+    let dev = ok(
+        &d,
+        "POST",
+        "/v1/devices",
+        Some(Json::obj().set("name", "turn").set("runtime", rid.as_str())),
+    )
+    .str("id")
+    .unwrap()
+    .to_string();
+    let caps = ok(&d, "GET", &format!("/v1/devices/{dev}"), None);
+    let rotate = caps.get("capabilities").unwrap().get("rotate").unwrap();
+    assert_eq!(rotate.bool("supported"), Some(true), "{}", rotate.pretty());
+    ok(
+        &d,
+        "POST",
+        "/v1/run",
+        Some(
+            Json::obj()
+                .set("path", e.apps.join("SandboxDemo.app").display().to_string())
+                .set("device", dev.as_str()),
+        ),
+    );
+    let (pw, ph) = screen_size(&d, &dev);
+    assert!(pw < ph, "a phone starts in portrait: {pw}x{ph}");
+    // the status bar (UIKit's, drawn by the agent as SpringBoard would): the
+    // clock, left of the island or notch, is dark text on SandboxDemo's white
+    let (w, _, raw) = shot(&d, &dev, "format=raw");
+    let dark = |raw: &[u8], w: i64, (x0, y0, x1, y1): (i64, i64, i64, i64)| {
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let i = ((y * w + x) * 4) as usize;
+                raw[i] < 100 && raw[i + 1] < 100 && raw[i + 2] < 100
+            })
+            .count()
+    };
+    let clock = (pw / 20, 4, pw * 9 / 20, 44);
+    let ink = dark(&raw, w, clock);
+    assert!(
+        ink > 30,
+        "no status bar clock in portrait ({ink} dark pixels)"
+    );
+    for side in ["landscape_left", "landscape_right"] {
+        ok(
+            &d,
+            "POST",
+            &format!("/v1/devices/{dev}/rotate"),
+            Some(Json::obj().set("orientation", side)),
+        );
+        // the frame turns with the app: wider than tall, the same points
+        let (w, h, before) = shot(&d, &dev, "format=raw");
+        assert_eq!((w, h), (ph, pw), "{side}: the screenshot is {w}x{h}");
+        // phones hide the status bar in landscape, as UIKit does
+        assert_eq!(
+            dark(&before, w, (0, 0, w, 20)),
+            0,
+            "{side}: a status bar in landscape"
+        );
+        // SandboxDemo's "+" in landscape: 50 pt right of the middle, 191/402 down
+        let tap = ok(
+            &d,
+            "POST",
+            &format!("/v1/devices/{dev}/tap"),
+            Some(Json::obj().set("x", w / 2 + 50).set("y", h * 191 / 402)),
+        );
+        assert!(
+            tap.num("frames_presented").unwrap() >= 1.0,
+            "{}",
+            tap.pretty()
+        );
+        let (_, _, after) = shot(&d, &dev, "format=raw");
+        assert_ne!(
+            before, after,
+            "{side}: the tap on + changed nothing on screen"
+        );
+        // with the device drawn around it, the picture is turned too
+        let (_, _, png) = shot(&d, &dev, "format=png&frame=1");
+        let (fw, fh) = png_size(&png);
+        assert!(fw > fh, "{side}: the framed screenshot is {fw}x{fh}");
+        // points of the portrait screen below the turned one are off screen
+        let (s, v) = call(
+            &d,
+            "POST",
+            &format!("/v1/devices/{dev}/tap"),
+            Some(Json::obj().set("x", 10).set("y", ph - 10)),
+        );
+        assert_eq!(
+            s,
+            400,
+            "{side}: a tap below the turned screen: {}",
+            v.pretty()
+        );
+    }
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/rotate"),
+        Some(Json::obj().set("orientation", "portrait")),
+    );
+    let (w, h, _) = shot(&d, &dev, "format=raw");
+    assert_eq!((w, h), (pw, ph), "back in portrait: {w}x{h}");
+
+    // the clock is 9:41 by default; a phone's status bar can be set, as with
+    // `simctl status_bar override`, from its app's next launch
+    let set = ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/status_bar"),
+        Some(Json::obj().set("time", "12:08")),
+    );
+    assert_eq!(
+        set.get("status_bar").and_then(|s| s.str("time")),
+        Some("12:08"),
+        "{}",
+        set.pretty()
+    );
+    let (s, _) = call(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/status_bar"),
+        Some(Json::obj().set("battery", 150.0)),
+    );
+    assert_eq!(s, 400, "a battery level over 100 is refused");
+    ok(
+        &d,
+        "POST",
+        "/v1/run",
+        Some(
+            Json::obj()
+                .set("path", e.apps.join("SandboxDemo.app").display().to_string())
+                .set("device", dev.as_str()),
+        ),
+    );
+    let (w2, _, again) = shot(&d, &dev, "format=raw");
+    let pick = |raw: &[u8], w: i64| -> Vec<u8> {
+        let (x0, y0, x1, y1) = clock;
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let i = ((y * w + x) * 4) as usize;
+                raw[i..i + 3].to_vec()
+            })
+            .collect()
+    };
+    assert!(dark(&again, w2, clock) > 30, "no clock after the override");
+    assert_ne!(
+        pick(&raw, w),
+        pick(&again, w2),
+        "the clock did not change to 12:08"
+    );
 }

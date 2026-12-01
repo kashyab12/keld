@@ -30,6 +30,11 @@ and corner radius come from the type. Safe areas and the status bar are set
 per class (Dynamic Island, notch, home button, iPad): measured on iPhone 18
 Pro, and taken from Apple's published values for the others. So on
 other types an app's layout margins can be a few points off the Simulator's.
+On the real runtime frames include the status bar, UIKit's own drawn as the
+Simulator shows it for the type (split around the Dynamic Island, the classic
+bar on home-button phones, the iPad's), with the island's exclusion area from
+SpringBoard's own metrics; like Simulator and device screenshots they leave
+out the home indicator and the island itself.
 The `sable-profile` runtime has one fixed 390x844 screen and takes no type.
 
 Every screenshot, stream and the viewer can draw the phone in its device frame
@@ -55,9 +60,10 @@ with Show Touches circles. See [api.md](api.md#device-frames-and-touches).
 | press key (return, delete, escape, tab, arrows, characters) | not yet | yes |
 | home, lock | not yet | yes: the app's scene moves to the background; lock again (or launch the app) to return |
 | volume buttons | not yet | not yet: no system volume service |
-| rotate | not yet | not yet: the real runtime renders portrait frames only |
+| rotate | not yet | yes: portrait and both landscapes; frames turn with the app (wider than tall in landscape) and taps use the turned screen's points. Upside down only where the app allows it |
 | open URL | not yet | not yet: needs LaunchServices and SpringBoard |
-| the software keyboard in frames | n/a | not drawn: the keyboard UI belongs to InputUI |
+| the software keyboard in frames | n/a | visible by default when a field requests it. Its keys accept taps. Hardware mode hides it on the next app launch. |
+| network: URLSession, Network.framework, getaddrinfo | n/a | yes, HTTP and HTTPS. sabled phones get the internet without the host's private, link-local and metadata addresses (`SABLE_PHONE_NETWORK=on`, the default; `open` allows them, `loopback` and `off` close it). Certificates are checked by the runtime's own trustd, run as a separate Sable process ([daemons.md](daemons.md)) |
 | stream: H.264 | not yet (planned) | not yet (planned) |
 
 On other hosts an imported runtime can be created and installed to, but not
@@ -132,13 +138,10 @@ Two keyboard behaviours the agent now handles, both found in these runs:
   main queue never drained after a text field was focused. This hit 26.5,
   27.0 and 27.2 and was found with perf on the lab Graviton. The agent says
   dictation is not functional and ignores the availability-changed callbacks.
-- The software keyboard: iOS 26.5 builds it inside the app, as a
-  `UIRemoteKeyboardWindow` over the bottom of the screen that Sable does not
-  draw but that takes the touches there. The real 26.5 Simulator shows the
-  same keyboard when no hardware keyboard is connected. Sable's keys are
-  hardware-keyboard events, so the agent reports a hardware keyboard
-  attached (`-[UIDevice _isHardwareKeyboardAvailable]`), as the Simulator
-  does with the Mac's keyboard connected.
+- Focusing FlowLab's field moves it from y=806 to y=505 on iOS 26.5 and
+  y=512 on iOS 27.2, matching the Simulator on each device. Tapping Return
+  submits the field and moves it back to y=806. Tapping H and I in the
+  empty field submits `Hi` on both Sable and the Simulator.
 
 Open, found in these runs:
 
@@ -194,6 +197,53 @@ once so an intermittent failure is told apart. On PASS, add the version to
 `loader::TESTED` and a row here. `scripts/lab/versions_remote.sh` then checks
 every runtime under `/lab/apple` through sabled on a lab box.
 
+## App compatibility
+
+Built with `sable build` on Linux (no Mac in the build), run through sabled on
+a clean c8g Graviton with Apple's iOS 27.2 runtime (2026-11-30, sable-compat),
+and compared with the Mac's Simulator running the same sable-built `.app`.
+Sable draws no status bar; that strip is the one difference every screenshot
+has.
+
+### The build corpus (`modules/sable-build/corpus`, corpus.json)
+
+| App | What it uses | Builds | Launch and render | Input through sabled |
+|---|---|---|---|---|
+| SwiftUITemplate | SwiftUI | yes | matches the Simulator | nothing to tap |
+| UIKitTemplate | UIKit, storyboard | yes | matches (an empty view by design) | nothing to tap |
+| StoryboardShowcase | UIKit storyboards and xibs, UITabBarController, asset catalog | yes | matches, Liquid Glass tab bar included | a table row pushes its detail; the Controls tab switches |
+| PackageShowcase | SwiftUI, SwiftPM resources, swift-algorithms | yes | matches | the button counts taps |
+| SwiftDataTemplate | SwiftUI, SwiftData, toolbar | yes | matches | "+" adds an item |
+| SimpleLogin | UIKit, networking | yes | matches | the email field takes typing |
+| Zeitgeist | SwiftUI (heavy AttributeGraph) | yes | matches, except the app icon's artwork tint | not tried past launch |
+| Hackers | SwiftUI, async/await, URLSession over HTTPS | yes | the live front page loads, as on the Simulator | a text story (Ask HN) opens with its comments; a link story crashes in the app's own code: CoreImage's `CIContext().createCGImage` returns nil under Sable (no Metal device) and the app force-unwraps it |
+| iOSSampleApp | UIKit, app-delegate life cycle | yes | exits at launch, at the same instruction as on the Simulator: iOS 27 requires UIScene adoption | n/a |
+
+### Open-source apps (clean c8g, 2026-11-30)
+
+Popular MapKit-free apps, at their default branch's head on 2026-11-30. Each
+row says whether `sable build` builds it; where it does not, the app was
+built with Xcode on a Mac (Simulator SDK, arm64, unsigned) to try the
+runtime anyway.
+
+| App | What it uses | `sable build` | Under Sable (through sabled) |
+|---|---|---|---|
+| Mlem (Lemmy) | SwiftUI, async/await, networking | no: local Swift package references are not resolved ("package product Theming is not provided by any package reference") | The Xcode build loads lemmy.world’s Local feed as a guest, including post text and images, on both Sable and the Simulator. |
+| IceCubes (Mastodon), `98098b9c4b59` | SwiftUI, SwiftData, async/await, networking | yes, with its example xcconfig | Add Account loads suggested servers on Sable and the Simulator. On Graviton, entering `mastodon.social` loads its instance details. Dismissing the sheet opens Trending, where tapping a post opens the conversation and its replies. [Instance details](../evidence/app-readiness/icecubes-instance.png) |
+| Mastodon, `f3dc8d37ad81` | UIKit, Core Data, motion effects | yes, with two intent-related extensions skipped | The unedited Linux product opens its welcome screen on iOS 27.2. Tapping Learn more opens the education sheet. [Screenshots and rendering limits](../evidence/build/COMPAT.md#mastodon-welcome-screen) |
+| NetNewsWire, `43964754dcab` | UIKit, SQLite, WebKit | yes, arm64 Linux builder `46402cd` | A fresh install imported all ten default subscriptions on Linux arm64. All Unread opened with 405 unread articles. The populated timeline also opened on Apple’s iOS 27.2 Simulator. [Fresh-install results](../evidence/build/COMPAT.md#netnewswire-default-feed-import) |
+| Swiftfin (Jellyfin) | SwiftUI, Combine, networking | no: local Swift package references | pending |
+| Pocket Casts | UIKit and SwiftUI, Core Data, networking | no: local Swift package references | pending |
+| Wikipedia | UIKit, Core Data, compositional layouts | no: a binary package needs `unzip`, which the build image lacks | not run |
+| Kickstarter | UIKit, ReactiveSwift, networking | no: a binary package needs `unzip` | not run |
+| Bitwarden | SwiftUI, Core Data | not tried: its projects are generated by XcodeGen | not run |
+
+What it took, besides `sable build`: aliasing for `mach_vm_remap` without
+copy (Zeitgeist aborted in AttributeGraph), networking and the trustd daemon
+host (Hackers, [daemons.md](daemons.md)), Swift concurrency's cooperative
+thread pool (every hop off the main actor hung), and real-runtime's tab bar
+glass and update-scheduler frame source (StoryboardShowcase, SwiftDataTemplate).
+
 ## Checked
 
 - `cargo test -p sable --test dx`: on macOS arm64 (interp) and on linux/arm64
@@ -234,7 +284,8 @@ every runtime under `/lab/apple` through sabled on a lab box.
     touch (reported to the real-runtime work).
 - `tests/real_input.rs` (gated on Apple files, runs in linux/arm64 Docker)
   drives SandboxDemo and InputLab through sabled with everything above, plus
-  the not_supported answers for volume and rotation.
+  the not_supported answer for volume, and turns SandboxDemo to both
+  landscapes and back (frames, framed screenshots, a tap in landscape).
 - Cold start in a clean `debian:bookworm-slim` arm64 container took 128 s:
   `scripts/install.sh` (apt, rustup, build) 125 s, then `sable demo`,
   screenshot, tap and screenshot, each under 130 ms.
@@ -259,3 +310,24 @@ every runtime under `/lab/apple` through sabled on a lab box.
   first.
 - The daemon is not a security boundary for hostile apps. It listens on
   loopback by default and refuses any other address without a bearer token.
+
+### System pickers and the share sheet
+
+On iOS 27.2, Sable hosts the color picker and the share sheet inside the
+app. The color picker uses Apple's picker UI and delivers selection and
+finish events to the app's delegate. The share sheet runs activities from
+the app and returns their results through `completionWithItemsHandler`.
+Dismissing the sheet without choosing an activity returns a cancelled
+result. The available rows depend on the services on the phone. AirDrop
+and activities supplied by other installed apps require external services.
+
+| Operation | Status on a real-runtime phone |
+| --- | --- |
+| Copy in the share sheet | `not_supported` until the phone has its own pasteboard with client identity and consent. UIKit calls the app's completion handler with an error and `completed == false`. |
+| Photo library picker | `not_supported`. The photo library must stay in a separate picker process. |
+| Document picker | `not_supported`. The file provider must give the app access only to the selected documents. |
+
+An input action that triggers one of these refusals returns
+`not_supported`. The app log records the reason. FlowLab exercises these
+paths with `-flow color-delegate`, `share`, `share-custom`, `photo` and
+`document`.

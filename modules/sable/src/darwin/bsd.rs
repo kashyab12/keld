@@ -195,7 +195,8 @@ pub fn getcwd_into(buf: u64, size: u64) -> Result<(), i32> {
 }
 
 pub fn realpath_into(path: u64, out: u64) -> Result<(), i32> {
-    let p = std::ffi::CString::new(read_cstr(path)).map_err(|_| 22)?;
+    let path = read_cstr(path);
+    let p = std::ffi::CString::new(guest_file_path(&path).unwrap_or(path)).map_err(|_| 22)?;
     let mut tmp = vec![0u8; 4096];
     let r = unsafe { sys::realpath(p.as_ptr(), tmp.as_mut_ptr() as *mut std::ffi::c_char) };
     if r.is_null() {
@@ -254,13 +255,23 @@ pub fn syscall(n: u64, frame: &mut Frame) -> Ret {
     r
 }
 
-/// Paths to the host libraries dyld_sim loads from /usr/lib/system go to
-/// Sable's own (see hostlibs).
-fn host_lib_path(p: u64) -> Option<u64> {
+/// Resolve absolute paths used by guest frameworks. CoreFoundation, for
+/// example, looks up its localization bundle by its system path.
+fn guest_file_path(path: &str) -> Option<String> {
+    super::hostlibs::redirect(path).or_else(|| {
+        if path != "/System" && !path.starts_with("/System/") {
+            return None;
+        }
+        let root = super::CONFIG.get()?.root.trim_end_matches('/');
+        Some(format!("{root}{path}"))
+    })
+}
+
+fn redirected_path(p: u64) -> Option<u64> {
     if p == 0 {
         return None;
     }
-    let full = super::hostlibs::redirect(&read_cstr(p))? + "\0";
+    let full = guest_file_path(&read_cstr(p))? + "\0";
     thread_local! { static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
     Some(BUF.with(|b| {
         let mut b = b.borrow_mut();
@@ -299,13 +310,13 @@ fn absent_not_denied(n: u64, a: &[u64; 8], r: Ret) -> Ret {
 pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
     let mut a = *a;
     match n {
-        5 | 398 | 33 | 338 | 340 | 58 => {
-            if let Some(p) = host_lib_path(a[0]) {
+        5 | 398 | 33 | 338 | 340 | 58 | 220 | 216 | 345 | 441 => {
+            if let Some(p) = redirected_path(a[0]) {
                 a[0] = p;
             }
         }
-        463 | 464 | 466 | 469 | 470 | 473 => {
-            if let Some(p) = host_lib_path(a[1]) {
+        463 | 464 | 466 | 469 | 470 | 473 | 476 => {
+            if let Some(p) = redirected_path(a[1]) {
                 a[1] = p;
             }
         }
@@ -317,7 +328,11 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
     let r = match n {
         1 => super::exit(a[0] as i32),
         3 | 396 => lx(nr::READ, [a[0], a[1], a[2], 0, 0, 0]),
-        4 | 397 => lx(nr::WRITE, [a[0], a[1], a[2], 0, 0, 0]),
+        4 | 397 => match super::net::route_write(a[0], a[1], a[2]) {
+            Some(Ok(v)) => Ret::Ok(v),
+            Some(Err(e)) => Ret::Err(e),
+            None => lx(nr::WRITE, [a[0], a[1], a[2], 0, 0, 0]),
+        },
         5 | 398 if read_cstr(a[0]) == "/dev/console" => lx(nr::DUP, [2, 0, 0, 0, 0, 0]),
         5 | 398 => {
             let r = lx(
@@ -329,6 +344,12 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             }
             r
         }
+        // open_dprotected_np(path, flags, class, dpflags, mode): Linux has no
+        // data protection classes; the file opens as with open(2)
+        216 => lx(
+            nr::OPENAT,
+            [AT_FDCWD_LINUX, a[0], open_flags(a[1]), a[4], 0, 0],
+        ),
         463 | 464 => {
             let r = lx(
                 nr::OPENAT,
@@ -342,11 +363,15 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         220 => super::attrlist::getattrlist(a),
         228 => super::attrlist::fgetattrlist(a),
         476 => super::attrlist::getattrlistat(a, dirfd(a[0])),
+        // change_fdguard_np(fd, guard, flags, nguard, nflags, fdflagsp): Sable
+        // does not enforce guards, so changing one always succeeds
+        444 => Ret::Ok(0),
         // close; guarded_close_np(fd, guard): Sable does not enforce guards
         6 | 399 | 442 => {
             if super::kq::is_kq(a[0]) {
                 super::kq::close(a[0]);
             }
+            super::net::route_close(a[0]);
             lx(nr::CLOSE, [a[0], 0, 0, 0, 0, 0])
         }
         // guarded_write_np(fd, guard, buf, n), guarded_pwrite_np(fd, guard, buf, n, off)
@@ -426,7 +451,18 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             wr_bytes(a[1], &[0u8; 144]);
             ok(0)
         }
-        153 | 414 => lx(nr::PREAD64, [a[0], a[1], a[2], a[3], 0, 0]),
+        153 | 414 => {
+            let r = lx(nr::PREAD64, [a[0], a[1], a[2], a[3], 0, 0]);
+            // a view service's executable reads as a bundle (mem.rs)
+            if let Ret::Ok(n) = r
+                && a[3] < 16
+                && n >= 16 - a[3]
+                && mem::fd_path(a[0] as i32).is_some_and(|p| mem::is_in_process_service(&p))
+            {
+                mem::bundle_header(a[1], a[3], n);
+            }
+            r
+        }
         154 | 415 => lx(nr::PWRITE64, [a[0], a[1], a[2], a[3], 0, 0]),
         120 | 411 => lx(nr::READV, [a[0], a[1], a[2], 0, 0, 0]),
         121 | 412 => lx(nr::WRITEV, [a[0], a[1], a[2], 0, 0, 0]),
@@ -478,7 +514,7 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
         362 => super::kq::create(),
         363 | 369 | 374 => super::kq::kevent(n, a),
         375 => super::kq::kevent_id(a),
-        530 => Ret::Err(45), // kqueue_workloop_ctl (bound-thread workloops): unsupported
+        530 => super::kq::workloop_ctl(a),
         360 | 361 | 366 | 367 | 368 | 515 | 516 | 544 | 301 | 302 | 303 | 304 | 305 | 312 | 478
         | 443 => thread::bsd(n, a, frame),
         372 => ok(super::cur(|t| t.linux_tid) as u64),
@@ -568,7 +604,8 @@ pub fn call(n: u64, a: &[u64; 8], frame: &mut Frame) -> Ret {
             super::exit(134)
         }
         529 => ok(0),
-        169 | 170 => csops(a),
+        169 => csops(a, false),
+        170 => csops(a, true),
         177 => Ret::Err(2),
         179 | 180 => {
             // SABLE_KDEBUG=1: log kdebug tracepoints (UIKit's and UpdateCycle's
@@ -910,22 +947,65 @@ fn statfs64(n: u64, a: &[u64; 8]) -> Ret {
     Ret::Ok(0)
 }
 
-fn csops(a: &[u64; 8]) -> Ret {
+fn csops(a: &[u64; 8], by_token: bool) -> Ret {
     // csops(pid, ops, addr, size) / csops_audittoken(pid, ops, addr, size, token)
-    let (ops, addr, size) = (a[1], a[2], a[3]);
+    let (pid, ops, addr, size) = (a[0] as u32, a[1], a[2], a[3]);
+    let me = unsafe { sys::getpid() } as u32;
+    let peer = if pid != 0 && pid != me {
+        super::daemons::peer(pid)
+    } else {
+        None
+    };
+    if pid != me && pid != 0 && peer.is_none() {
+        return Ret::Err(3);
+    }
+    if addr == 0 && size != 0 {
+        return Ret::Err(14);
+    }
+    if by_token && let Some(p) = &peer {
+        if a[4] == 0 {
+            return Ret::Err(22);
+        }
+        if super::rd32(a[4] + 20) != pid || super::rd32(a[4] + 28) != p.token[7] {
+            return Ret::Err(3);
+        }
+    }
+    let identity = || match &peer {
+        Some(p) => &p.identity,
+        None => super::codesign::own(),
+    };
     match ops {
         0 => {
-            // CS_OPS_STATUS: valid, adhoc, get-task-allow, signed
-            if size >= 4 {
-                wr32(addr, 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x2000_0000);
+            if size < 4 {
+                return Ret::Err(34);
             }
+            wr32(addr, 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x2000_0000);
             Ret::Ok(0)
         }
         5 => {
-            wr_bytes(addr, &vec![0u8; size.min(20) as usize]);
+            let Some(hash) = &identity().cdhash else {
+                return Ret::Err(22);
+            };
+            if size < hash.len() as u64 {
+                return Ret::Err(34);
+            }
+            wr_bytes(addr, hash);
             Ret::Ok(0)
         }
-        7 => entitlements_blob(addr, size),
+        7 => {
+            let xml = peer.as_ref().map_or(ENTITLEMENTS.as_bytes(), |p| {
+                p.identity.entitlements.as_slice()
+            });
+            let mut blob = 0xfade_7171u32.to_be_bytes().to_vec();
+            blob.extend_from_slice(&((8 + xml.len()) as u32).to_be_bytes());
+            blob.extend_from_slice(xml);
+            csops_put(addr, size, &blob)
+        }
+        11 if !identity().identifier.is_empty() => csops_put(
+            addr,
+            size,
+            &super::codesign::identity_blob(&identity().identifier),
+        ),
         _ => Ret::Err(22),
     }
 }
@@ -946,25 +1026,33 @@ const ENTITLEMENTS: &str = concat!(
 /// CS_OPS_ENTITLEMENTS_BLOB: a CSMAGIC_EMBEDDED_ENTITLEMENTS blob (big-endian
 /// magic 0xfade7171 and length, then the XML plist). A buffer too small for
 /// it gets the 8-byte header and ERANGE, as from XNU.
-fn entitlements_blob(addr: u64, size: u64) -> Ret {
-    let mut blob = Vec::with_capacity(8 + ENTITLEMENTS.len());
-    blob.extend_from_slice(&0xfade_7171u32.to_be_bytes());
-    blob.extend_from_slice(&((8 + ENTITLEMENTS.len()) as u32).to_be_bytes());
-    blob.extend_from_slice(ENTITLEMENTS.as_bytes());
+fn csops_put(addr: u64, size: u64, blob: &[u8]) -> Ret {
     if (size as usize) < blob.len() {
         if size >= 8 {
             wr_bytes(addr, &blob[..8]);
         }
         return Ret::Err(34);
     }
-    wr_bytes(addr, &blob);
+    wr_bytes(addr, blob);
     Ret::Ok(0)
 }
 
 fn proc_info(a: &[u64; 8]) -> Ret {
     // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
     let (call, flavor, buf, size) = (a[0], a[2], a[4], a[5] as usize);
-    let pid = unsafe { sys::getpid() } as u32;
+    let me = unsafe { sys::getpid() } as u32;
+    let pid = match a[1] as u32 {
+        0 => me,
+        pid => pid,
+    };
+    let peer = (pid != me).then(|| super::daemons::peer(pid)).flatten();
+    if call == 2 && pid != me && peer.is_none() {
+        return Ret::Err(3);
+    }
+    let exe_path = || {
+        peer.as_ref()
+            .map_or_else(|| super::config().exe.clone(), |p| p.exe.clone())
+    };
     let put = |bytes: &[u8]| -> Ret {
         if size < bytes.len() {
             return Ret::Err(12);
@@ -973,12 +1061,7 @@ fn proc_info(a: &[u64; 8]) -> Ret {
         Ret::Ok(bytes.len() as u64)
     };
     let comm = || {
-        let exe = super::config()
-            .exe
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_string();
+        let exe = exe_path().rsplit('/').next().unwrap_or("").to_string();
         let mut c = [0u8; 16];
         let n = exe.len().min(15);
         c[..n].copy_from_slice(&exe.as_bytes()[..n]);
@@ -987,7 +1070,7 @@ fn proc_info(a: &[u64; 8]) -> Ret {
     match (call, flavor) {
         (2, 11) => {
             // PROC_PIDPATHINFO
-            let p = super::config().exe.clone();
+            let p = exe_path();
             let p = std::fs::canonicalize(&p)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or(p);
@@ -1001,7 +1084,12 @@ fn proc_info(a: &[u64; 8]) -> Ret {
             let mut d = vec![0u8; 56];
             d[16..24].copy_from_slice(&(0x5ab1_0000u64 + pid as u64).to_le_bytes());
             d[24..32].copy_from_slice(&1u64.to_le_bytes());
-            d[32..36].copy_from_slice(&1u32.to_le_bytes());
+            d[32..36].copy_from_slice(
+                &peer
+                    .as_ref()
+                    .map_or_else(super::mach::pid_version, |p| p.token[7])
+                    .to_le_bytes(),
+            );
             put(&d)
         }
         (2, 13) => {
@@ -1027,6 +1115,7 @@ fn proc_info(a: &[u64; 8]) -> Ret {
             put(&d)
         }
         (2, 4) => put(&[0u8; 96]),            // PROC_PIDTASKINFO
+        (2, 30) => put(&7u32.to_le_bytes()),  // PROC_PIDPLATFORMINFO: PLATFORM_IOSSIMULATOR
         (5, 2) if size >= 64 => Ret::Err(63), // ENAMETOOLONG: MAXTHREADNAMESIZE
         (5, 2) => {
             // PROC_INFO_CALL_SETCONTROL / PROC_SELFSET_THREADNAME: name the host thread too
@@ -1206,6 +1295,7 @@ fn sysctl_out(v: Option<Val>, oldp: u64, oldlenp: u64, name: &str) -> Ret {
         }
         return Ret::Err(2);
     };
+    let numeric = matches!(v, Val::Int(_) | Val::Quad(_));
     let bytes = match v {
         Val::Int(i) => i.to_le_bytes().to_vec(),
         Val::Quad(q) => q.to_le_bytes().to_vec(),
@@ -1224,10 +1314,18 @@ fn sysctl_out(v: Option<Val>, oldp: u64, oldlenp: u64, name: &str) -> Ret {
         wr64(oldlenp, bytes.len() as u64);
         return Ret::Ok(0);
     }
-    // ints asked as 8 bytes: widen
+    // ints asked as 8 bytes: widen; 64-bit numbers asked as an int: narrow
+    // when the value fits, as XNU's sysctl_io_number does (getpagesize asks
+    // for hw.pagesize as an int)
     let bytes = if bytes.len() == 4 && cap == 8 {
         let v = i32::from_le_bytes(bytes[..4].try_into().unwrap()) as i64;
         v.to_le_bytes().to_vec()
+    } else if numeric && bytes.len() == 8 && cap == 4 {
+        let v = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+        match i32::try_from(v) {
+            Ok(v) => v.to_le_bytes().to_vec(),
+            Err(_) => bytes,
+        }
     } else {
         bytes
     };
@@ -1300,6 +1398,9 @@ fn sysctl(a: &[u64; 8]) -> Ret {
         // KERN_PROCARGS2
         return Ret::Err(22);
     }
+    if let Some(b) = super::net::route_sysctl(&mib) {
+        return sysctl_out(Some(Val::Bytes(b)), oldp, oldlenp, "net.route.iflist");
+    }
     for (m, name) in MIB_NAMES {
         if *m == mib.as_slice() {
             return sysctl_out(by_name(name), oldp, oldlenp, name);
@@ -1319,10 +1420,54 @@ fn sysctl(a: &[u64; 8]) -> Ret {
 /// The check's argument block: +0 result pointer (nonzero u64 = denied),
 /// +8 pid, +16 operation, +24 filter type (6 = global name), +32 filter value.
 fn mac_syscall(a: &[u64; 8]) -> Ret {
-    if super::read_cstr(a[0]) != "Sandbox" || a[1] != 2 || a[2] == 0 {
+    if super::read_cstr(a[0]) != "Sandbox" || a[2] == 0 {
         return Ret::Err(78);
     }
     let args = a[2];
+    if a[1] == 4 {
+        // sandbox_container_path_for_pid / _for_audit_token
+        let pid = super::rd64(args) as u32;
+        let me = unsafe { sys::getpid() } as u32;
+        if pid != me && pid != 0 {
+            return Ret::Err(3);
+        }
+        let home = std::env::var("SABLE_SIM_HOME").unwrap_or_else(|_| "/tmp/sable-sim-home".into());
+        let buf = super::rd64(args + 16);
+        let cap = super::rd64(args + 24) as usize;
+        if buf == 0 || cap <= home.len() {
+            return Ret::Err(34);
+        }
+        wr_bytes(buf, home.as_bytes());
+        super::wr_bytes(buf + home.len() as u64, &[0]);
+        return Ret::Ok(0);
+    }
+    if a[1] == 12 {
+        // sandbox_passthrough_access(fd, flags). CFPrefs asks whether its
+        // open preferences file is writable. Reopen that inode through the
+        // host sandbox, without changing it or following a replacement path.
+        if super::rd64(args + 8) != 0x102 {
+            return Ret::Err(45);
+        }
+        let fd = super::rd64(args) as i32;
+        let file = format!("/proc/self/fd/{fd}");
+        match std::fs::metadata(&file) {
+            Ok(info) if info.is_file() => {}
+            Ok(_) => return Ret::Err(45),
+            Err(e) => return Ret::Err(errno(e.raw_os_error().unwrap_or(9))),
+        }
+        let path = std::ffi::CString::new(file).unwrap();
+        let flags = 1 | 0o4000 | 0o2000000; // O_WRONLY | O_NONBLOCK | O_CLOEXEC
+        return match sys::call(
+            nr::OPENAT,
+            [AT_FDCWD_LINUX, path.as_ptr() as u64, flags, 0, 0, 0],
+        ) {
+            Ok(opened) => lx(nr::CLOSE, [opened, 0, 0, 0, 0, 0]),
+            Err(error) => Ret::Err(errno(error)),
+        };
+    }
+    if a[1] != 2 {
+        return Ret::Err(78);
+    }
     let result = super::rd64(args);
     let op = super::read_cstr(super::rd64(args + 16));
     let filter = super::rd64(args + 24);
