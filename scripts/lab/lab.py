@@ -70,7 +70,7 @@ TARGETS = {
     # the nightly runtime-version gate (scripts/lab/nightly.py): clean, and cloned
     # from its own last snapshot, which holds every iOS runtime it has seen, their
     # dyld caches and the toolchain, so a night copies only what is new
-    'graviton-versions': {'arch': 'arm64', 'type': 'c8g.4xlarge', 'volume': 'data-arm64-versions', 'clean': True,
+    'graviton-versions': {'arch': 'arm64', 'type': 'c8g.large', 'volume': 'data-arm64-versions', 'clean': True,
                           'allow_empty_named': True},
 }
 LINUX = list(TARGETS)
@@ -82,7 +82,7 @@ DATA_GIB = 150
 
 # On-demand $/hour (us-east-2 Linux; Mac: dedicated host, 24 h minimum). `lab status`
 # prints these; refresh from the Pricing API with `lab prices`.
-PRICE = {'c7g.metal': 2.312, 'c8g.metal-24xl': 3.829, 'c8g.metal-48xl': 7.657, 'c8g.4xlarge': 0.638, 'c8g.8xlarge': 1.276, 'c8g.16xlarge': 2.552, 'c8g.24xlarge': 3.829, 'c8g.48xlarge': 7.657,
+PRICE = {'c8g.large': 0.07948, 'c7g.metal': 2.312, 'c8g.metal-24xl': 3.829, 'c8g.metal-48xl': 7.657, 'c8g.4xlarge': 0.638, 'c8g.8xlarge': 1.276, 'c8g.16xlarge': 2.552, 'c8g.24xlarge': 3.829, 'c8g.48xlarge': 7.657,
          'c7i.4xlarge': 0.714, 'c7i.8xlarge': 1.428, 'c7i.16xlarge': 2.856, 'c7i.24xlarge': 4.284,
          'mac2-m2pro.metal': 1.56, 'mac-m4.metal': 1.23, 'mac2-m2.metal': 0.878, 'mac2.metal': 0.65, 'mac-m4pro.metal': 1.97}
 

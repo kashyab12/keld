@@ -9,10 +9,12 @@ profile and ~/.keld-lab state; a laptop, the GitHub Actions job, or cron).
    installed (Apple's simulator index, then `xcodebuild -downloadPlatform iOS
    -buildVersion V -architectureVariant arm64` for each candidate: what it
    fetches is installed and qualified tonight).
-2. A clean named Graviton (`lab up graviton --clean --name nightly`), REF built.
+2. A clean two-vCPU graviton-versions-nightly from the last completed versions
+   snapshot, or an empty volume on the first night. Build REF there.
 3. Per runtime: the oracle on the Mac host (scripts/version-matrix.sh --phase
    oracle on a device of its own), the runtime, its Mac-built dyld cache and
-   the row copied to the Graviton over the VPC, and Sable's half there
+   the row copied to the Graviton over the VPC (reuse cached runtimes and
+   dyld caches), and Sable's half there
    (scripts/matrix-sable.sh). Then every runtime through sabled
    (scripts/lab/versions_remote.sh).
 4. scripts/matrix-report.py writes evidence/versions/nightly/<date>.{md,json}

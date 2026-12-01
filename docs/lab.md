@@ -112,7 +112,8 @@ Two Fins can share a box. Only one `lab up`/`down` runs at a time per target
    installed iOS runtimes. It then looks in Apple's simulator index for any
    runtime newer than every installed one and tries `xcodebuild
    -downloadPlatform` for each (one retry when CoreSimulator is busy).
-2. It brings up `graviton-versions-nightly` and builds the ref there. The
+2. It brings up `graviton-versions-nightly` (c8g.large, two vCPUs and 4 GiB)
+   and builds the ref there. The
    volume starts from the latest completed `data-arm64-versions` snapshot,
    or starts empty on the first run.
 3. Each runtime gets an iPhone row and, where supported, an iPad row.
