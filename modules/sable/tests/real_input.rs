@@ -572,12 +572,23 @@ fn real_runtime_rotates_end_to_end() {
             0,
             "{side}: a status bar in landscape"
         );
-        // SandboxDemo's "+" in landscape: 50 pt right of the middle, 191/402 down
+        // SandboxDemo centers its two blue counter buttons horizontally. The
+        // tab bar changes their vertical position between iPhone and iPad.
+        let button_x = w / 2 + 50;
+        let button_rows: Vec<_> = (h / 4..3 * h / 4)
+            .filter(|&y| {
+                let i = ((y * w + button_x) * 4) as usize;
+                before[i] > 180 && before[i + 2] < 80 // blue in BGRA
+            })
+            .collect();
+        let button_y = *button_rows
+            .get(button_rows.len() / 2)
+            .expect("SandboxDemo's blue increment button is visible in landscape");
         let tap = ok(
             &d,
             "POST",
             &format!("/v1/devices/{dev}/tap"),
-            Some(Json::obj().set("x", w / 2 + 50).set("y", h * 191 / 402)),
+            Some(Json::obj().set("x", button_x).set("y", button_y)),
         );
         assert!(
             tap.num("frames_presented").unwrap() >= 1.0,
