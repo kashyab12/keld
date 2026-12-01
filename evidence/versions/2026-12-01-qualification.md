@@ -44,8 +44,9 @@ temporary data volume at 06:03 UTC on December 1.
 ## Coverage of the installed builds
 
 The EC2 Mac reported six distinct builds, four with an iPad device type.
-The primary EC2 Linux run above covers both 23F77 rows. The other five
-builds still lack an EC2 Linux rerun on this revision.
+The primary EC2 Linux run above covers both 23F77 rows. A later run at
+`78c399f` covers the other five builds on EC2 Linux. [Eight device rows and
+their native references](2026-12-01-ec2-installed.md)
 
 | Build | Phone | iPad Pro 11-inch (M4) |
 |---|---|---|

@@ -1,0 +1,502 @@
+{
+  "tested_sha": "78c399ff2d05bf820d6c2c77b65253b84deb1752",
+  "linux": {
+    "physical": "EC2 Graviton4 c8g.large",
+    "vcpus": 2,
+    "guest": "Ubuntu 24.04.5 LTS arm64, 7.0.0-1018-aws",
+    "instance": "i-0fbc5eb6662f0c8e3",
+    "availability_zone": "us-east-2a",
+    "guest_oom_kills": 0
+  },
+  "native_hosts": {
+    "M4": "EC2 mac-m4.metal, macOS 26.7.3 (25G342), Xcode 27.2 (27B52)",
+    "M3 Max": "Apple M3 Max workstation, macOS 26.6.2 (25G83), Xcode 27.2 (27B52)"
+  },
+  "runtime_hashes": {
+    "23F73": {
+      "build": "23F73",
+      "system_version": "7f2dd5e34213a852c975ac672c723f8a5f89e2cf7ad2e5e9045599698280adcd",
+      "dyld_sim": "13e618780deeb4b3d93d1c9306f4a96744782a9399c1578acc9d8a211a0159bf",
+      "cache": {
+        "dyld_sim_shared_cache_arm64": "c35507ccec1569c61d1e33711eee5b3bbce6af3c1dfe5d3f5d4e00014b8cad37",
+        "dyld_sim_shared_cache_arm64.01": "060f2fdcf04a57297f994776dc341dbafc87c89fb38947f3dd14e22d17ed43c2",
+        "dyld_sim_shared_cache_arm64.atlas": "cc6fcb31cc3277dca3210e52cecd637a549cf3656dd199f4e6ed8833274dff70",
+        "dyld_sim_shared_cache_arm64.map": "14faf3bc42077bb7edf7adb1bb178b418197c717cdc475bcd7d0a61a36b02525"
+      }
+    },
+    "24A434": {
+      "build": "24A434",
+      "system_version": "41ca552b38198d022aefb099e3fa40c530474456933613ada8365a078ad2cf0b",
+      "dyld_sim": "1c0d1312e421a0b618f234fa63faf14b4bf3440cfd0571f2772a0ec466b5b99e",
+      "cache": {
+        "dyld_sim_shared_cache_arm64": "261b3c34a02657479cb77e0b87ec4b93dc1c20c4a7325b6ab7b2e8370947a0ef",
+        "dyld_sim_shared_cache_arm64.01": "b3751143a1b94e2f6798adf77bcd2c7c24755f3e9ef4aa83c2f6ce376f646396",
+        "dyld_sim_shared_cache_arm64.atlas": "0e804f69134a33c02702ba8272ed3eed2a6eb4d2d76750ad40dd4ff11a00243e",
+        "dyld_sim_shared_cache_arm64.map": "16950fabb2f16f1fa45757c92446d39970a1f0920967fd8b4025e25993454191"
+      }
+    },
+    "24B8117": {
+      "build": "24B8117",
+      "system_version": "22ccae8bb8d9715dcf1791cd0db5614714d3e1d0de8446c72404a5c36afe63c8",
+      "dyld_sim": "fddea40733c1bcf35ce9b2cf58e6c3a7a99ac553c670490eb7ac011d7e46ade4",
+      "cache": {
+        "dyld_sim_shared_cache_arm64": "0750be5ab8eb672abbf302ad003ce5702c650b4937027f57acd2e2ac5ed8f87e",
+        "dyld_sim_shared_cache_arm64.01": "44fe68cbbfb6e0ebcd23c25694f507c82d5f5bcce1d4c9caf74dbcf5d8757ae5",
+        "dyld_sim_shared_cache_arm64.atlas": "44d33b741cf9dc9b0271995046f787238366f0076cf399bfa14e7d4386fe0009",
+        "dyld_sim_shared_cache_arm64.map": "a9e5c4b92a030d95c518ca21b9a2a98b25eda2b4994d3bbeb51e652853f59ac4"
+      }
+    },
+    "24A94425": {
+      "build": "24A94425",
+      "system_version": "8b62c2bc393cdaf20b15a83a5fef46c40b69a45aab8e25a99d685aeca6565fa4",
+      "dyld_sim": "892f0f8ee2173469c1ab82ccb492509c716a222dce711a91146805fca93f6456",
+      "cache": {
+        "dyld_sim_shared_cache_arm64": "24a04ac85eb478bb496f4e1ad7e1e056288912edc07acad904ca5aff398cc66d",
+        "dyld_sim_shared_cache_arm64.01": "e3328f132e540256e9a97ce0c8b9a55145909d4621b581ebedd8fd918620f1c4",
+        "dyld_sim_shared_cache_arm64.atlas": "e225ac7f36bf76ae9ddd9e1b3e4682302d6d5e3868771597bd3d28584358435f",
+        "dyld_sim_shared_cache_arm64.map": "60185fd3d69565555a487146ebe8428dd58a4eba1332b4215ca9b8f15b5ce50e"
+      }
+    },
+    "24B91016s": {
+      "build": "24B91016s",
+      "system_version": "26962a809601197a2534df7bcdefe7813d58cd8210e2274399ac22f12083049d",
+      "dyld_sim": "05daddda85645f6e80787266ed689f7714f7f7e35878117eedca9b689a55e897",
+      "cache": {
+        "dyld_sim_shared_cache_arm64": "bba6fbeaffc90864a659bb4ed785e74622a85b7934a9ba1b14c3210b70907886",
+        "dyld_sim_shared_cache_arm64.01": "19e3bf4c3e3ddbed573c235f89664091a32a4b631eff5716996ba7917717ff0d",
+        "dyld_sim_shared_cache_arm64.atlas": "c23824406754603714f9536a84852a748ce0d1ccad879b3320fe78a30c98245c",
+        "dyld_sim_shared_cache_arm64.map": "6fa7a28a9e2d146cc733319b17e9eef666ec8b06d2f45348a3ea2a36b914d39f"
+      }
+    }
+  },
+  "rows": [
+    {
+      "key": "23F73",
+      "build": "23F73",
+      "device": "iPhone 15 Pro",
+      "native_host": "M3 Max",
+      "present_selectors": 198,
+      "checked_selectors": 211,
+      "matching_fixtures": [
+        "bridge_tool",
+        "foundation_tool",
+        "kevent_tool",
+        "libsystem_probe",
+        "mach_ports_tool",
+        "net_tool",
+        "runloop_tool",
+        "signal_tool",
+        "store_tool",
+        "trust_tool"
+      ],
+      "app_crop_identical_pct": {
+        "UIKitTemplate": {
+          "before": 100.0,
+          "after": 84.5595
+        },
+        "SandboxDemo": {
+          "before": 96.9118,
+          "after": 96.9105
+        }
+      },
+      "sandbox_counter_changed": {
+        "native": true,
+        "sable": true
+      },
+      "input_first": {
+        "exit": 0,
+        "passed": 2,
+        "failed": 0
+      },
+      "first_qualification_exit": 1,
+      "recheck": {
+        "native_capture": "Independent M3 Max UIKitTemplate after-tap capture",
+        "identical_pct": 100.0,
+        "qualification_exit": 0
+      },
+      "unavailable_ec2_mac_reference": {
+        "requested_build": "23F73",
+        "guest_build": "23F77",
+        "root_build": "23F77",
+        "deleted": true
+      },
+      "native_build_proof": {
+        "guest_build": "23F73",
+        "root_build": "23F73"
+      }
+    },
+    {
+      "key": "23F73-ipad",
+      "build": "23F73",
+      "device": "iPad Pro 11-inch (M4)",
+      "native_host": "M3 Max",
+      "present_selectors": 198,
+      "checked_selectors": 211,
+      "matching_fixtures": [
+        "bridge_tool",
+        "foundation_tool",
+        "kevent_tool",
+        "libsystem_probe",
+        "mach_ports_tool",
+        "net_tool",
+        "runloop_tool",
+        "signal_tool",
+        "store_tool",
+        "trust_tool"
+      ],
+      "app_crop_identical_pct": {
+        "UIKitTemplate": {
+          "before": 100.0,
+          "after": 100.0
+        },
+        "SandboxDemo": {
+          "before": 96.37,
+          "after": 96.37
+        }
+      },
+      "sandbox_counter_changed": {
+        "native": true,
+        "sable": true
+      },
+      "input_first": {
+        "exit": 0,
+        "passed": 2,
+        "failed": 0
+      },
+      "first_qualification_exit": 0,
+      "sable_windows": {
+        "412x1210": [
+          361,
+          929,
+          463,
+          1059
+        ],
+        "320x1210": [
+          269,
+          929,
+          371,
+          1059
+        ]
+      },
+      "unavailable_ec2_mac_reference": {
+        "requested_build": "23F73",
+        "guest_build": "23F77",
+        "root_build": "23F77",
+        "deleted": true
+      },
+      "native_build_proof": {
+        "guest_build": "23F73",
+        "root_build": "23F73"
+      }
+    },
+    {
+      "key": "24A434",
+      "build": "24A434",
+      "device": "iPhone 15 Pro",
+      "native_host": "M4",
+      "present_selectors": 201,
+      "checked_selectors": 211,
+      "matching_fixtures": [
+        "bridge_tool",
+        "foundation_tool",
+        "kevent_tool",
+        "libsystem_probe",
+        "mach_ports_tool",
+        "net_tool",
+        "runloop_tool",
+        "signal_tool",
+        "store_tool",
+        "trust_tool"
+      ],
+      "app_crop_identical_pct": {
+        "UIKitTemplate": {
+          "before": 100.0,
+          "after": 100.0
+        },
+        "SandboxDemo": {
+          "before": 98.8531,
+          "after": 98.8519
+        }
+      },
+      "sandbox_counter_changed": {
+        "native": true,
+        "sable": true
+      },
+      "input_first": {
+        "exit": 0,
+        "passed": 2,
+        "failed": 0
+      },
+      "first_qualification_exit": 0,
+      "native_build_proof": {
+        "guest_build": "24A434",
+        "root_build": "24A434"
+      }
+    },
+    {
+      "key": "24A434-ipad",
+      "build": "24A434",
+      "device": "iPad Pro 11-inch (M4)",
+      "native_host": "M4",
+      "present_selectors": 201,
+      "checked_selectors": 211,
+      "matching_fixtures": [
+        "bridge_tool",
+        "foundation_tool",
+        "kevent_tool",
+        "libsystem_probe",
+        "mach_ports_tool",
+        "net_tool",
+        "runloop_tool",
+        "signal_tool",
+        "store_tool",
+        "trust_tool"
+      ],
+      "app_crop_identical_pct": {
+        "UIKitTemplate": {
+          "before": 100.0,
+          "after": 100.0
+        },
+        "SandboxDemo": {
+          "before": 97.993,
+          "after": 97.993
+        }
+      },
+      "sandbox_counter_changed": {
+        "native": true,
+        "sable": true
+      },
+      "input_first": {
+        "exit": 0,
+        "passed": 2,
+        "failed": 0
+      },
+      "first_qualification_exit": 0,
+      "sable_windows": {
+        "412x1210": [
+          361,
+          929,
+          463,
+          1059
+        ],
+        "320x1210": [
+          269,
+          929,
+          371,
+          1059
+        ]
+      },
+      "native_first_reference": "bridge_tool exited 1 twice (no peer). A fresh EC2 Mac reference succeeded.",
+      "native_build_proof": {
+        "guest_build": "24A434",
+        "root_build": "24A434"
+      }
+    },
+    {
+      "key": "24B8117",
+      "build": "24B8117",
+      "device": "iPhone 15 Pro",
+      "native_host": "M4",
+      "present_selectors": 201,
+      "checked_selectors": 211,
+      "matching_fixtures": [
+        "bridge_tool",
+        "foundation_tool",
+        "kevent_tool",
+        "libsystem_probe",
+        "mach_ports_tool",
+        "net_tool",
+        "runloop_tool",
+        "signal_tool",
+        "store_tool",
+        "trust_tool"
+      ],
+      "app_crop_identical_pct": {
+        "UIKitTemplate": {
+          "before": 100.0,
+          "after": 100.0
+        },
+        "SandboxDemo": {
+          "before": 98.8531,
+          "after": 98.8519
+        }
+      },
+      "sandbox_counter_changed": {
+        "native": true,
+        "sable": true
+      },
+      "input_first": {
+        "exit": 0,
+        "passed": 2,
+        "failed": 0
+      },
+      "first_qualification_exit": 0,
+      "native_build_proof": {
+        "guest_build": "24B8117",
+        "root_build": "24B8117"
+      }
+    },
+    {
+      "key": "24B8117-ipad",
+      "build": "24B8117",
+      "device": "iPad Pro 11-inch (M4)",
+      "native_host": "M4",
+      "present_selectors": 201,
+      "checked_selectors": 211,
+      "matching_fixtures": [
+        "bridge_tool",
+        "foundation_tool",
+        "kevent_tool",
+        "libsystem_probe",
+        "mach_ports_tool",
+        "net_tool",
+        "runloop_tool",
+        "signal_tool",
+        "store_tool",
+        "trust_tool"
+      ],
+      "app_crop_identical_pct": {
+        "UIKitTemplate": {
+          "before": 100.0,
+          "after": 100.0
+        },
+        "SandboxDemo": {
+          "before": 97.993,
+          "after": 97.993
+        }
+      },
+      "sandbox_counter_changed": {
+        "native": true,
+        "sable": true
+      },
+      "input_first": {
+        "exit": 101,
+        "passed": 1,
+        "failed": 1
+      },
+      "first_qualification_exit": 1,
+      "sable_windows": {
+        "412x1210": [
+          361,
+          929,
+          463,
+          1059
+        ],
+        "320x1210": [
+          269,
+          929,
+          371,
+          1059
+        ]
+      },
+      "recheck": {
+        "input_passed": 2,
+        "input_failed": 0,
+        "input_exit": 0,
+        "qualification_exit": 0
+      },
+      "native_build_proof": {
+        "guest_build": "24B8117",
+        "root_build": "24B8117"
+      }
+    },
+    {
+      "key": "24A94425",
+      "build": "24A94425",
+      "device": "iPhone Duo",
+      "native_host": "M4",
+      "present_selectors": 201,
+      "checked_selectors": 211,
+      "matching_fixtures": [
+        "bridge_tool",
+        "foundation_tool",
+        "kevent_tool",
+        "libsystem_probe",
+        "mach_ports_tool",
+        "net_tool",
+        "runloop_tool",
+        "signal_tool",
+        "store_tool",
+        "trust_tool"
+      ],
+      "app_crop_identical_pct": {
+        "UIKitTemplate": {
+          "before": 98.8601,
+          "after": 98.8601
+        },
+        "SandboxDemo": {
+          "before": 94.5905,
+          "after": 94.5891
+        }
+      },
+      "sandbox_counter_changed": {
+        "native": true,
+        "sable": true
+      },
+      "input_first": {
+        "exit": 0,
+        "passed": 2,
+        "failed": 0
+      },
+      "first_qualification_exit": 0,
+      "native_build_proof": {
+        "guest_build": "24A94425",
+        "root_build": "24A94425"
+      }
+    },
+    {
+      "key": "24B91016s",
+      "build": "24B91016s",
+      "device": "iPhone Duo",
+      "native_host": "M4",
+      "present_selectors": 201,
+      "checked_selectors": 211,
+      "matching_fixtures": [
+        "bridge_tool",
+        "foundation_tool",
+        "kevent_tool",
+        "libsystem_probe",
+        "mach_ports_tool",
+        "net_tool",
+        "runloop_tool",
+        "signal_tool",
+        "store_tool",
+        "trust_tool"
+      ],
+      "app_crop_identical_pct": {
+        "UIKitTemplate": {
+          "before": 98.8554,
+          "after": 98.8554
+        },
+        "SandboxDemo": {
+          "before": 94.5862,
+          "after": 94.5848
+        }
+      },
+      "sandbox_counter_changed": {
+        "native": true,
+        "sable": true
+      },
+      "input_first": {
+        "exit": 0,
+        "passed": 2,
+        "failed": 0
+      },
+      "first_qualification_exit": 0,
+      "native_build_proof": {
+        "guest_build": "24B91016s",
+        "root_build": "24B91016s"
+      }
+    }
+  ],
+  "teardown": {
+    "instance": "i-0fbc5eb6662f0c8e3",
+    "state": "terminated",
+    "volume_ids": [
+      "vol-006df4a9ed4287946",
+      "vol-00d3a1eadae81c388"
+    ],
+    "remaining_volume_ids": [],
+    "verified_utc": "2026-12-01T07:02:50.906369+00:00"
+  }
+}
