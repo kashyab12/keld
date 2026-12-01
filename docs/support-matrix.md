@@ -79,7 +79,7 @@ launched.
 
 ## Runtime versions
 
-Every arm64 iOS Simulator runtime Apple serves to Xcode 27.2, run on 2026-11-29
+The five arm64 iOS Simulator builds in the 2026-11-29 run were tested
 with `scripts/version-matrix.sh` (the Mac's real Simulator against Sable in
 linux/arm64 Docker, OrbStack, M3 Max; raw rows in
 [evidence/versions](../evidence/versions)). Each row ran:
@@ -107,6 +107,12 @@ which is not part of an app's frame, and the tab bar's glass, which Sable
 does not render. The app content matches.
 ² The iOS 26 Simulator fades the bottom 35 pt above the tab bar to grey
 (250–254); Sable draws it white (glass/backdrop, not rendered).
+
+A second iOS 26.5 build, 23F77, shares a CoreSimulator identifier with
+23F73. Select its explicit runtime bundle when creating a device, then read
+`SIMULATOR_RUNTIME_BUILD_VERSION` from the booted guest. The EC2 run compares
+both an iPhone and an iPad to the matching native build. See the
+[23F77 qualification and build coverage](../evidence/versions/2026-12-01-qualification.md).
 
 After merging Sable's own libsystem (main ae4a67d), `scripts/real-runtime.sh`
 passed again for all five runtimes, with its default app frames: the
