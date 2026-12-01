@@ -164,5 +164,5 @@ docker run --rm --platform linux/arm64 $CACHE_ARGS \
   "$IMAGE" sh -c "cargo build --release -p sable -q && sh scripts/matrix-sable.sh --sable /target/release/sable \
       --root /sim/root --device-type /sim/devicetype --agent /sim/agent/libSableAgent.dylib --apps /sim/apps \
       ${CACHE_DIR:+--dyld-cache /sim/dyldcache} /out" > "$OUT/sable.log" 2>&1 ||
-  echo "docker run failed (see sable.log)" >> "$OUT/summary.txt"
+  { echo "docker run failed (see $OUT/sable.log)" >&2; exit 2; }
 cat "$OUT/summary.txt"

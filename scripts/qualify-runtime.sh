@@ -91,7 +91,10 @@ print("\n".join(sorted(n for n in names if n)))' modules/sable/agent/SableAgent.
 xcrun simctl spawn "$DEVICE" "$OUT/tools/agent_selectors" < "$OUT/tools/selectors.in" > "$OUT/selectors.txt" 2>&1 || true
 
 # 3. the row
-SABLE_ALLOW_UNTESTED_RUNTIME=1 scripts/version-matrix.sh --device "$DEVICE" "$OUT" > "$OUT/matrix.log" 2>&1 || true
+if ! SABLE_ALLOW_UNTESTED_RUNTIME=1 scripts/version-matrix.sh --device "$DEVICE" "$OUT" > "$OUT/matrix.log" 2>&1; then
+  echo "matrix did not finish (see $OUT/matrix.log)" >&2
+  exit 2
+fi
 
 ROOT=$(sed -n 's/^runtime root //p' "$OUT/matrix.log" | head -1)
 
