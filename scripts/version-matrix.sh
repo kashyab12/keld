@@ -118,11 +118,11 @@ real() { # app bundle-id
   SIMCTL_CHILD_DYLD_INSERT_LIBRARIES=$AGENT SIMCTL_CHILD_SABLE_AGENT_PROBE=1 \
   SIMCTL_CHILD_SABLE_AGENT_PROBE_OUT=$d/scene.profile \
     perl -e "alarm 60; exec @ARGV" xcrun simctl launch --console-pty "$DEVICE" "$bid" > "$d/probe.log" 2>&1 || true
-  xcrun simctl launch "$DEVICE" "$bid" >/dev/null; sleep 6
+  perl -e 'alarm 120; exec @ARGV' xcrun simctl launch "$DEVICE" "$bid" >/dev/null; sleep 6
   shot "$d/real-before.png"
   xcrun simctl terminate "$DEVICE" "$bid" >/dev/null 2>&1 || true
   SIMCTL_CHILD_DYLD_INSERT_LIBRARIES=$AGENT SIMCTL_CHILD_SABLE_AGENT_INPUT=$OUT/tap.jsonl \
-    xcrun simctl launch "$DEVICE" "$bid" >/dev/null; sleep 9
+    perl -e 'alarm 120; exec @ARGV' xcrun simctl launch "$DEVICE" "$bid" >/dev/null; sleep 9
   shot "$d/real-after.png"
   xcrun simctl terminate "$DEVICE" "$bid" >/dev/null 2>&1 || true
 }
