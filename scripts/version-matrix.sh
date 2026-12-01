@@ -83,7 +83,13 @@ for src in modules/sable/fixtures/sim/*.m; do
   name=$(basename "$src" .m)
   xcrun --sdk iphonesimulator clang -arch arm64 -mios-simulator-version-min=17.0 -fobjc-arc -O1 \
     -framework Foundation -framework CoreData -framework Network -framework Security -lsqlite3 "$src" -o "$OUT/m1/bin/$name"
-  xcrun simctl spawn "$DEVICE" "$OUT/m1/bin/$name" > "$OUT/m1/$name.simulator" 2>/dev/null || true
+  ref="$OUT/m1/$name.simulator"
+  if ! xcrun simctl spawn "$DEVICE" "$OUT/m1/bin/$name" > "$ref" 2> "$ref.stderr"; then
+    mv "$ref" "$ref.first"
+    mv "$ref.stderr" "$ref.first.stderr"
+    echo "retrying native fixture $name (see $ref.first)" >&2
+    xcrun simctl spawn "$DEVICE" "$OUT/m1/bin/$name" > "$ref" 2> "$ref.stderr"
+  fi
 done
 
 # 1b. the apps on the real Simulator
