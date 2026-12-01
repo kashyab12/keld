@@ -84,9 +84,8 @@ def installed(st):
     for r in d['runtimes']:
         if not r['identifier'].startswith('com.apple.CoreSimulator.SimRuntime.iOS') or not r.get('isAvailable'):
             continue
-        # two builds can share one identifier (26.5 23F73 and 23F77): a device
-        # made on it gets one of them, so rows per identifier
-        if any(o['id'] == r['identifier'] for o in out):
+        # Some builds share a runtime identifier. Boot the explicit bundle below.
+        if any(o['build'] == r['buildversion'] for o in out):
             continue
         types = r.get('supportedDeviceTypes', [])
         phones = [t for t in types if t.get('productFamily') == 'iPhone']
@@ -146,7 +145,7 @@ def oracle(st, rt):
 cd ~/lab/src
 export SABLE_SIM_WORK={NIGHT}/work GH=~/lab/bin/gh
 mkdir -p $SABLE_SIM_WORK/apps $SABLE_SIM_WORK/agent && cp -R ~/lab/built/apps/*.app $SABLE_SIM_WORK/apps/
-U=$(xcrun simctl create nightly-{rt['key']} {rt['device_type']} {rt['id']})
+U=$(xcrun simctl create nightly-{rt['key']} {rt['device_type']} {shlex.quote(rt['bundle'])})
 trap 'xcrun simctl shutdown $U >/dev/null 2>&1; xcrun simctl delete $U' EXIT
 xcrun simctl boot $U; xcrun simctl bootstatus $U -b >/dev/null 2>&1 || true
 [ "$(xcrun simctl getenv $U SIMULATOR_RUNTIME_BUILD_VERSION)" = {b} ] || {{ echo "CoreSimulator did not boot {b}" >&2; exit 1; }}

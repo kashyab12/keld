@@ -63,7 +63,7 @@ name = want or ("iPhone 15 Pro" if "iPhone 15 Pro" in names else names[0] if nam
 if not name or name not in names:
     sys.exit("runtime " + r["name"] + " runs no device type " + repr(name) + "; it runs: " + ", ".join(names))
 t = next(t for t in types if t["name"] == name)
-print(r["identifier"]); print(t["identifier"]); print(r["version"]); print(r["buildversion"])
+print(r["bundlePath"]); print(t["identifier"]); print(r["version"]); print(r["buildversion"])
 ' "$SEL" "$DTYPE_NAME") || exit 2
 RT=$(echo "$pick" | sed -n 1p); DT=$(echo "$pick" | sed -n 2p)
 VERSION=$(echo "$pick" | sed -n 3p); BUILD=$(echo "$pick" | sed -n 4p)
@@ -112,7 +112,7 @@ input_status=0
 docker run --rm --platform linux/arm64 $CACHE_ARGS -e SABLE_ALLOW_UNTESTED_RUNTIME=1 \
     -v "$PWD":/src -w /src -v "$WORK/target":/target -e CARGO_TARGET_DIR=/target \
     -v "$ROOT":/sim/root:ro -v "$WORK/apps":/sim/apps:ro -v "$WORK/agent":/sim/agent:ro \
-    -v "$DTYPE_DIR:$DTYPE_MOUNT:ro" -v "$WORK/cache":/sim/cache \
+    -v "$WORK/devicetypes:/sim/devicetypes:ro" -v "$WORK/cache":/sim/cache \
     -e SABLE_SIM_ROOT=/sim/root -e SABLE_SIM_APPS=/sim/apps -e SABLE_SIM_AGENT=/sim/agent/libSableAgent.dylib \
     -e SABLE_SIM_DEVICE_TYPE="$DTYPE_MOUNT" \
     -e SABLE_SIM_CACHE=/sim/cache -e SABLE_REQUIRE_SIM=1 \

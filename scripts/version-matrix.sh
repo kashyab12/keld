@@ -147,14 +147,18 @@ EOF
 echo "oracle: $OUT/row.env"
 [ "$PHASE" = oracle ] && exit 0
 
-# 2. Sable's half in linux/arm64 Docker
+# 2. Sable's half in linux/arm64 Docker. Some CoreSimulator profile
+# directories appear empty when bind-mounted directly into the Linux VM.
+TYPE_COPY="$WORK/devicetypes/$(basename "$DTYPE")"
+mkdir -p "$TYPE_COPY/Contents/Resources"
+cp "$DTYPE/Contents/Resources/capabilities.plist" "$DTYPE/Contents/Resources/profile.plist" "$TYPE_COPY/Contents/Resources/"
 CACHE_ARGS=""
 [ -n "$CACHE_DIR" ] && CACHE_ARGS="-v $CACHE_DIR:/sim/dyldcache:ro"
 # shellcheck disable=SC2086
 docker run --rm --platform linux/arm64 $CACHE_ARGS \
   -v "$REPO":/src -w /src \
   -v "$WORK/target":/target -e CARGO_TARGET_DIR=/target \
-  -v "$ROOT":/sim/root:ro -v "$DTYPE":/sim/devicetype:ro \
+  -v "$ROOT":/sim/root:ro -v "$TYPE_COPY":/sim/devicetype:ro \
   -v "$WORK/apps":/sim/apps:ro -v "$WORK/agent":/sim/agent:ro \
   -v "$WORK/cache":/sim/cache -v "$OUT":/out -e SABLE_SIM_CACHE=/sim/cache \
   "$IMAGE" sh -c "cargo build --release -p sable -q && sh scripts/matrix-sable.sh --sable /target/release/sable \

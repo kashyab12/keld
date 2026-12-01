@@ -335,40 +335,7 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         .filter_map(|w| w.parse().ok())
         .collect();
     let (field, card) = ((at[0], at[1]), (at[2], at[3]));
-    let blank = raw_screen(&d, &dev);
-    ok(
-        &d,
-        "POST",
-        &format!("/v1/devices/{dev}/tap"),
-        Some(Json::obj().set("x", field.0).set("y", field.1)),
-    );
-    wait_log(&d, &dev, "lab: editing began");
-    // InputLab's lower quarter is static until UIKit presents the keyboard.
-    let lower_quarter = blank.len() * 3 / 4;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while raw_screen(&d, &dev)[lower_quarter..] == blank[lower_quarter..] {
-        assert!(
-            Instant::now() < deadline,
-            "the software keyboard did not appear in the frame"
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    ok(
-        &d,
-        "POST",
-        &format!("/v1/devices/{dev}/type"),
-        Some(Json::obj().set("text", "Hi Sable!")),
-    );
-    ok(
-        &d,
-        "POST",
-        &format!("/v1/devices/{dev}/key"),
-        Some(Json::obj().set("key", "return")),
-    );
-    wait_log(&d, &dev, "lab: return Hi Sable!");
-    assert_ne!(raw_screen(&d, &dev), blank, "typed text is not on screen");
-    // InputLab keeps the field focused after Return. Drag the card across
-    // the screen so its center remains above the software keyboard.
+    // On the Duo the software keyboard covers the card after the field gains focus.
     ok(
         &d,
         "POST",
@@ -407,6 +374,38 @@ fn real_runtime_apps_render_and_take_input_through_sabled() {
         ),
     );
     wait_log(&d, &dev, "lab: pinch ended");
+    let blank = raw_screen(&d, &dev);
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/tap"),
+        Some(Json::obj().set("x", field.0).set("y", field.1)),
+    );
+    wait_log(&d, &dev, "lab: editing began");
+    // InputLab's lower quarter is static until UIKit presents the keyboard.
+    let lower_quarter = blank.len() * 3 / 4;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while raw_screen(&d, &dev)[lower_quarter..] == blank[lower_quarter..] {
+        assert!(
+            Instant::now() < deadline,
+            "the software keyboard did not appear in the frame"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/type"),
+        Some(Json::obj().set("text", "Hi Sable!")),
+    );
+    ok(
+        &d,
+        "POST",
+        &format!("/v1/devices/{dev}/key"),
+        Some(Json::obj().set("key", "return")),
+    );
+    wait_log(&d, &dev, "lab: return Hi Sable!");
+    assert_ne!(raw_screen(&d, &dev), blank, "typed text is not on screen");
     ok(
         &d,
         "POST",

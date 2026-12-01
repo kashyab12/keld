@@ -40,7 +40,11 @@ m1=pass
 for exe in "$OUT"/m1/bin/*; do
   name=$(basename "$exe")
   [ -f "$OUT/m1/$name.simulator" ] || continue
-  if timeout 120 "$SABLE" sim --root "$ROOT" "$exe" > "$OUT/m1/$name.sable" 2> "$OUT/m1/$name.stderr" &&
+  set --
+  if [ "$name" = bridge_tool ]; then
+    set -- env SABLE_DAEMON_SERVICES=com.sable.test.bridge "SABLE_TEST_DAEMON=bridgepeer:com.sable.test.bridge:$exe"
+  fi
+  if timeout 120 "$@" "$SABLE" sim --root "$ROOT" "$exe" > "$OUT/m1/$name.sable" 2> "$OUT/m1/$name.stderr" &&
      diff -u "$OUT/m1/$name.simulator" "$OUT/m1/$name.sable" >> "$OUT/m1.log"; then
     echo "test $name ... ok" >> "$OUT/m1.log"
   else
