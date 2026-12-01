@@ -50,14 +50,20 @@ OUT=$(cd "$OUT" && pwd)
 pick=$(xcrun simctl list runtimes -j | python3 -c '
 import json, sys
 sel, want = sys.argv[1], sys.argv[2]
-rts = [r for r in json.load(sys.stdin)["runtimes"] if r.get("platform", "iOS") == "iOS"
+rts = [r for r in json.load(sys.stdin)["runtimes"] if r.get("platform", "iOS") == "iOS" and r.get("isAvailable")
        and sel in (r["identifier"], r["version"], r["buildversion"], r["name"])]
 if not rts:
     sys.exit("no installed iOS runtime matches " + repr(sel) + " (xcrun simctl list runtimes)")
 # a general runtime before a device-specific one of the same version
 rts.sort(key=lambda r: len(r.get("supportedDeviceTypes", [])), reverse=True)
+if want:
+    matches = [r for r in rts if any(t["name"] == want for t in r.get("supportedDeviceTypes", []))]
+    if not matches:
+        sys.exit("no matching runtime supports " + repr(want))
+    rts = matches
 r = rts[0]
-types = [t for t in r.get("supportedDeviceTypes", []) if t.get("productFamily") == "iPhone"]
+families = ("iPhone", "iPad") if want else ("iPhone",)
+types = [t for t in r.get("supportedDeviceTypes", []) if t.get("productFamily") in families]
 names = [t["name"] for t in types]
 name = want or ("iPhone 15 Pro" if "iPhone 15 Pro" in names else names[0] if names else "")
 if not name or name not in names:
