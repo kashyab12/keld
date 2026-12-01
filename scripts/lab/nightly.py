@@ -263,6 +263,9 @@ def main():
         ci_ingress(True)
     try:
         return night(o, st, date)
+    except (RuntimeError, subprocess.CalledProcessError) as e:
+        lab.log(f'nightly setup or collection failed: {e}')
+        return 2
     finally:
         if o.ci:
             ci_ingress(False)
