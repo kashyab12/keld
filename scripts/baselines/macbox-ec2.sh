@@ -18,7 +18,7 @@ a() { "$AWS" --region "$REGION" "$@"; }
 # (scripts/openssh-pq.sh); its login key goes in through user-data, since EC2 key pairs are RSA or Ed25519.
 HERE=$(cd "$(dirname "$0")" && pwd)
 PQ_SSH=${PQ_SSH:-/opt/homebrew/opt/openssh/bin/ssh}
-PQ_OPTS=(-o KexAlgorithms=mlkem768x25519-sha256 -o HostKeyAlgorithms=ssh-mldsa44-ed25519 -o PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519
+PQ_OPTS=(-o Ciphers=chacha20-poly1305@openssh.com,aes256-gcm@openssh.com -o KexAlgorithms=mlkem768x25519-sha256 -o HostKeyAlgorithms=ssh-mldsa44-ed25519 -o PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519
   -o CASignatureAlgorithms=ssh-mldsa44-ed25519 -o IdentitiesOnly=yes)
 tags="ResourceType=instance,Tags=[{Key=Name,Value=$TAG},{Key=Owner,Value=fin:baselines},{Key=AutoTerminate,Value=115min}]"
 

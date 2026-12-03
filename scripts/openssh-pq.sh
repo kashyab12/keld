@@ -20,6 +20,7 @@ SHA256=9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b
 URL=https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-$VERSION.tar.gz
 KEY=ssh-mldsa44-ed25519
 KEX=mlkem768x25519-sha256
+CIPHERS=chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
 
 die() { echo "openssh-pq: $*" >&2; exit 1; }
 
@@ -57,6 +58,7 @@ server)
   cat > $P/etc/sshd_config <<EOF
 # Post-quantum only: no curve25519/ECDH key exchange, no Ed25519, ECDSA or RSA keys.
 HostKey $P/etc/ssh_host_mldsa44_ed25519_key
+Ciphers $CIPHERS
 KexAlgorithms $KEX
 HostKeyAlgorithms $KEY
 PubkeyAcceptedAlgorithms $KEY

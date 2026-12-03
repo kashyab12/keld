@@ -5,7 +5,8 @@ mlkem768x25519-sha256 key exchange, and ssh-mldsa44-ed25519 host and login keys,
 or fails. It never falls back to curve25519/ECDH, and never trusts an Ed25519,
 ECDSA or RSA host key. 256-bit elliptic curves (X25519, Ed25519, P-256) alone
 are no longer trusted (NSA advisory, 2026-12-02; words.filippo.io/nsa-advisory).
-The hybrids keep X25519/Ed25519 only alongside ML-KEM/ML-DSA.
+The hybrids keep X25519/Ed25519 only alongside ML-KEM/ML-DSA. Encryption is
+limited to ChaCha20-Poly1305 and AES-256-GCM, including the Mac stopgap and hop.
 
 ssh-mldsa44-ed25519 needs OpenSSH 10.6, which renamed the experimental
 ssh-mldsa44-ed25519@openssh.com of 10.4/10.5. Clients come from Homebrew
@@ -25,6 +26,7 @@ from pathlib import Path
 import shlex
 import subprocess
 
+CIPHERS = 'chacha20-poly1305@openssh.com,aes256-gcm@openssh.com'
 KEX = 'mlkem768x25519-sha256'
 KEY = 'ssh-mldsa44-ed25519'
 STOPGAP_KEY = 'rsa-sha2-512'
@@ -64,7 +66,7 @@ def options(stopgap=False):
     """The pinned -o options. stopgap=True: RSA keys (rsa-sha2-512, 3072 bits or more) for an
     sshd that can't have ML-DSA; the key exchange is ML-KEM either way."""
     sig = STOPGAP_KEY if stopgap else KEY
-    return ['-o', 'KexAlgorithms=' + KEX, '-o', 'HostKeyAlgorithms=' + sig, '-o', 'PubkeyAcceptedAlgorithms=' + sig,
+    return ['-o', 'Ciphers=' + CIPHERS, '-o', 'KexAlgorithms=' + KEX, '-o', 'HostKeyAlgorithms=' + sig, '-o', 'PubkeyAcceptedAlgorithms=' + sig,
             '-o', 'CASignatureAlgorithms=' + sig, '-o', 'IdentitiesOnly=yes',
             *(['-o', f'RequiredRSASize={STOPGAP_RSA_BITS}'] if stopgap else [])]
 

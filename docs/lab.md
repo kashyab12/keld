@@ -168,7 +168,10 @@ curve25519, Ed25519 or ECDSA. That takes OpenSSH 10.6: on a Mac,
 PREFIX` and `PQ_SSH=PREFIX/bin/ssh`. Linux boxes build OpenSSH 10.6p2 at boot
 (`scripts/openssh-pq.sh server`, tarball checked against its published
 SHA-256), run it as their only sshd, and get their login key through
-user-data. Each box has its own `known_hosts`, started fresh at launch.
+user-data. Both clients and servers allow only
+`chacha20-poly1305@openssh.com` and `aes256-gcm@openssh.com`; AES-128,
+AES-192 and CTR modes are excluded. This also applies to the Mac stopgap
+and its Linux hop. Each box has its own `known_hosts`, started fresh at launch.
 
 The one stopgap is the EC2 Mac host. Its sshd is Apple's OpenSSH 10.5, which
 has ML-KEM but only the experimental `@openssh.com` ML-DSA name that 10.6
