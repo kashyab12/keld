@@ -2,9 +2,11 @@
 //! does it for a simulator build ("Sign to Run Locally"): an embedded
 //! signature superblob (CodeDirectory with SHA-256 page hashes, empty
 //! requirements, XML and DER entitlements, empty CMS wrapper) in each Mach-O,
-//! and `_CodeSignature/CodeResources` sealing every bundle resource, with
-//! nested code (frameworks, extensions, dylibs) signed first and sealed by
-//! cdhash. Also the DER entitlements encoder used for the simulator's
+//! and `_CodeSignature/CodeResources` sealing every bundle resource with
+//! SHA-256 (`files2`/`rules2`), with nested code (frameworks, extensions,
+//! dylibs) signed first and sealed by cdhash. No SHA-1 anywhere: codesign
+//! also writes the version 1 seal (`files`/`rules`, SHA-1) for systems before
+//! macOS 10.9, which no iOS Simulator runtime is; see `code_resources`. Also the DER entitlements encoder used for the simulator's
 //! `__TEXT,__entitlements` / `__ents_der` sections.
 use crate::fsutil;
 use crate::plistw::Plist;
@@ -302,18 +304,9 @@ pub fn sign_macho(
     Ok(cdhash)
 }
 
-fn sha1(data: &[u8]) -> [u8; 20] {
-    sabled::codec::sha1(data)
-}
-
-fn rules() -> Plist {
+/// codesign's `rules2`, which `files2` follows.
+fn rules2() -> Plist {
     let w = |weight: i64| Plist::dict().set("weight", Plist::Real(weight as f64));
-    let rules = Plist::dict()
-        .set("^.*", true)
-        .set("^.*\\.lproj/", w(1000).set("optional", true))
-        .set("^.*\\.lproj/locversion.plist$", w(1100).set("omit", true))
-        .set("^Base\\.lproj/", w(1010))
-        .set("^version.plist$", true);
     let rules2 = Plist::dict()
         .set(".*\\.dSYM($|/)", w(11))
         .set("^(.*/)?\\.DS_Store$", w(2000).set("omit", true))
@@ -325,7 +318,7 @@ fn rules() -> Plist {
         .set("^PkgInfo$", w(20).set("omit", true))
         .set("^embedded\\.provisionprofile$", w(20))
         .set("^version\\.plist$", w(20));
-    Plist::dict().set("rules", rules).set("rules2", rules2)
+    rules2
 }
 
 /// Nested code inside a bundle that must be signed before the bundle.
@@ -381,65 +374,7 @@ pub fn sign_bundle(bundle: &Path, entitlements: Option<&Plist>) -> Result<[u8; 2
         .unwrap_or_else(|| exe_name.clone());
     let exe = bundle.join(&exe_name);
 
-    // CodeResources over every file but the executable and the signature dir.
-    let mut files = Plist::dict();
-    let mut files2 = Plist::dict();
-    let nested_dirs: Vec<String> = nested.keys().cloned().collect();
-    for f in walk_all(bundle) {
-        let rel = f
-            .strip_prefix(bundle)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        if rel == exe_name || rel.starts_with("_CodeSignature/") || rel.ends_with(".DS_Store") {
-            continue;
-        }
-        if nested_dirs
-            .iter()
-            .any(|n| rel == *n || rel.starts_with(&format!("{n}/")))
-        {
-            continue;
-        }
-        let meta = std::fs::symlink_metadata(&f).map_err(fsutil::io(&f))?;
-        if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(&f).map_err(fsutil::io(&f))?;
-            files2.insert(
-                &rel,
-                Plist::dict().set("symlink", target.to_string_lossy().into_owned()),
-            );
-            continue;
-        }
-        let data = fsutil::read(&f)?;
-        let optional = is_lproj(&rel);
-        let h1 = Plist::Data(sha1(&data).to_vec());
-        files.insert(
-            &rel,
-            if optional {
-                Plist::dict().set("hash", h1).set("optional", true)
-            } else {
-                h1
-            },
-        );
-        if rel != "Info.plist" && rel != "PkgInfo" {
-            let mut e = Plist::dict().set("hash2", Plist::Data(sha256(&data).to_vec()));
-            if optional {
-                e.insert("optional", true.into());
-            }
-            files2.insert(&rel, e);
-        }
-    }
-    for (rel, h) in &nested {
-        let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
-        files2.insert(
-            rel,
-            Plist::dict()
-                .set("cdhash", Plist::Data(h.to_vec()))
-                .set("requirement", format!("cdhash H\"{hex}\"")),
-        );
-    }
-    let mut cr = rules();
-    cr.insert("files", files);
-    cr.insert("files2", files2);
+    let cr = code_resources(bundle, &exe_name, &nested)?;
     let cr_bytes = cr.to_xml().into_bytes();
     fsutil::write(&bundle.join("_CodeSignature/CodeResources"), &cr_bytes)?;
     if !exe.is_file() {
@@ -456,6 +391,68 @@ pub fn sign_bundle(bundle: &Path, entitlements: Option<&Plist>) -> Result<[u8; 2
         Some(&cr_bytes),
         ents.as_ref(),
     )
+}
+
+/// `_CodeSignature/CodeResources`: every file but the executable, the
+/// signature directory and nested code by SHA-256 (`files2`, as codesign
+/// writes it), nested code by cdhash. The version 1 seal codesign adds
+/// (`rules` and `files`, SHA-1 hashes that also cover Info.plist and PkgInfo)
+/// is left out: Security reads `files2` whenever it is present and falls back
+/// to `files` only without it. Checked on an EC2 Mac (Xcode 27.2): Apple's
+/// `codesign --verify --deep --strict` accepts the files2-only seal, and the
+/// Simulator (iOS 27.2) installs and launches the app, as does Sable's real
+/// runtime on x86_64 and arm64 Linux.
+fn code_resources(
+    bundle: &Path,
+    exe_name: &str,
+    nested: &BTreeMap<String, [u8; 20]>,
+) -> Result<Plist, ApiError> {
+    let mut files2 = Plist::dict();
+    for f in walk_all(bundle) {
+        let rel = f
+            .strip_prefix(bundle)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        if rel == exe_name || rel.starts_with("_CodeSignature/") || rel.ends_with(".DS_Store") {
+            continue;
+        }
+        if nested
+            .keys()
+            .any(|n| rel == *n || rel.starts_with(&format!("{n}/")))
+        {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&f).map_err(fsutil::io(&f))?;
+        if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&f).map_err(fsutil::io(&f))?;
+            files2.insert(
+                &rel,
+                Plist::dict().set("symlink", target.to_string_lossy().into_owned()),
+            );
+            continue;
+        }
+        // Info.plist is bound by the CodeDirectory's special slot; PkgInfo is omitted by rules2.
+        if rel == "Info.plist" || rel == "PkgInfo" {
+            continue;
+        }
+        let data = fsutil::read(&f)?;
+        let mut e = Plist::dict().set("hash2", Plist::Data(sha256(&data).to_vec()));
+        if is_lproj(&rel) {
+            e.insert("optional", true.into());
+        }
+        files2.insert(&rel, e);
+    }
+    for (rel, h) in nested {
+        let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+        files2.insert(
+            rel,
+            Plist::dict()
+                .set("cdhash", Plist::Data(h.to_vec()))
+                .set("requirement", format!("cdhash H\"{hex}\"")),
+        );
+    }
+    Ok(Plist::dict().set("files2", files2).set("rules2", rules2()))
 }
 
 fn walk_all(dir: &Path) -> Vec<PathBuf> {
@@ -554,5 +551,54 @@ mod tests {
         ];
         assert_eq!(&d[..11], &expected_head);
         assert_eq!(d.len(), 0x4c);
+    }
+
+    /// CodeResources carries only the SHA-256 seal (files2/rules2), with
+    /// entries shaped as codesign writes them; no SHA-1 `files`/`rules`.
+    #[test]
+    fn code_resources_is_sha256_only() {
+        let b = std::env::temp_dir().join(format!("sable-sign-cr-{}/A.app", std::process::id()));
+        let _ = std::fs::remove_dir_all(b.parent().unwrap());
+        for (rel, data) in [
+            ("A", &b"exe"[..]),
+            ("Info.plist", b"<plist/>"),
+            ("PkgInfo", b"APPL????"),
+            ("asset.car", b"car"),
+            ("en.lproj/Main.strings", b"s"),
+            ("_CodeSignature/CodeResources", b"old"),
+            ("Frameworks/F.framework/F", b"f"),
+        ] {
+            fsutil::write(&b.join(rel), data).unwrap();
+        }
+        let nested = BTreeMap::from([("Frameworks/F.framework".to_string(), [7u8; 20])]);
+        let cr = code_resources(&b, "A", &nested).unwrap();
+        let _ = std::fs::remove_dir_all(b.parent().unwrap());
+
+        assert!(cr.get("files").is_none() && cr.get("rules").is_none());
+        assert!(cr.get("rules2").is_some());
+        let Some(Plist::Dict(files2)) = cr.get("files2") else {
+            panic!("no files2")
+        };
+        let keys: Vec<&str> = files2.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "Frameworks/F.framework",
+                "asset.car",
+                "en.lproj/Main.strings"
+            ]
+        );
+        let car = files2["asset.car"].get("hash2");
+        assert!(matches!(car, Some(Plist::Data(h)) if *h == sha256(b"car").to_vec()));
+        assert!(matches!(
+            files2["en.lproj/Main.strings"].get("optional"),
+            Some(Plist::Bool(true))
+        ));
+        let req = files2["Frameworks/F.framework"].str("requirement");
+        assert_eq!(
+            req,
+            Some(format!("cdhash H\"{}\"", "07".repeat(20)).as_str())
+        );
+        assert!(!cr.to_xml().contains("<key>hash</key>"));
     }
 }
