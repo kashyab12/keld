@@ -193,8 +193,8 @@ $certs
         client_max_body_size 0;
         proxy_request_buffering off;
         location / {
+            default_type application/json;
             if (\$arg_token) {
-                default_type application/json;
                 return 401 '{"error": {"code": "unauthorized", "message": "the token is not accepted in the URL", "hint": "send Authorization: Bearer TOKEN, or open /#token=TOKEN to sign a browser in", "status": 401}}\n';
             }
             proxy_pass http://$internal;
