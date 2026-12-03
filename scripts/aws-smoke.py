@@ -18,6 +18,8 @@ import time
 import urllib.request
 import uuid
 
+import pq_ssh  # scripts/, next to this file
+
 ROOT = Path(__file__).resolve().parent.parent
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 
@@ -126,7 +128,7 @@ touch /tmp/sable-ready
         state["instance"] = instance["InstanceId"]
         save(path, state)
         print(f"Launched owned {instance_type}; 45-minute terminate timer; SSH limited to caller /32.", flush=True)
-        ssh_base = ["ssh", "-i", str(key), "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + str(private / "known_hosts"), "-o", "ConnectTimeout=5"]
+        ssh_base = ["ssh", *pq_ssh.options(), "-i", str(key), "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + str(private / "known_hosts"), "-o", "ConnectTimeout=5"]
         deadline = time.monotonic() + 720
         while True:
             if time.monotonic() > deadline:

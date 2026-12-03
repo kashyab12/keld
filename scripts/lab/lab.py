@@ -28,7 +28,8 @@ without those tags (the account also runs production).
 Safety:
 - Linux boxes get a hard timer: `shutdown -h +MIN` at boot with shutdown behaviour
   `terminate` (default 3 h, at most 8 h). `lab up` again on a running box extends it.
-- SSH only from this machine's public /32.
+- SSH only from this machine's public /32, and only with a post-quantum hybrid key
+  exchange (scripts/pq_ssh.py): a session that can't agree on one fails.
 - Apple's runtime, SDK and SDK-built apps go only to these tagged boxes, on encrypted
   EBS volumes. Never to S3, AMIs, other accounts or Git. Evidence holds numbers only.
 """
@@ -47,6 +48,9 @@ import sys
 import tarfile
 import time
 import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import pq_ssh  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 HOME = Path(os.environ.get('LAB_HOME', Path.home() / '.keld-lab'))
@@ -194,7 +198,7 @@ def network(role, region=None):
 
 
 def ssh_args(st, tty=False):
-    return ['ssh', '-i', st['key'], '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + str(HOME / 'known_hosts'),
+    return ['ssh', *pq_ssh.options(), '-i', st['key'], '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + str(HOME / 'known_hosts'),
             '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=10',
             *(['-t'] if tty else []), st['user'] + '@' + st['address']]
 

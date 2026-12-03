@@ -97,7 +97,8 @@ def to_linux(lab, st, target, src, dest, sudo=False):
         lab.aws('ec2', 'authorize-security-group-ingress', '--group-id', group, '--protocol', 'tcp', '--port', '22', '--cidr', cidr)
     sh(lab, st, 'mkdir -p ~/.lab-keys && chmod 700 ~/.lab-keys && cat > ~/.lab-keys/linux && chmod 600 ~/.lab-keys/linux', input=Path(lst['key']).read_bytes())
     p = Path(src)
-    ssh = f'ssh -i ~/.lab-keys/linux -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 ubuntu@{inst["PrivateIpAddress"]}'
+    # the Mac host's ssh, so its own post-quantum key exchange names (scripts/pq_ssh.py)
+    ssh = f'ssh {lab.pq_ssh.shell_options()} -i ~/.lab-keys/linux -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 ubuntu@{inst["PrivateIpAddress"]}'
     t = time.monotonic()
     sh(lab, st, f'{"sudo " if sudo else ""}tar -cf - -C {shlex.quote(str(p.parent))} {shlex.quote(p.name)} 2>/tmp/lab-tar.err | zstd -q -T0 -3 -c | '
                 f'{ssh} "mkdir -p {dest} && zstd -dc | tar -xf - -C {dest} --no-same-owner"; grep -v "Permission denied" /tmp/lab-tar.err | tail -3', stream=True)

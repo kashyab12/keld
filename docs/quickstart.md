@@ -19,6 +19,18 @@ Debian/Ubuntu it also installs a C linker and `xz`. It puts `sable` and `sabled`
 in `/usr/local/bin` (root) or `~/.local/bin`, and tells you if that directory is
 not on your PATH. No Apple files are downloaded.
 
+The installer prints the SHA-256 of the source it downloaded. To check it before
+anything is extracted, pin a commit and the hash of its tarball from a copy you
+trust; a mismatch stops the install:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kashyab12/keld/main/scripts/install.sh \
+  | SABLE_REF=COMMIT SABLE_SHA256=HASH sh
+```
+
+There are no signed releases yet, so without `SABLE_SHA256` the source is trusted
+as GitHub's HTTPS delivered it. `sh install.sh --help` lists every setting.
+
 Or with Docker, which needs nothing else on the host:
 
 ```sh

@@ -49,7 +49,10 @@ launch)
   ;;
 ssh)
   shift; ip=$(a ec2 describe-instances --filters Name=tag:Name,Values=$TAG Name=instance-state-name,Values=running --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
-  ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 ubuntu@"$ip" "$@" ;;
+  # Post-quantum hybrid key exchange or no session (scripts/pq_ssh.py says why): the names this ssh knows.
+  kex=$(ssh -Q kex | grep -xE 'mlkem768x25519-sha256|sntrup761x25519-sha512|sntrup761x25519-sha512@openssh\.com' | paste -sd, - || true)
+  [ -n "$kex" ] || { echo "ssh knows no post-quantum key exchange: install OpenSSH 8.5 or newer" >&2; exit 1; }
+  ssh -o KexAlgorithms="$kex" -i "$KEY" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 ubuntu@"$ip" "$@" ;;
 terminate)
   ids=$(a ec2 describe-instances --filters Name=tag:Name,Values=$TAG Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)
   # a metal instance takes 15 to 25 minutes to reach terminated; one waiter gives up after 10

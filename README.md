@@ -21,6 +21,12 @@ unprivileged in a container on arm64 and x86_64.
 [Quick start](docs/quickstart.md) · [AGENTS.md](AGENTS.md) · [API](docs/api.md) ·
 [what works today](docs/support-matrix.md) · [deploying](docs/deploy.md).
 
+**Install:** `curl -fsSL https://raw.githubusercontent.com/kashyab12/keld/main/scripts/install.sh | sh`
+builds from source. There are no signed releases yet. To check the source before
+it is extracted, pin a commit and the SHA-256 of its tarball:
+`SABLE_REF=COMMIT SABLE_SHA256=HASH`. A mismatch stops the install
+([quick start](docs/quickstart.md#1-install-one-command)).
+
 **Build on Linux:** `sable build` turns SwiftPM packages, `.xcodeproj` and
 `.xcworkspace` projects into signed iOS Simulator apps on Linux with the
 open-source Swift toolchain and an SDK imported from your own Xcode

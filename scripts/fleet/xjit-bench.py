@@ -52,6 +52,9 @@ import time
 import urllib.request
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import pq_ssh  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 REGION = os.environ.get('AWS_REGION', 'us-east-1')
 WORKLOADS = ['coremark', 'zlib', 'json', 'atomics']
@@ -398,7 +401,7 @@ def build_payload(evidence):
 
 def ssh_base(state):
     p = Path(state['private'])
-    return ['ssh', '-i', str(p / 'ssh-key'), '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + str(p / 'known_hosts'),
+    return ['ssh', *pq_ssh.options(), '-i', str(p / 'ssh-key'), '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + str(p / 'known_hosts'),
             '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=30', '-o', 'BatchMode=yes', 'ubuntu@' + state['address']]
 
 

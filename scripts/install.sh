@@ -13,9 +13,20 @@
 # Settings (environment):
 #   SABLE_PREFIX=DIR     install prefix (default /usr/local as root, else ~/.local)
 #   SABLE_REF=REF        branch, tag or commit to build (default main)
+#   SABLE_SHA256=HEX     check the downloaded source tarball against this SHA-256
+#                        before extracting it; a mismatch stops the install
 #   SABLE_SRC=DIR        build this checkout instead of downloading (read-only is fine)
 #   CARGO_TARGET_DIR=DIR where to build (default: next to the source, else a temp dir)
 #   SABLE_NO_RUSTUP=1    never install Rust; fail if cargo is missing
+#
+# Verifying the download: Sable has no releases or signatures yet, so the only
+# check is a hash you supply. Pin a commit and the hash of its tarball, taken from
+# a copy you trust:
+#   curl -fsSL https://codeload.github.com/kashyab12/keld/tar.gz/COMMIT | sha256sum
+#   SABLE_REF=COMMIT SABLE_SHA256=HASH sh install.sh
+# The installer prints the hash of every download. A branch such as main moves,
+# so its hash changes with each commit. Without SABLE_SHA256 the source is
+# trusted as HTTPS from GitHub delivered it, and so is rustup.
 set -eu
 case "${1:-}" in
   -h|--help) sed -n '2,/^set -eu/p' "$0" 2>/dev/null | sed '$d; s/^# \{0,1\}//' || echo "see the comments at the top of install.sh"; exit 0;;
@@ -61,6 +72,32 @@ if [ -n "$need" ]; then
   fi
 fi
 
+# Source, checked before anything else is installed.
+if [ -n "${SABLE_SRC:-}" ]; then
+  [ -z "${SABLE_SHA256:-}" ] || die "SABLE_SHA256 checks a download, and SABLE_SRC skips the download: unset one"
+  SRC=$SABLE_SRC
+else
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/sable-install.XXXXXX")
+  trap 'rm -rf "$WORK"' EXIT
+  URL="https://codeload.github.com/kashyab12/keld/tar.gz/$REF"
+  say "downloading source ($REF)"
+  curl -fsSL "$URL" -o "$WORK/source.tar.gz" || die "could not download $URL"
+  if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$WORK/source.tar.gz")
+  else sum=$(shasum -a 256 "$WORK/source.tar.gz"); fi
+  sum=${sum%% *}
+  say "source sha256 $sum"
+  if [ -n "${SABLE_SHA256:-}" ]; then
+    want=$(printf %s "$SABLE_SHA256" | tr 'A-F' 'a-f')
+    [ "$sum" = "$want" ] || die "the download from $URL has SHA-256 $sum, not SABLE_SHA256=$SABLE_SHA256: nothing was extracted or installed"
+    say "source matches SABLE_SHA256"
+  fi
+  mkdir "$WORK/src"
+  tar -xzf "$WORK/source.tar.gz" -C "$WORK/src" || die "could not extract $URL"
+  rm -f "$WORK/source.tar.gz"
+  SRC=$(find "$WORK/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+fi
+[ -f "$SRC/modules/sable/Cargo.toml" ] || die "$SRC is not a Sable checkout"
+
 # Rust 1.93.1 or newer.
 if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
 if ! command -v cargo >/dev/null 2>&1; then
@@ -75,19 +112,6 @@ case "$rustv" in
   1.9[3-9]*|1.[1-9][0-9][0-9]*|[2-9]*) ;;
   *) die "Rust $rustv is too old (need 1.93.1+): run rustup update";;
 esac
-
-# Source.
-if [ -n "${SABLE_SRC:-}" ]; then
-  SRC=$SABLE_SRC
-else
-  WORK=$(mktemp -d "${TMPDIR:-/tmp}/sable-install.XXXXXX")
-  trap 'rm -rf "$WORK"' EXIT
-  say "downloading source ($REF)"
-  curl -fsSL "https://codeload.github.com/kashyab12/keld/tar.gz/$REF" | tar -xz -C "$WORK" \
-    || die "could not download https://codeload.github.com/kashyab12/keld/tar.gz/$REF"
-  SRC=$(find "$WORK" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-fi
-[ -f "$SRC/modules/sable/Cargo.toml" ] || die "$SRC is not a Sable checkout"
 
 T1=$(now)
 say "building (about a minute on a recent machine)"
