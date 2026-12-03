@@ -58,7 +58,7 @@ impl Request {
         self.query.get(name).map(String::as_str)
     }
     /// A proxy passed this request on (it carries X-Forwarded-For, Forwarded
-    /// or X-Forwarded-Proto, as Caddy, nginx and most fronts add).
+    /// or X-Forwarded-Proto, as nginx and most fronts add).
     pub fn forwarded(&self) -> bool {
         ["x-forwarded-for", "forwarded", "x-forwarded-proto"]
             .iter()

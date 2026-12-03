@@ -6,7 +6,7 @@
 #   - TLS 1.3 only, with AES-256-GCM or ChaCha20-Poly1305 (no AES-128);
 #   - hybrid post-quantum key exchange only: X25519MLKEM768, SecP384r1MLKEM1024;
 #   - two certificate chains side by side: ML-DSA-65 for clients that offer
-#     ML-DSA signatures (OpenSSL 3.5), P-384 for the rest (browsers). OpenSSL
+#     ML-DSA signatures (OpenSSL 3.5, Chromium 159), P-384 for the rest. OpenSSL
 #     picks per handshake from the client's signature_algorithms.
 # With no certificate of yours at /etc/sable/tls, both chains are made here at
 # first start and kept in $SABLE_HOME/tls. This prints what clients should pin.
@@ -38,7 +38,7 @@ each_cert() {
 	}
 }
 
-# Keys the NSA's December 2026 guidance treats as likely broken classically:
+# Keys rejected by the deployment policy:
 # P-256, Ed25519, and RSA under 3072 bits. ML-DSA, P-384, P-521 and RSA-3072+
 # pass.
 weak_cert() {
@@ -148,7 +148,7 @@ setup_tls() {
 			echo "ML-DSA-65 CA SHA-256: $(openssl x509 -in "$tls/mldsa/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2)"
 			echo "P-384 CA SHA-256:     $(openssl x509 -in "$tls/p384/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2)"
 			pins "$tls/mldsa/leaf.pem" "ML-DSA-65 (clients offering ML-DSA, such as OpenSSL 3.5)"
-			pins "$tls/p384/leaf.pem" "P-384 (browsers and other clients)"
+			pins "$tls/p384/leaf.pem" "P-384 (clients without ML-DSA)"
 		else
 			local p
 			for p in "${pairs[@]}"; do pins "${p%%|*}" "yours:"; done

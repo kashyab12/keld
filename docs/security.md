@@ -207,7 +207,9 @@ interleaved:
 - **Loopback by default.** `sabled` listens on `127.0.0.1:7480`. It speaks
   plain HTTP, so it refuses any other address unless given
   `--insecure-plain-http`. Remote access goes through a TLS front (the image
-  runs Caddy: TLS 1.3, X25519MLKEM768 key exchange only, P-384 certificates)
+  runs nginx with OpenSSL 3.5: TLS 1.3, AES-256-GCM or ChaCha20-Poly1305,
+  X25519MLKEM768 or SecP384r1MLKEM1024 key exchange, ML-DSA-65 certificates
+  with a P-384 chain for clients without ML-DSA)
   or an SSH tunnel ([deploy.md](deploy.md#remote-access)). Sable's own code
   has no TLS or cryptography.
 - **Any other address needs a bearer token,** or the daemon refuses to start:

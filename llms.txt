@@ -18,7 +18,7 @@ Install: `curl -fsSL https://raw.githubusercontent.com/kashyab12/keld/main/scrip
 
 ## Deploy
 
-- [Deploying](docs/deploy.md): unprivileged container, Apple runtime mounted or imported at first start, Firecracker/E2B/Modal/Fly/Kubernetes notes; remote access through the image's TLS front on :7480 (TLS 1.3, X25519MLKEM768 only, P-384 certificate whose fingerprint it prints): MCP at `https://HOST:7480/mcp` with `Authorization: Bearer`, the viewer at `https://HOST:7480/#token=TOKEN` (traded for an HttpOnly cookie), the CLI through an SSH tunnel (it has no TLS). sabled refuses plain HTTP off loopback without `--insecure-plain-http`, and never accepts the token in a URL
+- [Deploying](docs/deploy.md): unprivileged container, Apple runtime mounted or imported at first start, Firecracker/E2B/Modal/Fly/Kubernetes notes; remote access through the image's TLS front on :7480 (TLS 1.3, AES-256-GCM or ChaCha20-Poly1305, X25519MLKEM768 or SecP384r1MLKEM1024 only, ML-DSA-65 certificates with P-384 for clients without ML-DSA, fingerprints printed for both chains): MCP at `https://HOST:7480/mcp` with `Authorization: Bearer`, the viewer at `https://HOST:7480/#token=TOKEN` (traded for an HttpOnly cookie), the CLI through an SSH tunnel (it has no TLS). sabled refuses plain HTTP off loopback without `--insecure-plain-http`, and never accepts the token in a URL
 - [Dockerfile](Dockerfile)
 
 ## Engine

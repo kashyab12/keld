@@ -7,7 +7,8 @@
 #
 # Remote clients reach it through a TLS front (nginx with Debian 13's OpenSSL
 # 3.5) on :7480: TLS 1.3 with AES-256-GCM or ChaCha20-Poly1305, hybrid
-# post-quantum key exchange only, and ML-DSA-65 or P-384 certificates. sabled
+# post-quantum key exchange only, and ML-DSA-65 certificates with a P-384
+# fallback for clients without ML-DSA. sabled
 # itself serves plain HTTP on 127.0.0.1:7481 inside the container.
 #
 #   docker build -t sable https://github.com/kashyab12/keld.git

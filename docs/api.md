@@ -5,8 +5,9 @@ MJPEG, WebSocket and MCP on one port, which defaults to `127.0.0.1:7480`. Set it
 with `SABLE_ADDR` or `sabled --listen`. The `sable` CLI is a client of this API.
 sabled speaks plain HTTP and refuses a non-loopback address unless given
 `--insecure-plain-http`. Remote clients reach it through a TLS front: the
-Docker image serves `https://HOST:7480` (TLS 1.3, X25519MLKEM768 key exchange
-only) in front of sabled on `127.0.0.1:7481`. See [deploy.md](deploy.md#remote-access).
+Docker image serves `https://HOST:7480` (TLS 1.3, AES-256-GCM or ChaCha20-Poly1305,
+X25519MLKEM768 or SecP384r1MLKEM1024 key exchange, ML-DSA-65 or P-384
+certificates) in front of sabled on `127.0.0.1:7481`. See [deploy.md](deploy.md#remote-access).
 Code: `modules/sabled`.
 
 Commands, MCP tools and routes from other crates (such as `sable build`) plug

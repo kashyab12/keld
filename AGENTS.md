@@ -19,8 +19,9 @@ nothing, any other CLI command such as `sable device ls` does). The address is
 `SABLE_ADDR` (default `127.0.0.1:7480`); `sable run` prints it. CLI commands
 take `--json` for machine-readable output.
 
-Remote: the Docker image serves `https://HOST:7480` (TLS 1.3, post-quantum
-X25519MLKEM768 key exchange only) in front of sabled. Agents and MCP clients
+Remote: the Docker image serves `https://HOST:7480` (TLS 1.3, AES-256-GCM or
+ChaCha20-Poly1305, hybrid X25519MLKEM768 or SecP384r1MLKEM1024 key exchange
+only, ML-DSA-65 certificates with P-384 for clients without ML-DSA) in front of sabled. Agents and MCP clients
 use `https://HOST:7480/mcp` with `Authorization: Bearer TOKEN`, trusting the
 CA or pinning the key its log prints. The CLI has no TLS: reach a remote
 daemon through an SSH tunnel and set `SABLE_ADDR=127.0.0.1:PORT`. A browser
