@@ -32,6 +32,9 @@ import time
 import urllib.request
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import pq_ssh  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 REGION = os.environ.get('AWS_REGION', 'us-east-1')
 MACHO_MAGICS = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xfe\xed\xfa\xcf', b'\xbe\xba\xfe\xca'}
@@ -74,7 +77,7 @@ def price(instance_type):
 
 def ssh_base(state):
     p = Path(state['private'])
-    return ['ssh', '-i', str(p / 'ssh-key'), '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + str(p / 'known_hosts'),
+    return [*pq_ssh.command(), '-i', str(p / 'ssh-key'), '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + str(p / 'known_hosts'),
             '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=30', 'ubuntu@' + state['address']]
 
 
@@ -114,10 +117,8 @@ def launch(o):
         ip = urllib.request.urlopen('https://checkip.amazonaws.com', timeout=15).read().decode().strip()
         ipaddress.IPv4Address(ip)
         aws('ec2', 'authorize-security-group-ingress', '--group-id', group, '--protocol', 'tcp', '--port', '22', '--cidr', ip + '/32')
-        command(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(private / 'ssh-key')])
-        state['key_import_attempted'] = True
+        pq_ssh.new_key(private / 'ssh-key')
         save(path, state)
-        aws('ec2', 'import-key-pair', '--key-name', name, '--public-key-material', 'fileb://' + str(private / 'ssh-key.pub'))
         user_data = private / 'user-data.sh'
         user_data.write_text(f"""#!/bin/bash
 set -euxo pipefail
@@ -127,11 +128,10 @@ apt-get update -qq
 apt-get install -y -qq build-essential clang curl ca-certificates python3-numpy python3-pil ffmpeg fonts-dejavu-core
 curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs -o /tmp/sable-rustup.sh
 sudo -iu ubuntu sh /tmp/sable-rustup.sh -y --profile minimal --default-toolchain 1.93.1
-touch /tmp/sable-ready
-""")
+""" + pq_ssh.server_bootstrap((private / 'ssh-key.pub').read_text()) + 'touch /tmp/sable-ready\n')
         tags = json.dumps([{'ResourceType': k, 'Tags': [{'Key': 'Name', 'Value': name}, {'Key': 'KeldRun', 'Value': token}]} for k in ['instance', 'volume']])
         inst = aws('ec2', 'run-instances', '--client-token', token, '--image-id', image['ImageId'], '--instance-type', o.type, '--count', '1',
-                   '--subnet-id', subnet, '--security-group-ids', group, '--key-name', name, '--instance-initiated-shutdown-behavior', 'terminate',
+                   '--subnet-id', subnet, '--security-group-ids', group, '--instance-initiated-shutdown-behavior', 'terminate',
                    '--metadata-options', 'HttpTokens=required', '--block-device-mappings',
                    json.dumps([{'DeviceName': image['RootDeviceName'], 'Ebs': {'VolumeSize': 40, 'VolumeType': 'gp3', 'DeleteOnTermination': True}}]),
                    '--tag-specifications', tags, '--user-data', 'file://' + str(user_data))['Instances'][0]

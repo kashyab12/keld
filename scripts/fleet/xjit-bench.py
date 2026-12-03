@@ -52,6 +52,9 @@ import time
 import urllib.request
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import pq_ssh  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent.parent
 REGION = os.environ.get('AWS_REGION', 'us-east-1')
 WORKLOADS = ['coremark', 'zlib', 'json', 'atomics']
@@ -398,11 +401,11 @@ def build_payload(evidence):
 
 def ssh_base(state):
     p = Path(state['private'])
-    return ['ssh', '-i', str(p / 'ssh-key'), '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + str(p / 'known_hosts'),
+    return [*pq_ssh.command(), '-i', str(p / 'ssh-key'), '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + str(p / 'known_hosts'),
             '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=30', '-o', 'BatchMode=yes', 'ubuntu@' + state['address']]
 
 
-def user_data(role, minutes):
+def user_data(role, minutes, pubkey):
     qemu = ' qemu-user' if role == 'x86' else ''
     return f"""#!/bin/bash
 set -euxo pipefail
@@ -412,8 +415,7 @@ apt-get update -qq
 apt-get install -y -qq build-essential curl ca-certificates python3{qemu}
 curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs -o /tmp/sable-rustup.sh
 sudo -iu ubuntu sh /tmp/sable-rustup.sh -y --profile minimal --default-toolchain 1.93.1
-touch /tmp/sable-ready
-"""
+""" + pq_ssh.server_bootstrap(pubkey) + 'touch /tmp/sable-ready\n'
 
 
 def launch(role, run_name, minutes, ip, states, private_root):
@@ -448,15 +450,13 @@ def launch(role, run_name, minutes, ip, states, private_root):
     state['group'] = group
     save(path, state)
     aws('ec2', 'authorize-security-group-ingress', '--group-id', group, '--protocol', 'tcp', '--port', '22', '--cidr', ip + '/32')
-    command(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(private / 'ssh-key')])
-    state['key_import_attempted'] = True
+    pq_ssh.new_key(private / 'ssh-key')
     save(path, state)
-    aws('ec2', 'import-key-pair', '--key-name', name, '--public-key-material', 'fileb://' + str(private / 'ssh-key.pub'))
-    (private / 'user-data.sh').write_text(user_data(role, minutes))
+    (private / 'user-data.sh').write_text(user_data(role, minutes, (private / 'ssh-key.pub').read_text()))
     tags = json.dumps([{'ResourceType': k, 'Tags': [{'Key': 'Name', 'Value': name}, {'Key': 'KeldRun', 'Value': token},
                                                     {'Key': 'KeldPurpose', 'Value': 'xjit-bench'}]} for k in ['instance', 'volume']])
     inst = aws('ec2', 'run-instances', '--client-token', token, '--image-id', image['ImageId'], '--instance-type', spec['type'], '--count', '1',
-               '--subnet-id', subnet, '--security-group-ids', group, '--key-name', name, '--instance-initiated-shutdown-behavior', 'terminate',
+               '--subnet-id', subnet, '--security-group-ids', group, '--instance-initiated-shutdown-behavior', 'terminate',
                '--metadata-options', 'HttpTokens=required,HttpEndpoint=enabled', '--block-device-mappings',
                json.dumps([{'DeviceName': image['RootDeviceName'], 'Ebs': {'VolumeSize': 16, 'VolumeType': 'gp3', 'DeleteOnTermination': True}}]),
                '--tag-specifications', tags, '--user-data', 'file://' + str(private / 'user-data.sh'))['Instances'][0]

@@ -2,7 +2,7 @@
 # Runs ON the g4dn.metal (Ubuntu 24.04): MacBox at a pinned commit, init/doctor/build only, then
 # whether a Vulkan device exists on the T4 (Mesa: NVK via nouveau; MacBox's image ships Mesa only).
 # Stops before `macbox create`: no macOS or Xcode is downloaded.
-#   ssh ... 'bash -s' < macbox-remote.sh 2>&1 | tee macbox-remote.log
+#   macbox-ec2.sh ssh 'bash -s' < macbox-remote.sh 2>&1 | tee macbox-remote.log
 set -x
 PIN=b592323ce94e658bf60039b5a3eb86163075fab2
 date -u; uname -a; nproc; free -g; lscpu | grep -E 'Model name|Virtualization|Flags' | cut -c1-200

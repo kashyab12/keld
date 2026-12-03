@@ -7,7 +7,10 @@ name: Runtime versions (nightly)
 #   LAB_AWS_ROLE  an IAM role this repository's workflows may assume (OIDC),
 #                 limited to the lab's tagged resources (docs/lab.md)
 #   LAB_STATE     base64 of a tar.gz of the lab state directory (~/.keld-lab:
-#                 the Mac host's state and the lab's SSH keys)
+#                 the Mac host's state and known_hosts, and the lab's SSH keys,
+#                 keys-linux/mldsa-key and keys-mac/rsa-key)
+# SSH is post-quantum only (scripts/pq_ssh.py), so the run builds an OpenSSH 10.6
+# client: the runner's 9.6 has neither ML-KEM nor ML-DSA.
 on:
   schedule:
     - cron: "17 7 * * *"
@@ -45,6 +48,13 @@ jobs:
           umask 077
           mkdir -p ~/.keld-lab
           echo "$LAB_STATE" | base64 -d | tar -xz -C ~/.keld-lab
+      - name: OpenSSH 10.6
+        if: steps.state.outputs.skip != '1'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zlib1g-dev libssl-dev
+          sh scripts/openssh-pq.sh client "$RUNNER_TEMP/openssh"
+          echo "PQ_SSH=$RUNNER_TEMP/openssh/bin/ssh" >> "$GITHUB_ENV"
       - name: AWS
         if: steps.state.outputs.skip != '1'
         uses: aws-actions/configure-aws-credentials@v4

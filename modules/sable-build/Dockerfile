@@ -41,10 +41,19 @@ RUN cd /tools && swift package resolve && \
 
 FROM swift:6.4.3-bookworm
 # Upstream LLVM lld: the Swift toolchain's own lld refuses every Mach-O platform.
+# apt.llvm.org's signing key, pinned: RSA 4096, created 2013-03-11, "Sylvestre Ledru -
+# Debian LLVM packages", with one RSA 4096 encryption subkey. The download must hold
+# exactly this one primary key, or the build stops. (The build arg exists so a wrong
+# pin can be tested; don't override it otherwise.)
+ARG LLVM_KEY_FINGERPRINT=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
 RUN apt-get update && apt-get install -y --no-install-recommends wget gnupg ca-certificates \
         librsvg2-bin poppler-utils xz-utils cpio unzip libheif-examples && \
-    wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor > /usr/share/keyrings/llvm.gpg && \
-    echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-21 main" \
+    wget -qO /tmp/llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key && \
+    got=$(gpg --show-keys --with-colons /tmp/llvm.asc | awk -F: '$1=="pub"{p=1;next} p&&$1=="fpr"{print $10;p=0}') && \
+    if [ "$got" != "$LLVM_KEY_FINGERPRINT" ]; then \
+        echo "apt.llvm.org key fingerprint is '$got', pinned $LLVM_KEY_FINGERPRINT: refusing it" >&2; exit 1; fi && \
+    gpg --dearmor < /tmp/llvm.asc > /usr/share/keyrings/llvm.gpg && rm /tmp/llvm.asc && \
+    echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-21 main" \
         > /etc/apt/sources.list.d/llvm.list && \
     apt-get update && apt-get install -y --no-install-recommends lld-21 llvm-21 && \
     rm -rf /var/lib/apt/lists/*

@@ -18,6 +18,8 @@ import time
 import urllib.request
 import uuid
 
+import pq_ssh  # scripts/, next to this file
+
 ROOT = Path(__file__).resolve().parent.parent
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 
@@ -101,10 +103,8 @@ def run(output=None, extended=False, dynamic=False, firecracker=False, concurren
         ipaddress.IPv4Address(ip)
         aws("ec2", "authorize-security-group-ingress", "--group-id", group, "--protocol", "tcp", "--port", "22", "--cidr", ip + "/32")
         key = private / "ssh-key"
-        command(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)])
-        state["key_import_attempted"] = True
+        pq_ssh.new_key(key)
         save(path, state)
-        aws("ec2", "import-key-pair", "--key-name", name, "--public-key-material", "fileb://" + str(key) + ".pub")
         user_data = private / "user-data.sh"
         bootstrap = """#!/bin/bash
 set -euxo pipefail
@@ -119,14 +119,14 @@ touch /tmp/sable-ready
         if firecracker:
             bootstrap = bootstrap.replace("qemu-user time", "qemu-user time musl-tools busybox-static cpio iproute2")
             bootstrap = bootstrap.replace("touch /tmp/sable-ready", "sudo -iu ubuntu /home/ubuntu/.cargo/bin/rustup target add x86_64-unknown-linux-musl\nmodprobe kvm_intel\nif [ -f /sys/module/kvm_intel/parameters/dump_invalid_vmcs ]; then echo 1 > /sys/module/kvm_intel/parameters/dump_invalid_vmcs; fi\ntouch /tmp/sable-ready")
-        user_data.write_text(bootstrap)
+        user_data.write_text(bootstrap.replace("touch /tmp/sable-ready", pq_ssh.server_bootstrap((private / "ssh-key.pub").read_text()) + "touch /tmp/sable-ready"))
         tags = json.dumps([{"ResourceType": kind, "Tags": [{"Key": "Name", "Value": name}, {"Key": "KeldRun", "Value": token}]} for kind in ["instance", "volume"]])
         cpu_options = ["--cpu-options", "NestedVirtualization=enabled"] if firecracker else []
-        instance = aws("ec2", "run-instances", *cpu_options, "--client-token", token, "--image-id", image["ImageId"], "--instance-type", instance_type, "--count", "1", "--subnet-id", subnet, "--security-group-ids", group, "--key-name", name, "--instance-initiated-shutdown-behavior", "terminate", "--metadata-options", "HttpTokens=required", "--block-device-mappings", json.dumps([{"DeviceName": image["RootDeviceName"], "Ebs": {"VolumeSize": 12, "VolumeType": "gp3", "DeleteOnTermination": True}}]), "--tag-specifications", tags, "--user-data", "file://" + str(user_data))["Instances"][0]
+        instance = aws("ec2", "run-instances", *cpu_options, "--client-token", token, "--image-id", image["ImageId"], "--instance-type", instance_type, "--count", "1", "--subnet-id", subnet, "--security-group-ids", group, "--instance-initiated-shutdown-behavior", "terminate", "--metadata-options", "HttpTokens=required", "--block-device-mappings", json.dumps([{"DeviceName": image["RootDeviceName"], "Ebs": {"VolumeSize": 12, "VolumeType": "gp3", "DeleteOnTermination": True}}]), "--tag-specifications", tags, "--user-data", "file://" + str(user_data))["Instances"][0]
         state["instance"] = instance["InstanceId"]
         save(path, state)
         print(f"Launched owned {instance_type}; 45-minute terminate timer; SSH limited to caller /32.", flush=True)
-        ssh_base = ["ssh", "-i", str(key), "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + str(private / "known_hosts"), "-o", "ConnectTimeout=5"]
+        ssh_base = [*pq_ssh.command(), "-i", str(key), "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + str(private / "known_hosts"), "-o", "ConnectTimeout=5"]
         deadline = time.monotonic() + 720
         while True:
             if time.monotonic() > deadline:
