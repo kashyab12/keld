@@ -97,8 +97,19 @@ def to_linux(lab, st, target, src, dest, sudo=False):
         lab.aws('ec2', 'authorize-security-group-ingress', '--group-id', group, '--protocol', 'tcp', '--port', '22', '--cidr', cidr)
     sh(lab, st, 'mkdir -p ~/.lab-keys && chmod 700 ~/.lab-keys && cat > ~/.lab-keys/linux && chmod 600 ~/.lab-keys/linux', input=Path(lst['key']).read_bytes())
     p = Path(src)
-    # the Mac host's ssh, so its own post-quantum key exchange names (scripts/pq_ssh.py)
-    ssh = f'ssh {lab.pq_ssh.shell_options()} -i ~/.lab-keys/linux -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 ubuntu@{inst["PrivateIpAddress"]}'
+    # Post-quantum SSH (scripts/pq_ssh.py) with Homebrew's OpenSSH 10.6: Apple's 10.5 has no
+    # ssh-mldsa44-ed25519. The box's host key is the one this machine already holds for it,
+    # pinned under the private address, so the Mac host never trusts a key on first use.
+    pq = lab.pq_ssh
+    sh(lab, st, f'[ -x {pq.MAC_HOST_SSH} ] || HOMEBREW_NO_AUTO_UPDATE=1 brew install -q openssh >/dev/null')
+    found = subprocess.run([str(Path(pq.keygen())), '-F', lst['address'], '-f', lst.get('known_hosts', str(lab.HOME / 'known_hosts'))], capture_output=True, text=True).stdout
+    hostkey = next((l.split()[-2:] for l in found.splitlines() if l.split()[-2:-1] == [pq.KEY]), None)
+    if not hostkey:
+        raise SystemExit(f'no {pq.KEY} host key for {target} in its known_hosts: connect to it from here first')
+    ip = inst['PrivateIpAddress']
+    kh = f'~/.lab-keys/known_hosts-{target}'
+    sh(lab, st, f'echo {shlex.quote(" ".join([ip, *hostkey]))} > {kh}')
+    ssh = f'{pq.mac_host_command()} -i ~/.lab-keys/linux -o StrictHostKeyChecking=yes -o UserKnownHostsFile={kh} -o ServerAliveInterval=30 ubuntu@{ip}'
     t = time.monotonic()
     sh(lab, st, f'{"sudo " if sudo else ""}tar -cf - -C {shlex.quote(str(p.parent))} {shlex.quote(p.name)} 2>/tmp/lab-tar.err | zstd -q -T0 -3 -c | '
                 f'{ssh} "mkdir -p {dest} && zstd -dc | tar -xf - -C {dest} --no-same-owner"; grep -v "Permission denied" /tmp/lab-tar.err | tail -3', stream=True)

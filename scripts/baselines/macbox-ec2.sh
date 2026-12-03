@@ -11,13 +11,22 @@ MARKET=${MARKET:-on-demand}          # on-demand | spot
 TAG=fin-baselines-macbox
 OUT=${OUT:-$MAKO_THREAD_DATA_DIR/baselines/macbox}
 mkdir -p "$OUT"
-KEY="$OUT/$TAG.pem"
+KEY="$OUT/$TAG.mldsa"
 a() { "$AWS" --region "$REGION" "$@"; }
+# Post-quantum SSH only (scripts/pq_ssh.py says why): OpenSSH 10.6 here (PQ_SSH, else Homebrew's),
+# ML-KEM key exchange, ssh-mldsa44-ed25519 host and login keys. The box builds OpenSSH 10.6 at boot
+# (scripts/openssh-pq.sh); its login key goes in through user-data, since EC2 key pairs are RSA or Ed25519.
+HERE=$(cd "$(dirname "$0")" && pwd)
+PQ_SSH=${PQ_SSH:-/opt/homebrew/opt/openssh/bin/ssh}
+PQ_OPTS=(-o KexAlgorithms=mlkem768x25519-sha256 -o HostKeyAlgorithms=ssh-mldsa44-ed25519 -o PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519
+  -o CASignatureAlgorithms=ssh-mldsa44-ed25519 -o IdentitiesOnly=yes)
 tags="ResourceType=instance,Tags=[{Key=Name,Value=$TAG},{Key=Owner,Value=fin:baselines},{Key=AutoTerminate,Value=115min}]"
 
 case "${1:-}" in
 launch)
-  [ -f "$KEY" ] || { a ec2 create-key-pair --key-name $TAG --tag-specifications "ResourceType=key-pair,Tags=[{Key=Owner,Value=fin:baselines}]" --query KeyMaterial --output text >"$KEY"; chmod 600 "$KEY"; }
+  "$PQ_SSH" -Q key | grep -qx ssh-mldsa44-ed25519 || { echo "$PQ_SSH lacks ssh-mldsa44-ed25519: brew install openssh, or set PQ_SSH" >&2; exit 1; }
+  [ -f "$KEY" ] || "$(dirname "$PQ_SSH")/ssh-keygen" -q -t mldsa44-ed25519 -N '' -f "$KEY"
+  rm -f "$OUT/known_hosts"
   sg=$(a ec2 describe-security-groups --filters Name=group-name,Values=$TAG --query 'SecurityGroups[0].GroupId' --output text)
   if [ "$sg" = None ]; then
     sg=$(a ec2 create-security-group --group-name $TAG --description "fin:baselines macbox proof" \
@@ -39,9 +48,12 @@ launch)
   echo "subnet $SUBNET" | tee -a "$OUT/launch.log"
   ami=$(a ssm get-parameter --name /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id --query Parameter.Value --output text)
   # Hard stop: the instance powers off (=terminates) 115 minutes after boot, whatever happens here.
-  ud=$(printf '#!/bin/bash\nshutdown -h +115 "fin:baselines 2h limit"\n')
+  ud=$(printf '#!/bin/bash\nshutdown -h +115 "fin:baselines 2h limit"\nexport DEBIAN_FRONTEND=noninteractive\napt-get update -qq\n'
+       printf 'apt-get install -y -qq build-essential curl ca-certificates zlib1g-dev libssl-dev libpam0g-dev\n'
+       printf "cat > /root/openssh-pq.sh <<'OPENSSH_PQ'\n"; cat "$HERE/../openssh-pq.sh"
+       printf 'OPENSSH_PQ\nsh /root/openssh-pq.sh server ubuntu %q\n' "$(cat "$KEY.pub")")
   market=(); [ "$MARKET" = spot ] && market=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=one-time,InstanceInterruptionBehavior=terminate}')
-  a ec2 run-instances --image-id "$ami" --instance-type "$TYPE" --key-name $TAG --security-group-ids "$sg" --subnet-id "$SUBNET" \
+  a ec2 run-instances --image-id "$ami" --instance-type "$TYPE" --security-group-ids "$sg" --subnet-id "$SUBNET" \
     --instance-initiated-shutdown-behavior terminate ${market[@]+"${market[@]}"} \
     --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=250,VolumeType=gp3,DeleteOnTermination=true}' \
     --tag-specifications "$tags" "ResourceType=volume,Tags=[{Key=Owner,Value=fin:baselines}]" \
@@ -49,16 +61,13 @@ launch)
   ;;
 ssh)
   shift; ip=$(a ec2 describe-instances --filters Name=tag:Name,Values=$TAG Name=instance-state-name,Values=running --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
-  # Post-quantum hybrid key exchange or no session (scripts/pq_ssh.py says why): the names this ssh knows.
-  kex=$(ssh -Q kex | grep -xE 'mlkem768x25519-sha256|sntrup761x25519-sha512|sntrup761x25519-sha512@openssh\.com' | paste -sd, - || true)
-  [ -n "$kex" ] || { echo "ssh knows no post-quantum key exchange: install OpenSSH 8.5 or newer" >&2; exit 1; }
-  ssh -o KexAlgorithms="$kex" -i "$KEY" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 ubuntu@"$ip" "$@" ;;
+  "$PQ_SSH" "${PQ_OPTS[@]}" -i "$KEY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$OUT/known_hosts" -o ServerAliveInterval=30 ubuntu@"$ip" "$@" ;;
 terminate)
   ids=$(a ec2 describe-instances --filters Name=tag:Name,Values=$TAG Name=instance-state-name,Values=pending,running,stopping,stopped --query 'Reservations[].Instances[].InstanceId' --output text)
   # a metal instance takes 15 to 25 minutes to reach terminated; one waiter gives up after 10
   [ -n "$ids" ] && a ec2 terminate-instances --instance-ids $ids >/dev/null && { a ec2 wait instance-terminated --instance-ids $ids || a ec2 wait instance-terminated --instance-ids $ids || a ec2 wait instance-terminated --instance-ids $ids; }
   a ec2 delete-security-group --group-name $TAG 2>/dev/null || true
-  a ec2 delete-key-pair --key-name $TAG || true
+  a ec2 delete-key-pair --key-name $TAG 2>/dev/null || true   # left by older versions of this script
   "$0" status ;;
 status)
   a ec2 describe-instances --filters Name=tag:Owner,Values=fin:baselines --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,LaunchTime]' --output text

@@ -185,20 +185,30 @@ def network(role, region=None):
     perms = aws('ec2', 'describe-security-groups', '--group-ids', group, region=region)['SecurityGroups'][0]['IpPermissions']
     if not any(r['CidrIp'] == ip for p in perms for r in p.get('IpRanges', [])):
         aws('ec2', 'authorize-security-group-ingress', '--group-id', group, '--protocol', 'tcp', '--port', '22', '--cidr', ip, region=region)
+    # Login keys (scripts/pq_ssh.py): ssh-mldsa44-ed25519 for the Linux boxes, delivered in
+    # user-data because EC2 key pairs take only RSA and Ed25519; RSA-4096 for the Mac host
+    # (the stopgap), as an EC2 key pair. The old Ed25519 `ssh-key` files are no longer used.
     keydir = HOME / ('keys-' + role)
     keydir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    key = keydir / 'ssh-key'
+    stopgap = role == 'mac'
+    key = keydir / ('rsa-key' if stopgap else 'mldsa-key')
     if not key.exists():
-        run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)])
-    have = aws('ec2', 'describe-key-pairs', '--filters', 'Name=key-name,Values=' + name, region=region)['KeyPairs']
-    if not have:
-        aws('ec2', 'import-key-pair', '--key-name', name, '--public-key-material', 'fileb://' + str(key) + '.pub',
-            '--tag-specifications', tagspec(['key-pair'], role), region=region)
-    return {'vpc': vpc, 'subnets': subnets, 'group': group, 'key_name': name, 'key': str(key)}
+        pq_ssh.new_key(key, stopgap=stopgap)
+    key_name = None
+    if stopgap:
+        key_name = name + '-rsa4096'
+        have = aws('ec2', 'describe-key-pairs', '--filters', 'Name=key-name,Values=' + key_name, region=region)['KeyPairs']
+        if not have:
+            aws('ec2', 'import-key-pair', '--key-name', key_name, '--public-key-material', 'fileb://' + str(key) + '.pub',
+                '--tag-specifications', tagspec(['key-pair'], role), region=region)
+    return {'vpc': vpc, 'subnets': subnets, 'group': group, 'key_name': key_name, 'key': str(key)}
 
 
 def ssh_args(st, tty=False):
-    return ['ssh', *pq_ssh.options(), '-i', st['key'], '-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=' + str(HOME / 'known_hosts'),
+    # The Mac host (ec2-user) runs Apple's sshd: the RSA stopgap (scripts/pq_ssh.py). Each box
+    # has its own known_hosts, started fresh at launch, so a reused address never meets an old key.
+    return [*pq_ssh.command(stopgap=st.get('user') == 'ec2-user'), '-i', st['key'], '-o', 'StrictHostKeyChecking=accept-new',
+            '-o', 'UserKnownHostsFile=' + st.get('known_hosts', str(HOME / 'known_hosts')),
             '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=10',
             *(['-t'] if tty else []), st['user'] + '@' + st['address']]
 
@@ -306,15 +316,18 @@ def up_linux(target, o):
         image = max(images, key=lambda i: i['CreationDate'])
         ud = HOME / target / 'user-data.sh'
         ud.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        ud.write_text(USER_DATA.format(minutes=minutes))
+        pubkey = Path(net['key'] + '.pub').read_text()
+        ud.write_text(USER_DATA.format(minutes=minutes).replace('touch /run/lab-ready', pq_ssh.server_bootstrap(pubkey) + 'touch /run/lab-ready'))
+        known_hosts = HOME / target / 'known_hosts'
+        known_hosts.unlink(missing_ok=True)
         token = f'keld-lab-{target}-{int(time.time())}'
         inst = aws('ec2', 'run-instances', '--client-token', token, '--image-id', image['ImageId'], '--instance-type', itype, '--count', '1',
-                   '--subnet-id', net['subnets'][AZ], '--security-group-ids', net['group'], '--key-name', net['key_name'],
+                   '--subnet-id', net['subnets'][AZ], '--security-group-ids', net['group'],
                    '--instance-initiated-shutdown-behavior', 'terminate', '--metadata-options', 'HttpTokens=required',
                    '--block-device-mappings', json.dumps([{'DeviceName': image['RootDeviceName'],
                                                            'Ebs': {'VolumeSize': 40, 'VolumeType': 'gp3', 'Encrypted': True, 'DeleteOnTermination': True}}]),
                    '--tag-specifications', tagspec(['instance'], target), '--user-data', 'file://' + str(ud))['Instances'][0]
-        st = {'target': target, 'instance': inst['InstanceId'], 'type': itype, 'arch': spec['arch'], 'user': 'ubuntu', 'key': net['key'],
+        st = {'target': target, 'instance': inst['InstanceId'], 'type': itype, 'arch': spec['arch'], 'user': 'ubuntu', 'key': net['key'], 'known_hosts': str(known_hosts),
               'volume': vol['VolumeId'], 'image': image['Name'], 'timer_minutes': minutes, 'client_token': token,
               'launched_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'usd_per_hour': PRICE.get(itype)}
         save(target, st)
@@ -444,7 +457,8 @@ def up_mac(o):
             run(['aws', '--region', region, 'ec2', 'wait', 'instance-running', '--instance-ids', inst['InstanceId']])
             cur = aws('ec2', 'describe-instances', '--instance-ids', inst['InstanceId'], region=region)['Reservations'][0]['Instances'][0]
             st['address'] = cur['PublicIpAddress']
-        st.setdefault('key', str(HOME / 'keys-mac' / 'ssh-key'))
+        st.setdefault('key', str(HOME / 'keys-mac' / 'rsa-key'))
+        st.setdefault('known_hosts', str(HOME / 'mac' / 'known_hosts'))
         save('mac', st)
         log(f'Mac: {itype} host {st["host"]} in {st["az"]} (${st["usd_per_hour"]}/h, ${round(24 * st["usd_per_hour"], 2)}/day, 24 h minimum); '
             f'instance {st["instance"]} {st["address"]}')
