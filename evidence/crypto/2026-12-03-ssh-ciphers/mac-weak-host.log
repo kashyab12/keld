@@ -1,0 +1,6 @@
+Pinned Mac client rejects RSA2048 host rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+debug1: kex: server->client cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+debug1: kex: client->server cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+Bad server host key: Invalid key length

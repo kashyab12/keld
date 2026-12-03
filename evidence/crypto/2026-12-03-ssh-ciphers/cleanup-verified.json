@@ -1,0 +1,42 @@
+[
+  {
+    "target": "x86-clean-pqcipher6b86",
+    "instance": "i-06d8e0bfff5861aec",
+    "state": "terminated",
+    "deleted_volumes": [
+      "vol-0f14497378cf828d3",
+      "vol-02593ae9f42dcd523"
+    ],
+    "remaining_volumes": 0
+  },
+  {
+    "target": "graviton-clean-pqcipher6b86",
+    "instance": "i-0215d436be2e8f7e1",
+    "state": "terminated",
+    "deleted_volumes": [
+      "vol-023e87ba6ee9ff912",
+      "vol-0a47665722c31593a"
+    ],
+    "remaining_volumes": 0
+  },
+  {
+    "region": "us-east-2",
+    "old_key_pairs_remaining": 0,
+    "lab_instances": [
+      {
+        "id": "i-0b945cc399a94c5be",
+        "state": "running"
+      }
+    ]
+  },
+  {
+    "region": "us-east-1",
+    "old_key_pairs_remaining": 0,
+    "lab_instances": []
+  },
+  {
+    "region": "us-west-2",
+    "old_key_pairs_remaining": 0,
+    "lab_instances": []
+  }
+]

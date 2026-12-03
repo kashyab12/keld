@@ -1,0 +1,8 @@
+26a568837dfd39d02e0b0d9ad7bf777542206e2018cd115bc5a32fc22ffe94df  /tmp/pqcipher-hop/pqcipher-hop.txt
+
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: ssh-mldsa44-ed25519
+debug1: kex: server->client cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+debug1: kex: client->server cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+debug3: sign_and_send_pubkey: signing using ssh-mldsa44-ed25519 SHA256:WzUqP6tlKyTBbjktBYnDTVmtyG6d1qlrZMe3ogHIqNs
+Authenticated to 172.31.5.33 ([172.31.5.33]:22) using "publickey".

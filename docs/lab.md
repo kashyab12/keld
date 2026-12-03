@@ -178,6 +178,17 @@ has ML-KEM but only the experimental `@openssh.com` ML-DSA name that 10.6
 dropped, so the lab logs in with an RSA-4096 key and trusts only the host's
 RSA-3072 key (`rsa-sha2-512`, `RequiredRSASize=3072`). The Mac host's own hop
 to a Linux box uses Homebrew's OpenSSH 10.6 and pins that box's ML-DSA host key.
+The shared Mac enforces the same policy on the server through
+`/etc/ssh/sshd_config.d/000-sable-pq.conf` (source:
+`scripts/lab/mac-sshd-pq.conf`). This early include survives EC2 macOS Init's
+regeneration of the main config. Its signature and RSA-size limits also apply
+to keys supplied by EC2 Instance Connect's `AuthorizedKeysCommand`.
+
+The old Ed25519 `keys-{linux,mac}/ssh-key` files and EC2 key pairs
+`keld-lab-linux` / `keld-lab-mac` have been retired. Use the ML-DSA Linux key
+and RSA-4096 Mac key named above. The running Mac's EC2 `KeyName` metadata
+still names its original pair; login authorization comes from its current
+`authorized_keys` and sshd policy.
 
 ## Safety and cost
 

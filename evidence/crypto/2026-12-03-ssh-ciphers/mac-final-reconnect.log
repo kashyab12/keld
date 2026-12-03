@@ -1,0 +1,11 @@
+New independent Mac connection after full key retirement: OK
+4096 SHA256:UjcNrL2PoNaK38uAGwGJ1sTCBbrH8+1lEDu9+XaFOn0 keld-lab-mac (RSA)
+3072 SHA256:slBykDYDR07GGP6Y8XWI/ORs8OsNDPgphjhZFlZRSGY no comment (RSA)
+
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+debug1: kex: server->client cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+debug1: kex: client->server cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+debug1: Server host key: ssh-rsa SHA256:slBykDYDR07GGP6Y8XWI/ORs8OsNDPgphjhZFlZRSGY
+debug3: sign_and_send_pubkey: signing using rsa-sha2-512 SHA256:UjcNrL2PoNaK38uAGwGJ1sTCBbrH8+1lEDu9+XaFOn0
+Authenticated to 18.189.178.239 ([18.189.178.239]:22) using "publickey".

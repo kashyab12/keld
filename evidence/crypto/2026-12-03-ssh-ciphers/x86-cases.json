@@ -1,0 +1,139 @@
+[
+  {
+    "case": "accept chacha20-poly1305@openssh.com",
+    "passed": true,
+    "rc": 0,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: ssh-mldsa44-ed25519",
+      "debug1: kex: server->client cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none",
+      "debug1: kex: client->server cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none",
+      "debug3: sign_and_send_pubkey: signing using ssh-mldsa44-ed25519 SHA256:WzUqP6tlKyTBbjktBYnDTVmtyG6d1qlrZMe3ogHIqNs",
+      "Authenticated to 127.0.0.1 ([127.0.0.1]:22) using \"publickey\"."
+    ]
+  },
+  {
+    "case": "accept aes256-gcm@openssh.com",
+    "passed": true,
+    "rc": 0,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: ssh-mldsa44-ed25519",
+      "debug1: kex: server->client cipher: aes256-gcm@openssh.com MAC: <implicit> compression: none",
+      "debug1: kex: client->server cipher: aes256-gcm@openssh.com MAC: <implicit> compression: none",
+      "debug3: sign_and_send_pubkey: signing using ssh-mldsa44-ed25519 SHA256:WzUqP6tlKyTBbjktBYnDTVmtyG6d1qlrZMe3ogHIqNs",
+      "Authenticated to 127.0.0.1 ([127.0.0.1]:22) using \"publickey\"."
+    ]
+  },
+  {
+    "case": "server rejects aes128-gcm@openssh.com",
+    "passed": true,
+    "rc": 255,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: ssh-mldsa44-ed25519",
+      "Unable to negotiate with 127.0.0.1 port 22: no matching cipher found. Their offer: chacha20-poly1305@openssh.com,aes256-gcm@openssh.com"
+    ]
+  },
+  {
+    "case": "server rejects aes128-ctr",
+    "passed": true,
+    "rc": 255,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: ssh-mldsa44-ed25519",
+      "Unable to negotiate with 127.0.0.1 port 22: no matching cipher found. Their offer: chacha20-poly1305@openssh.com,aes256-gcm@openssh.com"
+    ]
+  },
+  {
+    "case": "server rejects aes192-ctr",
+    "passed": true,
+    "rc": 255,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: ssh-mldsa44-ed25519",
+      "Unable to negotiate with 127.0.0.1 port 22: no matching cipher found. Their offer: chacha20-poly1305@openssh.com,aes256-gcm@openssh.com"
+    ]
+  },
+  {
+    "case": "server rejects aes256-ctr",
+    "passed": true,
+    "rc": 255,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: ssh-mldsa44-ed25519",
+      "Unable to negotiate with 127.0.0.1 port 22: no matching cipher found. Their offer: chacha20-poly1305@openssh.com,aes256-gcm@openssh.com"
+    ]
+  },
+  {
+    "case": "server rejects classical KEX",
+    "passed": true,
+    "rc": 255,
+    "lines": [
+      "debug1: kex: algorithm: (no match)",
+      "Unable to negotiate with 127.0.0.1 port 22: no matching key exchange method found. Their offer: mlkem768x25519-sha256,ext-info-s,kex-strict-s-v00@openssh.com"
+    ]
+  },
+  {
+    "case": "server rejects Ed25519 host",
+    "passed": true,
+    "rc": 255,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: (no match)",
+      "Unable to negotiate with 127.0.0.1 port 22: no matching host key type found. Their offer: ssh-mldsa44-ed25519"
+    ]
+  },
+  {
+    "case": "server rejects old Ed25519 user",
+    "passed": true,
+    "rc": 255,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: ssh-mldsa44-ed25519",
+      "debug1: kex: server->client cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none",
+      "debug1: kex: client->server cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none",
+      "ubuntu@127.0.0.1: Permission denied (publickey)."
+    ]
+  },
+  {
+    "case": "client rejects aes128-gcm@openssh.com only server",
+    "passed": true,
+    "rc": 255,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: ssh-mldsa44-ed25519",
+      "Unable to negotiate with 127.0.0.1 port 21941: no matching cipher found. Their offer: aes128-gcm@openssh.com"
+    ]
+  },
+  {
+    "case": "client rejects aes128-ctr only server",
+    "passed": true,
+    "rc": 255,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: ssh-mldsa44-ed25519",
+      "Unable to negotiate with 127.0.0.1 port 21941: no matching cipher found. Their offer: aes128-ctr"
+    ]
+  },
+  {
+    "case": "client rejects aes192-ctr only server",
+    "passed": true,
+    "rc": 255,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: ssh-mldsa44-ed25519",
+      "Unable to negotiate with 127.0.0.1 port 21941: no matching cipher found. Their offer: aes192-ctr"
+    ]
+  },
+  {
+    "case": "client rejects aes256-ctr only server",
+    "passed": true,
+    "rc": 255,
+    "lines": [
+      "debug1: kex: algorithm: mlkem768x25519-sha256",
+      "debug1: kex: host key algorithm: ssh-mldsa44-ed25519",
+      "Unable to negotiate with 127.0.0.1 port 21941: no matching cipher found. Their offer: aes256-ctr"
+    ]
+  }
+]

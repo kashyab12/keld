@@ -1,0 +1,13 @@
+{
+  "checked_small_files": 158013,
+  "matches": [
+    {
+      "path": "/Users/ec2-user/.ssh/authorized_keys",
+      "fingerprint": "SHA256:Hu5lfXqFY2Unhq5KmkyW6chv+wsfvibSHp+VZXAEOjI",
+      "kind": "multi-key"
+    }
+  ],
+  "errors": [
+    "[Errno 13] Permission denied: '/Users/ec2-user/Library/Group Containers/group.com.apple.secure-control-center-preferences/Library/Preferences/group.com.apple.secure-control-center-preferences.av.plist'"
+  ]
+}

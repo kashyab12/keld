@@ -1,0 +1,38 @@
+[
+  {
+    "target": "x86-clean-pqcipher6b86",
+    "instance": "i-06d8e0bfff5861aec",
+    "arch": "x86_64",
+    "type": "c7i.large",
+    "image": "ami-00e88934b7cec315e",
+    "launched": "2026-12-03T08:45:30+00:00",
+    "volumes": [
+      "vol-0f14497378cf828d3",
+      "vol-02593ae9f42dcd523"
+    ],
+    "data_volume": "vol-02593ae9f42dcd523",
+    "synced": {
+      "ref": "515fffb1bad94e868de52b2ee4d237f977f725e4",
+      "sha": "515fffb1bad94e868de52b2ee4d237f977f725e4",
+      "at": "2026-12-03T08:48:18.607649+00:00"
+    }
+  },
+  {
+    "target": "graviton-clean-pqcipher6b86",
+    "instance": "i-0215d436be2e8f7e1",
+    "arch": "arm64",
+    "type": "c8g.large",
+    "image": "ami-0f91cbccbff52d54b",
+    "launched": "2026-12-03T08:45:30+00:00",
+    "volumes": [
+      "vol-023e87ba6ee9ff912",
+      "vol-0a47665722c31593a"
+    ],
+    "data_volume": "vol-0a47665722c31593a",
+    "synced": {
+      "ref": "515fffb1bad94e868de52b2ee4d237f977f725e4",
+      "sha": "515fffb1bad94e868de52b2ee4d237f977f725e4",
+      "at": "2026-12-03T08:48:18.978210+00:00"
+    }
+  }
+]

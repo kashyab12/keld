@@ -1,0 +1,35 @@
+[
+  {
+    "region": "us-east-1",
+    "old_pairs": [],
+    "nonterminal_uses": []
+  },
+  {
+    "region": "us-east-2",
+    "old_pairs": [
+      {
+        "name": "keld-lab-linux",
+        "id": "key-0c0e8f996b7f7496a",
+        "fingerprint": "qk2I7yehIdXgTJzPhPQZV5h3YOxUNMHN0Jrrkfoue7Y="
+      },
+      {
+        "name": "keld-lab-mac",
+        "id": "key-0d47f38a84eac2e35",
+        "fingerprint": "Hu5lfXqFY2Unhq5KmkyW6chv+wsfvibSHp+VZXAEOjI="
+      }
+    ],
+    "nonterminal_uses": [
+      {
+        "id": "i-0b945cc399a94c5be",
+        "key": "keld-lab-mac",
+        "state": "running",
+        "owner": "fin:lab"
+      }
+    ]
+  },
+  {
+    "region": "us-west-2",
+    "old_pairs": [],
+    "nonterminal_uses": []
+  }
+]

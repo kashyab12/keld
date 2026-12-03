@@ -1,0 +1,30 @@
+[
+  {
+    "region": "us-east-2",
+    "deleted": "keld-lab-linux",
+    "id": "key-0c0e8f996b7f7496a",
+    "fingerprint": "qk2I7yehIdXgTJzPhPQZV5h3YOxUNMHN0Jrrkfoue7Y="
+  },
+  {
+    "region": "us-east-2",
+    "deleted": "keld-lab-mac",
+    "id": "key-0d47f38a84eac2e35",
+    "fingerprint": "Hu5lfXqFY2Unhq5KmkyW6chv+wsfvibSHp+VZXAEOjI="
+  },
+  {
+    "deleted_local_path": "/Users/kashyab/.keld-lab/keys-linux/ssh-key",
+    "fingerprint": "qk2I7yehIdXgTJzPhPQZV5h3YOxUNMHN0Jrrkfoue7Y="
+  },
+  {
+    "deleted_local_path": "/Users/kashyab/.keld-lab/keys-linux/ssh-key.pub",
+    "fingerprint": "qk2I7yehIdXgTJzPhPQZV5h3YOxUNMHN0Jrrkfoue7Y="
+  },
+  {
+    "deleted_local_path": "/Users/kashyab/.keld-lab/keys-mac/ssh-key",
+    "fingerprint": "Hu5lfXqFY2Unhq5KmkyW6chv+wsfvibSHp+VZXAEOjI="
+  },
+  {
+    "deleted_local_path": "/Users/kashyab/.keld-lab/keys-mac/ssh-key.pub",
+    "fingerprint": "Hu5lfXqFY2Unhq5KmkyW6chv+wsfvibSHp+VZXAEOjI="
+  }
+]

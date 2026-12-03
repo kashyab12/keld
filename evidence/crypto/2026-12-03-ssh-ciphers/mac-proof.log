@@ -1,0 +1,80 @@
+EC2 Mac arm64; Homebrew OpenSSH_10.6p2 client; Apple OpenSSH_10.5 server
+RequiredRSASize 3072
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+AuthorizedKeysCommand /opt/aws/bin/eic_run_authorized_keys %u %f
+KexAlgorithms mlkem768x25519-sha256
+CASignatureAlgorithms rsa-sha2-512
+HostKeyAlgorithms rsa-sha2-512
+PubkeyAcceptedAlgorithms rsa-sha2-512
+
+accept chacha20-poly1305@openssh.com rc=0
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+debug1: kex: server->client cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+debug1: kex: client->server cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+debug3: sign_and_send_pubkey: signing using rsa-sha2-512 SHA256:UjcNrL2PoNaK38uAGwGJ1sTCBbrH8+1lEDu9+XaFOn0
+Authenticated to 127.0.0.1 ([127.0.0.1]:22) using "publickey".
+accept aes256-gcm@openssh.com rc=0
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+debug1: kex: server->client cipher: aes256-gcm@openssh.com MAC: <implicit> compression: none
+debug1: kex: client->server cipher: aes256-gcm@openssh.com MAC: <implicit> compression: none
+debug3: sign_and_send_pubkey: signing using rsa-sha2-512 SHA256:UjcNrL2PoNaK38uAGwGJ1sTCBbrH8+1lEDu9+XaFOn0
+Authenticated to 127.0.0.1 ([127.0.0.1]:22) using "publickey".
+server rejects aes128-gcm@openssh.com rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+Unable to negotiate with 127.0.0.1 port 22: no matching cipher found. Their offer: chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+server rejects aes128-ctr rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+Unable to negotiate with 127.0.0.1 port 22: no matching cipher found. Their offer: chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+server rejects aes192-ctr rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+Unable to negotiate with 127.0.0.1 port 22: no matching cipher found. Their offer: chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+server rejects aes256-ctr rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+Unable to negotiate with 127.0.0.1 port 22: no matching cipher found. Their offer: chacha20-poly1305@openssh.com,aes256-gcm@openssh.com
+server rejects classical KEX rc=255
+debug1: kex: algorithm: (no match)
+Unable to negotiate with 127.0.0.1 port 22: no matching key exchange method found. Their offer: mlkem768x25519-sha256,ext-info-s,kex-strict-s-v00@openssh.com
+server rejects Ed25519 host rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: (no match)
+Unable to negotiate with 127.0.0.1 port 22: no matching host key type found. Their offer: rsa-sha2-512
+server rejects old Ed25519 user rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+debug1: kex: server->client cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+debug1: kex: client->server cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+ec2-user@127.0.0.1: Permission denied (publickey).
+server rejects RSA2048 user rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+debug1: kex: server->client cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+debug1: kex: client->server cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+ec2-user@127.0.0.1: Permission denied (publickey).
+server rejects RSA-SHA2-256 rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+debug1: kex: server->client cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+debug1: kex: client->server cipher: chacha20-poly1305@openssh.com MAC: <implicit> compression: none
+ec2-user@127.0.0.1: Permission denied (publickey).
+client rejects aes128-gcm@openssh.com only server rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+Unable to negotiate with 127.0.0.1 port 21941: no matching cipher found. Their offer: aes128-gcm@openssh.com
+client rejects aes128-ctr only server rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+Unable to negotiate with 127.0.0.1 port 21941: no matching cipher found. Their offer: aes128-ctr
+client rejects aes192-ctr only server rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+Unable to negotiate with 127.0.0.1 port 21941: no matching cipher found. Their offer: aes192-ctr
+client rejects aes256-ctr only server rc=255
+debug1: kex: algorithm: mlkem768x25519-sha256
+debug1: kex: host key algorithm: rsa-sha2-512
+Unable to negotiate with 127.0.0.1 port 21941: no matching cipher found. Their offer: aes256-ctr
