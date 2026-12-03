@@ -1,0 +1,160 @@
+#!/bin/bash
+# sable-start: the image's default command (docs/deploy.md).
+#
+# sabled serves plain HTTP on 127.0.0.1 inside the container. Caddy is the TLS
+# front on :7480: TLS 1.3 only, X25519MLKEM768 key exchange only. With no
+# certificate of yours mounted at /etc/sable/tls, it uses one made here at first
+# start: a P-384 CA and a P-384 leaf, kept in $SABLE_HOME/tls. This prints what
+# clients should pin.
+set -euo pipefail
+
+home=${SABLE_HOME:-/data}
+export SABLE_TLS_PORT=${SABLE_TLS_PORT:-7480}
+export SABLE_INTERNAL_ADDR=${SABLE_ADDR:-127.0.0.1:7481}
+user_tls=${SABLE_TLS_USER_DIR:-/etc/sable/tls}
+tls=$home/tls
+
+say() { printf 'sable-start: %s\n' "$*"; }
+die() { printf 'sable-start: error: %s\n' "$*" >&2; exit 1; }
+
+# Each certificate in a PEM bundle, one at a time, on stdin of "$@".
+each_cert() {
+	local file=$1; shift
+	awk -v dir="$(mktemp -d)" '
+		/-----BEGIN CERTIFICATE-----/ { n++; out = dir "/" n ".pem" }
+		out { print > out }
+		/-----END CERTIFICATE-----/ { close(out); out = "" }
+		END { print dir }' "$file" | {
+		read -r dir
+		for c in "$dir"/*.pem; do
+			[ -e "$c" ] && "$@" "$c"
+		done
+		rm -rf "$dir"
+	}
+}
+
+# Key types the NSA's December 2026 guidance treats as likely broken
+# classically: P-256, Ed25519, and RSA under 3072 bits.
+weak_cert() {
+	local text alg bits
+	text=$(openssl x509 -in "$1" -noout -text)
+	alg=$(sed -n 's/^ *Public Key Algorithm: //p' <<<"$text" | head -1)
+	bits=$(sed -n 's/^ *Public-Key: (\([0-9]*\) bit)/\1/p' <<<"$text" | head -1)
+	local subject
+	subject=$(openssl x509 -in "$1" -noout -subject | sed 's/^subject=//')
+	case "$alg" in
+	rsaEncryption | rsassaPss)
+		[ "${bits:-0}" -lt 3072 ] && echo "$subject: RSA-${bits} (needs 3072 bits or more)" ;;
+	id-ecPublicKey)
+		if grep -Eq 'NIST CURVE: P-256|ASN1 OID: prime256v1' <<<"$text" || [ "${bits:-0}" -le 256 ]; then
+			echo "$subject: ECDSA ${bits}-bit (P-256)"
+		fi ;;
+	ED25519) echo "$subject: Ed25519" ;;
+	esac
+	return 0
+}
+
+san_list() {
+	local out="" n
+	IFS=',' read -ra names <<<"$1"
+	for n in "${names[@]}"; do
+		n=${n// /}
+		[ -z "$n" ] && continue
+		if [[ $n =~ ^[0-9.]+$ || $n == *:* ]]; then out+="IP:$n,"; else out+="DNS:$n,"; fi
+	done
+	echo "${out%,}"
+}
+
+make_ca() {
+	say "making a P-384 certificate authority in $tls"
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes \
+		-keyout "$tls/ca.key" -out "$tls/ca.pem" -days 3650 \
+		-subj "/O=Sable/CN=Sable local CA $(hostname)" \
+		-addext basicConstraints=critical,CA:TRUE,pathlen:0 \
+		-addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
+	rm -f "$tls/leaf.pem"
+}
+
+make_leaf() {
+	local names=$1
+	say "making a P-384 server certificate for: $names"
+	openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes \
+		-keyout "$tls/leaf.key" -out "$tls/leaf.csr" -subj "/O=Sable/CN=sable" 2>/dev/null
+	printf 'subjectAltName=%s\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' \
+		"$(san_list "$names")" >"$tls/leaf.ext"
+	openssl x509 -req -in "$tls/leaf.csr" -CA "$tls/ca.pem" -CAkey "$tls/ca.key" \
+		-set_serial "0x$(openssl rand -hex 16)" -sha384 -days 365 \
+		-extfile "$tls/leaf.ext" -out "$tls/leaf.pem" 2>/dev/null
+	cat "$tls/leaf.pem" "$tls/ca.pem" >"$tls/fullchain.pem"
+	echo "$names" >"$tls/names"
+	rm -f "$tls/leaf.csr" "$tls/leaf.ext"
+}
+
+setup_tls() {
+	if [ -f "$user_tls/cert.pem" ] && [ -f "$user_tls/key.pem" ]; then
+		export SABLE_TLS_CERT=$user_tls/cert.pem SABLE_TLS_KEY=$user_tls/key.pem
+		local weak
+		weak=$(each_cert "$SABLE_TLS_CERT" weak_cert)
+		if [ -n "$weak" ]; then
+			if [ "${SABLE_TLS_ALLOW_WEAK_CERT:-}" != 1 ]; then
+				printf 'sable-start: error: refusing %s: its chain has keys treated as breakable:\n%s\n' "$SABLE_TLS_CERT" "$weak" >&2
+				die "use P-384 (or RSA-3072+) keys, or set SABLE_TLS_ALLOW_WEAK_CERT=1 to serve it anyway"
+			fi
+			printf '\nsable-start: WARNING: %s has keys treated as breakable:\n%s\nsable-start: WARNING: serving it because SABLE_TLS_ALLOW_WEAK_CERT=1. Replace it with P-384 or RSA-3072+.\n\n' \
+				"$SABLE_TLS_CERT" "$weak" >&2
+		fi
+		say "serving your certificate from $user_tls"
+	else
+		umask 077
+		mkdir -p "$tls"
+		local names=${SABLE_TLS_NAMES:-localhost,127.0.0.1,::1,$(hostname)}
+		[[ ",$names," == *,localhost,* ]] || names="localhost,$names"
+		[ -f "$tls/ca.pem" ] && [ -f "$tls/ca.key" ] || make_ca
+		if [ ! -f "$tls/leaf.pem" ] || [ "$(cat "$tls/names" 2>/dev/null)" != "$names" ] ||
+			! openssl x509 -in "$tls/leaf.pem" -noout -checkend $((30 * 86400)) >/dev/null; then
+			make_leaf "$names"
+		fi
+		chmod 0644 "$tls/ca.pem" "$tls/leaf.pem" "$tls/fullchain.pem"
+		export SABLE_TLS_CERT=$tls/fullchain.pem SABLE_TLS_KEY=$tls/leaf.key
+	fi
+	# Clients that send no SNI get this name's certificate: the first DNS name.
+	export SABLE_TLS_SNI=${SABLE_TLS_SNI:-$(openssl x509 -in "$SABLE_TLS_CERT" -noout -ext subjectAltName 2>/dev/null |
+		tr ',' '\n' | sed -n 's/^ *DNS://p' | head -1)}
+	export SABLE_TLS_SNI=${SABLE_TLS_SNI:-localhost}
+
+	local leaf_fp spki ca_fp=""
+	leaf_fp=$(openssl x509 -in "$SABLE_TLS_CERT" -noout -fingerprint -sha256 | cut -d= -f2)
+	spki=$(openssl x509 -in "$SABLE_TLS_CERT" -noout -pubkey | openssl pkey -pubin -outform der |
+		openssl dgst -sha256 -binary | openssl base64)
+	{
+		echo "TLS front: https://HOST:$SABLE_TLS_PORT (TLS 1.3, X25519MLKEM768 key exchange only)"
+		echo "certificate: $SABLE_TLS_CERT"
+		if [ "$SABLE_TLS_CERT" = "$tls/fullchain.pem" ]; then
+			ca_fp=$(openssl x509 -in "$tls/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2)
+			echo "CA (trust this, or pin a fingerprint below): $tls/ca.pem"
+			echo "CA SHA-256 fingerprint:     $ca_fp"
+			echo "names: $(cat "$tls/names")"
+		fi
+		echo "server certificate SHA-256: $leaf_fp"
+		echo "server key pin (curl --pinnedpubkey): sha256//$spki"
+	} | tee "$home/tls-fingerprints.txt" | sed 's/^/sable-start: /'
+}
+
+[ -n "${SABLE_TOKEN:-}" ] || [ -f "$home/token" ] || say "generating a bearer token into $home/token (docker exec CONTAINER cat $home/token)"
+setup_tls
+
+# XDG dirs for Caddy (it keeps nothing worth persisting with this config).
+export XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-/tmp/caddy-config} XDG_DATA_HOME=${XDG_DATA_HOME:-/tmp/caddy-data}
+
+sabled --listen "$SABLE_INTERNAL_ADDR" --token generate &
+sabled_pid=$!
+caddy run --adapter caddyfile --config "${SABLE_CADDYFILE:-/usr/local/share/sable/Caddyfile}" &
+caddy_pid=$!
+trap 'kill -TERM "$sabled_pid" "$caddy_pid" 2>/dev/null' TERM INT
+# Either one ending ends the container, so a restart policy brings both back.
+set +e
+wait -n "$sabled_pid" "$caddy_pid"
+status=$?
+kill -TERM "$sabled_pid" "$caddy_pid" 2>/dev/null
+wait
+exit "$status"

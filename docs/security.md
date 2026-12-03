@@ -204,14 +204,27 @@ interleaved:
 
 ### Exposure
 
-- **Loopback by default.** `sabled` listens on `127.0.0.1:7480`.
+- **Loopback by default.** `sabled` listens on `127.0.0.1:7480`. It speaks
+  plain HTTP, so it refuses any other address unless given
+  `--insecure-plain-http`. Remote access goes through a TLS front (the image
+  runs Caddy: TLS 1.3, X25519MLKEM768 key exchange only, P-384 certificates)
+  or an SSH tunnel ([deploy.md](deploy.md#remote-access)). Sable's own code
+  has no TLS or cryptography.
 - **Any other address needs a bearer token,** or the daemon refuses to start:
   set `SABLE_TOKEN` (16 or more characters), or pass `--token generate` to
-  write a random one to `$SABLE_HOME/token` (mode 0600). The token is compared
-  in constant time, and only `GET /v1/health` is open without it.
+  write a random one to `$SABLE_HOME/token` (mode 0600). It comes from
+  `/dev/urandom`; if that can't be read, generation fails rather than falling
+  back to anything guessable. The token is compared in constant time. It is
+  accepted only in the `Authorization` header or, for the browser pages, an
+  `HttpOnly; Secure; SameSite=Strict` cookie that counts only from the
+  daemon's own origin; never in a URL. Only `GET /v1/health`, `/` and
+  `/dashboard` (static pages) are open without it.
 - **Only loopback peers may name host paths.** Install-from-path, runtime
   import and `/v1/run` are refused (403) for any other peer, which uploads the
-  `.zip`/`.ipa` instead. `SABLE_ALLOW_REMOTE_PATHS=1` lifts this.
+  `.zip`/`.ipa` instead. A request a proxy forwarded (`X-Forwarded-For`,
+  `Forwarded`, `X-Forwarded-Proto`) counts as remote even though it arrives
+  over loopback, and a daemon without a token refuses it outright.
+  `SABLE_ALLOW_REMOTE_PATHS=1` lifts the path rule.
 - **At most 256 connections** are served at once; beyond that, clients get 503.
 
 ### Limits
