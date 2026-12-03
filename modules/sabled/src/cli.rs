@@ -43,7 +43,8 @@ Runtimes (Apple's runtime is never shipped by Sable; you import your own):
   sable runtime rm ID
 
 Daemon and agents:
-  sable daemon [--listen ADDR] [--token T]    run sabled in the foreground (same as `sabled`)
+  sable daemon [--listen ADDR] [--token T]    run sabled in the foreground (same as `sabled`); plain HTTP,
+                                              so off loopback it needs --insecure-plain-http (use a TLS front)
   sable daemon stop | status
   sable mcp                                   MCP server on stdio (for agent clients)
   sable info                                  host, engines, backends, capabilities
@@ -159,6 +160,7 @@ const SWITCHES: &[&str] = &[
     "verbose",
     "help",
     "h",
+    "insecure-plain-http",
 ];
 
 /// More about a command than its usage line: what each argument and flag
@@ -356,9 +358,33 @@ fn is_loopback(addr: &str) -> bool {
     addr.starts_with("127.") || addr.starts_with("localhost:") || addr.starts_with("[::1]")
 }
 
+/// SABLE_ADDR is HOST:PORT of a plain-HTTP daemon. The CLI has no TLS
+/// client, so a URL (the TLS front's https://HOST:7480) can't work: say how
+/// to reach that daemon instead of failing to connect.
+fn check_addr(addr: &str) -> Result<(), ApiError> {
+    let hint = "the CLI speaks plain HTTP to HOST:PORT. Reach a remote daemon through an SSH tunnel: \
+                ssh -L 7480:127.0.0.1:7480 HOST, then SABLE_ADDR=127.0.0.1:7480 and SABLE_TOKEN set \
+                (`sable docs deploy`). MCP clients and agents can use https://HOST:7480/mcp directly";
+    if addr.starts_with("https://") {
+        return Err(ApiError::new(
+            2,
+            "usage",
+            format!("SABLE_ADDR={addr} is an https:// URL, and the sable CLI has no TLS client"),
+        )
+        .hint(hint));
+    }
+    if addr.contains("://") || addr.contains('/') {
+        return Err(
+            ApiError::new(2, "usage", format!("SABLE_ADDR={addr} is not HOST:PORT")).hint(hint),
+        );
+    }
+    Ok(())
+}
+
 impl Client {
     pub fn connect(paths: &Paths, autostart: bool) -> Result<Client, ApiError> {
         let addr = store::default_addr();
+        check_addr(&addr)?;
         let token = std::env::var("SABLE_TOKEN")
             .ok()
             .or_else(|| std::fs::read_to_string(paths.token_file()).ok())
@@ -609,7 +635,11 @@ pub fn run_app_on(
             } else {
                 eprintln!("sable: {e}");
             }
-            if e.code == "not_supported" { 3 } else { 1 }
+            match e.code {
+                "not_supported" => 3,
+                "usage" => 2,
+                _ => 1,
+            }
         }
     }
 }
@@ -729,7 +759,11 @@ pub fn dispatch(args: &[String]) -> i32 {
             } else {
                 eprintln!("sable: {e}");
             }
-            if e.code == "not_supported" { 3 } else { 1 }
+            match e.code {
+                "not_supported" => 3,
+                "usage" => 2,
+                _ => 1,
+            }
         }
     }
 }
@@ -968,9 +1002,9 @@ fn run(o: &Opts) -> Result<(), Fail> {
                     crate::daemon::ServeOptions {
                         listen,
                         token: o.flags.get("token").cloned(),
+                        insecure_plain_http: o.switches.iter().any(|s| s == "insecure-plain-http"),
                     },
-                )
-                .map_err(|e| ApiError::new(1, "daemon_not_started", e))?;
+                )?;
                 Ok(())
             }
         },

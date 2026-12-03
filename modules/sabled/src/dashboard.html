@@ -28,6 +28,8 @@
   #bresult li.warning { color: #e6c07b; } #bresult code { color: #fff; }
   #bresult .hint { color: #bbb; margin-top: 4px; }
   #bresult pre, #bresult li { white-space: pre-wrap; word-break: break-word; }
+  #signin input { background: #1e1e24; color: #ddd; border: 1px solid #34343c; border-radius: 6px; padding: 4px 8px; font: inherit; }
+  #signin { display: flex; gap: 8px; align-items: center; } #signin[hidden] { display: none; } #signin .err { color: #ff8a80; }
 </style>
 </head>
 <body>
@@ -36,6 +38,7 @@
   <span id="count"></span><button id="runproj">Run project</button>
   <label>Size <input id="size" type="range" min="120" max="420" value="180"></label>
   <label><input id="touches" type="checkbox" checked> Show touches</label>
+  <form id="signin" hidden><input type="password" name="token" size="34" placeholder="bearer token ($SABLE_HOME/token)" autocomplete="current-password"><button>Sign in</button><span class="err"></span></form>
 </header>
 <div id="build" hidden>
   <form id="bform">
@@ -52,10 +55,33 @@
 // Every phone on this host, live, in a grid. Frames come over one WebSocket
 // per phone (browsers cap concurrent HTTP streams, not WebSockets) as tile
 // updates: an idle phone sends nothing, a small change a small JPEG.
-const params = new URLSearchParams(location.search);
-const token = params.get('token');
-const auth = token ? { Authorization: 'Bearer ' + token } : {};
-const tq = token ? '&token=' + encodeURIComponent(token) : '';
+// Sign in. The token comes in the URL fragment (/#token=...), which a browser
+// never sends to a server, or is typed into the form. It is traded once for an
+// HttpOnly cookie (POST /v1/session) that this page's requests and WebSockets
+// carry, and dropped from the address bar. A daemon without a token needs none.
+async function signIn() {
+  const tryToken = t => fetch('/v1/session', { method: 'POST', headers: { Authorization: 'Bearer ' + t } }).then(r => r.ok);
+  const fromHash = () => {
+    const t = new URLSearchParams(location.hash.slice(1)).get('token');
+    if (t) history.replaceState(null, '', location.pathname + location.search);
+    return t;
+  };
+  const t = fromHash();
+  if (t) await tryToken(t);
+  if ((await fetch('/v1/session')).ok) return;
+  const form = document.getElementById('signin');
+  form.hidden = false;
+  form.token.focus();
+  return new Promise(done => {
+    const attempt = async t => {
+      if (t && await tryToken(t)) { form.hidden = true; form.token.value = ''; onhashchange = null; done(); }
+      else form.querySelector('.err').textContent = 'wrong token';
+    };
+    form.onsubmit = e => { e.preventDefault(); attempt(form.token.value.trim()); };
+    // A #token=... link opened on this page while it asks.
+    onhashchange = () => { const t = fromHash(); if (t) attempt(t); };
+  });
+}
 const grid = document.getElementById('grid');
 const tiles = new Map();
 const size = document.getElementById('size');
@@ -94,13 +120,13 @@ size.oninput = () => grid.style.setProperty('--tile', size.value + 'px');
 function open(tile, d) {
   if (tile.ws) tile.ws.close();
   const scale = Math.min(1, Math.max(0.25, size.value / 300));
-  const ws = tileStream(tile.img, `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/v1/devices/${d.id}/ws?frame=1&touches=${showTouches.checked ? 1 : 0}&scale=${scale}&bg=111114&tiles=1${tq}`);
+  const ws = tileStream(tile.img, `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/v1/devices/${d.id}/ws?frame=1&touches=${showTouches.checked ? 1 : 0}&scale=${scale}&bg=111114&tiles=1`);
   ws.onclose = () => { if (tile.ws === ws) tile.ws = null; };
   tile.ws = ws;
 }
 
 async function refresh() {
-  const devices = await (await fetch('/v1/devices', { headers: auth })).json();
+  const devices = await (await fetch('/v1/devices')).json();
   document.getElementById('count').textContent = `${devices.length} phones, ${devices.filter(d => d.app && d.app.running).length} running`;
   const seen = new Set();
   for (const d of devices) {
@@ -110,7 +136,7 @@ async function refresh() {
     if (!t) {
       t = { el: document.createElement('a'), img: document.createElement('canvas'), name: document.createElement('div'), sub: document.createElement('div'), idle: document.createElement('div') };
       t.el.className = 'tile';
-      t.el.href = `/?device=${encodeURIComponent(d.id)}${tq}`;
+      t.el.href = `/?device=${encodeURIComponent(d.id)}`;
       t.name.className = 'name'; t.sub.className = 'sub'; t.idle.className = 'idle';
       t.el.append(t.img, t.idle, t.name, t.sub);
       grid.append(t.el);
@@ -129,8 +155,6 @@ async function refresh() {
 }
 showTouches.onchange = () => { for (const t of tiles.values()) if (t.ws) open(t, t.device); };
 size.onchange = showTouches.onchange;
-refresh();
-setInterval(refresh, 4000);
 // "Run project": build a project on this host with `sable build`, stream its
 // log, show compiler errors by file and line, then run the app on a phone.
 function setupRunProject(onDone) {
@@ -142,7 +166,7 @@ function setupRunProject(onDone) {
     panel.hidden = !panel.hidden;
     if (panel.hidden) return;
     form.path.value = form.path.value || localStorage.getItem('sablePath') || '';
-    const devices = await (await fetch('/v1/devices', { headers: auth })).json();
+    const devices = await (await fetch('/v1/devices')).json();
     form.phone.innerHTML = '<option value="">a new phone, or the only one</option>' +
       devices.map(d => `<option value="${d.id}">${d.name} (${(d.device && d.device.name) || d.runtime})</option>`).join('');
   };
@@ -156,14 +180,14 @@ function setupRunProject(onDone) {
     log.textContent = ''; result.innerHTML = ''; result.className = '';
     form.querySelector('button').disabled = true;
     try {
-      const r = await fetch('/v1/builds', { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth }, body: JSON.stringify(body) });
+      const r = await fetch('/v1/builds', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const job = await r.json();
       if (job.error) {
         result.className = 'bad';
         result.innerHTML = `<b>${esc(job.error.message)}</b><div class="hint">${esc(job.error.hint || '')}</div>`;
         return;
       }
-      const resp = await fetch(`/v1/builds/${job.id}/log?follow=1`, { headers: auth });
+      const resp = await fetch(`/v1/builds/${job.id}/log?follow=1`);
       const reader = resp.body.getReader(), dec = new TextDecoder();
       for (;;) {
         const { value, done } = await reader.read();
@@ -171,7 +195,7 @@ function setupRunProject(onDone) {
         log.textContent += dec.decode(value, { stream: true });
         log.scrollTop = log.scrollHeight;
       }
-      const st = await (await fetch(`/v1/builds/${job.id}`, { headers: auth })).json();
+      const st = await (await fetch(`/v1/builds/${job.id}`)).json();
       if (st.state === 'failed') {
         const err = (st.error && st.error.error) || {};
         const diags = (st.diagnostics || []).map(d =>
@@ -189,7 +213,7 @@ function setupRunProject(onDone) {
     }
   };
 }
-setupRunProject(refresh);
+signIn().then(() => { refresh(); setInterval(refresh, 4000); setupRunProject(refresh); });
 </script>
 </body>
 </html>

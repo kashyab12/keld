@@ -58,14 +58,23 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn start(name: &str) -> Daemon {
+    start_with(name, None)
+}
+
+fn start_with(name: &str, token: Option<&str>) -> Daemon {
     let home = scratch(name);
     // The default engine is the host's fastest: native on Linux arm64, jit on
     // Linux x86_64, interp elsewhere.
-    let child = Command::new(BIN)
-        .args(["daemon", "--listen", "127.0.0.1:0"])
+    let mut cmd = Command::new(BIN);
+    cmd.args(["daemon", "--listen", "127.0.0.1:0"])
         .env("SABLE_HOME", &home)
         .env("SABLE_QUIET", "1")
         .env_remove("SABLE_ENGINE")
+        .env_remove("SABLE_TOKEN");
+    if let Some(t) = token {
+        cmd.env("SABLE_TOKEN", t);
+    }
+    let child = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -967,8 +976,23 @@ fn limits_refusals_and_hints() {
 #[test]
 fn demo_and_bind_policy() {
     let home = scratch("bind");
+    // Plain HTTP off loopback needs the loudly named flag, token or not.
     let r = Command::new(BIN)
-        .args(["daemon", "--listen", "0.0.0.0:0"])
+        .args(["daemon", "--listen", "0.0.0.0:0", "--token", "generate"])
+        .env("SABLE_HOME", &home)
+        .env_remove("SABLE_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(r.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(
+        err.contains("refusing to serve plain HTTP on 0.0.0.0:0")
+            && err.contains("--insecure-plain-http")
+            && err.contains("ssh -L"),
+        "{err}"
+    );
+    let r = Command::new(BIN)
+        .args(["daemon", "--listen", "0.0.0.0:0", "--insecure-plain-http"])
         .env("SABLE_HOME", &home)
         .env_remove("SABLE_TOKEN")
         .output()
@@ -978,8 +1002,29 @@ fn demo_and_bind_policy() {
         String::from_utf8_lossy(&r.stderr)
             .contains("refusing to listen on 0.0.0.0:0 without a bearer token")
     );
+    // The CLI has no TLS client: an https:// SABLE_ADDR is a usage error that
+    // names the SSH tunnel, not a connection failure.
     let r = Command::new(BIN)
-        .args(["daemon", "--listen", "0.0.0.0:0", "--token", "short"])
+        .args(["device", "ls"])
+        .env("SABLE_HOME", &home)
+        .env("SABLE_ADDR", "https://sable.example:7480")
+        .output()
+        .unwrap();
+    assert_eq!(r.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(
+        err.contains("no TLS client") && err.contains("ssh -L 7480:127.0.0.1:7480"),
+        "{err}"
+    );
+    let r = Command::new(BIN)
+        .args([
+            "daemon",
+            "--listen",
+            "0.0.0.0:0",
+            "--insecure-plain-http",
+            "--token",
+            "short",
+        ])
         .env("SABLE_HOME", &home)
         .env_remove("SABLE_TOKEN")
         .output()
@@ -1530,4 +1575,129 @@ fn build_jobs_report_failures_with_a_log() {
     );
     let all = ok(&d, "GET", "/v1/builds", None);
     assert_eq!(all.as_array().len(), 1);
+}
+
+/// One raw request with extra header lines; returns status, headers, body.
+fn raw(addr: &str, method: &str, path: &str, extra: &[&str]) -> (u16, String, String) {
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 0\r\n"
+    );
+    for h in extra {
+        head.push_str(h);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    c.write_all(head.as_bytes()).unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    let (h, b) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    let status = h.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, h.to_string(), b.to_string())
+}
+
+#[test]
+fn token_rides_in_headers_and_cookies_never_urls() {
+    let token = "dx-token-0123456789abcdef";
+    let d = start_with("auth", Some(token));
+    let a = d.addr.as_str();
+    let bearer = format!("Authorization: Bearer {token}");
+    let cookie = format!("Cookie: other=1; sable_token={token}");
+    assert_eq!(raw(a, "GET", "/v1/devices", &[]).0, 401);
+    assert_eq!(
+        raw(
+            a,
+            "GET",
+            "/v1/devices",
+            &["Authorization: Bearer wrong-token-0123456789"]
+        )
+        .0,
+        401
+    );
+    assert_eq!(raw(a, "GET", "/v1/devices", &[&bearer]).0, 200);
+    // The URL is no place for a token: refused, with a hint saying where it goes.
+    let (status, _, body) = raw(a, "GET", &format!("/v1/devices?token={token}"), &[]);
+    assert_eq!(status, 401);
+    assert!(body.contains("#token="), "{body}");
+    // The pages and the health check need no token; they hold no data.
+    for page in ["/", "/dashboard", "/v1/health"] {
+        assert_eq!(raw(a, "GET", page, &[]).0, 200, "{page}");
+    }
+    // A browser trades the token for an HttpOnly, Secure, SameSite=Strict cookie.
+    assert_eq!(raw(a, "POST", "/v1/session", &[]).0, 401);
+    let (status, head, _) = raw(a, "POST", "/v1/session", &[&bearer]);
+    assert_eq!(status, 200);
+    let set = head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap();
+    for part in [
+        &format!("sable_token={token}"),
+        "HttpOnly",
+        "Secure",
+        "SameSite=Strict",
+        "Path=/",
+    ] {
+        assert!(set.contains(part), "{set}");
+    }
+    assert_eq!(raw(a, "GET", "/v1/session", &[&cookie]).0, 200);
+    assert_eq!(raw(a, "GET", "/v1/devices", &[&cookie]).0, 200);
+    assert_eq!(
+        raw(
+            a,
+            "GET",
+            "/v1/devices",
+            &["Cookie: sable_token=wrong-token-012345"]
+        )
+        .0,
+        401
+    );
+    // The cookie counts only from the daemon's own pages.
+    let own = format!("Origin: http://{a}");
+    assert_eq!(raw(a, "GET", "/v1/devices", &[&cookie, &own]).0, 200);
+    assert_eq!(
+        raw(
+            a,
+            "GET",
+            "/v1/devices",
+            &[&cookie, "Origin: https://evil.example"]
+        )
+        .0,
+        401
+    );
+    let (_, head, _) = raw(a, "DELETE", "/v1/session", &[&bearer]);
+    assert!(head.contains("Max-Age=0"), "{head}");
+    // A request a proxy forwarded is remote: it may not name paths on this host.
+    let (status, _, body) = raw(
+        a,
+        "POST",
+        "/v1/builds",
+        &[&bearer, "X-Forwarded-For: 203.0.113.7"],
+    );
+    assert!(
+        status == 403 && body.contains("forbidden"),
+        "{status} {body}"
+    );
+    drop(d);
+    // A tokenless daemon serves only its own host, not a proxy's clients.
+    let d = start("auth-open");
+    assert_eq!(raw(&d.addr, "GET", "/v1/devices", &[]).0, 200);
+    let (status, _, body) = raw(
+        &d.addr,
+        "GET",
+        "/v1/devices",
+        &["X-Forwarded-For: 203.0.113.7"],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("--token generate"), "{body}");
+    assert_eq!(
+        raw(
+            &d.addr,
+            "GET",
+            "/v1/health",
+            &["X-Forwarded-For: 203.0.113.7"]
+        )
+        .0,
+        200
+    );
 }

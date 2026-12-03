@@ -1,0 +1,237 @@
+#!/bin/bash
+# sable-start: the image's default command (docs/deploy.md#remote-access).
+#
+# sabled serves plain HTTP on 127.0.0.1:7481 inside the container. nginx, with
+# the system's OpenSSL 3.5, is the TLS front on :7480:
+#   - TLS 1.3 only, with AES-256-GCM or ChaCha20-Poly1305 (no AES-128);
+#   - hybrid post-quantum key exchange only: X25519MLKEM768, SecP384r1MLKEM1024;
+#   - two certificate chains side by side: ML-DSA-65 for clients that offer
+#     ML-DSA signatures (OpenSSL 3.5, Chromium 159), P-384 for the rest. OpenSSL
+#     picks per handshake from the client's signature_algorithms.
+# With no certificate of yours at /etc/sable/tls, both chains are made here at
+# first start and kept in $SABLE_HOME/tls. This prints what clients should pin.
+set -euo pipefail
+
+home=${SABLE_HOME:-/data}
+port=${SABLE_TLS_PORT:-7480}
+internal=${SABLE_ADDR:-127.0.0.1:7481}
+user_tls=${SABLE_TLS_USER_DIR:-/etc/sable/tls}
+tls=$home/tls
+run=${SABLE_FRONT_DIR:-/tmp/sable-front}
+
+say() { printf 'sable-start: %s\n' "$*"; }
+die() { printf 'sable-start: error: %s\n' "$*" >&2; exit 1; }
+
+# Run "$@" FILE for each certificate in a PEM bundle.
+each_cert() {
+	local file=$1; shift
+	awk -v dir="$(mktemp -d)" '
+		/-----BEGIN CERTIFICATE-----/ { n++; out = dir "/" n ".pem" }
+		out { print > out }
+		/-----END CERTIFICATE-----/ { close(out); out = "" }
+		END { print dir }' "$file" | {
+		read -r dir
+		for c in "$dir"/*.pem; do
+			[ -e "$c" ] && "$@" "$c"
+		done
+		rm -rf "$dir"
+	}
+}
+
+# Keys rejected by the deployment policy:
+# P-256, Ed25519, and RSA under 3072 bits. ML-DSA, P-384, P-521 and RSA-3072+
+# pass.
+weak_cert() {
+	local text alg bits subject
+	text=$(openssl x509 -in "$1" -noout -text)
+	alg=$(sed -n 's/^ *Public Key Algorithm: //p' <<<"$text" | head -1)
+	bits=$(sed -n 's/^ *Public-Key: (\([0-9]*\) bit)/\1/p' <<<"$text" | head -1)
+	subject=$(openssl x509 -in "$1" -noout -subject | sed 's/^subject=//')
+	case "$alg" in
+	rsaEncryption | rsassaPss)
+		[ "${bits:-0}" -lt 3072 ] && echo "$subject: RSA-${bits} (needs 3072 bits or more)" ;;
+	id-ecPublicKey)
+		if grep -Eq 'NIST CURVE: P-256|ASN1 OID: prime256v1' <<<"$text" || [ "${bits:-0}" -le 256 ]; then
+			echo "$subject: ECDSA ${bits}-bit (P-256)"
+		fi ;;
+	ED25519) echo "$subject: Ed25519" ;;
+	esac
+	return 0
+}
+
+san_list() {
+	local out="" n
+	IFS=',' read -ra names <<<"$1"
+	for n in "${names[@]}"; do
+		n=${n// /}
+		[ -z "$n" ] && continue
+		if [[ $n =~ ^[0-9.]+$ || $n == *:* ]]; then out+="IP:$n,"; else out+="DNS:$n,"; fi
+	done
+	echo "${out%,}"
+}
+
+# make_chain DIR LABEL DIGEST KEYARGS...: a CA (kept once made) and a server
+# certificate for $names (remade when the names change or near expiry).
+# DIGEST is -sha384 for P-384 and empty for ML-DSA, which hashes internally.
+make_chain() {
+	local dir=$1 label=$2 dgst=$3; shift 3
+	mkdir -p "$dir"
+	if [ ! -f "$dir/ca.pem" ] || [ ! -f "$dir/ca.key" ]; then
+		say "making a $label certificate authority in $dir"
+		openssl req -x509 -newkey "$@" $dgst -nodes -keyout "$dir/ca.key" -out "$dir/ca.pem" -days 3650 \
+			-subj "/O=Sable/CN=Sable $label CA $(hostname)" \
+			-addext basicConstraints=critical,CA:TRUE,pathlen:0 \
+			-addext keyUsage=critical,keyCertSign,cRLSign 2>/dev/null
+		rm -f "$dir/leaf.pem"
+	fi
+	if [ -f "$dir/leaf.pem" ] && [ "$(cat "$dir/names" 2>/dev/null)" = "$names" ] &&
+		openssl x509 -in "$dir/leaf.pem" -noout -checkend $((30 * 86400)) >/dev/null; then
+		return
+	fi
+	say "making a $label server certificate for: $names"
+	openssl req -new -newkey "$@" -nodes -keyout "$dir/leaf.key" -out "$dir/leaf.csr" -subj "/O=Sable/CN=sable" 2>/dev/null
+	printf 'subjectAltName=%s\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n' \
+		"$(san_list "$names")" >"$dir/leaf.ext"
+	openssl x509 -req -in "$dir/leaf.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
+		-set_serial "0x$(openssl rand -hex 16)" $dgst -days 365 -extfile "$dir/leaf.ext" -out "$dir/leaf.pem" 2>/dev/null
+	cat "$dir/leaf.pem" "$dir/ca.pem" >"$dir/fullchain.pem"
+	echo "$names" >"$dir/names"
+	rm -f "$dir/leaf.csr" "$dir/leaf.ext"
+	chmod 0644 "$dir/ca.pem" "$dir/leaf.pem" "$dir/fullchain.pem"
+}
+
+pins() {
+	local cert=$1 label=$2 fp spki
+	fp=$(openssl x509 -in "$cert" -noout -fingerprint -sha256 | cut -d= -f2)
+	spki=$(openssl x509 -in "$cert" -noout -pubkey | openssl pkey -pubin -outform der |
+		openssl dgst -sha256 -binary | openssl base64 -A)
+	echo "$label server certificate: $cert"
+	echo "$label server certificate SHA-256: $fp"
+	echo "$label server key pin (curl --pinnedpubkey): sha256//$spki"
+}
+
+# Pairs of "certificate chain|key" nginx serves.
+pairs=()
+setup_tls() {
+	if [ -f "$user_tls/cert.pem" ] && [ -f "$user_tls/key.pem" ]; then
+		pairs+=("$user_tls/cert.pem|$user_tls/key.pem")
+		# An optional second chain of another key type, such as ML-DSA.
+		if [ -f "$user_tls/mldsa-cert.pem" ] && [ -f "$user_tls/mldsa-key.pem" ]; then
+			pairs+=("$user_tls/mldsa-cert.pem|$user_tls/mldsa-key.pem")
+		fi
+		local weak="" p
+		for p in "${pairs[@]}"; do weak+=$(each_cert "${p%%|*}" weak_cert); done
+		if [ -n "$weak" ]; then
+			if [ "${SABLE_TLS_ALLOW_WEAK_CERT:-}" != 1 ]; then
+				printf 'sable-start: error: refusing the certificates in %s: they hold keys treated as breakable:\n%s\n' "$user_tls" "$weak" >&2
+				die "use ML-DSA, P-384 or RSA-3072+ keys, or set SABLE_TLS_ALLOW_WEAK_CERT=1 to serve them anyway"
+			fi
+			printf '\nsable-start: WARNING: the certificates in %s hold keys treated as breakable:\n%s\nsable-start: WARNING: serving them because SABLE_TLS_ALLOW_WEAK_CERT=1. Replace them with ML-DSA, P-384 or RSA-3072+.\n\n' \
+				"$user_tls" "$weak" >&2
+		fi
+		say "serving your certificates from $user_tls"
+	else
+		umask 077
+		names=${SABLE_TLS_NAMES:-localhost,127.0.0.1,::1,$(hostname)}
+		[[ ",$names," == *,localhost,* ]] || names="localhost,$names"
+		make_chain "$tls/mldsa" ML-DSA-65 "" ML-DSA-65
+		make_chain "$tls/p384" P-384 -sha384 ec -pkeyopt ec_paramgen_curve:P-384
+		cat "$tls/mldsa/ca.pem" "$tls/p384/ca.pem" >"$tls/ca-bundle.pem"
+		chmod 0644 "$tls/ca-bundle.pem"
+		pairs+=("$tls/mldsa/fullchain.pem|$tls/mldsa/leaf.key" "$tls/p384/fullchain.pem|$tls/p384/leaf.key")
+	fi
+	{
+		echo "TLS front: https://HOST:$port (TLS 1.3; AES-256-GCM or ChaCha20-Poly1305; X25519MLKEM768 or SecP384r1MLKEM1024 key exchange only)"
+		if [ ${#pairs[@]} -eq 2 ] && [ "${pairs[0]}" = "$tls/mldsa/fullchain.pem|$tls/mldsa/leaf.key" ]; then
+			echo "names: $names"
+			echo "CAs to trust (both, or pin below): $tls/ca-bundle.pem"
+			echo "ML-DSA-65 CA SHA-256: $(openssl x509 -in "$tls/mldsa/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2)"
+			echo "P-384 CA SHA-256:     $(openssl x509 -in "$tls/p384/ca.pem" -noout -fingerprint -sha256 | cut -d= -f2)"
+			pins "$tls/mldsa/leaf.pem" "ML-DSA-65 (clients offering ML-DSA, such as OpenSSL 3.5)"
+			pins "$tls/p384/leaf.pem" "P-384 (clients without ML-DSA)"
+		else
+			local p
+			for p in "${pairs[@]}"; do pins "${p%%|*}" "yours:"; done
+		fi
+	} | tee "$home/tls-fingerprints.txt" | sed 's/^/sable-start: /'
+}
+
+write_nginx_conf() {
+	mkdir -p "$run"
+	local certs="" p
+	for p in "${pairs[@]}"; do
+		certs+="        ssl_certificate ${p%%|*};
+        ssl_certificate_key ${p#*|};
+"
+	done
+	cat >"$run/nginx.conf" <<EOF
+# Written by sable-start at each start; see docs/deploy.md#remote-access.
+daemon off;
+pid $run/nginx.pid;
+error_log stderr warn;
+events { worker_connections 1024; }
+http {
+    # Request errors can include raw URLs or headers. Keep startup/process
+    # diagnostics on stderr, but disable request logs in the server below.
+    access_log off;
+    server_tokens off;
+    client_body_temp_path $run/body;
+    proxy_temp_path $run/proxy;
+    fastcgi_temp_path $run/fastcgi;
+    uwsgi_temp_path $run/uwsgi;
+    scgi_temp_path $run/scgi;
+    map \$http_upgrade \$connection_upgrade { default upgrade; '' close; }
+    server {
+        error_log /dev/null;
+        listen $port ssl;
+        http2 on;
+        ssl_protocols TLSv1.3;
+        ssl_prefer_server_ciphers on;
+        ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256;
+        ssl_ecdh_curve X25519MLKEM768:SecP384r1MLKEM1024;
+$certs
+        # sabled caps uploads (4 GiB) itself; stream them through.
+        client_max_body_size 0;
+        proxy_request_buffering off;
+        location / {
+            default_type application/json;
+            if (\$arg_token) {
+                return 401 '{"error": {"code": "unauthorized", "message": "the token is not accepted in the URL", "hint": "send Authorization: Bearer TOKEN, or open /#token=TOKEN to sign a browser in", "status": 401}}\n';
+            }
+            proxy_pass http://$internal;
+            proxy_http_version 1.1;
+            proxy_set_header Host \$http_host;
+            proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header Upgrade \$http_upgrade;
+            proxy_set_header Connection \$connection_upgrade;
+            # Frames, MJPEG and followed logs pass through as they come, and
+            # long streams stay open.
+            proxy_buffering off;
+            proxy_cache off;
+            proxy_read_timeout 24h;
+            proxy_send_timeout 24h;
+            send_timeout 1h;
+        }
+    }
+}
+EOF
+}
+
+[ -n "${SABLE_TOKEN:-}" ] || [ -f "$home/token" ] || say "generating a bearer token into $home/token (docker exec CONTAINER cat $home/token)"
+setup_tls
+write_nginx_conf
+nginx -t -q -e stderr -p "$run" -c "$run/nginx.conf"
+
+sabled --listen "$internal" --token generate &
+sabled_pid=$!
+nginx -e stderr -p "$run" -c "$run/nginx.conf" &
+nginx_pid=$!
+trap 'kill -TERM "$sabled_pid" "$nginx_pid" 2>/dev/null' TERM INT
+# Either one ending ends the container, so a restart policy brings both back.
+set +e
+wait -n "$sabled_pid" "$nginx_pid"
+status=$?
+kill -TERM "$sabled_pid" "$nginx_pid" 2>/dev/null
+wait
+exit "$status"

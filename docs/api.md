@@ -3,6 +3,11 @@
 One daemon per host owns its devices and their running apps. It serves HTTP/JSON,
 MJPEG, WebSocket and MCP on one port, which defaults to `127.0.0.1:7480`. Set it
 with `SABLE_ADDR` or `sabled --listen`. The `sable` CLI is a client of this API.
+sabled speaks plain HTTP and refuses a non-loopback address unless given
+`--insecure-plain-http`. Remote clients reach it through a TLS front: the
+Docker image serves `https://HOST:7480` (TLS 1.3, AES-256-GCM or ChaCha20-Poly1305,
+X25519MLKEM768 or SecP384r1MLKEM1024 key exchange, ML-DSA-65 or P-384
+certificates) in front of sabled on `127.0.0.1:7481`. See [deploy.md](deploy.md#remote-access).
 Code: `modules/sabled`.
 
 Commands, MCP tools and routes from other crates (such as `sable build`) plug
@@ -28,14 +33,28 @@ in through `sabled::ext`. See [cli.md](cli.md).
   covers every later import, of a runtime or an SDK.
 - **`not_supported`** means the operation is defined but this device's runtime
   cannot do it yet. Retrying will not help. See [support-matrix.md](support-matrix.md).
-- **Auth.** On loopback no token is needed. On any other address the daemon
-  will not start without one: set `SABLE_TOKEN` (16+ characters), or pass
-  `--token generate` to write a random one to `$SABLE_HOME/token`. Every
-  route except `/v1/health` then needs `Authorization: Bearer TOKEN`, or
-  `?token=` for `<img>` and WebSocket clients.
+- **Auth.** On loopback no token is needed unless one is set. On any other
+  address the daemon will not start without one: set `SABLE_TOKEN` (16+
+  characters), or pass `--token generate` to write a random one to
+  `$SABLE_HOME/token` (the image does). With a token, every route except
+  `GET /v1/health`, `GET /` and `GET /dashboard` (static pages) needs
+  `Authorization: Bearer TOKEN`, compared in constant time. The token is never
+  accepted in the URL: `?token=` gets 401, because URLs end up in logs and
+  history. Browsers sign in with a cookie instead (`/v1/session`, below). A
+  daemon without a token refuses (403) any request that came through a proxy
+  (it carries `X-Forwarded-For`, `Forwarded` or `X-Forwarded-Proto`).
+- **Browser sign-in.** Open `https://HOST:7480/#token=TOKEN`: the fragment
+  never reaches a server. The viewer posts it once to `POST /v1/session`,
+  which sets the `sable_token` cookie (`HttpOnly; Secure; SameSite=Strict;
+  Path=/`), and removes it from the address bar. The page's requests,
+  `<img>` streams and WebSockets carry the cookie. A cookie counts only when
+  the request has no `Origin` header or its `Origin` names the request's
+  `Host`. Without a cookie the pages ask for the token.
 - **Host paths.** Requests that name a file on the daemon's host (`path` in an
-  install, a runtime import, `/v1/run`) are accepted only from loopback peers.
-  Remote clients upload a `.zip` or `.ipa` body instead.
+  install, a runtime import, `/v1/run`) are accepted only from loopback peers
+  that did not come through a proxy. Remote clients upload a `.zip` or `.ipa`
+  body instead. (MCP's `install_app` takes a host path from any authorized
+  client.)
 - **Limits.** JSON bodies are capped at 1 MiB, uploads at 4 GiB (spooled to
   disk), and headers at 64 and 32 KiB. Chunked request bodies are refused: send
   `Content-Length`. The full table is in [security.md](security.md).
@@ -46,6 +65,10 @@ in through `sabled::ext`. See [cli.md](cli.md).
 | Method and path | Body / query | Result |
 |---|---|---|
 | `GET /v1/health` | | `{"ok": true}` |
+| `GET /`, `GET /dashboard` | `?device=` (viewer) | the viewer and the dashboard (static pages, no token needed) |
+| `POST /v1/session` | `Authorization: Bearer TOKEN` | `{"signed_in": true}` and the `sable_token` cookie |
+| `GET /v1/session` | | 200 when the request is authorized (the pages' sign-in check) |
+| `DELETE /v1/session` | | clears the cookie |
 | `GET /v1/info` | | host, engines, backends and their capabilities |
 | `GET /v1/runtimes` | | built-in `sable-profile` plus imported runtimes, each with `ready` |
 | `POST /v1/runtimes/import` | `{"path", "reference"?, "host_libs"?, "dyld_cache"?, "agent"?, "device_type"?, "with_apps"?, "accept_apple_license": true}`; for an imported runtime, `agent`/`device_type` alone update it; `host_libs` is only for comparisons: other host libraries than Sable's own | the runtime record |
@@ -145,8 +168,10 @@ exactly this (`tileStream` in their source). Costs with 50 phones are in
 
 ## MCP
 
-`sable mcp` speaks MCP on stdio and forwards to `POST /mcp`. Remote clients can
-use the HTTP endpoint directly. Tools:
+`sable mcp` speaks MCP on stdio and forwards to `POST /mcp`. Remote clients
+(agents, MCP clients) use the HTTP endpoint through the TLS front:
+`https://HOST:7480/mcp` with `Authorization: Bearer TOKEN`, trusting the
+front's CA or pinning its key ([deploy.md](deploy.md#remote-access)). Tools:
 
 `list_devices` (runtimes and device types you can start), `list_phones`, `start_phone`,
 `set_keyboard_mode` (`phone`, `mode`), `stop_phone`, `delete_phone`, `install_app`, `list_apps`, `launch_app`,

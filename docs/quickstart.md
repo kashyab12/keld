@@ -35,7 +35,8 @@ Or with Docker, which needs nothing else on the host:
 
 ```sh
 docker build -t sable https://github.com/kashyab12/keld.git
-docker run -d --name sable -p 127.0.0.1:7480:7480 sable
+docker run -d --name sable -p 127.0.0.1:7480:7480 -v sable-data:/data sable
+docker logs sable  # certificate fingerprints; see docs/deploy.md for trust setup
 alias sable='docker exec sable sable'
 ```
 
@@ -65,8 +66,11 @@ sable logs                     # the app's output, plus Sable's launch and exit 
 
 Open `http://127.0.0.1:7480/` for a live view: each phone inside its device
 frame, with touch circles. Click to tap, drag to swipe. `/dashboard` shows every
-phone on the host in a grid. In Docker, add `?token=` and the contents of
-`docker exec sable cat /data/token`.
+phone on the host in a grid. In Docker the address is HTTPS: trust the
+certificate as described in [deploy.md](deploy.md#remote-access), then open
+`https://127.0.0.1:7480/#token=TOKEN`, replacing `TOKEN` with the contents
+of `docker exec sable cat /data/token`. The page trades the fragment for a
+secure cookie and removes it from the address bar.
 
 `sable screenshot shot.png --frame --touches` saves the same look: the phone
 around the screen and the last gesture's touch circles.
@@ -80,7 +84,9 @@ step. Exit status 3 means the runtime can't do that yet, and retrying won't help
 claude mcp add sable -- sable mcp     # for any MCP client, the command is `sable mcp`
 ```
 
-Over HTTP, the same MCP endpoint is `POST http://127.0.0.1:7480/mcp`. See
+Over HTTP, the same MCP endpoint is `POST http://127.0.0.1:7480/mcp`
+(`https://HOST:7480/mcp` in Docker, with `Authorization: Bearer TOKEN`
+and the TLS trust setup above). See
 [AGENTS.md](../AGENTS.md) for the tools and conventions, and [api.md](api.md)
 for the HTTP API.
 

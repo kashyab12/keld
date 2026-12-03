@@ -5,4 +5,5 @@
 !docs/
 !AGENTS.md
 !llms.txt
+!docker/
 modules/**/target

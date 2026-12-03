@@ -132,6 +132,7 @@ pub const CODES: &[&str] = &[
     "busy",
     "daemon_unavailable",
     "daemon_not_started",
+    "insecure_bind",
 ];
 
 impl ApiError {

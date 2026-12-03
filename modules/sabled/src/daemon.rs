@@ -2370,6 +2370,28 @@ pub fn frame_meta(frame: &Frame) -> Json {
 pub struct ServeOptions {
     pub listen: String,
     pub token: Option<String>,
+    /// Serve plain HTTP on a non-loopback address (`--insecure-plain-http`).
+    pub insecure_plain_http: bool,
+}
+
+/// sabled speaks plain HTTP, so off loopback the token and every request
+/// would cross the network readable. Refuse such a bind unless the operator
+/// says, by name, that they accept it.
+pub fn plain_http_policy(listen: &str, insecure: bool) -> Result<(), ApiError> {
+    if insecure || is_loopback(listen) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        1,
+        "insecure_bind",
+        format!(
+            "refusing to serve plain HTTP on {listen}: the bearer token and every request would cross the network unencrypted"
+        ),
+    )
+    .hint(
+        "listen on 127.0.0.1 and reach it remotely through the TLS front (the Docker image runs one on :7480; docs/deploy.md) \
+         or an SSH tunnel (ssh -L 7480:127.0.0.1:7480 HOST). Only on a network you trust: --insecure-plain-http",
+    ))
 }
 
 /// Connections served at once; more get 503 instead of a thread each.
@@ -2409,7 +2431,8 @@ pub fn choose_token(
             let t = match std::fs::read_to_string(&path) {
                 Ok(t) if t.trim().len() >= 16 => t.trim().to_string(),
                 _ => {
-                    let t = store::random_hex(16);
+                    let t = store::try_random_hex(16)
+                        .map_err(|e| format!("cannot generate a bearer token: {e}"))?;
                     std::fs::write(&path, &t).map_err(|e| format!("{}: {e}", path.display()))?;
                     use std::os::unix::fs::PermissionsExt;
                     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
@@ -2442,9 +2465,17 @@ pub fn choose_token(
     }
 }
 
-pub fn serve(paths: Paths, o: ServeOptions) -> Result<(), String> {
-    paths.ensure()?;
-    let token = choose_token(&paths, &o.listen, o.token)?;
+pub fn serve(paths: Paths, o: ServeOptions) -> Result<(), ApiError> {
+    plain_http_policy(&o.listen, o.insecure_plain_http)?;
+    if o.insecure_plain_http && !is_loopback(&o.listen) {
+        eprintln!(
+            "sabled: WARNING: serving plain HTTP on {} (--insecure-plain-http): the bearer token crosses the network unencrypted",
+            o.listen
+        );
+    }
+    let fail = |e: String| ApiError::new(1, "daemon_not_started", e);
+    paths.ensure().map_err(fail)?;
+    let token = choose_token(&paths, &o.listen, o.token).map_err(fail)?;
     let listener = TcpListener::bind(&o.listen).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
             format!(
@@ -2454,12 +2485,13 @@ pub fn serve(paths: Paths, o: ServeOptions) -> Result<(), String> {
         } else {
             format!("listen {}: {e}", o.listen)
         }
-    })?;
+    })
+    .map_err(fail)?;
     let local = listener
         .local_addr()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| fail(e.to_string()))?
         .to_string();
-    let daemon = Arc::new(Daemon::new(paths.clone(), token)?);
+    let daemon = Arc::new(Daemon::new(paths.clone(), token).map_err(fail)?);
     *daemon.addr.lock().unwrap() = local.clone();
     store::write_json(
         &paths.state_file(),
@@ -2469,7 +2501,8 @@ pub fn serve(paths: Paths, o: ServeOptions) -> Result<(), String> {
             .set("version", store::VERSION)
             .set("auth", daemon.token.is_some())
             .set("started_at", store::now_unix()),
-    )?;
+    )
+    .map_err(fail)?;
     eprintln!(
         "sabled {} listening on http://{local} (home {}){}",
         store::VERSION,
@@ -2524,15 +2557,9 @@ fn handle(d: &Arc<Daemon>, mut stream: TcpStream) {
     };
     let _ = stream.set_read_timeout(None);
     let started = std::time::Instant::now();
-    let result = if authorized(d, &req) {
-        route(d, &req, &mut stream)
-    } else {
-        Err(ApiError::new(
-            401,
-            "unauthorized",
-            "missing or wrong bearer token",
-        )
-        .hint("send Authorization: Bearer $SABLE_TOKEN (on the daemon's host the CLI reads $SABLE_HOME/token)"))
+    let result = match authorize(d, &req) {
+        Ok(()) => route(d, &req, &mut stream),
+        Err(e) => Err(e),
     };
     let status = match result {
         Ok(Some(Reply::Json(status, body))) => {
@@ -2577,23 +2604,83 @@ fn handle(d: &Arc<Daemon>, mut stream: TcpStream) {
     }
 }
 
-fn authorized(d: &Daemon, req: &Request) -> bool {
-    let Some(token) = &d.token else { return true };
-    if req.path == "/v1/health" {
+/// The cookie the browser viewer and dashboard carry the token in.
+const SESSION_COOKIE: &str = "sable_token";
+
+/// Requests that need no token: the health check and the two static pages
+/// (they hold no data; they sign in, then call the API).
+fn public(req: &Request) -> bool {
+    req.method == "GET" && matches!(req.path.as_str(), "/v1/health" | "/" | "/dashboard")
+}
+
+/// Length-independent comparison of the whole value.
+fn same_secret(given: &str, token: &str) -> bool {
+    given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |a, (x, y)| a | (x ^ y))
+            == 0
+}
+
+/// A cookie counts only for requests from the daemon's own pages: a browser
+/// sends Origin on WebSocket upgrades and cross-origin calls, and it must name
+/// the host the request went to (SameSite=Strict already keeps the cookie
+/// off other sites' requests; this is the second lock).
+fn same_origin(req: &Request) -> bool {
+    let Some(origin) = req.header("origin") else {
         return true;
+    };
+    let host = req.header("host").unwrap_or("");
+    let rest = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"));
+    !host.is_empty() && rest == Some(host)
+}
+
+/// Who may call: with a token, a request that carries it as
+/// `Authorization: Bearer` or (from a browser page) in the session cookie.
+/// Never in the URL, where proxies, logs and history would keep it.
+fn authorize(d: &Daemon, req: &Request) -> Result<(), ApiError> {
+    let Some(token) = &d.token else {
+        // A tokenless daemon trusts its host's loopback, not a proxy's clients.
+        if req.forwarded() && !public(req) {
+            return Err(ApiError::new(
+                403,
+                "forbidden",
+                "this daemon has no bearer token, so it serves only its own host, and the request came through a proxy",
+            )
+            .hint("start sabled with --token generate or SABLE_TOKEN when a TLS front or another proxy forwards to it"));
+        }
+        return Ok(());
+    };
+    if public(req) {
+        return Ok(());
     }
-    let given = req
+    let bearer = req
         .header("authorization")
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .or(req.q("token"));
-    // Length-independent comparison of the whole value.
-    given.is_some_and(|g| {
-        g.len() == token.len()
-            && g.bytes()
-                .zip(token.bytes())
-                .fold(0u8, |a, (x, y)| a | (x ^ y))
-                == 0
-    })
+        .and_then(|h| h.strip_prefix("Bearer "));
+    let cookie = req.cookie(SESSION_COOKIE).filter(|_| same_origin(req));
+    if bearer.or(cookie).is_some_and(|g| same_secret(g, token)) {
+        return Ok(());
+    }
+    let hint = if req.q("token").is_some() {
+        "the token is not accepted in the URL (it would end up in logs): send Authorization: Bearer $SABLE_TOKEN, or open the viewer at /#token=... to sign the browser in"
+    } else {
+        "send Authorization: Bearer $SABLE_TOKEN (on the daemon's host the CLI reads $SABLE_HOME/token); browsers sign in at /#token=..."
+    };
+    Err(ApiError::new(401, "unauthorized", "missing or wrong bearer token").hint(hint))
+}
+
+/// `POST /v1/session` (authorized by the Bearer header) puts the token in an
+/// HttpOnly cookie for the viewer's own requests and WebSockets, which can't
+/// set headers. `DELETE` signs the browser out.
+fn session_cookie(value: &str, max_age: Option<u32>) -> String {
+    let mut c = format!("{SESSION_COOKIE}={value}; Path=/; HttpOnly; Secure; SameSite=Strict");
+    if let Some(a) = max_age {
+        c.push_str(&format!("; Max-Age={a}"));
+    }
+    c
 }
 
 pub enum Reply {
@@ -2733,6 +2820,20 @@ fn route(
                 vec![],
             )))
         }
+        ("GET", ["v1", "session"]) => ok(Json::obj().set("signed_in", true)),
+        ("POST", ["v1", "session"]) => Ok(Some(Reply::Bytes(
+            "application/json",
+            b"{\"signed_in\": true}\n".to_vec(),
+            d.token
+                .iter()
+                .map(|t| ("Set-Cookie", session_cookie(t, None)))
+                .collect(),
+        ))),
+        ("DELETE", ["v1", "session"]) => Ok(Some(Reply::Bytes(
+            "application/json",
+            b"{\"signed_in\": false}\n".to_vec(),
+            vec![("Set-Cookie", session_cookie("", Some(0)))],
+        ))),
         ("GET", ["dashboard"]) => Ok(Some(Reply::Bytes(
             "text/html; charset=utf-8",
             DASHBOARD.as_bytes().to_vec(),

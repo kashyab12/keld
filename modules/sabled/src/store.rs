@@ -84,21 +84,25 @@ impl Paths {
     }
 }
 
-pub fn random_hex(bytes: usize) -> String {
+/// `bytes` random bytes from the kernel, as hex. Fails when /dev/urandom can't
+/// be read: there is no guessable fallback (time, pid), because these values
+/// become bearer tokens.
+pub fn try_random_hex(bytes: usize) -> Result<String, String> {
+    random_hex_from(Path::new("/dev/urandom"), bytes)
+}
+
+fn random_hex_from(source: &Path, bytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; bytes];
-    let ok = std::fs::File::open("/dev/urandom")
+    std::fs::File::open(source)
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
-        .is_ok();
-    if !ok {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = (t >> ((i % 16) * 8)) as u8 ^ (std::process::id() as u8).wrapping_mul(i as u8 + 1);
-        }
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+        .map_err(|e| format!("reading random bytes from {}: {e}", source.display()))?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Random hex for names and ids. Panics, rather than returning a predictable
+/// value, when the kernel's random source can't be read.
+pub fn random_hex(bytes: usize) -> String {
+    try_random_hex(bytes).unwrap_or_else(|e| panic!("no random source: {e}"))
 }
 
 pub fn now_unix() -> u64 {
@@ -320,4 +324,28 @@ pub fn doc_path(dir: &Path, name: &str) -> Option<PathBuf> {
         ],
     };
     candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod random_tests {
+    use super::*;
+
+    #[test]
+    fn random_hex_fails_closed_without_a_source() {
+        let missing = Path::new("/nonexistent/sable-urandom");
+        assert!(random_hex_from(missing, 16).is_err());
+        // A source that runs dry is a failure too, never a short or padded value.
+        let empty = std::env::temp_dir().join(format!("sable-empty-{}", std::process::id()));
+        std::fs::write(&empty, b"").unwrap();
+        assert!(random_hex_from(&empty, 16).is_err());
+        let _ = std::fs::remove_file(&empty);
+    }
+
+    #[test]
+    fn random_hex_reads_the_kernel() {
+        let a = try_random_hex(16).unwrap();
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(a, try_random_hex(16).unwrap());
+    }
 }
