@@ -32,10 +32,12 @@
   #bresult li.warning { color: #e6c07b; } #bresult code { color: #fff; }
   #bresult .hint { color: #bbb; margin-top: 4px; }
   #bresult pre, #bresult li { white-space: pre-wrap; word-break: break-word; }
+  #signin input { background: #1e1e24; color: #ddd; border: 1px solid #34343c; border-radius: 6px; padding: 4px 8px; font: inherit; }
+  #signin { display: flex; gap: 8px; align-items: center; } #signin[hidden] { display: none; } #signin .err { color: #ff8a80; }
 </style>
 </head>
 <body>
-<header><h1>Sable</h1><a href="/dashboard" id="dash">Dashboard</a><button id="runproj">Run project</button><span id="status" class="meta"></span></header>
+<header><h1>Sable</h1><a href="/dashboard" id="dash">Dashboard</a><button id="runproj">Run project</button><span id="status" class="meta"></span><form id="signin" hidden><input type="password" name="token" size="34" placeholder="bearer token ($SABLE_HOME/token)" autocomplete="current-password"><button>Sign in</button><span class="err"></span></form></header>
 <div id="build" hidden>
   <form id="bform">
     <input name="path" size="48" placeholder="project on this host: folder, .xcodeproj, .xcworkspace or Package.swift" required>
@@ -52,11 +54,34 @@
 // Live phones inside their device frames. Frames arrive over a WebSocket as
 // tile updates (only what changed); the mouse becomes touches in points.
 const params = new URLSearchParams(location.search);
-const token = params.get('token');
 const only = params.get('device');
-const auth = token ? { Authorization: 'Bearer ' + token } : {};
-const tq = token ? '&token=' + encodeURIComponent(token) : '';
-if (token) document.getElementById('dash').href += '?token=' + encodeURIComponent(token);
+// Sign in. The token comes in the URL fragment (/#token=...), which a browser
+// never sends to a server, or is typed into the form. It is traded once for an
+// HttpOnly cookie (POST /v1/session) that this page's requests and WebSockets
+// carry, and dropped from the address bar. A daemon without a token needs none.
+async function signIn() {
+  const tryToken = t => fetch('/v1/session', { method: 'POST', headers: { Authorization: 'Bearer ' + t } }).then(r => r.ok);
+  const fromHash = () => {
+    const t = new URLSearchParams(location.hash.slice(1)).get('token');
+    if (t) history.replaceState(null, '', location.pathname + location.search);
+    return t;
+  };
+  const t = fromHash();
+  if (t) await tryToken(t);
+  if ((await fetch('/v1/session')).ok) return;
+  const form = document.getElementById('signin');
+  form.hidden = false;
+  form.token.focus();
+  return new Promise(done => {
+    const attempt = async t => {
+      if (t && await tryToken(t)) { form.hidden = true; form.token.value = ''; onhashchange = null; done(); }
+      else form.querySelector('.err').textContent = 'wrong token';
+    };
+    form.onsubmit = e => { e.preventDefault(); attempt(form.token.value.trim()); };
+    // A #token=... link opened on this page while it asks.
+    onhashchange = () => { const t = fromHash(); if (t) attempt(t); };
+  });
+}
 const SCALE = 2; // image pixels per point (crisp on high-density screens)
 // Tile stream (tiles=1): each binary message is "SBT1", the image size, a
 // frame number and changed rectangles as JPEGs; draw them in order.
@@ -87,7 +112,7 @@ function tileStream(canvas, url, onText) {
 }
 
 async function api(method, path, body) {
-  const r = await fetch(path, { method, headers: { 'Content-Type': 'application/json', ...auth }, body: body && JSON.stringify(body) });
+  const r = await fetch(path, { method, headers: { 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
   return r.json();
 }
 
@@ -105,7 +130,7 @@ function phoneView(d, layout) {
   const connect = () => {
     if (ws) ws.close();
     const q = `frame=${opts.frame ? 1 : 0}&touches=${opts.touches ? 1 : 0}&scale=${SCALE}&bg=16161a&tiles=1`;
-    ws = tileStream(img, `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/v1/devices/${d.id}/ws?${q}${tq}`);
+    ws = tileStream(img, `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/v1/devices/${d.id}/ws?${q}`);
   };
   connect();
   // where the screen is in the image, in points
@@ -159,7 +184,7 @@ function phoneView(d, layout) {
   btn('Lock', () => api('POST', `/v1/devices/${d.id}/button`, { button: 'lock' }), buttons);
   btn('Screenshot', () => {
     const a = document.createElement('a');
-    a.href = `/v1/devices/${d.id}/screenshot?format=png&frame=${opts.frame ? 1 : 0}&touches=${opts.touches ? 1 : 0}&scale=${SCALE}${tq}`;
+    a.href = `/v1/devices/${d.id}/screenshot?format=png&frame=${opts.frame ? 1 : 0}&touches=${opts.touches ? 1 : 0}&scale=${SCALE}`;
     a.download = `${d.name}.png`;
     a.click();
   });
@@ -192,7 +217,6 @@ async function render() {
   }
   for (const d of live) root.append(phoneView(d, await api('GET', `/v1/devices/${d.id}/frame`)));
 }
-render();
 // "Run project": build a project on this host with `sable build`, stream its
 // log, show compiler errors by file and line, then run the app on a phone.
 function setupRunProject(onDone) {
@@ -204,7 +228,7 @@ function setupRunProject(onDone) {
     panel.hidden = !panel.hidden;
     if (panel.hidden) return;
     form.path.value = form.path.value || localStorage.getItem('sablePath') || '';
-    const devices = await (await fetch('/v1/devices', { headers: auth })).json();
+    const devices = await (await fetch('/v1/devices')).json();
     form.phone.innerHTML = '<option value="">a new phone, or the only one</option>' +
       devices.map(d => `<option value="${d.id}">${d.name} (${(d.device && d.device.name) || d.runtime})</option>`).join('');
   };
@@ -228,9 +252,9 @@ function setupRunProject(onDone) {
     panel.hidden = false;
     log.textContent = ''; result.innerHTML = ''; result.className = '';
     if (appStream) { appStream.abort(); appStream = null; }
-    const resp = await fetch(`/v1/builds/${id}/log?follow=1`, { headers: auth });
+    const resp = await fetch(`/v1/builds/${id}/log?follow=1`);
     await pump(resp, log);
-    const st = await (await fetch(`/v1/builds/${id}`, { headers: auth })).json();
+    const st = await (await fetch(`/v1/builds/${id}`)).json();
     if (st.state === 'failed') {
       const err = (st.error && st.error.error) || {};
       const diags = (st.diagnostics || []).map(d =>
@@ -246,7 +270,7 @@ function setupRunProject(onDone) {
     if (dev.id) {
       alog.textContent = '';
       appStream = new AbortController();
-      fetch(`/v1/devices/${dev.id}/logs?tail=50&follow=1`, { headers: auth, signal: appStream.signal })
+      fetch(`/v1/devices/${dev.id}/logs?tail=50&follow=1`, { signal: appStream.signal })
         .then(r => pump(r, alog)).catch(() => {});
     }
   }
@@ -259,7 +283,7 @@ function setupRunProject(onDone) {
     form.querySelector('button').disabled = true;
     busy = true;
     try {
-      const r = await fetch('/v1/builds', { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth }, body: JSON.stringify(body) });
+      const r = await fetch('/v1/builds', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const job = await r.json();
       if (job.error) {
         result.className = 'bad';
@@ -276,14 +300,14 @@ function setupRunProject(onDone) {
   setInterval(async () => {
     if (busy) return;
     try {
-      const jobs = await (await fetch('/v1/builds', { headers: auth })).json();
+      const jobs = await (await fetch('/v1/builds')).json();
       if (!Array.isArray(jobs) || !jobs.length) return;
       const newest = jobs.reduce((a, b) => ((b.started || 0) > (a.started || 0) ? b : a));
       if (newest.id !== shown) { busy = true; try { await showJob(newest.id); } finally { busy = false; } }
     } catch (e) {}
   }, 1500);
 }
-setupRunProject(render);
+signIn().then(() => { render(); setupRunProject(render); });
 </script>
 </body>
 </html>

@@ -57,6 +57,21 @@ impl Request {
     pub fn q(&self, name: &str) -> Option<&str> {
         self.query.get(name).map(String::as_str)
     }
+    /// A proxy passed this request on (it carries X-Forwarded-For, Forwarded
+    /// or X-Forwarded-Proto, as Caddy, nginx and most fronts add).
+    pub fn forwarded(&self) -> bool {
+        ["x-forwarded-for", "forwarded", "x-forwarded-proto"]
+            .iter()
+            .any(|h| self.headers.contains_key(*h))
+    }
+    /// One cookie's value from the Cookie header.
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        self.header("cookie")?
+            .split(';')
+            .filter_map(|c| c.trim().split_once('='))
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v)
+    }
 }
 
 pub fn percent_decode(s: &str) -> String {
@@ -247,10 +262,13 @@ pub fn read_request(
     let mut reader = BufReader::new(stream);
     let deadline = std::time::Instant::now() + limits::HEADER_TIME;
     let mut req = parse_request(&mut reader, spool, Some(deadline))?;
-    req.local_peer = stream
-        .peer_addr()
-        .map(|a| a.ip().is_loopback())
-        .unwrap_or(false);
+    // A request a proxy forwarded (the image's TLS front on the same host) comes
+    // from loopback but on behalf of a remote client: it is not local.
+    req.local_peer = !req.forwarded()
+        && stream
+            .peer_addr()
+            .map(|a| a.ip().is_loopback())
+            .unwrap_or(false);
     Ok(req)
 }
 
