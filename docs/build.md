@@ -402,9 +402,15 @@ An original ad-hoc signer (`sign.rs`) writes what `codesign --force --sign -`
 writes for a simulator build: a CodeDirectory (v0x20400, SHA-256, 16 KiB
 pages, special slots for Info.plist, requirements and CodeResources),
 an empty requirements set and an empty CMS wrapper, and
-`_CodeSignature/CodeResources` with Xcode's rules, sealing every resource and
-nested code by cdhash, inner code first. `codesign --verify --deep --strict`
-accepts the result. As Xcode does for the simulator, entitlements
+`_CodeSignature/CodeResources` with Xcode's rules, sealing every file with
+SHA-256 (`files2`), nested code (frameworks, extensions) signed first and
+then sealed file by file, as codesign does for iOS bundles. There is no SHA-1
+anywhere: codesign's version 1 seal (`files`, SHA-1, for systems before OS X
+10.9) is written empty, because Security's format check needs the `rules`
+and `files` dictionaries to be present while it verifies against `files2`.
+`codesign --verify --deep --strict` (Xcode 27.2) accepts the result, also for
+an app with extensions (SimpleLogin), and the Simulator installs and launches
+it. As Xcode does for the simulator, entitlements
 (`CODE_SIGN_ENTITLEMENTS` plus `application-identifier`) go into the
 `__TEXT,__entitlements` and `__ents_der` sections, not into the signature:
 the simulator refuses ad-hoc signatures that claim entitlements.
