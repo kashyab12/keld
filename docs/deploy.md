@@ -92,7 +92,7 @@ configuration at each start:
   (ECDSA with SHA-384) in `/data/tls/p384`. OpenSSL chooses the chain for
   each handshake from the client's signature algorithms: ML-DSA-65 for
   OpenSSL 3.5 clients and Chromium 159 offering ML-DSA; P-384 for clients
-  without ML-DSA (also tested in Chromium without ML-DSA support). The P-384 chain
+  without ML-DSA (also tested in Chromium 141). The P-384 chain
   still depends on classical signatures; it provides browser compatibility.
   Server certificates cover `SABLE_TLS_NAMES`, a comma-separated list of
   DNS names and IP addresses (default `localhost`, `127.0.0.1`, `::1` and
