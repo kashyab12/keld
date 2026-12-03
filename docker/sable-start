@@ -171,8 +171,8 @@ pid $run/nginx.pid;
 error_log stderr warn;
 events { worker_connections 1024; }
 http {
-    # No access log. nginx's error log never holds headers (Authorization,
-    # Cookie), and URLs carrying a token are refused below before proxying.
+    # Request errors can include raw URLs or headers. Keep startup/process
+    # diagnostics on stderr, but disable request logs in the server below.
     access_log off;
     server_tokens off;
     client_body_temp_path $run/body;
@@ -182,6 +182,7 @@ http {
     scgi_temp_path $run/scgi;
     map \$http_upgrade \$connection_upgrade { default upgrade; '' close; }
     server {
+        error_log /dev/null;
         listen $port ssl;
         http2 on;
         ssl_protocols TLSv1.3;

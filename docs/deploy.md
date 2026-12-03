@@ -92,7 +92,7 @@ configuration at each start:
   (ECDSA with SHA-384) in `/data/tls/p384`. OpenSSL chooses the chain for
   each handshake from the client's signature algorithms: ML-DSA-65 for
   OpenSSL 3.5 clients and Chromium 159 offering ML-DSA; P-384 for clients
-  without ML-DSA (also tested in Chromium with ML-DSA disabled). The P-384 chain
+  without ML-DSA (also tested in Chromium without ML-DSA support). The P-384 chain
   still depends on classical signatures; it provides browser compatibility.
   Server certificates cover `SABLE_TLS_NAMES`, a comma-separated list of
   DNS names and IP addresses (default `localhost`, `127.0.0.1`, `::1` and
@@ -116,9 +116,11 @@ configuration at each start:
 - **Streams pass through unbuffered.** `proxy_buffering off` and WebSocket
   upgrade headers preserve live frames, MJPEG and followed logs. Proxy
   read and send timeouts are 24 hours. Uploads also stream without buffering.
-- **Request logging.** nginx has no access log. sabled logs method, path
-  and status without headers or query strings. A `?token=` request is
-  refused before proxying; browsers use `#token=` instead.
+- **Request logging.** nginx disables access and per-request error logs,
+  which can contain raw URLs or headers. Startup and process diagnostics
+  still go to stderr. sabled logs method, path and status without headers
+  or query strings. A `?token=` request is refused before proxying; browsers
+  use `#token=` instead.
 
 Clients:
 
