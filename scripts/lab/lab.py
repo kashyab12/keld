@@ -28,8 +28,9 @@ without those tags (the account also runs production).
 Safety:
 - Linux boxes get a hard timer: `shutdown -h +MIN` at boot with shutdown behaviour
   `terminate` (default 3 h, at most 8 h). `lab up` again on a running box extends it.
-- SSH only from this machine's public /32, and only with a post-quantum hybrid key
-  exchange (scripts/pq_ssh.py): a session that can't agree on one fails.
+- SSH only from this machine's public /32, and only post-quantum (scripts/pq_ssh.py,
+  docs/lab.md): ML-KEM key exchange and ML-DSA keys, with OpenSSH 10.6 (on a Mac,
+  `brew install openssh`). The EC2 Mac host is the one stopgap: RSA keys over ML-KEM.
 - Apple's runtime, SDK and SDK-built apps go only to these tagged boxes, on encrypted
   EBS volumes. Never to S3, AMIs, other accounts or Git. Evidence holds numbers only.
 """
@@ -453,7 +454,8 @@ def up_mac(o):
                        json.dumps([{'DeviceName': '/dev/sda1', 'Ebs': {'VolumeSize': 400, 'VolumeType': 'gp3', 'Iops': 6000, 'Throughput': 500,
                                                                        'Encrypted': True, 'DeleteOnTermination': True}}]),
                        '--tag-specifications', tagspec(['instance', 'volume'], 'mac'), region=region)['Instances'][0]
-            st.update(instance=inst['InstanceId'], key=net['key'], image=image['Name'])
+            st.update(instance=inst['InstanceId'], key=net['key'], image=image['Name'], known_hosts=str(HOME / 'mac' / 'known_hosts'))
+            (HOME / 'mac' / 'known_hosts').unlink(missing_ok=True)  # a new instance has a new host key
             run(['aws', '--region', region, 'ec2', 'wait', 'instance-running', '--instance-ids', inst['InstanceId']])
             cur = aws('ec2', 'describe-instances', '--instance-ids', inst['InstanceId'], region=region)['Reservations'][0]['Instances'][0]
             st['address'] = cur['PublicIpAddress']
