@@ -150,10 +150,31 @@ nothing until two repository secrets exist:
   `Owner=fin:lab` (run, terminate, volumes, security-group ingress on the lab
   groups) and read access to describe calls.
 - `LAB_STATE`: base64 of a `tar.gz` of `~/.keld-lab` (the Mac host's state and
-  the lab's SSH keys; the per-box state is recreated).
+  `known_hosts`, and the lab's SSH keys `keys-linux/mldsa-key` and
+  `keys-mac/rsa-key`, with paths under `/home/runner/.keld-lab`; the per-box
+  state is recreated). The workflow builds an OpenSSH 10.6 client first.
 
 Evidence goes to the `versions-nightly` branch and to the run's artifacts. A
 regression fails the run and opens an issue.
+
+## SSH
+
+Every connection is post-quantum (`scripts/pq_ssh.py`): the
+`mlkem768x25519-sha256` key exchange and `ssh-mldsa44-ed25519` host and
+login keys. A session that can't use them fails; nothing falls back to
+curve25519, Ed25519 or ECDSA. That takes OpenSSH 10.6: on a Mac,
+`brew install openssh` (the scripts find it unlinked under
+`/opt/homebrew/opt/openssh`); elsewhere, `sh scripts/openssh-pq.sh client
+PREFIX` and `PQ_SSH=PREFIX/bin/ssh`. Linux boxes build OpenSSH 10.6p2 at boot
+(`scripts/openssh-pq.sh server`, tarball checked against its published
+SHA-256), run it as their only sshd, and get their login key through
+user-data. Each box has its own `known_hosts`, started fresh at launch.
+
+The one stopgap is the EC2 Mac host. Its sshd is Apple's OpenSSH 10.5, which
+has ML-KEM but only the experimental `@openssh.com` ML-DSA name that 10.6
+dropped, so the lab logs in with an RSA-4096 key and trusts only the host's
+RSA-3072 key (`rsa-sha2-512`, `RequiredRSASize=3072`). The Mac host's own hop
+to a Linux box uses Homebrew's OpenSSH 10.6 and pins that box's ML-DSA host key.
 
 ## Safety and cost
 

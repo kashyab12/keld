@@ -23,8 +23,8 @@ KEX=mlkem768x25519-sha256
 
 die() { echo "openssh-pq: $*" >&2; exit 1; }
 
-build() { # PREFIX [configure args]
-  prefix=$1; shift
+build() { # client|server PREFIX [configure args]
+  mode=$1; prefix=$2; shift 2
   work=$(mktemp -d)
   curl -fsSL --retry 3 "$URL" -o "$work/openssh.tar.gz" || die "could not download $URL"
   got=$(sha256sum "$work/openssh.tar.gz" 2>/dev/null || shasum -a 256 "$work/openssh.tar.gz")
@@ -33,8 +33,9 @@ build() { # PREFIX [configure args]
   (cd "$work/openssh-$VERSION" &&
     ./configure -q --prefix="$prefix" --sysconfdir="$prefix/etc" "$@" >"$work/configure.log" 2>&1 &&
     make -s -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" >"$work/make.log" 2>&1 &&
-    make -s install-nokeys >"$work/install.log" 2>&1) \
-    || { tail -30 "$work"/*.log >&2; die "build failed (logs in $work)"; }
+    if [ "$mode" = server ]; then make -s install-nokeys >"$work/install.log" 2>&1
+    else mkdir -p "$prefix/bin" && cp ssh ssh-keygen scp sftp ssh-add ssh-agent "$prefix/bin/"; fi) \
+    || { for f in "$work"/*.log; do tail -n 30 "$f"; done >&2; die "build failed (logs in $work)"; }
   rm -rf "$work"
   "$prefix/bin/ssh" -Q kex | grep -qx "$KEX" || die "the build has no $KEX"
   "$prefix/bin/ssh" -Q key | grep -qx "$KEY" || die "the build has no $KEY"
@@ -43,7 +44,7 @@ build() { # PREFIX [configure args]
 case "${1:-}" in
 client)
   [ $# = 2 ] || die "usage: $0 client PREFIX"
-  build "$2"
+  build client "$2"
   "$2/bin/ssh" -V ;;
 server)
   [ $# = 3 ] || die "usage: $0 server USER 'PUBKEY'"
@@ -51,7 +52,7 @@ server)
   user=$2; pubkey=$3
   case "$pubkey" in "$KEY "*) ;; *) die "the login key must be $KEY";; esac
   P=/opt/openssh-pq
-  build $P --with-pam --with-privsep-path=/run/sshd --with-privsep-user=sshd
+  build server $P --with-pam --with-privsep-path=/run/sshd --with-privsep-user=sshd
   [ -f $P/etc/ssh_host_mldsa44_ed25519_key ] || $P/bin/ssh-keygen -q -t mldsa44-ed25519 -N '' -f $P/etc/ssh_host_mldsa44_ed25519_key
   cat > $P/etc/sshd_config <<EOF
 # Post-quantum only: no curve25519/ECDH key exchange, no Ed25519, ECDSA or RSA keys.
